@@ -1,0 +1,326 @@
+import { useMemo, useState } from 'react';
+import {
+  Check,
+  Copy,
+  Pause,
+  Play,
+  RotateCw,
+  Search,
+  Square,
+} from 'lucide-react';
+import type { HostEnvironment, LogEntry, ServiceUnit } from '../types/dvswitch';
+
+interface ServicesLogsViewProps {
+  host: HostEnvironment;
+  services: ServiceUnit[];
+  logs: LogEntry[];
+  onServiceAction: (unit: string, action: 'start' | 'stop' | 'restart') => Promise<void>;
+}
+
+function formatUptime(seconds: number): string {
+  if (!seconds || seconds <= 0) return '—';
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const mins = Math.floor((seconds % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  return `${mins}m ${seconds % 60}s`;
+}
+
+function formatLogTime(iso: string): string {
+  try {
+    return new Date(iso).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+  } catch {
+    return iso;
+  }
+}
+
+export function ServicesLogsView({
+  host,
+  services,
+  logs,
+  onServiceAction,
+}: ServicesLogsViewProps) {
+  const [busyUnit, setBusyUnit] = useState<string | null>(null);
+  const [unitFilter, setUnitFilter] = useState<string>('ALL');
+  const [levelFilter, setLevelFilter] = useState<string>('ALL');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [paused, setPaused] = useState(false);
+  const [frozenLogs, setFrozenLogs] = useState<LogEntry[]>([]);
+  const [copiedLogs, setCopiedLogs] = useState(false);
+
+  const visibleLogsSource = paused ? frozenLogs : logs;
+
+  const filteredLogs = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    return visibleLogsSource.filter((log) => {
+      if (unitFilter !== 'ALL' && log.unit !== unitFilter) return false;
+      if (levelFilter !== 'ALL' && log.level !== levelFilter) return false;
+      if (!q) return true;
+      return (
+        log.message.toLowerCase().includes(q) ||
+        log.unit.toLowerCase().includes(q)
+      );
+    });
+  }, [visibleLogsSource, unitFilter, levelFilter, searchTerm]);
+
+  const handleAction = async (unit: string, action: 'start' | 'stop' | 'restart') => {
+    setBusyUnit(`${unit}:${action}`);
+    try {
+      await onServiceAction(unit, action);
+    } finally {
+      setBusyUnit(null);
+    }
+  };
+
+  const togglePause = () => {
+    if (!paused) {
+      setFrozenLogs(logs);
+      setPaused(true);
+    } else {
+      setPaused(false);
+    }
+  };
+
+  const handleCopyLogs = async () => {
+    const text = filteredLogs
+      .map((l) => `${l.timestamp} [${l.level}] ${l.unit}: ${l.message}`)
+      .join('\n');
+    await navigator.clipboard.writeText(text);
+    setCopiedLogs(true);
+    setTimeout(() => setCopiedLogs(false), 1800);
+  };
+
+  const runningCount = services.filter((s) => s.status === 'running').length;
+
+  return (
+    <div className="space-y-6">
+      {/* Systemd Services Table */}
+      <section className="rounded-md border border-[#222B38] bg-[#11161D]">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
+          <div>
+            <h2 className="text-sm font-semibold text-[#EEF2F6]">Systemd Daemons</h2>
+            <p className="text-xs text-[#94A3B8] font-mono tabular-nums">
+              {runningCount} of {services.length} active · Host {host.hostname} ({host.osRelease})
+            </p>
+          </div>
+          <div className="text-xs text-[#94A3B8] font-mono">
+            {host.mode === 'live-debian'
+              ? 'Live systemctl control active'
+              : 'Workbench simulation · Deploy to Debian 13 for live systemctl'}
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-xs">
+            <thead>
+              <tr className="border-b border-[#1E2734] text-[#94A3B8]">
+                <th className="px-5 py-2.5 font-medium">Service Unit</th>
+                <th className="px-4 py-2.5 font-medium">State</th>
+                <th className="px-4 py-2.5 font-medium">Bound Sockets</th>
+                <th className="px-4 py-2.5 font-medium text-right">PID</th>
+                <th className="px-4 py-2.5 font-medium text-right">Memory</th>
+                <th className="px-4 py-2.5 font-medium text-right">Uptime</th>
+                <th className="px-5 py-2.5 font-medium text-right">Controls</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#1A222E]">
+              {services.map((svc) => {
+                const isRunning = svc.status === 'running';
+                const statusClass =
+                  svc.status === 'running'
+                    ? 'text-[#22C55E]'
+                    : svc.status === 'error'
+                    ? 'text-[#EF4444]'
+                    : 'text-[#94A3B8]';
+                const statusLabel =
+                  svc.status === 'running'
+                    ? 'Running'
+                    : svc.status === 'error'
+                    ? 'Fault'
+                    : 'Stopped';
+
+                return (
+                  <tr key={svc.unit} className="hover:bg-[#151C26] transition-colors">
+                    <td className="px-5 py-3">
+                      <div className="font-mono font-semibold text-[#EEF2F6]">{svc.label}</div>
+                      <div className="mt-0.5 text-[11px] text-[#94A3B8]">{svc.description}</div>
+                    </td>
+                    <td className={`px-4 py-3 font-mono font-medium whitespace-nowrap ${statusClass}`}>
+                      {statusLabel}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-[11px] text-[#CBD5E1] tabular-nums">
+                      {svc.ports.join(' · ')}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono text-[#CBD5E1] tabular-nums">
+                      {svc.pid ?? '—'}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono text-[#CBD5E1] tabular-nums">
+                      {isRunning ? `${svc.memoryMb.toFixed(1)} MB` : '—'}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono text-[#CBD5E1] tabular-nums whitespace-nowrap">
+                      {formatUptime(svc.uptimeSec)}
+                    </td>
+                    <td className="px-5 py-3 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        {!isRunning ? (
+                          <button
+                            type="button"
+                            disabled={busyUnit !== null}
+                            onClick={() => handleAction(svc.unit, 'start')}
+                            className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#22C55E] hover:border-[#22C55E] disabled:opacity-40 cursor-pointer"
+                          >
+                            <Play className="h-3 w-3" />
+                            <span>Start</span>
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              disabled={busyUnit !== null}
+                              onClick={() => handleAction(svc.unit, 'restart')}
+                              className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] disabled:opacity-40 cursor-pointer"
+                            >
+                              <RotateCw className="h-3 w-3" />
+                              <span>Restart</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyUnit !== null}
+                              onClick={() => handleAction(svc.unit, 'stop')}
+                              className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#FCA5A5] hover:border-[#EF4444] disabled:opacity-40 cursor-pointer"
+                            >
+                              <Square className="h-3 w-3" />
+                              <span>Stop</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Live Journal / Bridge Log Stream */}
+      <section className="rounded-md border border-[#222B38] bg-[#11161D]">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
+          <div>
+            <h3 className="text-sm font-semibold text-[#EEF2F6]">Bridge & Vocoder Journal</h3>
+            <p className="text-xs text-[#94A3B8] font-mono tabular-nums">
+              {filteredLogs.length} entries {paused ? '· Stream paused' : '· Live stream'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={unitFilter}
+              onChange={(e) => setUnitFilter(e.target.value)}
+              aria-label="Filter logs by service unit"
+              className="rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#CBD5E1] focus:border-[#38BDF8] focus:outline-none"
+            >
+              <option value="ALL">All Units</option>
+              {services.map((s) => (
+                <option key={s.unit} value={s.unit}>
+                  {s.label}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={levelFilter}
+              onChange={(e) => setLevelFilter(e.target.value)}
+              aria-label="Filter logs by severity"
+              className="rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#CBD5E1] focus:border-[#38BDF8] focus:outline-none"
+            >
+              <option value="ALL">All Levels</option>
+              <option value="INFO">INFO</option>
+              <option value="WARN">WARN</option>
+              <option value="ERROR">ERROR</option>
+            </select>
+
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748B]" />
+              <input
+                type="search"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Search journal"
+                className="w-44 rounded-md border border-[#222B38] bg-[#0B0F14] py-1.5 pl-8 pr-3 text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={togglePause}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {paused ? <Play className="h-3.5 w-3.5 text-[#22C55E]" /> : <Pause className="h-3.5 w-3.5" />}
+              <span>{paused ? 'Resume' : 'Pause'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCopyLogs}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {copiedLogs ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-[#22C55E]" />
+                  <span>Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3.5 w-3.5" />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        <div className="max-h-[380px] overflow-auto bg-[#0D1219] p-4 font-mono text-[11.5px] leading-relaxed">
+          {filteredLogs.length === 0 ? (
+            <div className="py-8 text-center text-[#64748B]">
+              No journal entries match the selected filters.
+            </div>
+          ) : (
+            <div className="space-y-1">
+              {filteredLogs.map((entry) => {
+                const levelColor =
+                  entry.level === 'ERROR'
+                    ? 'text-[#EF4444]'
+                    : entry.level === 'WARN'
+                    ? 'text-[#F59E0B]'
+                    : 'text-[#38BDF8]';
+                return (
+                  <div key={entry.id} className="flex gap-3 hover:bg-[#141B25] px-2 py-0.5 rounded">
+                    <span className="shrink-0 text-[#64748B] tabular-nums">
+                      {formatLogTime(entry.timestamp)}
+                    </span>
+                    <span className={`w-11 shrink-0 font-semibold ${levelColor}`}>
+                      {entry.level}
+                    </span>
+                    <span className="w-40 shrink-0 truncate text-[#94A3B8]">
+                      {entry.unit.replace('.service', '')}
+                    </span>
+                    <span className="min-w-0 flex-1 text-[#CBD5E1] break-words">
+                      {entry.message}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

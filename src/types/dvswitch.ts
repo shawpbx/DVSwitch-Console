@@ -1,0 +1,152 @@
+export type DigitalMode = 'DMR' | 'YSF' | 'DSTAR' | 'P25' | 'NXDN';
+
+export type VocoderEngine = 'md380-emu' | 'ambe3000-usb' | 'ambe3000-server';
+
+export type DebianArch = 'amd64' | 'arm64' | 'armhf';
+
+export type ServiceStatus = 'running' | 'stopped' | 'restarting' | 'error';
+
+export type StreamState = 'idle' | 'rx' | 'tx' | 'transcoding';
+
+export interface StationIdentity {
+  callsign: string;
+  dmrId: string;
+  repeaterSuffix: string;
+  location: string;
+  gridSquare: string;
+  latitude: number;
+  longitude: number;
+  rxFrequency: number;
+  txFrequency: number;
+}
+
+export interface BridgeConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  mode: DigitalMode;
+  endpointType: 'AllStar USRP' | 'Analog_Reflector' | 'Cross-Mode Bridge';
+  masterAddress: string;
+  masterPort: number;
+  masterPassword: string;
+  talkgroup: string;
+  talkgroupLabel: string;
+  timeslot: 1 | 2;
+  colorCode: number;
+  tlvRxPort: number;
+  tlvTxPort: number;
+  usrpRxPort: number;
+  usrpTxPort: number;
+  usrpHost: string;
+  vocoderEngine: VocoderEngine;
+  vocoderPort: number;
+  vocoderDevice: string;
+  ambeMode: string;
+  txAudioGain: number; // -12 to +12 dB (Analog_Bridge audio gain scalar)
+  rxAudioGain: number; // -12 to +12 dB
+  agcEnabled: boolean;
+  jitterBufferMs: number;
+  minTxTimeMs: number;
+}
+
+export interface InstallerOptions {
+  architecture: DebianArch;
+  installMmdvmBridge: boolean;
+  installAnalogBridge: boolean;
+  installMd380Emu: boolean;
+  installYsfGateway: boolean;
+  installP25Gateway: boolean;
+  installNxdnGateway: boolean;
+  installAnalogReflector: boolean;
+  installWebGuiService: boolean;
+  webGuiPort: number;
+  configureUfwFirewall: boolean;
+  enableQemuArmhfCompat: boolean;
+  backupExistingConfigs: boolean;
+  vocoderDevicePath: string;
+}
+
+export interface AudioStreamTelemetry {
+  bridgeId: string;
+  state: StreamState;
+  rxLevelDb: number; // -60 to 0 dBFS
+  txLevelDb: number; // -60 to 0 dBFS
+  rxPeakDb: number;
+  txPeakDb: number;
+  clipping: boolean;
+  vocoderLatencyMs: number;
+  jitterMs: number;
+  packetLossPct: number;
+  berPct: number;
+  bitrateKbps: number;
+  sampleRateHz: number;
+  activeCallsign: string | null;
+  activeDmrId: string | null;
+  activeOperator: string | null;
+  activeTalkgroup: string;
+  activeSlot: 1 | 2;
+  streamDurationSec: number;
+  codecPipeline: string;
+  waveform: number[]; // 48 normalized samples (-1 to 1)
+  updatedAt: number;
+}
+
+export interface ServiceUnit {
+  unit: string;
+  label: string;
+  description: string;
+  status: ServiceStatus;
+  pid: number | null;
+  memoryMb: number;
+  cpuPct: number;
+  uptimeSec: number;
+  ports: string[];
+  configPath: string;
+}
+
+export interface HeardEntry {
+  id: string;
+  timestamp: string;
+  bridgeId: string;
+  bridgeName: string;
+  mode: DigitalMode;
+  callsign: string;
+  dmrId: string;
+  operator: string;
+  talkgroup: string;
+  durationSec: number;
+  lossPct: number;
+  berPct: number;
+}
+
+export interface LogEntry {
+  id: string;
+  timestamp: string;
+  unit: string;
+  level: 'INFO' | 'WARN' | 'ERROR';
+  message: string;
+}
+
+export interface HostEnvironment {
+  mode: 'live-debian' | 'workbench';
+  hostname: string;
+  osRelease: string;
+  architecture: string;
+  dvswitchInstalled: boolean;
+  configWritable: boolean;
+}
+
+export interface ConsoleSnapshot {
+  host: HostEnvironment;
+  station: StationIdentity;
+  bridges: BridgeConfig[];
+  installer: InstallerOptions;
+  services: ServiceUnit[];
+  heard: HeardEntry[];
+  logs: LogEntry[];
+}
+
+export interface PortConflict {
+  port: number;
+  usages: { bridgeId: string; bridgeName: string; role: string }[];
+}

@@ -1,0 +1,6 @@
+{
+  "name": "DVSwitch Debian 13 Console",
+  "description": "Debian 13 (Trixie) DVSwitch installer generator, digital voice bridge configurator, and real-time audio stream telemetry console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
