@@ -32,16 +32,17 @@ Default WebGUI port: **`8081`**
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y git curl ca-certificates gnupg nodejs npm
+sudo apt-get install -y git curl ca-certificates gnupg nodejs
+command -v npm >/dev/null 2>&1 || sudo apt-get install -y npm
 ```
 
-Verify Node.js is v20 or newer:
+> **Note:** If your system uses the NodeSource repository, the `nodejs` package already bundles `npm` and conflicts with Debian's separate `npm` package. Installing `nodejs` first avoids that conflict.
+
+Verify Node.js (v20+) and npm are available:
 
 ```bash
-node -v
+node -v && npm -v
 ```
-
-*(If your mirror provides an older Node.js version, install Node 20 LTS from NodeSource before continuing.)*
 
 ### 2. Clone the Repository into `/opt/dvswitch-webgui`
 
