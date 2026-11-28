@@ -574,6 +574,7 @@ export default function App() {
                 {activeTab === 'analog-bridge' && (
                   <AnalogBridgeView
                     bridges={snapshot.bridges}
+                    allstar={snapshot.allstar}
                     selectedBridgeId={selectedBridgeId}
                     localAslEnabled={snapshot.installer.installLocalAllStarLink}
                     onSelectBridge={setSelectedBridgeId}

@@ -10,6 +10,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {
+  AllStarConfig,
+  AllStarNodeConfig,
   AnalogAudioMode,
   AslTargetMode,
   BridgeConfig,
@@ -19,14 +21,17 @@ import type {
 } from '../types/dvswitch';
 import {
   detectPortConflicts,
+  getAllStarNodes,
   getAnalogBridgeFileName,
   getAnalogBridgeUnitName,
+  getAslNodeFileName,
   getBridgeInstanceSlug,
   isLocalAslBridge,
 } from '../lib/generators';
 
 interface AnalogBridgeViewProps {
   bridges: BridgeConfig[];
+  allstar: AllStarConfig;
   selectedBridgeId: string;
   localAslEnabled?: boolean;
   onSelectBridge: (id: string) => void;
@@ -73,6 +78,7 @@ function findNextFreePortPair(usedPorts: Set<number>, startBase: number, step: n
 
 export function AnalogBridgeView({
   bridges,
+  allstar,
   selectedBridgeId,
   localAslEnabled = true,
   onSelectBridge,
@@ -102,6 +108,15 @@ export function AnalogBridgeView({
   const effectiveDraft =
     draft && draft.id === selectedBridge?.id ? draft : selectedBridge ?? null;
 
+  const localAslNodes = useMemo(() => getAllStarNodes(allstar), [allstar]);
+
+  const matchedLocalAslNode = useMemo<AllStarNodeConfig | undefined>(() => {
+    if (!effectiveDraft) return undefined;
+    const draftNode = (effectiveDraft.aslNodeNumber ?? '').trim();
+    if (!draftNode) return undefined;
+    return localAslNodes.find((n) => n.nodeNumber.trim() === draftNode);
+  }, [effectiveDraft, localAslNodes]);
+
   const simulatedBridges = useMemo(() => {
     if (!effectiveDraft) return bridges;
     return bridges.map((b) => (b.id === effectiveDraft.id ? effectiveDraft : b));
@@ -116,6 +131,33 @@ export function AnalogBridgeView({
 
   const instanceFileName = effectiveDraft ? getAnalogBridgeFileName(effectiveDraft) : 'Analog_Bridge.ini';
   const instanceUnitName = effectiveDraft ? getAnalogBridgeUnitName(effectiveDraft) : 'analog_bridge.service';
+
+  const handleSelectLocalAslNode = (nodeId: string) => {
+    if (!effectiveDraft || !nodeId) return;
+    const node = localAslNodes.find((n) => n.id === nodeId);
+    if (!node) return;
+    const nodeNum = node.nodeNumber.trim();
+    // Cross USRP ports between Local ASL3 (rxchannel = USRP/127.0.0.1:aslTx:aslRx) and Analog_Bridge:
+    //   Analog_Bridge txPort (To Local ASL3)   = ASL3 node.usrpRxPort
+    //   Analog_Bridge rxPort (From Local ASL3) = ASL3 node.usrpTxPort
+    const nextUsrpTxPort =
+      typeof node.usrpRxPort === 'number' && node.usrpRxPort > 0
+        ? node.usrpRxPort
+        : effectiveDraft.usrpTxPort;
+    const nextUsrpRxPort =
+      typeof node.usrpTxPort === 'number' && node.usrpTxPort > 0
+        ? node.usrpTxPort
+        : effectiveDraft.usrpRxPort;
+
+    setDraft({
+      ...effectiveDraft,
+      aslTargetMode: 'local',
+      usrpHost: '127.0.0.1',
+      aslNodeNumber: nodeNum,
+      usrpTxPort: nextUsrpTxPort,
+      usrpRxPort: nextUsrpRxPort,
+    });
+  };
 
   const handleSetTargetMode = (mode: AslTargetMode) => {
     if (!effectiveDraft) return;
@@ -174,16 +216,36 @@ export function AnalogBridgeView({
 
     const defaults = MODE_PORT_DEFAULTS[newInstanceMode];
     const [tlvRxPort, tlvTxPort] = findNextFreePortPair(usedPorts, defaults.tlvBase, 10);
+    const isLocal = newInstanceTarget === 'local';
+    const assignedLocalNodeNums = new Set(
+      bridges
+        .filter((b) => isLocalAslBridge(b))
+        .map((b) => (b.aslNodeNumber ?? '').trim())
+        .filter(Boolean)
+    );
+    const unassignedLocalNode = isLocal
+      ? localAslNodes.find(
+          (n) => n.rxChannel === 'usrp' && !assignedLocalNodeNums.has(n.nodeNumber.trim())
+        ) ??
+        localAslNodes.find((n) => !assignedLocalNodeNums.has(n.nodeNumber.trim()))
+      : undefined;
+
     let usrpTxPort = 32001;
     let usrpRxPort = 34001;
-    while (usedPorts.has(usrpTxPort) || usedPorts.has(usrpRxPort)) {
-      usrpTxPort += 10;
-      usrpRxPort += 10;
+    let nodeNum = String(50001 + bridges.length);
+
+    if (unassignedLocalNode && unassignedLocalNode.nodeNumber.trim()) {
+      nodeNum = unassignedLocalNode.nodeNumber.trim();
+      usrpTxPort = unassignedLocalNode.usrpRxPort ?? 32001;
+      usrpRxPort = unassignedLocalNode.usrpTxPort ?? 34001;
+    } else {
+      while (usedPorts.has(usrpTxPort) || usedPorts.has(usrpRxPort)) {
+        usrpTxPort += 10;
+        usrpRxPort += 10;
+      }
     }
 
-    const nodeNum = String(50001 + bridges.length);
     const slug = `${newInstanceMode.toLowerCase()}_${nodeNum}`;
-    const isLocal = newInstanceTarget === 'local';
 
     await onAddBridge({
       name: `${newInstanceMode} to ${isLocal ? 'Local ASL3' : 'Remote ASL'} Node ${nodeNum}`,
@@ -620,57 +682,132 @@ export function AnalogBridgeView({
             </div>
 
             {isLocalTarget ? (
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 items-end">
-                <div>
-                  <label className="block text-xs text-[#94A3B8]">Local ASL3 Node #</label>
-                  <input
-                    type="text"
-                    value={effectiveDraft.aslNodeNumber ?? '50001'}
-                    onChange={(e) =>
-                      setDraft({
-                        ...effectiveDraft,
-                        aslNodeNumber: e.target.value.replace(/\D/g, '').slice(0, 7),
-                      })
-                    }
-                    placeholder="50001"
-                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                  />
+              <div className="space-y-4">
+                <div className="rounded-md border border-[#1E2734] bg-[#0B0F14]/80 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="local-asl-node-select"
+                      className="text-xs font-medium text-[#EEF2F6]"
+                    >
+                      Local Host Configured ASL3 Node
+                    </label>
+                    <span className="font-mono text-[11px] text-[#64748B]">
+                      {localAslNodes.length} local node{localAslNodes.length === 1 ? '' : 's'} configured in ASL Configuration
+                    </span>
+                  </div>
+                  <select
+                    id="local-asl-node-select"
+                    value={matchedLocalAslNode?.id ?? ''}
+                    onChange={(e) => handleSelectLocalAslNode(e.target.value)}
+                    className="mt-2 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    <option value="">-- Custom / Manual Node &amp; USRP Ports --</option>
+                    {localAslNodes.map((node, index) => {
+                      const num = node.nodeNumber.trim() || String(1999 + index);
+                      const label = node.label?.trim() || (index === 0 ? 'Primary Node' : `Node ${index + 1}`);
+                      const portInfo =
+                        node.rxChannel === 'usrp'
+                          ? `USRP · Bridge TX ${node.usrpRxPort ?? 32001} / RX ${node.usrpTxPort ?? 34001}`
+                          : node.rxChannel.toUpperCase();
+                      return (
+                        <option key={node.id} value={node.id}>
+                          Node {num} — {label} ({portInfo})
+                        </option>
+                      );
+                    })}
+                  </select>
+                  {matchedLocalAslNode ? (
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                      <span className="text-[#94A3B8]">
+                        Linked to{' '}
+                        <span className="text-[#CBD5E1]">
+                          /etc/asterisk/rpt.d/{getAslNodeFileName(matchedLocalAslNode.nodeNumber)}
+                        </span>
+                      </span>
+                      {matchedLocalAslNode.rxChannel !== 'usrp' ? (
+                        <span className="text-[#F59E0B]">
+                          ASL3 node driver is {matchedLocalAslNode.rxChannel} — switch to USRP in ASL Configuration for audio
+                        </span>
+                      ) : effectiveDraft.usrpTxPort !== (matchedLocalAslNode.usrpRxPort ?? 32001) ||
+                        effectiveDraft.usrpRxPort !== (matchedLocalAslNode.usrpTxPort ?? 34001) ? (
+                        <span className="inline-flex items-center gap-2 text-[#F59E0B]">
+                          <span>
+                            ASL3 expects Bridge TX {matchedLocalAslNode.usrpRxPort ?? 32001} / RX{' '}
+                            {matchedLocalAslNode.usrpTxPort ?? 34001}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleSelectLocalAslNode(matchedLocalAslNode.id)}
+                            className="rounded border border-[#F59E0B]/50 bg-[#231A0B] px-2 py-0.5 text-[11px] text-[#FDE68A] hover:border-[#F59E0B] cursor-pointer"
+                          >
+                            Sync Ports
+                          </button>
+                        </span>
+                      ) : (
+                        <span className="text-[#22C55E]">
+                          USRP ports crossed automatically with ASL3 node {matchedLocalAslNode.nodeNumber}
+                        </span>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="mt-1.5 text-[11px] text-[#64748B]">
+                      Pick a configured local ASL3 node above to auto-populate the node number and crossed USRP TX/RX ports, or enter values manually below.
+                    </p>
+                  )}
                 </div>
-                <div>
-                  <label className="block text-xs text-[#94A3B8]">
-                    USRP txPort (To Local ASL3)
-                  </label>
-                  <input
-                    type="number"
-                    value={effectiveDraft.usrpTxPort}
-                    onChange={(e) =>
-                      setDraft({ ...effectiveDraft, usrpTxPort: Number(e.target.value) })
-                    }
-                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                  />
-                </div>
-                <div className="flex items-end gap-2">
-                  <div className="min-w-0 flex-1">
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 items-end">
+                  <div>
+                    <label className="block text-xs text-[#94A3B8]">Local ASL3 Node #</label>
+                    <input
+                      type="text"
+                      value={effectiveDraft.aslNodeNumber ?? '50001'}
+                      onChange={(e) =>
+                        setDraft({
+                          ...effectiveDraft,
+                          aslNodeNumber: e.target.value.replace(/\D/g, '').slice(0, 7),
+                        })
+                      }
+                      placeholder="50001"
+                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                  <div>
                     <label className="block text-xs text-[#94A3B8]">
-                      USRP rxPort (From Local ASL3)
+                      USRP txPort (To Local ASL3)
                     </label>
                     <input
                       type="number"
-                      value={effectiveDraft.usrpRxPort}
+                      value={effectiveDraft.usrpTxPort}
                       onChange={(e) =>
-                        setDraft({ ...effectiveDraft, usrpRxPort: Number(e.target.value) })
+                        setDraft({ ...effectiveDraft, usrpTxPort: Number(e.target.value) })
                       }
                       className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
                     />
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleSwapPorts}
-                    title="Swap USRP txPort and rxPort"
-                    className="inline-flex h-[34px] items-center justify-center rounded-md border border-[#222B38] bg-[#181F29] px-2.5 text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
-                  >
-                    <ArrowLeftRight className="h-3.5 w-3.5" />
-                  </button>
+                  <div className="flex items-end gap-2">
+                    <div className="min-w-0 flex-1">
+                      <label className="block text-xs text-[#94A3B8]">
+                        USRP rxPort (From Local ASL3)
+                      </label>
+                      <input
+                        type="number"
+                        value={effectiveDraft.usrpRxPort}
+                        onChange={(e) =>
+                          setDraft({ ...effectiveDraft, usrpRxPort: Number(e.target.value) })
+                        }
+                        className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleSwapPorts}
+                      title="Swap USRP txPort and rxPort"
+                      className="inline-flex h-[34px] items-center justify-center rounded-md border border-[#222B38] bg-[#181F29] px-2.5 text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                    >
+                      <ArrowLeftRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
               </div>
             ) : (
