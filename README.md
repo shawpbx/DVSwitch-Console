@@ -29,6 +29,36 @@ Default WebGUI port: **`8081`**
 
 ## Installing DVSwitch Console on Debian 13
 
+### 0. Install `sudo` and Add a User (Fresh Debian 13 Install)
+
+If you set a `root` password during Debian 13 installation, `sudo` is not installed by default. Switch to `root` and install it:
+
+```bash
+su -
+apt-get update
+apt-get install -y sudo
+```
+
+Add an existing user to the `sudo` group (replace `<username>` with your Linux username):
+
+```bash
+usermod -aG sudo <username>
+```
+
+*(If you need to create a new user first, run `adduser <username>` and then `usermod -aG sudo <username>`.)*
+
+Exit the root shell and **log out and back in** (or reconnect via SSH) so the new `sudo` group membership takes effect:
+
+```bash
+exit
+```
+
+Verify `sudo` works:
+
+```bash
+sudo whoami
+```
+
 ### 1. Install Prerequisites & Node.js
 
 ```bash
