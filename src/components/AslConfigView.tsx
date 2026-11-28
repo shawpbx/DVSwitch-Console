@@ -1,19 +1,21 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  Check,
-  Copy,
-  Download,
+  AlertTriangle,
+  ArrowLeftRight,
   Eye,
   EyeOff,
   PhoneCall,
+  Plus,
   Radio,
   RefreshCw,
   RotateCcw,
   Save,
   Shield,
+  Trash2,
 } from 'lucide-react';
 import type {
   AllStarConfig,
+  AllStarNodeConfig,
   AslDuplexMode,
   AslRxChannelType,
   BridgeConfig,
@@ -22,10 +24,9 @@ import type {
   StationIdentity,
 } from '../types/dvswitch';
 import {
-  generateAslHttpRegistrationsConf,
-  generateAslNodeRptConf,
-  generateEchoLinkConf,
-  generateEchoLinkModulesSnippet,
+  detectAslUsrpPortConflicts,
+  getAllStarNodes,
+  suggestNextFreeUsrpPorts,
 } from '../lib/generators';
 
 interface AslConfigViewProps {
@@ -35,12 +36,6 @@ interface AslConfigViewProps {
   onSaveAllStar: (config: AllStarConfig) => Promise<void>;
   onDeployAllStar: (restartAsterisk?: boolean) => Promise<DeployConfigResult | null>;
 }
-
-type AslPreviewTab =
-  | 'echolink.conf'
-  | 'dvswitch-asl-node.conf'
-  | 'rpt_http_registrations.conf'
-  | 'modules-echolink.conf';
 
 const DUPLEX_OPTIONS: { value: AslDuplexMode; label: string }[] = [
   { value: 0, label: '0 — Half duplex, no telemetry / no hang time (DVSwitch / Hub)' },
@@ -63,6 +58,39 @@ const EANN_OPTIONS: { value: EchoLinkAnnounceMode; label: string }[] = [
   { value: 3, label: '3 — Phonetic Callsign + Node Number' },
 ];
 
+function rxChannelShortLabel(node: AllStarNodeConfig): string {
+  if (node.rxChannel === 'usrp') {
+    return `USRP ${node.usrpTxPort ?? 34001}/${node.usrpRxPort ?? 32001}`;
+  }
+  if (node.rxChannel === 'simpleusb') return 'SimpleUSB';
+  if (node.rxChannel === 'usbradio') return 'USBRadio';
+  return 'DAHDI/pseudo';
+}
+
+function normalizeDraft(config: AllStarConfig): AllStarConfig {
+  const nodes = getAllStarNodes(config);
+  const primary = nodes[0];
+  return {
+    ...config,
+    nodeNumber: primary.nodeNumber,
+    nodePassword: primary.nodePassword,
+    registrationServer: primary.registrationServer,
+    enableHttpRegistration: primary.enableHttpRegistration,
+    rxChannel: primary.rxChannel,
+    usrpTxPort: primary.usrpTxPort,
+    usrpRxPort: primary.usrpRxPort,
+    duplex: primary.duplex,
+    idRecording: primary.idRecording,
+    idTimeSec: primary.idTimeSec,
+    politeIdMs: primary.politeIdMs,
+    hangTimeMs: primary.hangTimeMs,
+    txTimeoutSec: primary.txTimeoutSec,
+    statpostEnabled: primary.statpostEnabled,
+    statpostUrl: primary.statpostUrl,
+    nodes,
+  };
+}
+
 export function AslConfigView({
   station,
   bridges,
@@ -70,37 +98,178 @@ export function AslConfigView({
   onSaveAllStar,
   onDeployAllStar,
 }: AslConfigViewProps) {
-  const [draft, setDraft] = useState<AllStarConfig>(allstar);
-  const [activeTab, setActiveTab] = useState<AslPreviewTab>('echolink.conf');
+  const normalizedInitial = useMemo(() => normalizeDraft(allstar), [allstar]);
+  const [draft, setDraft] = useState<AllStarConfig>(normalizedInitial);
+  const [selectedNodeId, setSelectedNodeId] = useState<string>(
+    normalizedInitial.nodes?.[0]?.id ?? 'asl-node-1'
+  );
   const [showAslPwd, setShowAslPwd] = useState(false);
   const [showEchoPwd, setShowEchoPwd] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [savedFeedback, setSavedFeedback] = useState(false);
-  const [copiedFile, setCopiedFile] = useState<string | null>(null);
   const [deployResult, setDeployResult] = useState<DeployConfigResult | null>(null);
 
   useEffect(() => {
-    setDraft(allstar);
+    const next = normalizeDraft(allstar);
+    setDraft(next);
+    setSelectedNodeId((curr) =>
+      next.nodes?.some((n) => n.id === curr) ? curr : next.nodes?.[0]?.id ?? 'asl-node-1'
+    );
   }, [allstar]);
 
-  const isDirty = useMemo(
-    () => JSON.stringify(draft) !== JSON.stringify(allstar),
-    [draft, allstar]
+  const nodes = useMemo(() => getAllStarNodes(draft), [draft]);
+  const selectedNode = useMemo(
+    () => nodes.find((n) => n.id === selectedNodeId) ?? nodes[0],
+    [nodes, selectedNodeId]
   );
 
-  const previewContent = useMemo(() => {
-    switch (activeTab) {
-      case 'echolink.conf':
-        return generateEchoLinkConf(station, draft);
-      case 'dvswitch-asl-node.conf':
-        return generateAslNodeRptConf(station, draft, bridges);
-      case 'rpt_http_registrations.conf':
-        return generateAslHttpRegistrationsConf(draft);
-      case 'modules-echolink.conf':
-        return generateEchoLinkModulesSnippet(draft);
+  const isDirty = useMemo(
+    () => JSON.stringify(normalizeDraft(draft)) !== JSON.stringify(normalizedInitial),
+    [draft, normalizedInitial]
+  );
+
+  const usrpConflicts = useMemo(
+    () => detectAslUsrpPortConflicts(bridges, nodes),
+    [bridges, nodes]
+  );
+
+  const selectedNodeConflicts = useMemo(
+    () => usrpConflicts.filter((c) => c.nodeId === selectedNode.id),
+    [usrpConflicts, selectedNode.id]
+  );
+
+  const suggestedFreePorts = useMemo(
+    () => suggestNextFreeUsrpPorts(bridges, nodes, selectedNode.id),
+    [bridges, nodes, selectedNode.id]
+  );
+
+  const applyNodesUpdate = (
+    updater: (current: AllStarNodeConfig[]) => AllStarNodeConfig[],
+    alsoUpdateEchoAstNode?: { from: string; to: string }
+  ) => {
+    setSavedFeedback(false);
+    setDraft((prev) => {
+      const currentNodes = getAllStarNodes(prev);
+      const nextNodes = updater(currentNodes);
+      const primary = nextNodes[0];
+      const nextEchoAst =
+        alsoUpdateEchoAstNode &&
+        (!prev.echolink.astNode || prev.echolink.astNode === alsoUpdateEchoAstNode.from)
+          ? alsoUpdateEchoAstNode.to
+          : prev.echolink.astNode;
+      return normalizeDraft({
+        ...prev,
+        nodes: nextNodes,
+        nodeNumber: primary.nodeNumber,
+        echolink: {
+          ...prev.echolink,
+          astNode: nextEchoAst,
+        },
+      });
+    });
+  };
+
+  const updateSelectedNode = (patch: Partial<AllStarNodeConfig>) => {
+    const prevNum = selectedNode.nodeNumber;
+    const echoSync =
+      patch.nodeNumber !== undefined && selectedNode.id === nodes[0]?.id
+        ? { from: prevNum, to: patch.nodeNumber }
+        : undefined;
+    applyNodesUpdate(
+      (curr) => curr.map((n) => (n.id === selectedNode.id ? { ...n, ...patch } : n)),
+      echoSync
+    );
+  };
+
+  const handleRxChannelChange = (nextChannel: AslRxChannelType) => {
+    if (nextChannel === 'usrp') {
+      // Check whether the node's current USRP ports collide or are unset; if so, auto-suggest free non-conflicting ports
+      const currentTx = selectedNode.usrpTxPort;
+      const currentRx = selectedNode.usrpRxPort;
+      const candidateNode: AllStarNodeConfig = {
+        ...selectedNode,
+        rxChannel: 'usrp',
+        usrpTxPort: currentTx,
+        usrpRxPort: currentRx,
+      };
+      const testNodes = nodes.map((n) => (n.id === selectedNode.id ? candidateNode : n));
+      const hasMissingOrConflict =
+        !currentTx ||
+        !currentRx ||
+        detectAslUsrpPortConflicts(bridges, testNodes).some((c) => c.nodeId === selectedNode.id);
+
+      if (hasMissingOrConflict) {
+        const free = suggestNextFreeUsrpPorts(bridges, nodes, selectedNode.id);
+        updateSelectedNode({
+          rxChannel: 'usrp',
+          usrpTxPort: free.usrpTxPort,
+          usrpRxPort: free.usrpRxPort,
+        });
+        return;
+      }
     }
-  }, [activeTab, station, draft, bridges]);
+    updateSelectedNode({ rxChannel: nextChannel });
+  };
+
+  const handleAddNode = () => {
+    const usedNums = new Set(nodes.map((n) => n.nodeNumber.trim()));
+    const numericNodes = nodes
+      .map((n) => Number(n.nodeNumber))
+      .filter((num) => Number.isInteger(num) && num > 0);
+    let nextNum = numericNodes.length > 0 ? Math.max(...numericNodes) + 1 : 1999;
+    while (usedNums.has(String(nextNum))) {
+      nextNum += 1;
+    }
+
+    const freePorts = suggestNextFreeUsrpPorts(bridges, nodes);
+    const newId = `asl-node-${Date.now()}`;
+    const newNode: AllStarNodeConfig = {
+      id: newId,
+      label: `Node ${nodes.length + 1}`,
+      nodeNumber: String(nextNum),
+      nodePassword: '',
+      registrationServer: selectedNode.registrationServer || 'register.allstarlink.org',
+      enableHttpRegistration: false,
+      rxChannel: 'usrp',
+      usrpTxPort: freePorts.usrpTxPort,
+      usrpRxPort: freePorts.usrpRxPort,
+      duplex: 0,
+      idRecording: `|i${station.callsign}/R`,
+      idTimeSec: 540,
+      politeIdMs: 30000,
+      hangTimeMs: 100,
+      txTimeoutSec: 180,
+      statpostEnabled: true,
+      statpostUrl: 'http://stats.allstarlink.org/uhandler',
+    };
+
+    applyNodesUpdate((curr) => [...curr, newNode]);
+    setSelectedNodeId(newId);
+  };
+
+  const handleDeleteNode = (nodeId: string) => {
+    if (nodes.length <= 1) return;
+    const remaining = nodes.filter((n) => n.id !== nodeId);
+    applyNodesUpdate(() => remaining);
+    if (selectedNodeId === nodeId) {
+      setSelectedNodeId(remaining[0].id);
+    }
+  };
+
+  const handleSwapSelectedUsrpPorts = () => {
+    updateSelectedNode({
+      usrpTxPort: selectedNode.usrpRxPort ?? 32001,
+      usrpRxPort: selectedNode.usrpTxPort ?? 34001,
+    });
+  };
+
+  const handleApplySuggestedPorts = () => {
+    updateSelectedNode({
+      usrpTxPort: suggestedFreePorts.usrpTxPort,
+      usrpRxPort: suggestedFreePorts.usrpRxPort,
+    });
+  };
 
   const updateEchoLink = (patch: Partial<AllStarConfig['echolink']>) => {
     setSavedFeedback(false);
@@ -117,7 +286,7 @@ export function AslConfigView({
     if (e) e.preventDefault();
     setSaving(true);
     try {
-      await onSaveAllStar(draft);
+      await onSaveAllStar(normalizeDraft(draft));
       setSavedFeedback(true);
       window.setTimeout(() => setSavedFeedback(false), 2400);
     } finally {
@@ -129,7 +298,7 @@ export function AslConfigView({
     setDeploying(true);
     try {
       if (isDirty) {
-        await onSaveAllStar(draft);
+        await onSaveAllStar(normalizeDraft(draft));
       }
       const result = await onDeployAllStar(true);
       if (result) {
@@ -140,11 +309,9 @@ export function AslConfigView({
     }
   };
 
-  const handleCopy = async () => {
-    await navigator.clipboard.writeText(previewContent);
-    setCopiedFile(activeTab);
-    window.setTimeout(() => setCopiedFile(null), 1800);
-  };
+  const isUsingSuggested =
+    selectedNode.usrpTxPort === suggestedFreePorts.usrpTxPort &&
+    selectedNode.usrpRxPort === suggestedFreePorts.usrpRxPort;
 
   return (
     <div className="space-y-6">
@@ -155,8 +322,8 @@ export function AslConfigView({
             AllStarLink 3 (ASL3) &amp; EchoLink Configuration
           </h2>
           <p className="mt-0.5 text-xs text-[#94A3B8]">
-            Manage local ASL3 node parameters, HTTP registration, IAX2 port, and EchoLink (
-            <span className="font-mono text-[#CBD5E1]">chan_echolink.so</span>) integration in{' '}
+            Manage one or more local ASL3 nodes, USRP loopback ports, HTTP registration, IAX2 port, and EchoLink (
+            <span className="font-mono text-[#CBD5E1]">chan_echolink.so</span>) in{' '}
             <span className="font-mono text-[#CBD5E1]">/etc/asterisk/</span>
           </p>
         </div>
@@ -176,7 +343,7 @@ export function AslConfigView({
             type="button"
             disabled={!isDirty || saving || deploying}
             onClick={() => {
-              setDraft(allstar);
+              setDraft(normalizedInitial);
               setSavedFeedback(false);
             }}
             className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#334155] disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
@@ -231,354 +398,557 @@ export function AslConfigView({
         </div>
       )}
 
-      {/* Main Split: ASL3 + EchoLink Form (Left 7) & Live Asterisk Config Preview (Right 5) */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
-        <form onSubmit={handleSave} className="lg:col-span-7 space-y-6">
-          {/* Card 1: AllStarLink 3 Core Node Configuration */}
-          <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E2734] pb-3.5">
-              <div className="flex items-center gap-2">
-                <Radio className="h-4 w-4 text-[#38BDF8]" />
-                <div>
-                  <h3 className="text-sm font-semibold text-[#EEF2F6]">
-                    AllStarLink 3 Node Configuration
-                  </h3>
-                  <p className="text-xs text-[#94A3B8]">
-                    Primary node stanza, HTTP registration (<span className="font-mono">rpt_http_registrations.conf</span>), and IAX2 listener
-                  </p>
-                </div>
-              </div>
-              <span className="font-mono text-xs text-[#38BDF8] tabular-nums">
-                Node {draft.nodeNumber || '1999'} · UDP {draft.iaxPort}
-              </span>
+      {/* Global USRP Port Conflict Alert */}
+      {usrpConflicts.length > 0 && (
+        <div
+          role="alert"
+          className="flex items-start gap-3 rounded-md border border-[#DC2626]/50 bg-[#261114] px-4 py-3 text-xs text-[#FCA5A5]"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#EF4444]" />
+          <div>
+            <div className="font-semibold text-[#FEE2E2]">USRP Port Conflict Detected</div>
+            <ul className="mt-1 space-y-0.5 font-mono text-[11px]">
+              {Array.from(new Set(usrpConflicts.map((c) => c.reason))).map((reason) => (
+                <li key={reason}>{reason}</li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+
+      {/* Configured ASL3 Nodes Directory + Global IAX2 Port */}
+      <section className="rounded-md border border-[#222B38] bg-[#11161D]">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <Radio className="h-4 w-4 text-[#38BDF8]" />
+            <div>
+              <h3 className="text-sm font-semibold text-[#EEF2F6]">
+                Configured AllStarLink 3 Nodes ({nodes.length})
+              </h3>
+              <p className="text-xs text-[#94A3B8]">
+                Select a node to edit its channel driver, USRP ports, and registration, or add additional nodes on this host
+              </p>
             </div>
+          </div>
 
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-              <div>
-                <label className="block text-xs text-[#94A3B8]">AllStarLink Node #</label>
-                <input
-                  type="text"
-                  value={draft.nodeNumber}
-                  onChange={(e) => {
-                    const num = e.target.value.replace(/\D/g, '').slice(0, 7);
-                    setSavedFeedback(false);
-                    setDraft((prev) => ({
-                      ...prev,
-                      nodeNumber: num,
-                      echolink:
-                        !prev.echolink.astNode || prev.echolink.astNode === prev.nodeNumber
-                          ? { ...prev.echolink, astNode: num }
-                          : prev.echolink,
-                    }));
-                  }}
-                  placeholder="e.g. 50001 or 1999"
-                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs text-[#94A3B8]">IAX2 UDP Bind Port</label>
-                <input
-                  type="number"
-                  min={1024}
-                  max={65535}
-                  value={draft.iaxPort}
-                  onChange={(e) => {
-                    setSavedFeedback(false);
-                    setDraft({ ...draft, iaxPort: Number(e.target.value) });
-                  }}
-                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs text-[#94A3B8]">CW / Voice ID String</label>
-                <input
-                  type="text"
-                  value={draft.idRecording}
-                  onChange={(e) => {
-                    setSavedFeedback(false);
-                    setDraft({ ...draft, idRecording: e.target.value });
-                  }}
-                  placeholder={`|i${station.callsign}/R`}
-                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs text-[#94A3B8]">RX Channel Driver</label>
-                <select
-                  value={draft.rxChannel}
-                  onChange={(e) => {
-                    setSavedFeedback(false);
-                    setDraft({ ...draft, rxChannel: e.target.value as AslRxChannelType });
-                  }}
-                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                >
-                  {RX_CHANNEL_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs text-[#94A3B8]">Duplex Mode</label>
-                <select
-                  value={draft.duplex}
-                  onChange={(e) => {
-                    setSavedFeedback(false);
-                    setDraft({ ...draft, duplex: Number(e.target.value) as AslDuplexMode });
-                  }}
-                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                >
-                  {DUPLEX_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            {/* HTTP Registration Block */}
-            <div className="rounded-md border border-[#1E2734] bg-[#0B0F14]/70 p-4 space-y-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="inline-flex items-center gap-2.5 text-xs font-medium text-[#EEF2F6] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={draft.enableHttpRegistration}
-                    onChange={(e) => {
-                      setSavedFeedback(false);
-                      setDraft({ ...draft, enableHttpRegistration: e.target.checked });
-                    }}
-                    className="h-4 w-4 accent-[#0284C7]"
-                  />
-                  <span>Enable ASL3 HTTP Node Registration</span>
-                </label>
-                <span className="font-mono text-[11px] text-[#94A3B8]">
-                  /etc/asterisk/rpt_http_registrations.conf
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="block text-xs text-[#94A3B8]">ASL Node Password</label>
-                  <div className="relative mt-1.5">
-                    <input
-                      type={showAslPwd ? 'text' : 'password'}
-                      value={draft.nodePassword}
-                      disabled={!draft.enableHttpRegistration}
-                      onChange={(e) => {
-                        setSavedFeedback(false);
-                        setDraft({ ...draft, nodePassword: e.target.value });
-                      }}
-                      placeholder="AllStarLink portal node password"
-                      className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] py-2 pl-3 pr-9 font-mono text-xs text-[#EEF2F6] disabled:opacity-40 focus:border-[#38BDF8] focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowAslPwd((prev) => !prev)}
-                      aria-label={showAslPwd ? 'Hide ASL node password' : 'Show ASL node password'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
-                    >
-                      {showAslPwd ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                    </button>
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-xs text-[#94A3B8]">Registration Server</label>
-                  <input
-                    type="text"
-                    value={draft.registrationServer}
-                    disabled={!draft.enableHttpRegistration}
-                    onChange={(e) => {
-                      setSavedFeedback(false);
-                      setDraft({ ...draft, registrationServer: e.target.value });
-                    }}
-                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] disabled:opacity-40 focus:border-[#38BDF8] focus:outline-none"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Timers & Statpost */}
-            <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-              <div>
-                <label className="block text-xs text-[#94A3B8]">ID Interval (sec)</label>
-                <input
-                  type="number"
-                  min={60}
-                  max={3600}
-                  value={draft.idTimeSec}
-                  onChange={(e) => {
-                    setSavedFeedback(false);
-                    setDraft({ ...draft, idTimeSec: Number(e.target.value) });
-                  }}
-                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-[#94A3B8]">Polite ID (ms)</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={120000}
-                  step={1000}
-                  value={draft.politeIdMs}
-                  onChange={(e) => {
-                    setSavedFeedback(false);
-                    setDraft({ ...draft, politeIdMs: Number(e.target.value) });
-                  }}
-                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-[#94A3B8]">Hang Time (ms)</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={10000}
-                  step={50}
-                  value={draft.hangTimeMs}
-                  onChange={(e) => {
-                    setSavedFeedback(false);
-                    setDraft({ ...draft, hangTimeMs: Number(e.target.value) });
-                  }}
-                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-[#94A3B8]">TX Timeout (sec)</label>
-                <input
-                  type="number"
-                  min={30}
-                  max={1800}
-                  value={draft.txTimeoutSec}
-                  onChange={(e) => {
-                    setSavedFeedback(false);
-                    setDraft({ ...draft, txTimeoutSec: Number(e.target.value) });
-                  }}
-                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                />
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#1E2734] pt-3.5">
-              <label className="inline-flex items-center gap-2.5 text-xs text-[#CBD5E1] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={draft.statpostEnabled}
-                  onChange={(e) => {
-                    setSavedFeedback(false);
-                    setDraft({ ...draft, statpostEnabled: e.target.checked });
-                  }}
-                  className="h-3.5 w-3.5 accent-[#0284C7]"
-                />
-                <span>Report node status to AllStarLink Stats (statpost)</span>
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-2">
+              <label
+                htmlFor="asl-global-iax-port"
+                className="text-xs text-[#94A3B8] whitespace-nowrap"
+              >
+                IAX2 UDP Port:
               </label>
               <input
-                type="text"
-                value={draft.statpostUrl}
-                disabled={!draft.statpostEnabled}
+                id="asl-global-iax-port"
+                type="number"
+                min={1024}
+                max={65535}
+                value={draft.iaxPort}
                 onChange={(e) => {
                   setSavedFeedback(false);
-                  setDraft({ ...draft, statpostUrl: e.target.value });
+                  setDraft({ ...draft, iaxPort: Number(e.target.value) });
                 }}
-                className="w-full sm:w-72 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-[11px] text-[#CBD5E1] disabled:opacity-40 focus:border-[#38BDF8] focus:outline-none"
+                className="w-24 rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
               />
             </div>
-          </section>
 
-          {/* Card 2: EchoLink Integration (chan_echolink.so) */}
-          <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2734] pb-3.5">
-              <div className="flex items-center gap-2">
-                <PhoneCall className="h-4 w-4 text-[#22C55E]" />
-                <div>
-                  <h3 className="text-sm font-semibold text-[#EEF2F6]">
-                    EchoLink Integration (<span className="font-mono">chan_echolink.so</span>)
-                  </h3>
-                  <p className="text-xs text-[#94A3B8]">
-                    Links an EchoLink <span className="font-mono">-L</span> or{' '}
-                    <span className="font-mono">-R</span> sysop station directly into your local AllStarLink 3 node
-                  </p>
-                </div>
+            <button
+              type="button"
+              onClick={handleAddNode}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>Add Node</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-xs">
+            <thead>
+              <tr className="border-b border-[#1E2734] text-[#94A3B8]">
+                <th className="px-5 py-2.5 font-medium">Node #</th>
+                <th className="px-4 py-2.5 font-medium">Label</th>
+                <th className="px-4 py-2.5 font-medium">RX Channel / USRP Ports</th>
+                <th className="px-4 py-2.5 font-medium">Duplex</th>
+                <th className="px-4 py-2.5 font-medium">HTTP Registration</th>
+                <th className="px-5 py-2.5 font-medium text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#1A222E]">
+              {nodes.map((node, index) => {
+                const isSelected = node.id === selectedNode.id;
+                const nodeHasConflict = usrpConflicts.some((c) => c.nodeId === node.id);
+                return (
+                  <tr
+                    key={node.id}
+                    onClick={() => setSelectedNodeId(node.id)}
+                    className={`cursor-pointer transition-colors ${
+                      isSelected ? 'bg-[#17202D]' : 'hover:bg-[#141B25]'
+                    }`}
+                  >
+                    <td className="px-5 py-2.5 font-mono font-semibold text-[#38BDF8] tabular-nums">
+                      {node.nodeNumber || '—'}
+                    </td>
+                    <td className="px-4 py-2.5 text-[#EEF2F6]">
+                      {node.label?.trim() || (index === 0 ? 'Primary Node' : `Node ${index + 1}`)}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono tabular-nums">
+                      <span className={nodeHasConflict ? 'text-[#FCA5A5]' : 'text-[#CBD5E1]'}>
+                        {rxChannelShortLabel(node)}
+                      </span>
+                      {nodeHasConflict && (
+                        <span className="ml-2 text-[11px] text-[#EF4444]">Conflict</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-[#94A3B8] tabular-nums">
+                      Mode {node.duplex}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-[11px]">
+                      {node.enableHttpRegistration ? (
+                        <span className={node.nodePassword.trim() ? 'text-[#22C55E]' : 'text-[#F59E0B]'}>
+                          {node.nodePassword.trim() ? 'Configured' : 'Password needed'}
+                        </span>
+                      ) : (
+                        <span className="text-[#64748B]">Private / Local</span>
+                      )}
+                    </td>
+                    <td
+                      className="px-5 py-2.5 text-right whitespace-nowrap"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {nodes.length > 1 ? (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteNode(node.id)}
+                          aria-label={`Remove node ${node.nodeNumber}`}
+                          className="rounded border border-[#222B38] bg-[#0B0F14] p-1.5 text-[#94A3B8] hover:border-[#EF4444] hover:text-[#EF4444] cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      ) : (
+                        <span className="font-mono text-[11px] text-[#64748B]">Primary</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Full-Width Selected Node + EchoLink Configuration Form */}
+      <form onSubmit={handleSave} className="space-y-6">
+        {/* Card 1: Selected AllStarLink 3 Node Configuration */}
+        <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E2734] pb-3.5">
+            <div className="flex items-center gap-2">
+              <Radio className="h-4 w-4 text-[#38BDF8]" />
+              <div>
+                <h3 className="text-sm font-semibold text-[#EEF2F6]">
+                  Node {selectedNode.nodeNumber || 'New'} Configuration
+                </h3>
+                <p className="text-xs text-[#94A3B8]">
+                  Stanza settings written to <span className="font-mono">dvswitch-asl-node.conf</span> and{' '}
+                  <span className="font-mono">rpt_http_registrations.conf</span>
+                </p>
               </div>
+            </div>
+            <span className="font-mono text-xs text-[#38BDF8] tabular-nums">
+              [{selectedNode.nodeNumber || '1999'}] · {rxChannelShortLabel(selectedNode)}
+            </span>
+          </div>
 
-              <label className="inline-flex items-center gap-2.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs font-medium text-[#EEF2F6] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={draft.echolink.enabled}
-                  onChange={(e) => updateEchoLink({ enabled: e.target.checked })}
-                  className="h-4 w-4 accent-[#22C55E]"
-                />
-                <span>{draft.echolink.enabled ? 'EchoLink Enabled' : 'Enable EchoLink'}</span>
-              </label>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <div>
+              <label className="block text-xs text-[#94A3B8]">AllStarLink Node #</label>
+              <input
+                type="text"
+                value={selectedNode.nodeNumber}
+                onChange={(e) => {
+                  const num = e.target.value.replace(/\D/g, '').slice(0, 7);
+                  updateSelectedNode({ nodeNumber: num });
+                }}
+                placeholder="e.g. 50001 or 1999"
+                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+              />
             </div>
 
-            <div className={draft.echolink.enabled ? 'space-y-4' : 'space-y-4 opacity-55'}>
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                <div>
-                  <label className="block text-xs text-[#94A3B8]">
-                    EchoLink Callsign (-L or -R)
-                  </label>
-                  <input
-                    type="text"
-                    value={draft.echolink.callsign}
-                    onChange={(e) =>
-                      updateEchoLink({
-                        callsign: e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 12),
-                      })
-                    }
-                    placeholder={`${station.callsign}-L`}
-                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                  />
-                </div>
+            <div>
+              <label className="block text-xs text-[#94A3B8]">Node Label (Optional)</label>
+              <input
+                type="text"
+                value={selectedNode.label ?? ''}
+                onChange={(e) => updateSelectedNode({ label: e.target.value })}
+                placeholder="e.g. DMR Bridge / YSF Hub"
+                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              />
+            </div>
 
+            <div>
+              <label className="block text-xs text-[#94A3B8]">CW / Voice ID String</label>
+              <input
+                type="text"
+                value={selectedNode.idRecording}
+                onChange={(e) => updateSelectedNode({ idRecording: e.target.value })}
+                placeholder={`|i${station.callsign}/R`}
+                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label className="block text-xs text-[#94A3B8]">RX Channel Driver</label>
+              <select
+                value={selectedNode.rxChannel}
+                onChange={(e) => handleRxChannelChange(e.target.value as AslRxChannelType)}
+                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              >
+                {RX_CHANNEL_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs text-[#94A3B8]">Duplex Mode</label>
+              <select
+                value={selectedNode.duplex}
+                onChange={(e) =>
+                  updateSelectedNode({ duplex: Number(e.target.value) as AslDuplexMode })
+                }
+                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              >
+                {DUPLEX_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* USRP Loopback Port Assignment (when RX Channel === 'usrp') */}
+          {selectedNode.rxChannel === 'usrp' && (
+            <div className="rounded-md border border-[#1E2734] bg-[#0B0F14]/80 p-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <label className="block text-xs text-[#94A3B8]">EchoLink Password</label>
-                  <div className="relative mt-1.5">
-                    <input
-                      type={showEchoPwd ? 'text' : 'password'}
-                      value={draft.echolink.password}
-                      onChange={(e) => updateEchoLink({ password: e.target.value })}
-                      placeholder="EchoLink sysop password"
-                      className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] py-2 pl-3 pr-9 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowEchoPwd((prev) => !prev)}
-                      aria-label={showEchoPwd ? 'Hide EchoLink password' : 'Show EchoLink password'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
-                    >
-                      {showEchoPwd ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                    </button>
+                  <div className="text-xs font-semibold text-[#EEF2F6]">
+                    USRP Loopback Ports (DVSwitch Analog_Bridge)
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[#94A3B8]">
+                    Use the suggested non-conflicting port pair or enter custom UDP ports manually
                   </div>
                 </div>
 
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-[11px] text-[#94A3B8] tabular-nums">
+                    Suggested free: TX {suggestedFreePorts.usrpTxPort} / RX {suggestedFreePorts.usrpRxPort}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isUsingSuggested}
+                    onClick={handleApplySuggestedPorts}
+                    className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#181F29] px-2.5 py-1.5 text-[11px] font-medium text-[#38BDF8] hover:border-[#38BDF8] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>{isUsingSuggested ? 'Using Suggested' : 'Use Suggested Ports'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 items-end">
                 <div>
-                  <label className="block text-xs text-[#94A3B8]">EchoLink Node Number</label>
+                  <label className="block text-xs text-[#94A3B8]">
+                    USRP TX Port (ASL → Analog_Bridge rxPort)
+                  </label>
                   <input
-                    type="text"
-                    value={draft.echolink.nodeNumber}
+                    type="number"
+                    min={1024}
+                    max={65535}
+                    value={selectedNode.usrpTxPort ?? 34001}
                     onChange={(e) =>
-                      updateEchoLink({
-                        nodeNumber: e.target.value.replace(/\D/g, '').slice(0, 7),
-                      })
+                      updateSelectedNode({ usrpTxPort: Number(e.target.value) })
                     }
-                    placeholder="e.g. 123456"
                     className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
                   />
                 </div>
+
+                <div className="flex items-end gap-2">
+                  <div className="min-w-0 flex-1">
+                    <label className="block text-xs text-[#94A3B8]">
+                      USRP RX Port (ASL ← Analog_Bridge txPort)
+                    </label>
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={selectedNode.usrpRxPort ?? 32001}
+                      onChange={(e) =>
+                        updateSelectedNode({ usrpRxPort: Number(e.target.value) })
+                      }
+                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleSwapSelectedUsrpPorts}
+                    title="Swap USRP TX and RX ports"
+                    className="inline-flex h-[34px] items-center justify-center rounded-md border border-[#222B38] bg-[#181F29] px-2.5 text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                  >
+                    <ArrowLeftRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <div className="rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2 font-mono text-[11px] text-[#CBD5E1] tabular-nums">
+                  <div className="text-[10px] text-[#64748B]">Generated rpt.conf line</div>
+                  <div className="mt-0.5 text-[#38BDF8] truncate">
+                    rxchannel = USRP/127.0.0.1:{selectedNode.usrpTxPort ?? 34001}:{selectedNode.usrpRxPort ?? 32001}
+                  </div>
+                </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-4">
-                <div>
-                  <label className="block text-xs text-[#94A3B8]">Target ASL Node (astnode)</label>
+              {selectedNodeConflicts.length > 0 && (
+                <div className="flex items-start gap-2 rounded border border-[#DC2626]/40 bg-[#261114]/80 px-3 py-2 text-[11px] text-[#FCA5A5]">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#EF4444]" />
+                  <div className="space-y-0.5 font-mono">
+                    {Array.from(new Set(selectedNodeConflicts.map((c) => c.reason))).map((msg) => (
+                      <div key={msg}>{msg}</div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* HTTP Registration Block */}
+          <div className="rounded-md border border-[#1E2734] bg-[#0B0F14]/70 p-4 space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-2.5 text-xs font-medium text-[#EEF2F6] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={selectedNode.enableHttpRegistration}
+                  onChange={(e) =>
+                    updateSelectedNode({ enableHttpRegistration: e.target.checked })
+                  }
+                  className="h-4 w-4 accent-[#0284C7]"
+                />
+                <span>Enable ASL3 HTTP Node Registration for Node {selectedNode.nodeNumber || '—'}</span>
+              </label>
+              <span className="font-mono text-[11px] text-[#94A3B8]">
+                /etc/asterisk/rpt_http_registrations.conf
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs text-[#94A3B8]">ASL Node Password</label>
+                <div className="relative mt-1.5">
+                  <input
+                    type={showAslPwd ? 'text' : 'password'}
+                    value={selectedNode.nodePassword}
+                    disabled={!selectedNode.enableHttpRegistration}
+                    onChange={(e) => updateSelectedNode({ nodePassword: e.target.value })}
+                    placeholder="AllStarLink portal node password"
+                    className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] py-2 pl-3 pr-9 font-mono text-xs text-[#EEF2F6] disabled:opacity-40 focus:border-[#38BDF8] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowAslPwd((prev) => !prev)}
+                    aria-label={showAslPwd ? 'Hide ASL node password' : 'Show ASL node password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
+                  >
+                    {showAslPwd ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs text-[#94A3B8]">Registration Server</label>
+                <input
+                  type="text"
+                  value={selectedNode.registrationServer}
+                  disabled={!selectedNode.enableHttpRegistration}
+                  onChange={(e) => updateSelectedNode({ registrationServer: e.target.value })}
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] disabled:opacity-40 focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Timers & Statpost */}
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+            <div>
+              <label className="block text-xs text-[#94A3B8]">ID Interval (sec)</label>
+              <input
+                type="number"
+                min={60}
+                max={3600}
+                value={selectedNode.idTimeSec}
+                onChange={(e) => updateSelectedNode({ idTimeSec: Number(e.target.value) })}
+                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-[#94A3B8]">Polite ID (ms)</label>
+              <input
+                type="number"
+                min={0}
+                max={120000}
+                step={1000}
+                value={selectedNode.politeIdMs}
+                onChange={(e) => updateSelectedNode({ politeIdMs: Number(e.target.value) })}
+                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-[#94A3B8]">Hang Time (ms)</label>
+              <input
+                type="number"
+                min={0}
+                max={10000}
+                step={50}
+                value={selectedNode.hangTimeMs}
+                onChange={(e) => updateSelectedNode({ hangTimeMs: Number(e.target.value) })}
+                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-[#94A3B8]">TX Timeout (sec)</label>
+              <input
+                type="number"
+                min={30}
+                max={1800}
+                value={selectedNode.txTimeoutSec}
+                onChange={(e) => updateSelectedNode({ txTimeoutSec: Number(e.target.value) })}
+                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#1E2734] pt-3.5">
+            <label className="inline-flex items-center gap-2.5 text-xs text-[#CBD5E1] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={selectedNode.statpostEnabled}
+                onChange={(e) => updateSelectedNode({ statpostEnabled: e.target.checked })}
+                className="h-3.5 w-3.5 accent-[#0284C7]"
+              />
+              <span>Report node status to AllStarLink Stats (statpost)</span>
+            </label>
+            <input
+              type="text"
+              value={selectedNode.statpostUrl}
+              disabled={!selectedNode.statpostEnabled}
+              onChange={(e) => updateSelectedNode({ statpostUrl: e.target.value })}
+              className="w-full sm:w-72 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-[11px] text-[#CBD5E1] disabled:opacity-40 focus:border-[#38BDF8] focus:outline-none"
+            />
+          </div>
+        </section>
+
+        {/* Card 2: EchoLink Integration (chan_echolink.so) */}
+        <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2734] pb-3.5">
+            <div className="flex items-center gap-2">
+              <PhoneCall className="h-4 w-4 text-[#22C55E]" />
+              <div>
+                <h3 className="text-sm font-semibold text-[#EEF2F6]">
+                  EchoLink Integration (<span className="font-mono">chan_echolink.so</span>)
+                </h3>
+                <p className="text-xs text-[#94A3B8]">
+                  Links an EchoLink <span className="font-mono">-L</span> or{' '}
+                  <span className="font-mono">-R</span> sysop station directly into one of your local AllStarLink 3 nodes
+                </p>
+              </div>
+            </div>
+
+            <label className="inline-flex items-center gap-2.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs font-medium text-[#EEF2F6] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.echolink.enabled}
+                onChange={(e) => updateEchoLink({ enabled: e.target.checked })}
+                className="h-4 w-4 accent-[#22C55E]"
+              />
+              <span>{draft.echolink.enabled ? 'EchoLink Enabled' : 'Enable EchoLink'}</span>
+            </label>
+          </div>
+
+          <div className={draft.echolink.enabled ? 'space-y-4' : 'space-y-4 opacity-55'}>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <div>
+                <label className="block text-xs text-[#94A3B8]">
+                  EchoLink Callsign (-L or -R)
+                </label>
+                <input
+                  type="text"
+                  value={draft.echolink.callsign}
+                  onChange={(e) =>
+                    updateEchoLink({
+                      callsign: e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 12),
+                    })
+                  }
+                  placeholder={`${station.callsign}-L`}
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-[#94A3B8]">EchoLink Password</label>
+                <div className="relative mt-1.5">
+                  <input
+                    type={showEchoPwd ? 'text' : 'password'}
+                    value={draft.echolink.password}
+                    onChange={(e) => updateEchoLink({ password: e.target.value })}
+                    placeholder="EchoLink sysop password"
+                    className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] py-2 pl-3 pr-9 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowEchoPwd((prev) => !prev)}
+                    aria-label={showEchoPwd ? 'Hide EchoLink password' : 'Show EchoLink password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
+                  >
+                    {showEchoPwd ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs text-[#94A3B8]">EchoLink Node Number</label>
+                <input
+                  type="text"
+                  value={draft.echolink.nodeNumber}
+                  onChange={(e) =>
+                    updateEchoLink({
+                      nodeNumber: e.target.value.replace(/\D/g, '').slice(0, 7),
+                    })
+                  }
+                  placeholder="e.g. 123456"
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-4">
+              <div>
+                <label className="block text-xs text-[#94A3B8]">Target ASL Node (astnode)</label>
+                {nodes.length > 1 ? (
+                  <select
+                    value={draft.echolink.astNode || nodes[0].nodeNumber}
+                    onChange={(e) => updateEchoLink({ astNode: e.target.value })}
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    {nodes.map((n, idx) => (
+                      <option key={n.id} value={n.nodeNumber}>
+                        {n.nodeNumber} — {n.label?.trim() || (idx === 0 ? 'Primary Node' : `Node ${idx + 1}`)}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
                   <input
                     type="text"
                     value={draft.echolink.astNode}
@@ -587,289 +957,227 @@ export function AslConfigView({
                         astNode: e.target.value.replace(/\D/g, '').slice(0, 7),
                       })
                     }
-                    placeholder={draft.nodeNumber || '1999'}
+                    placeholder={nodes[0]?.nodeNumber || '1999'}
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                  />
+                )}
+              </div>
+              <div>
+                <label className="block text-xs text-[#94A3B8]">Sysop Name</label>
+                <input
+                  type="text"
+                  value={draft.echolink.sysopName}
+                  onChange={(e) => updateEchoLink({ sysopName: e.target.value })}
+                  placeholder="Operator Name"
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[#94A3B8]">QTH / Location</label>
+                <input
+                  type="text"
+                  value={draft.echolink.qth}
+                  onChange={(e) => updateEchoLink({ qth: e.target.value })}
+                  placeholder={station.location}
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[#94A3B8]">Registered Email</label>
+                <input
+                  type="email"
+                  value={draft.echolink.email}
+                  onChange={(e) => updateEchoLink({ email: e.target.value })}
+                  placeholder="sysop@example.com"
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {/* EchoLink Audio Gains & Announcements */}
+            <div className="border-t border-[#1E2734] pt-4 space-y-3.5">
+              <div className="text-xs font-medium text-[#CBD5E1]">
+                EchoLink Audio Levels &amp; Connection Behavior
+              </div>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <div>
+                  <div className="flex justify-between text-xs font-mono tabular-nums">
+                    <span className="text-[#94A3B8]">erxgain (EchoLink → ASL)</span>
+                    <span className="text-[#EEF2F6]">
+                      {draft.echolink.erxGain >= 0
+                        ? `+${draft.echolink.erxGain.toFixed(1)}`
+                        : draft.echolink.erxGain.toFixed(1)}{' '}
+                      dB
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-12}
+                    max={12}
+                    step={0.5}
+                    value={draft.echolink.erxGain}
+                    onChange={(e) => updateEchoLink({ erxGain: Number(e.target.value) })}
+                    className="console-slider mt-2 w-full"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between text-xs font-mono tabular-nums">
+                    <span className="text-[#94A3B8]">etxgain (ASL → EchoLink)</span>
+                    <span className="text-[#EEF2F6]">
+                      {draft.echolink.etxGain >= 0
+                        ? `+${draft.echolink.etxGain.toFixed(1)}`
+                        : draft.echolink.etxGain.toFixed(1)}{' '}
+                      dB
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-12}
+                    max={12}
+                    step={0.5}
+                    value={draft.echolink.etxGain}
+                    onChange={(e) => updateEchoLink({ etxGain: Number(e.target.value) })}
+                    className="console-slider mt-2 w-full"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[#94A3B8]">Connect Announcement (eannmode)</label>
+                  <select
+                    value={draft.echolink.eannMode}
+                    onChange={(e) =>
+                      updateEchoLink({ eannMode: Number(e.target.value) as EchoLinkAnnounceMode })
+                    }
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    {EANN_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <div>
+                  <label className="block text-xs text-[#94A3B8]">Max Stations (maxstns)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={200}
+                    value={draft.echolink.maxStations}
+                    onChange={(e) => updateEchoLink({ maxStations: Number(e.target.value) })}
                     className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-[#94A3B8]">Sysop Name</label>
+                  <label className="block text-xs text-[#94A3B8]">RTCP Timeout (rtcptimeout)</label>
                   <input
-                    type="text"
-                    value={draft.echolink.sysopName}
-                    onChange={(e) => updateEchoLink({ sysopName: e.target.value })}
-                    placeholder="Operator Name"
-                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    type="number"
+                    min={5}
+                    max={60}
+                    value={draft.echolink.rtcpTimeout}
+                    onChange={(e) => updateEchoLink({ rtcpTimeout: Number(e.target.value) })}
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs text-[#94A3B8]">QTH / Location</label>
-                  <input
-                    type="text"
-                    value={draft.echolink.qth}
-                    onChange={(e) => updateEchoLink({ qth: e.target.value })}
-                    placeholder={station.location}
-                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-[#94A3B8]">Registered Email</label>
-                  <input
-                    type="email"
-                    value={draft.echolink.email}
-                    onChange={(e) => updateEchoLink({ email: e.target.value })}
-                    placeholder="sysop@example.com"
-                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              {/* EchoLink Audio Gains & Announcements (written to rpt.conf node stanza) */}
-              <div className="border-t border-[#1E2734] pt-4 space-y-3.5">
-                <div className="text-xs font-medium text-[#CBD5E1]">
-                  EchoLink Audio Levels &amp; Connection Behavior
-                </div>
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                  <div>
-                    <div className="flex justify-between text-xs font-mono tabular-nums">
-                      <span className="text-[#94A3B8]">erxgain (EchoLink → ASL)</span>
-                      <span className="text-[#EEF2F6]">
-                        {draft.echolink.erxGain >= 0
-                          ? `+${draft.echolink.erxGain.toFixed(1)}`
-                          : draft.echolink.erxGain.toFixed(1)}{' '}
-                        dB
-                      </span>
-                    </div>
+                <div className="flex items-end pb-2">
+                  <label className="inline-flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
                     <input
-                      type="range"
-                      min={-12}
-                      max={12}
-                      step={0.5}
-                      value={draft.echolink.erxGain}
-                      onChange={(e) => updateEchoLink({ erxGain: Number(e.target.value) })}
-                      className="console-slider mt-2 w-full"
+                      type="checkbox"
+                      checked={draft.echolink.confMode}
+                      onChange={(e) => updateEchoLink({ confMode: e.target.checked })}
+                      className="h-3.5 w-3.5 accent-[#0284C7]"
                     />
-                  </div>
-                  <div>
-                    <div className="flex justify-between text-xs font-mono tabular-nums">
-                      <span className="text-[#94A3B8]">etxgain (ASL → EchoLink)</span>
-                      <span className="text-[#EEF2F6]">
-                        {draft.echolink.etxGain >= 0
-                          ? `+${draft.echolink.etxGain.toFixed(1)}`
-                          : draft.echolink.etxGain.toFixed(1)}{' '}
-                        dB
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={-12}
-                      max={12}
-                      step={0.5}
-                      value={draft.echolink.etxGain}
-                      onChange={(e) => updateEchoLink({ etxGain: Number(e.target.value) })}
-                      className="console-slider mt-2 w-full"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#94A3B8]">Connect Announcement (eannmode)</label>
-                    <select
-                      value={draft.echolink.eannMode}
-                      onChange={(e) =>
-                        updateEchoLink({ eannMode: Number(e.target.value) as EchoLinkAnnounceMode })
-                      }
-                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                    >
-                      {EANN_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                  <div>
-                    <label className="block text-xs text-[#94A3B8]">Max Stations (maxstns)</label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={200}
-                      value={draft.echolink.maxStations}
-                      onChange={(e) => updateEchoLink({ maxStations: Number(e.target.value) })}
-                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#94A3B8]">RTCP Timeout (rtcptimeout)</label>
-                    <input
-                      type="number"
-                      min={5}
-                      max={60}
-                      value={draft.echolink.rtcpTimeout}
-                      onChange={(e) => updateEchoLink({ rtcpTimeout: Number(e.target.value) })}
-                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                    />
-                  </div>
-                  <div className="flex items-end pb-2">
-                    <label className="inline-flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={draft.echolink.confMode}
-                        onChange={(e) => updateEchoLink({ confMode: e.target.checked })}
-                        className="h-3.5 w-3.5 accent-[#0284C7]"
-                      />
-                      <span>Conference Mode (confmode=yes)</span>
-                    </label>
-                  </div>
-                </div>
-              </div>
-
-              {/* EchoLink Directory Servers & Callsign Filters */}
-              <div className="border-t border-[#1E2734] pt-4 space-y-3.5">
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                  <div>
-                    <label className="block text-xs text-[#94A3B8]">Directory Server 1</label>
-                    <input
-                      type="text"
-                      value={draft.echolink.server1}
-                      onChange={(e) => updateEchoLink({ server1: e.target.value })}
-                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#94A3B8]">Directory Server 2</label>
-                    <input
-                      type="text"
-                      value={draft.echolink.server2}
-                      onChange={(e) => updateEchoLink({ server2: e.target.value })}
-                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#94A3B8]">Directory Server 3</label>
-                    <input
-                      type="text"
-                      value={draft.echolink.server3}
-                      onChange={(e) => updateEchoLink({ server3: e.target.value })}
-                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div>
-                    <label className="block text-xs text-[#94A3B8]">
-                      Permit Callsigns (optional, comma-separated)
-                    </label>
-                    <input
-                      type="text"
-                      value={draft.echolink.permit}
-                      onChange={(e) => updateEchoLink({ permit: e.target.value.toUpperCase() })}
-                      placeholder="Leave blank to allow all validated stations"
-                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#94A3B8]">
-                      Deny Callsigns (optional, comma-separated)
-                    </label>
-                    <input
-                      type="text"
-                      value={draft.echolink.deny}
-                      onChange={(e) => updateEchoLink({ deny: e.target.value.toUpperCase() })}
-                      placeholder="e.g. N0CALL"
-                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* Port Forwarding / Firewall Reference */}
-              <div className="flex items-start gap-2.5 rounded-md border border-[#1E2734] bg-[#0B0F14] px-3.5 py-3 text-xs text-[#94A3B8]">
-                <Shield className="mt-0.5 h-4 w-4 shrink-0 text-[#38BDF8]" />
-                <div>
-                  <span className="font-medium text-[#EEF2F6]">Required Router / Firewall Ports:</span>{' '}
-                  Forward <span className="font-mono text-[#CBD5E1]">UDP {draft.iaxPort}</span> (ASL3 IAX2) and, for EchoLink,{' '}
-                  <span className="font-mono text-[#CBD5E1]">UDP 5198–5199</span> (RTP/RTCP audio) + allow outbound{' '}
-                  <span className="font-mono text-[#CBD5E1]">TCP 5200</span> (directory server).
+                    <span>Conference Mode (confmode=yes)</span>
+                  </label>
                 </div>
               </div>
             </div>
-          </section>
-        </form>
 
-        {/* Right: Live Generated Asterisk Config Preview */}
-        <div className="lg:col-span-5 space-y-4">
-          <div className="rounded-md border border-[#222B38] bg-[#11161D] flex flex-col">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#222B38] px-4 py-3">
-              <div className="flex flex-wrap items-center gap-1 rounded bg-[#0B0F14] p-0.5 border border-[#1E2734]">
-                {(
-                  [
-                    'echolink.conf',
-                    'dvswitch-asl-node.conf',
-                    'rpt_http_registrations.conf',
-                    'modules-echolink.conf',
-                  ] as AslPreviewTab[]
-                ).map((tab) => (
-                  <button
-                    key={tab}
-                    type="button"
-                    onClick={() => setActiveTab(tab)}
-                    className={`rounded px-2 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
-                      activeTab === tab
-                        ? 'bg-[#1D2736] text-[#EEF2F6]'
-                        : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                    }`}
-                  >
-                    {tab === 'modules-echolink.conf' ? 'modules.conf' : tab}
-                  </button>
-                ))}
+            {/* EchoLink Directory Servers & Callsign Filters */}
+            <div className="border-t border-[#1E2734] pt-4 space-y-3.5">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label className="block text-xs text-[#94A3B8]">Directory Server 1</label>
+                  <input
+                    type="text"
+                    value={draft.echolink.server1}
+                    onChange={(e) => updateEchoLink({ server1: e.target.value })}
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[#94A3B8]">Directory Server 2</label>
+                  <input
+                    type="text"
+                    value={draft.echolink.server2}
+                    onChange={(e) => updateEchoLink({ server2: e.target.value })}
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[#94A3B8]">Directory Server 3</label>
+                  <input
+                    type="text"
+                    value={draft.echolink.server3}
+                    onChange={(e) => updateEchoLink({ server3: e.target.value })}
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
               </div>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={handleCopy}
-                  className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
-                >
-                  {copiedFile === activeTab ? (
-                    <>
-                      <Check className="h-3 w-3 text-[#22C55E]" />
-                      <span>Copied</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3 w-3" />
-                      <span>Copy</span>
-                    </>
-                  )}
-                </button>
-                <a
-                  href={`/api/config/${activeTab}`}
-                  download={activeTab}
-                  className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8]"
-                >
-                  <Download className="h-3 w-3" />
-                  <span>Download</span>
-                </a>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs text-[#94A3B8]">
+                    Permit Callsigns (optional, comma-separated)
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.echolink.permit}
+                    onChange={(e) => updateEchoLink({ permit: e.target.value.toUpperCase() })}
+                    placeholder="Leave blank to allow all validated stations"
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[#94A3B8]">
+                    Deny Callsigns (optional, comma-separated)
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.echolink.deny}
+                    onChange={(e) => updateEchoLink({ deny: e.target.value.toUpperCase() })}
+                    placeholder="e.g. N0CALL"
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
               </div>
             </div>
 
-            <pre className="max-h-[560px] overflow-auto bg-[#0D1219] p-4 font-mono text-[11.5px] leading-relaxed text-[#CBD5E1]">
-              <code>{previewContent}</code>
-            </pre>
+            {/* Port Forwarding / Firewall Reference */}
+            <div className="flex items-start gap-2.5 rounded-md border border-[#1E2734] bg-[#0B0F14] px-3.5 py-3 text-xs text-[#94A3B8]">
+              <Shield className="mt-0.5 h-4 w-4 shrink-0 text-[#38BDF8]" />
+              <div>
+                <span className="font-medium text-[#EEF2F6]">Required Router / Firewall Ports:</span>{' '}
+                Forward <span className="font-mono text-[#CBD5E1]">UDP {draft.iaxPort}</span> (ASL3 IAX2) and, for EchoLink,{' '}
+                <span className="font-mono text-[#CBD5E1]">UDP 5198–5199</span> (RTP/RTCP audio) + allow outbound{' '}
+                <span className="font-mono text-[#CBD5E1]">TCP 5200</span> (directory server).
+              </div>
+            </div>
           </div>
+        </section>
+      </form>
 
-          <div className="rounded-md border border-[#222B38] bg-[#11161D] p-4 space-y-2">
-            <div className="text-xs font-semibold text-[#EEF2F6]">
-              Verify EchoLink &amp; ASL3 in Asterisk CLI
-            </div>
-            <pre className="overflow-x-auto rounded bg-[#0B0F14] p-3 font-mono text-[11px] text-[#94A3B8] leading-relaxed">
+      <div className="rounded-md border border-[#222B38] bg-[#11161D] p-4 space-y-2">
+        <div className="text-xs font-semibold text-[#EEF2F6]">
+          Verify EchoLink &amp; ASL3 in Asterisk CLI
+        </div>
+        <pre className="overflow-x-auto rounded bg-[#0B0F14] p-3 font-mono text-[11px] text-[#94A3B8] leading-relaxed">
 {`sudo asterisk -rx "module show like echolink"
 sudo asterisk -rx "echolink dbdump" | head -n 10
-sudo asterisk -rx "rpt nodes ${draft.nodeNumber || '1999'}"`}
-            </pre>
-          </div>
-        </div>
+sudo asterisk -rx "rpt nodes ${selectedNode.nodeNumber || '1999'}"`}
+        </pre>
       </div>
     </div>
   );

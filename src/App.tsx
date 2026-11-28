@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  FileCode2,
   Menu,
   Network,
   PhoneCall,
@@ -28,8 +29,16 @@ import { AnalogBridgeView } from './components/AnalogBridgeView';
 import { AslConfigView } from './components/AslConfigView';
 import { InstallerView } from './components/InstallerView';
 import { ServicesLogsView } from './components/ServicesLogsView';
+import { ConfigFilesView } from './components/ConfigFilesView';
 
-type WorkspaceTab = 'monitor' | 'bridges' | 'analog-bridge' | 'asl-config' | 'installer' | 'services';
+type WorkspaceTab =
+  | 'monitor'
+  | 'bridges'
+  | 'analog-bridge'
+  | 'asl-config'
+  | 'installer'
+  | 'services'
+  | 'config-files';
 
 const NAV_ITEMS: {
   id: WorkspaceTab;
@@ -72,6 +81,12 @@ const NAV_ITEMS: {
     label: 'Services & Logs',
     breadcrumb: 'Systemd Daemons & Journal',
     icon: Server,
+  },
+  {
+    id: 'config-files',
+    label: 'Configuration Files',
+    breadcrumb: 'Live Generated Configuration Files',
+    icon: FileCode2,
   },
 ];
 
@@ -275,8 +290,13 @@ export default function App() {
           }
         : prev
     );
+    const nodeCount = updated.nodes?.length ?? 1;
+    const nodeSummary =
+      nodeCount > 1
+        ? `${nodeCount} ASL3 nodes`
+        : `ASL3 node ${updated.nodeNumber}`;
     showNotice(
-      `Saved ASL3 node ${updated.nodeNumber} (EchoLink ${updated.echolink.enabled ? updated.echolink.callsign : 'disabled'})`
+      `Saved ${nodeSummary} (EchoLink ${updated.echolink.enabled ? updated.echolink.callsign : 'disabled'})`
     );
   };
 
@@ -543,7 +563,6 @@ export default function App() {
 
                 {activeTab === 'analog-bridge' && (
                   <AnalogBridgeView
-                    station={snapshot.station}
                     bridges={snapshot.bridges}
                     selectedBridgeId={selectedBridgeId}
                     localAslEnabled={snapshot.installer.installLocalAllStarLink}
@@ -582,6 +601,17 @@ export default function App() {
                     services={snapshot.services}
                     logs={snapshot.logs}
                     onServiceAction={handleServiceAction}
+                  />
+                )}
+
+                {activeTab === 'config-files' && (
+                  <ConfigFilesView
+                    station={snapshot.station}
+                    bridges={snapshot.bridges}
+                    allstar={snapshot.allstar}
+                    installer={snapshot.installer}
+                    selectedBridgeId={selectedBridgeId}
+                    onSelectBridge={setSelectedBridgeId}
                   />
                 )}
               </>

@@ -1,0 +1,421 @@
+import { useMemo, useState } from 'react';
+import {
+  Check,
+  Copy,
+  Download,
+  FileCode2,
+  PhoneCall,
+  Server,
+  SlidersHorizontal,
+} from 'lucide-react';
+import type {
+  AllStarConfig,
+  BridgeConfig,
+  InstallerOptions,
+  StationIdentity,
+} from '../types/dvswitch';
+import {
+  generateAllRemoteAslRptConf,
+  generateAnalogBridgeIni,
+  generateAnalogBridgeTemplateUnit,
+  generateAslHttpRegistrationsConf,
+  generateAslNodeRptConf,
+  generateDvswitchIni,
+  generateEchoLinkConf,
+  generateEchoLinkModulesSnippet,
+  generateLocalAslRptConf,
+  generateMmdvmBridgeIni,
+  generateRemoteAslRptConfSnippet,
+  generateWebGuiServiceUnit,
+  generateYsfGatewayIni,
+  getAnalogBridgeFileName,
+  getBridgeInstanceSlug,
+} from '../lib/generators';
+
+interface ConfigFilesViewProps {
+  station: StationIdentity;
+  bridges: BridgeConfig[];
+  allstar: AllStarConfig;
+  installer: InstallerOptions;
+  selectedBridgeId: string;
+  onSelectBridge: (id: string) => void;
+}
+
+type ConfigFileId =
+  | 'analog-bridge-ini'
+  | 'mmdvm-bridge-ini'
+  | 'dvswitch-ini'
+  | 'ysfgateway-ini'
+  | 'echolink-conf'
+  | 'asl-node-conf'
+  | 'asl-http-reg-conf'
+  | 'modules-echolink-conf'
+  | 'local-asl-usrp-conf'
+  | 'remote-rpt-single'
+  | 'remote-rpt-all'
+  | 'analog-bridge-unit'
+  | 'webgui-unit';
+
+type ConfigCategory = 'dvswitch' | 'allstar' | 'systemd';
+
+interface ConfigFileMeta {
+  id: ConfigFileId;
+  category: ConfigCategory;
+  label: string;
+  fileName: string;
+  targetPath: string;
+  description: string;
+  perBridge?: boolean;
+  downloadHref: string;
+  content: string;
+}
+
+const CATEGORY_META: {
+  id: ConfigCategory;
+  label: string;
+  icon: typeof FileCode2;
+}[] = [
+  { id: 'dvswitch', label: 'DVSwitch INI Files', icon: SlidersHorizontal },
+  { id: 'allstar', label: 'AllStarLink 3 & EchoLink', icon: PhoneCall },
+  { id: 'systemd', label: 'Systemd Service Units', icon: Server },
+];
+
+export function ConfigFilesView({
+  station,
+  bridges,
+  allstar,
+  installer,
+  selectedBridgeId,
+  onSelectBridge,
+}: ConfigFilesViewProps) {
+  const [activeFileId, setActiveFileId] = useState<ConfigFileId>('analog-bridge-ini');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const selectedBridge = useMemo(
+    () => bridges.find((b) => b.id === selectedBridgeId) ?? bridges[0] ?? null,
+    [bridges, selectedBridgeId]
+  );
+
+  const files = useMemo<ConfigFileMeta[]>(() => {
+    const abFileName = selectedBridge ? getAnalogBridgeFileName(selectedBridge) : 'Analog_Bridge.ini';
+    const bridgeSlug = selectedBridge ? getBridgeInstanceSlug(selectedBridge) : 'node';
+    const bridgeQuery = selectedBridge ? `?bridgeId=${encodeURIComponent(selectedBridge.id)}` : '';
+
+    return [
+      {
+        id: 'analog-bridge-ini',
+        category: 'dvswitch',
+        label: abFileName,
+        fileName: abFileName,
+        targetPath: `/opt/Analog_Bridge/${abFileName}`,
+        description: 'Per-instance Analog_Bridge USRP, TLV, audio gain, and vocoder settings',
+        perBridge: true,
+        downloadHref: `/api/config/Analog_Bridge.ini${bridgeQuery}`,
+        content: selectedBridge
+          ? generateAnalogBridgeIni(station, selectedBridge)
+          : '; No bridge profile configured\n',
+      },
+      {
+        id: 'mmdvm-bridge-ini',
+        category: 'dvswitch',
+        label: 'MMDVM_Bridge.ini',
+        fileName: 'MMDVM_Bridge.ini',
+        targetPath: '/opt/MMDVM_Bridge/MMDVM_Bridge.ini',
+        description: 'Station identity, DMR / YSF / P25 / NXDN / D-STAR network endpoints',
+        downloadHref: '/api/config/MMDVM_Bridge.ini',
+        content: generateMmdvmBridgeIni(station, bridges),
+      },
+      {
+        id: 'dvswitch-ini',
+        category: 'dvswitch',
+        label: 'DVSwitch.ini',
+        fileName: 'DVSwitch.ini',
+        targetPath: '/opt/MMDVM_Bridge/DVSwitch.ini',
+        description: 'MMDVM_Bridge to Analog_Bridge TLV port mapping table',
+        downloadHref: '/api/config/DVSwitch.ini',
+        content: generateDvswitchIni(bridges),
+      },
+      {
+        id: 'ysfgateway-ini',
+        category: 'dvswitch',
+        label: 'YSFGateway.ini',
+        fileName: 'YSFGateway.ini',
+        targetPath: '/opt/YSFGateway/YSFGateway.ini',
+        description: 'YSF callsign/suffix, startup reflector, and remote control UDP listener',
+        downloadHref: '/api/config/YSFGateway.ini',
+        content: generateYsfGatewayIni(station, bridges),
+      },
+      {
+        id: 'echolink-conf',
+        category: 'allstar',
+        label: 'echolink.conf',
+        fileName: 'echolink.conf',
+        targetPath: '/etc/asterisk/echolink.conf',
+        description: 'EchoLink sysop credentials, directory servers, and callsign filters',
+        downloadHref: '/api/config/echolink.conf',
+        content: generateEchoLinkConf(station, allstar),
+      },
+      {
+        id: 'asl-node-conf',
+        category: 'allstar',
+        label: 'dvswitch-asl-node.conf',
+        fileName: 'dvswitch-asl-node.conf',
+        targetPath: '/etc/asterisk/rpt.d/dvswitch-asl-node.conf',
+        description: 'Primary AllStarLink 3 node stanza, duplex, timers, and EchoLink gains',
+        downloadHref: '/api/config/dvswitch-asl-node.conf',
+        content: generateAslNodeRptConf(station, allstar, bridges),
+      },
+      {
+        id: 'asl-http-reg-conf',
+        category: 'allstar',
+        label: 'rpt_http_registrations.conf',
+        fileName: 'rpt_http_registrations.conf',
+        targetPath: '/etc/asterisk/rpt_http_registrations.conf',
+        description: 'ASL3 HTTP node registration credentials and IAX2 port announcement',
+        downloadHref: '/api/config/rpt_http_registrations.conf',
+        content: generateAslHttpRegistrationsConf(allstar),
+      },
+      {
+        id: 'modules-echolink-conf',
+        category: 'allstar',
+        label: 'modules.conf (EchoLink)',
+        fileName: 'modules-echolink.conf',
+        targetPath: '/etc/asterisk/modules.conf',
+        description: 'Asterisk module load/noload directive for chan_echolink.so',
+        downloadHref: '/api/config/modules-echolink.conf',
+        content: generateEchoLinkModulesSnippet(allstar),
+      },
+      {
+        id: 'local-asl-usrp-conf',
+        category: 'allstar',
+        label: 'dvswitch-usrp.conf',
+        fileName: 'dvswitch-usrp.conf',
+        targetPath: '/etc/asterisk/rpt.d/dvswitch-usrp.conf',
+        description: 'Local ASL3 USRP loopback stanzas for all local-target bridges',
+        downloadHref: '/api/config/dvswitch-usrp.conf',
+        content: generateLocalAslRptConf(station, bridges),
+      },
+      {
+        id: 'remote-rpt-single',
+        category: 'allstar',
+        label: `rpt-${bridgeSlug}.conf`,
+        fileName: `rpt-${bridgeSlug}.conf`,
+        targetPath: '/etc/asterisk/rpt.conf (Remote Node Snippet)',
+        description: 'Single-bridge USRP stanza for a remote AllStarLink server',
+        perBridge: true,
+        downloadHref: `/api/config/rpt.conf${bridgeQuery}`,
+        content: selectedBridge
+          ? generateRemoteAslRptConfSnippet(station, selectedBridge)
+          : '; No bridge profile configured\n',
+      },
+      {
+        id: 'remote-rpt-all',
+        category: 'allstar',
+        label: 'rpt-all-nodes.conf',
+        fileName: 'rpt-all-nodes.conf',
+        targetPath: '/etc/asterisk/rpt.conf (All Remote Nodes)',
+        description: 'Combined remote AllStarLink USRP stanzas for every configured bridge',
+        downloadHref: '/api/config/rpt-all.conf',
+        content: generateAllRemoteAslRptConf(station, bridges),
+      },
+      {
+        id: 'analog-bridge-unit',
+        category: 'systemd',
+        label: 'analog_bridge@.service',
+        fileName: 'analog_bridge@.service',
+        targetPath: '/etc/systemd/system/analog_bridge@.service',
+        description: 'Systemd template unit for multi-instance Analog_Bridge profiles',
+        downloadHref: '/api/config/analog_bridge@.service',
+        content: generateAnalogBridgeTemplateUnit(),
+      },
+      {
+        id: 'webgui-unit',
+        category: 'systemd',
+        label: 'dvswitch-webgui.service',
+        fileName: 'dvswitch-webgui.service',
+        targetPath: '/etc/systemd/system/dvswitch-webgui.service',
+        description: 'Systemd service unit for the DVSwitch WebGUI console',
+        downloadHref: '/api/config/dvswitch-webgui.service',
+        content: generateWebGuiServiceUnit(installer),
+      },
+    ];
+  }, [allstar, bridges, installer, selectedBridge, station]);
+
+  const activeFile = files.find((f) => f.id === activeFileId) ?? files[0];
+  const lineCount = activeFile.content.split('\n').length;
+
+  const handleCopy = async () => {
+    await navigator.clipboard.writeText(activeFile.content);
+    setCopiedId(activeFile.id);
+    window.setTimeout(() => {
+      setCopiedId((curr) => (curr === activeFile.id ? null : curr));
+    }, 1800);
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-md border border-[#222B38] bg-[#11161D] px-5 py-4">
+        <div>
+          <h2 className="text-sm font-semibold text-[#EEF2F6]">
+            Live Generated Configuration Files
+          </h2>
+          <p className="mt-0.5 text-xs text-[#94A3B8]">
+            Inspect, copy, or download every DVSwitch INI, AllStarLink 3 / EchoLink config, and systemd unit generated from your saved settings
+          </p>
+        </div>
+
+        {bridges.length > 0 && (
+          <div className="flex items-center gap-2.5">
+            <label
+              htmlFor="config-files-bridge-select"
+              className="text-xs text-[#94A3B8] whitespace-nowrap"
+            >
+              Bridge Instance:
+            </label>
+            <select
+              id="config-files-bridge-select"
+              value={selectedBridge?.id ?? ''}
+              onChange={(e) => onSelectBridge(e.target.value)}
+              className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+            >
+              {bridges.map((bridge) => (
+                <option key={bridge.id} value={bridge.id}>
+                  {bridge.mode} · {bridge.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+      </div>
+
+      {/* Main Split: File Directory (Left 4) + Live File Preview (Right 8) */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
+        {/* Left File List */}
+        <aside className="lg:col-span-4 space-y-4">
+          {CATEGORY_META.map((cat) => {
+            const Icon = cat.icon;
+            const catFiles = files.filter((f) => f.category === cat.id);
+            return (
+              <section
+                key={cat.id}
+                className="rounded-md border border-[#222B38] bg-[#11161D] overflow-hidden"
+              >
+                <div className="flex items-center gap-2 border-b border-[#222B38] px-4 py-2.5">
+                  <Icon className="h-3.5 w-3.5 text-[#38BDF8] shrink-0" />
+                  <h3 className="text-xs font-semibold text-[#EEF2F6]">{cat.label}</h3>
+                  <span className="ml-auto font-mono text-[11px] text-[#64748B] tabular-nums">
+                    {catFiles.length}
+                  </span>
+                </div>
+
+                <div className="divide-y divide-[#1A222E]">
+                  {catFiles.map((file) => {
+                    const isActive = file.id === activeFile.id;
+                    return (
+                      <button
+                        key={file.id}
+                        type="button"
+                        onClick={() => setActiveFileId(file.id)}
+                        className={`flex w-full flex-col gap-0.5 px-4 py-2.5 text-left transition-colors cursor-pointer ${
+                          isActive
+                            ? 'bg-[#17202D] border-l-2 border-l-[#38BDF8]'
+                            : 'hover:bg-[#141B25] border-l-2 border-l-transparent'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`truncate font-mono text-xs font-medium ${
+                              isActive ? 'text-[#EEF2F6]' : 'text-[#CBD5E1]'
+                            }`}
+                          >
+                            {file.label}
+                          </span>
+                          {file.perBridge && (
+                            <span className="font-mono text-[10px] text-[#38BDF8] shrink-0">
+                              per-bridge
+                            </span>
+                          )}
+                        </div>
+                        <span className="truncate font-mono text-[11px] text-[#64748B]">
+                          {file.targetPath}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            );
+          })}
+        </aside>
+
+        {/* Right File Viewer */}
+        <div className="lg:col-span-8 space-y-4">
+          <section className="rounded-md border border-[#222B38] bg-[#11161D] flex flex-col">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <FileCode2 className="h-4 w-4 text-[#38BDF8] shrink-0" />
+                  <h3 className="truncate font-mono text-sm font-semibold text-[#EEF2F6]">
+                    {activeFile.fileName}
+                  </h3>
+                  <span className="font-mono text-[11px] text-[#64748B] tabular-nums shrink-0">
+                    {lineCount} lines
+                  </span>
+                </div>
+                <div className="mt-0.5 font-mono text-[11px] text-[#94A3B8] truncate">
+                  {activeFile.targetPath} · {activeFile.description}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleCopy()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] whitespace-nowrap cursor-pointer"
+                >
+                  {copiedId === activeFile.id ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-[#22C55E]" />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+                <a
+                  href={activeFile.downloadHref}
+                  download={activeFile.fileName}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] whitespace-nowrap"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Download</span>
+                </a>
+              </div>
+            </div>
+
+            <pre className="max-h-[700px] overflow-auto bg-[#0D1219] p-5 font-mono text-[12px] leading-relaxed text-[#CBD5E1]">
+              <code>{activeFile.content}</code>
+            </pre>
+          </section>
+
+          {activeFile.category === 'allstar' && (
+            <div className="rounded-md border border-[#222B38] bg-[#11161D] p-4 space-y-2">
+              <div className="text-xs font-semibold text-[#EEF2F6]">
+                Verify EchoLink &amp; ASL3 in Asterisk CLI
+              </div>
+              <pre className="overflow-x-auto rounded bg-[#0B0F14] p-3 font-mono text-[11px] text-[#94A3B8] leading-relaxed">
+{`sudo asterisk -rx "module show like echolink"
+sudo asterisk -rx "echolink dbdump" | head -n 10
+sudo asterisk -rx "rpt nodes ${allstar.nodeNumber || '1999'}"`}
+              </pre>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

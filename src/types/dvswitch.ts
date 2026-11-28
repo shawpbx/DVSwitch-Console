@@ -208,13 +208,16 @@ export interface EchoLinkConfig {
   deny: string;
 }
 
-export interface AllStarConfig {
+export interface AllStarNodeConfig {
+  id: string;
+  label?: string;
   nodeNumber: string;
   nodePassword: string;
   registrationServer: string;
   enableHttpRegistration: boolean;
-  iaxPort: number;
   rxChannel: AslRxChannelType;
+  usrpTxPort?: number;
+  usrpRxPort?: number;
   duplex: AslDuplexMode;
   idRecording: string;
   idTimeSec: number;
@@ -223,6 +226,26 @@ export interface AllStarConfig {
   txTimeoutSec: number;
   statpostEnabled: boolean;
   statpostUrl: string;
+}
+
+export interface AllStarConfig {
+  nodeNumber: string;
+  nodePassword: string;
+  registrationServer: string;
+  enableHttpRegistration: boolean;
+  iaxPort: number;
+  rxChannel: AslRxChannelType;
+  usrpTxPort?: number;
+  usrpRxPort?: number;
+  duplex: AslDuplexMode;
+  idRecording: string;
+  idTimeSec: number;
+  politeIdMs: number;
+  hangTimeMs: number;
+  txTimeoutSec: number;
+  statpostEnabled: boolean;
+  statpostUrl: string;
+  nodes?: AllStarNodeConfig[];
   echolink: EchoLinkConfig;
 }
 

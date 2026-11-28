@@ -168,38 +168,33 @@ export function ServicesLogsView({
                     </td>
                     <td className="px-5 py-3 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
-                        {!isRunning ? (
-                          <button
-                            type="button"
-                            disabled={busyUnit !== null}
-                            onClick={() => handleAction(svc.unit, 'start')}
-                            className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#22C55E] hover:border-[#22C55E] disabled:opacity-40 cursor-pointer"
-                          >
-                            <Play className="h-3 w-3" />
-                            <span>Start</span>
-                          </button>
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              disabled={busyUnit !== null}
-                              onClick={() => handleAction(svc.unit, 'restart')}
-                              className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] disabled:opacity-40 cursor-pointer"
-                            >
-                              <RotateCw className="h-3 w-3" />
-                              <span>Restart</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyUnit !== null}
-                              onClick={() => handleAction(svc.unit, 'stop')}
-                              className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#FCA5A5] hover:border-[#EF4444] disabled:opacity-40 cursor-pointer"
-                            >
-                              <Square className="h-3 w-3" />
-                              <span>Stop</span>
-                            </button>
-                          </>
-                        )}
+                        <button
+                          type="button"
+                          disabled={busyUnit !== null || isRunning}
+                          onClick={() => handleAction(svc.unit, 'start')}
+                          className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#22C55E] hover:border-[#22C55E] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          <Play className="h-3 w-3" />
+                          <span>Start</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyUnit !== null}
+                          onClick={() => handleAction(svc.unit, 'restart')}
+                          className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          <RotateCw className="h-3 w-3" />
+                          <span>Restart</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyUnit !== null || !isRunning}
+                          onClick={() => handleAction(svc.unit, 'stop')}
+                          className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#FCA5A5] hover:border-[#EF4444] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          <Square className="h-3 w-3" />
+                          <span>Stop</span>
+                        </button>
                       </div>
                     </td>
                   </tr>

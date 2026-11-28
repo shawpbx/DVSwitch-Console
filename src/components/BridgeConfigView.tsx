@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  Check,
-  Copy,
   Download,
   Plus,
   RefreshCw,
@@ -19,10 +17,6 @@ import type {
 } from '../types/dvswitch';
 import {
   detectPortConflicts,
-  generateAnalogBridgeIni,
-  generateDvswitchIni,
-  generateMmdvmBridgeIni,
-  generateYsfGatewayIni,
   getYsfCallsignParts,
 } from '../lib/generators';
 
@@ -35,7 +29,6 @@ interface BridgeConfigViewProps {
   onDeleteBridge: (id: string) => Promise<void>;
 }
 
-type IniTab = 'Analog_Bridge.ini' | 'MMDVM_Bridge.ini' | 'DVSwitch.ini' | 'YSFGateway.ini';
 type DirectoryMode = 'DMR' | 'YSF' | 'P25' | 'NXDN';
 
 interface HostDirectoryEntry {
@@ -73,8 +66,6 @@ export function BridgeConfigView({
 }: BridgeConfigViewProps) {
   const [stationDraft, setStationDraft] = useState<StationIdentity>(station);
   const [selectedId, setSelectedId] = useState<string>(bridges[0]?.id ?? '');
-  const [activeIniTab, setActiveIniTab] = useState<IniTab>('Analog_Bridge.ini');
-  const [copiedFile, setCopiedFile] = useState<string | null>(null);
   const [savingStation, setSavingStation] = useState(false);
   const [savingBridge, setSavingBridge] = useState(false);
   const [savedFeedback, setSavedFeedback] = useState(false);
@@ -189,23 +180,6 @@ export function BridgeConfigView({
     return detectPortConflicts(simulatedList);
   }, [bridges, effectiveDraft]);
 
-  const previewIniContent = useMemo(() => {
-    const activeBridges = effectiveDraft
-      ? bridges.map((b) => (b.id === effectiveDraft.id ? effectiveDraft : b))
-      : bridges;
-    const primary = effectiveDraft ?? activeBridges[0];
-    if (activeIniTab === 'Analog_Bridge.ini') {
-      return primary ? generateAnalogBridgeIni(stationDraft, primary) : '; No bridge selected';
-    }
-    if (activeIniTab === 'MMDVM_Bridge.ini') {
-      return generateMmdvmBridgeIni(stationDraft, activeBridges);
-    }
-    if (activeIniTab === 'YSFGateway.ini') {
-      return generateYsfGatewayIni(stationDraft, activeBridges);
-    }
-    return generateDvswitchIni(activeBridges);
-  }, [activeIniTab, bridges, effectiveDraft, stationDraft]);
-
   const handleStationSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingStation(true);
@@ -253,12 +227,6 @@ export function BridgeConfigView({
       vocoderEngine: 'md380-emu',
       vocoderPort: 2470,
     });
-  };
-
-  const handleCopyIni = async () => {
-    await navigator.clipboard.writeText(previewIniContent);
-    setCopiedFile(activeIniTab);
-    setTimeout(() => setCopiedFile(null), 1800);
   };
 
   const directoryHeading =
@@ -403,12 +371,10 @@ export function BridgeConfigView({
         </div>
       )}
 
-      {/* Main Split: Bridge List & Editor + Live INI Preview */}
+      {/* Main Split: Configured Bridges (Left 5) + Bridge Parameters Editor (Right 7) */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
-        {/* Left: Bridge Profiles & Form */}
-        <div className="lg:col-span-7 space-y-5">
-          {/* Profile Selector List */}
-          <div className="rounded-md border border-[#222B38] bg-[#11161D]">
+        {/* Left: Profile Selector List */}
+        <div className="lg:col-span-5 rounded-md border border-[#222B38] bg-[#11161D]">
             <div className="flex items-center justify-between border-b border-[#222B38] px-5 py-3.5">
               <h3 className="text-sm font-semibold text-[#EEF2F6]">Configured Bridges</h3>
               <button
@@ -476,11 +442,11 @@ export function BridgeConfigView({
             </div>
           </div>
 
-          {/* Selected Bridge Editor */}
+          {/* Right: Selected Bridge Editor */}
           {effectiveDraft && (
             <form
               onSubmit={handleBridgeSave}
-              className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-5"
+              className="lg:col-span-7 rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-5"
             >
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2734] pb-3.5">
                 <div>
@@ -928,60 +894,6 @@ export function BridgeConfigView({
               </div>
             </form>
           )}
-        </div>
-
-        {/* Right: Live Generated INI Preview */}
-        <div className="lg:col-span-5 rounded-md border border-[#222B38] bg-[#11161D] flex flex-col">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#222B38] px-4 py-3">
-            <div className="flex flex-wrap items-center gap-1 rounded bg-[#0B0F14] p-0.5 border border-[#1E2734]">
-              {(['Analog_Bridge.ini', 'MMDVM_Bridge.ini', 'DVSwitch.ini', 'YSFGateway.ini'] as IniTab[]).map((tab) => (
-                <button
-                  key={tab}
-                  type="button"
-                  onClick={() => setActiveIniTab(tab)}
-                  className={`rounded px-2.5 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
-                    activeIniTab === tab
-                      ? 'bg-[#1D2736] text-[#EEF2F6]'
-                      : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                  }`}
-                >
-                  {tab}
-                </button>
-              ))}
-            </div>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={handleCopyIni}
-                className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
-              >
-                {copiedFile === activeIniTab ? (
-                  <>
-                    <Check className="h-3 w-3 text-[#22C55E]" />
-                    <span>Copied</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" />
-                    <span>Copy</span>
-                  </>
-                )}
-              </button>
-              <a
-                href={`/api/config/${activeIniTab}${effectiveDraft ? `?bridgeId=${encodeURIComponent(effectiveDraft.id)}` : ''}`}
-                download={activeIniTab}
-                className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8]"
-              >
-                <Download className="h-3 w-3" />
-                <span>Download</span>
-              </a>
-            </div>
-          </div>
-
-          <pre className="max-h-[680px] overflow-auto bg-[#0D1219] p-4 font-mono text-[11.5px] leading-relaxed text-[#CBD5E1]">
-            <code>{previewIniContent}</code>
-          </pre>
-        </div>
       </div>
     </div>
   );

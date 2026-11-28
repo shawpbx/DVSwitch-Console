@@ -2,9 +2,6 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
-  Check,
-  Copy,
-  Download,
   Globe,
   Plus,
   RefreshCw,
@@ -18,16 +15,10 @@ import type {
   BridgeConfig,
   DeployConfigResult,
   DigitalMode,
-  StationIdentity,
   VocoderEngine,
 } from '../types/dvswitch';
 import {
   detectPortConflicts,
-  generateAllRemoteAslRptConf,
-  generateAnalogBridgeIni,
-  generateAnalogBridgeTemplateUnit,
-  generateLocalAslRptConf,
-  generateRemoteAslRptConfSnippet,
   getAnalogBridgeFileName,
   getAnalogBridgeUnitName,
   getBridgeInstanceSlug,
@@ -35,7 +26,6 @@ import {
 } from '../lib/generators';
 
 interface AnalogBridgeViewProps {
-  station: StationIdentity;
   bridges: BridgeConfig[];
   selectedBridgeId: string;
   localAslEnabled?: boolean;
@@ -45,8 +35,6 @@ interface AnalogBridgeViewProps {
   onDeleteBridge: (id: string) => Promise<void>;
   onDeployConfigs: () => Promise<DeployConfigResult | null>;
 }
-
-type OutputTab = 'instance-ini' | 'local-asl' | 'rpt-single' | 'rpt-all' | 'systemd-template';
 
 const USRP_AUDIO_MODES: AnalogAudioMode[] = [
   'AUDIO_USE_AGC',
@@ -84,7 +72,6 @@ function findNextFreePortPair(usedPorts: Set<number>, startBase: number, step: n
 }
 
 export function AnalogBridgeView({
-  station,
   bridges,
   selectedBridgeId,
   localAslEnabled = true,
@@ -102,8 +89,6 @@ export function AnalogBridgeView({
   const [newInstanceTarget, setNewInstanceTarget] = useState<AslTargetMode>(
     localAslEnabled ? 'local' : 'remote'
   );
-  const [outputTab, setOutputTab] = useState<OutputTab>('instance-ini');
-  const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [deployReport, setDeployReport] = useState<DeployConfigResult | null>(null);
@@ -131,50 +116,6 @@ export function AnalogBridgeView({
 
   const instanceFileName = effectiveDraft ? getAnalogBridgeFileName(effectiveDraft) : 'Analog_Bridge.ini';
   const instanceUnitName = effectiveDraft ? getAnalogBridgeUnitName(effectiveDraft) : 'analog_bridge.service';
-
-  const previewText = useMemo(() => {
-    if (!effectiveDraft) return '; No Analog_Bridge instance selected';
-    if (outputTab === 'instance-ini') {
-      return generateAnalogBridgeIni(station, effectiveDraft);
-    }
-    if (outputTab === 'local-asl') {
-      return generateLocalAslRptConf(station, simulatedBridges);
-    }
-    if (outputTab === 'rpt-single') {
-      return generateRemoteAslRptConfSnippet(station, effectiveDraft);
-    }
-    if (outputTab === 'rpt-all') {
-      return generateAllRemoteAslRptConf(station, simulatedBridges);
-    }
-    return generateAnalogBridgeTemplateUnit();
-  }, [effectiveDraft, outputTab, simulatedBridges, station]);
-
-  const downloadHref = useMemo(() => {
-    if (!effectiveDraft) return '#';
-    if (outputTab === 'instance-ini') {
-      return `/api/config/Analog_Bridge.ini?bridgeId=${encodeURIComponent(effectiveDraft.id)}`;
-    }
-    if (outputTab === 'local-asl') {
-      return '/api/config/dvswitch-usrp.conf';
-    }
-    if (outputTab === 'rpt-single') {
-      return `/api/config/rpt.conf?bridgeId=${encodeURIComponent(effectiveDraft.id)}`;
-    }
-    if (outputTab === 'rpt-all') {
-      return '/api/config/rpt-all.conf';
-    }
-    return '/api/config/analog_bridge@.service';
-  }, [effectiveDraft, outputTab]);
-
-  const downloadName = useMemo(() => {
-    if (outputTab === 'instance-ini') return instanceFileName;
-    if (outputTab === 'local-asl') return 'dvswitch-usrp.conf';
-    if (outputTab === 'rpt-single' && effectiveDraft) {
-      return `rpt-${getBridgeInstanceSlug(effectiveDraft)}.conf`;
-    }
-    if (outputTab === 'rpt-all') return 'rpt-all-nodes.conf';
-    return 'analog_bridge@.service';
-  }, [effectiveDraft, instanceFileName, outputTab]);
 
   const handleSetTargetMode = (mode: AslTargetMode) => {
     if (!effectiveDraft) return;
@@ -281,12 +222,6 @@ export function AnalogBridgeView({
       usrpTxPort: effectiveDraft.usrpRxPort,
       usrpRxPort: effectiveDraft.usrpTxPort,
     });
-  };
-
-  const handleCopy = async () => {
-    await navigator.clipboard.writeText(previewText);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
   };
 
   if (!effectiveDraft) {
@@ -556,10 +491,8 @@ export function AnalogBridgeView({
         </div>
       </section>
 
-      {/* Main Split: Analog_Bridge.ini Form + Live Output */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
-        {/* Left: Sectioned Analog_Bridge.ini Editor */}
-        <form onSubmit={handleSave} className="lg:col-span-7 space-y-5">
+      {/* Sectioned Analog_Bridge.ini Editor */}
+      <form onSubmit={handleSave} className="space-y-5">
           {/* Instance Identity & [USRP] AllStarLink Target Section */}
           <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2734] pb-3.5">
@@ -1065,102 +998,6 @@ export function AnalogBridgeView({
             </label>
           </section>
         </form>
-
-        {/* Right: Live Multi-Instance Output Inspector */}
-        <section className="lg:col-span-5 rounded-md border border-[#222B38] bg-[#11161D] flex flex-col">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#222B38] px-4 py-3">
-            <div className="flex flex-wrap items-center gap-1 rounded border border-[#1E2734] bg-[#0B0F14] p-0.5">
-              <button
-                type="button"
-                onClick={() => setOutputTab('instance-ini')}
-                className={`rounded px-2 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
-                  outputTab === 'instance-ini'
-                    ? 'bg-[#1D2736] text-[#EEF2F6]'
-                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                }`}
-              >
-                {instanceFileName}
-              </button>
-              <button
-                type="button"
-                onClick={() => setOutputTab('local-asl')}
-                className={`rounded px-2 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
-                  outputTab === 'local-asl'
-                    ? 'bg-[#1D2736] text-[#EEF2F6]'
-                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                }`}
-              >
-                Local ASL3
-              </button>
-              <button
-                type="button"
-                onClick={() => setOutputTab('rpt-single')}
-                className={`rounded px-2 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
-                  outputTab === 'rpt-single'
-                    ? 'bg-[#1D2736] text-[#EEF2F6]'
-                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                }`}
-              >
-                Node rpt.conf
-              </button>
-              <button
-                type="button"
-                onClick={() => setOutputTab('rpt-all')}
-                className={`rounded px-2 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
-                  outputTab === 'rpt-all'
-                    ? 'bg-[#1D2736] text-[#EEF2F6]'
-                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                }`}
-              >
-                All Nodes
-              </button>
-              <button
-                type="button"
-                onClick={() => setOutputTab('systemd-template')}
-                className={`rounded px-2 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
-                  outputTab === 'systemd-template'
-                    ? 'bg-[#1D2736] text-[#EEF2F6]'
-                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                }`}
-              >
-                systemd @
-              </button>
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={handleCopy}
-                className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
-              >
-                {copied ? (
-                  <>
-                    <Check className="h-3 w-3 text-[#22C55E]" />
-                    <span>Copied</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" />
-                    <span>Copy</span>
-                  </>
-                )}
-              </button>
-              <a
-                href={downloadHref}
-                download={downloadName}
-                className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8]"
-              >
-                <Download className="h-3 w-3" />
-                <span>Download</span>
-              </a>
-            </div>
-          </div>
-
-          <pre className="max-h-[680px] overflow-auto bg-[#0D1219] p-4 font-mono text-[11.5px] leading-relaxed text-[#CBD5E1]">
-            <code>{previewText}</code>
-          </pre>
-        </section>
-      </div>
     </div>
   );
 }

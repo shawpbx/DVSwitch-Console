@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import type {
   AllStarConfig,
+  AllStarNodeConfig,
   AudioStreamTelemetry,
   BridgeConfig,
   ConsoleSnapshot,
@@ -35,6 +36,7 @@ import {
   generateRemoteAslRptConfSnippet,
   generateWebGuiServiceUnit,
   generateYsfGatewayIni,
+  getAllStarNodes,
   getAnalogBridgeFileName,
   getAnalogBridgeUnitName,
   getBridgeInstanceSlug,
@@ -238,6 +240,8 @@ function createInitialState(): {
       enableHttpRegistration: true,
       iaxPort: 4569,
       rxChannel: 'usrp',
+      usrpTxPort: 34001,
+      usrpRxPort: 32001,
       duplex: 0,
       idRecording: '|iW1AW/R',
       idTimeSec: 540,
@@ -246,6 +250,27 @@ function createInitialState(): {
       txTimeoutSec: 180,
       statpostEnabled: true,
       statpostUrl: 'http://stats.allstarlink.org/uhandler',
+      nodes: [
+        {
+          id: 'asl-node-1',
+          label: 'Primary Node',
+          nodeNumber: '1999',
+          nodePassword: '',
+          registrationServer: 'register.allstarlink.org',
+          enableHttpRegistration: true,
+          rxChannel: 'usrp',
+          usrpTxPort: 34001,
+          usrpRxPort: 32001,
+          duplex: 0,
+          idRecording: '|iW1AW/R',
+          idTimeSec: 540,
+          politeIdMs: 30000,
+          hangTimeMs: 100,
+          txTimeoutSec: 180,
+          statpostEnabled: true,
+          statpostUrl: 'http://stats.allstarlink.org/uhandler',
+        },
+      ],
       echolink: {
         enabled: false,
         callsign: 'W1AW-L',
@@ -488,18 +513,20 @@ function loadState() {
           ...b,
           aslTargetMode: b.aslTargetMode ?? (isLocalAslBridge(b) ? 'local' : 'remote'),
         }));
+        const mergedAllstar: AllStarConfig = {
+          ...defaults.allstar,
+          ...(parsed.allstar ?? {}),
+          echolink: {
+            ...defaults.allstar.echolink,
+            ...(parsed.allstar?.echolink ?? {}),
+          },
+        };
+        mergedAllstar.nodes = getAllStarNodes(mergedAllstar);
         return {
           ...defaults,
           ...parsed,
           bridges,
-          allstar: {
-            ...defaults.allstar,
-            ...(parsed.allstar ?? {}),
-            echolink: {
-              ...defaults.allstar.echolink,
-              ...(parsed.allstar?.echolink ?? {}),
-            },
-          },
+          allstar: mergedAllstar,
           installer: {
             ...defaults.installer,
             ...(parsed.installer ?? {}),
@@ -582,48 +609,65 @@ function syncAnalogBridgeServices() {
   });
 
   const aslUnits: ServiceUnit[] = [];
-  if (state.installer.installLocalAllStarLink) {
-    const prevAsterisk = existingByUnit.get('asterisk.service');
-    const localBridges = state.bridges.filter((b) => b.enabled && isLocalAslBridge(b));
-    const localNodes = localBridges.map((b) => b.aslNodeNumber?.trim() || '1999');
-    const aslPorts = [
-      `UDP ${state.installer.aslIaxPort || 4569} (IAX2)`,
-      ...localBridges.slice(0, 2).map((b) => `127.0.0.1:${b.usrpTxPort}`),
-    ];
-    aslUnits.push({
-      unit: 'asterisk.service',
-      label: 'AllStarLink 3 (Asterisk)',
-      description:
-        localNodes.length > 0
-          ? `Local ASL3 app_rpt daemon · USRP nodes: ${localNodes.join(', ')}`
-          : 'Local ASL3 app_rpt daemon (no local USRP nodes active; remote ASL mode available)',
-      status: prevAsterisk ? prevAsterisk.status : 'running',
-      pid: prevAsterisk ? prevAsterisk.pid : 1310,
-      memoryMb: prevAsterisk ? prevAsterisk.memoryMb : 46.2,
-      cpuPct: prevAsterisk ? prevAsterisk.cpuPct : 1.4,
-      uptimeSec: prevAsterisk ? prevAsterisk.uptimeSec : 184340,
-      ports: aslPorts,
-      configPath: '/etc/asterisk/rpt.d/dvswitch-usrp.conf',
-    });
-
-    if (state.installer.installAllmon3) {
-      const prevAllmon = existingByUnit.get('allmon3.service');
-      aslUnits.push({
-        unit: 'allmon3.service',
-        label: 'Allmon3 Dashboard',
-        description: 'Local AllStarLink 3 node status & control web daemon',
-        status: prevAllmon ? prevAllmon.status : 'running',
-        pid: prevAllmon ? prevAllmon.pid : 1348,
-        memoryMb: prevAllmon ? prevAllmon.memoryMb : 28.5,
-        cpuPct: prevAllmon ? prevAllmon.cpuPct : 0.4,
-        uptimeSec: prevAllmon ? prevAllmon.uptimeSec : 184330,
-        ports: ['TCP 80 (HTTP)'],
-        configPath: '/etc/allmon3/allmon3.ini',
-      });
+  const prevAsterisk = existingByUnit.get('asterisk.service');
+  const localBridges = state.bridges.filter((b) => b.enabled && isLocalAslBridge(b));
+  const configuredAslNodes = state.allstar ? getAllStarNodes(state.allstar) : [];
+  const aslNodeList =
+    configuredAslNodes.length > 0
+      ? configuredAslNodes.map((n) => n.nodeNumber.trim() || '1999')
+      : [state.allstar?.nodeNumber?.trim() || '1999'];
+  const aslIaxPort = state.allstar?.iaxPort || state.installer.aslIaxPort || 4569;
+  const echoEnabled = Boolean(state.allstar?.echolink?.enabled);
+  const usrpPortTokens = new Set<string>();
+  for (const n of configuredAslNodes) {
+    if (n.rxChannel === 'usrp' && n.usrpTxPort && n.usrpRxPort) {
+      usrpPortTokens.add(`USRP ${n.usrpTxPort}/${n.usrpRxPort}`);
     }
   }
+  for (const b of localBridges) {
+    usrpPortTokens.add(`127.0.0.1:${b.usrpTxPort}`);
+  }
+  const aslPorts = [
+    `UDP ${aslIaxPort} (IAX2)`,
+    ...(echoEnabled ? ['UDP 5198-5199 (EchoLink)'] : []),
+    ...Array.from(usrpPortTokens).slice(0, 3),
+  ];
+  const aslDescParts = [
+    `AllStarLink 3 app_rpt daemon (${aslNodeList.length > 1 ? 'Nodes' : 'Node'} ${aslNodeList.join(', ')})`,
+  ];
+  if (echoEnabled) {
+    aslDescParts.push(`EchoLink ${state.allstar.echolink.callsign || 'enabled'}`);
+  }
+  aslUnits.push({
+    unit: 'asterisk.service',
+    label: 'AllStarLink (Asterisk)',
+    description: aslDescParts.join(' · '),
+    status: prevAsterisk ? prevAsterisk.status : 'running',
+    pid: prevAsterisk ? prevAsterisk.pid : 1310,
+    memoryMb: prevAsterisk ? prevAsterisk.memoryMb : 46.2,
+    cpuPct: prevAsterisk ? prevAsterisk.cpuPct : 1.4,
+    uptimeSec: prevAsterisk ? prevAsterisk.uptimeSec : 184340,
+    ports: aslPorts,
+    configPath: '/etc/asterisk/rpt.d/dvswitch-asl-node.conf',
+  });
 
-  // Place mmdvm_bridge first, then Local ASL3 services (if enabled), then Analog_Bridge instances, then gateways
+  if (state.installer.installLocalAllStarLink && state.installer.installAllmon3) {
+    const prevAllmon = existingByUnit.get('allmon3.service');
+    aslUnits.push({
+      unit: 'allmon3.service',
+      label: 'Allmon3 Dashboard',
+      description: 'Local AllStarLink 3 node status & control web daemon',
+      status: prevAllmon ? prevAllmon.status : 'running',
+      pid: prevAllmon ? prevAllmon.pid : 1348,
+      memoryMb: prevAllmon ? prevAllmon.memoryMb : 28.5,
+      cpuPct: prevAllmon ? prevAllmon.cpuPct : 0.4,
+      uptimeSec: prevAllmon ? prevAllmon.uptimeSec : 184330,
+      ports: ['TCP 80 (HTTP)'],
+      configPath: '/etc/allmon3/allmon3.ini',
+    });
+  }
+
+  // Place mmdvm_bridge first, then AllStarLink (asterisk.service), then Analog_Bridge instances, then gateways
   const mmdvm = nonManaged.find((s) => s.unit === 'mmdvm_bridge.service');
   const rest = nonManaged.filter((s) => s.unit !== 'mmdvm_bridge.service');
   state.services = [...(mmdvm ? [mmdvm] : []), ...aslUnits, ...instanceUnits, ...rest];
@@ -794,7 +838,10 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
         }
       }
 
-      if (state.allstar.enableHttpRegistration && state.allstar.nodePassword.trim()) {
+      const anyHttpReg = getAllStarNodes(state.allstar).some(
+        (n) => n.enableHttpRegistration && n.nodePassword.trim()
+      );
+      if (anyHttpReg) {
         writeFileSafe('/etc/asterisk/rpt_http_registrations.conf', httpRegContent);
       }
 
@@ -1385,6 +1432,65 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
   });
 }
 
+async function refreshLiveSystemdStatus(): Promise<void> {
+  if (hostEnv.mode !== 'live-debian' || state.services.length === 0) return;
+  try {
+    const units = state.services.map((s) => s.unit);
+    const { stdout } = await execFileAsync('systemctl', [
+      'show',
+      '--property=Id,ActiveState,MainPID,MemoryCurrent,ActiveEnterTimestampMonotonic',
+      ...units,
+    ]);
+    const blocks = stdout.trim().split(/\n\n+/);
+    const monoNowSec = os.uptime();
+
+    for (const block of blocks) {
+      const props = new Map<string, string>();
+      for (const line of block.split('\n')) {
+        const idx = line.indexOf('=');
+        if (idx > 0) {
+          props.set(line.slice(0, idx), line.slice(idx + 1));
+        }
+      }
+      const id = props.get('Id');
+      if (!id) continue;
+      const svc = state.services.find((s) => s.unit === id);
+      if (!svc) continue;
+
+      const activeState = props.get('ActiveState') ?? 'inactive';
+      if (activeState === 'active' || activeState === 'reloading' || activeState === 'activating') {
+        svc.status = 'running';
+        const pid = Number(props.get('MainPID') ?? 0);
+        svc.pid = Number.isFinite(pid) && pid > 0 ? pid : null;
+        const memBytes = Number(props.get('MemoryCurrent') ?? 0);
+        svc.memoryMb =
+          Number.isFinite(memBytes) && memBytes > 0 && memBytes < 1e14
+            ? Number((memBytes / (1024 * 1024)).toFixed(1))
+            : 0;
+        const enterUsec = Number(props.get('ActiveEnterTimestampMonotonic') ?? 0);
+        svc.uptimeSec =
+          Number.isFinite(enterUsec) && enterUsec > 0
+            ? Math.max(1, Math.floor(monoNowSec - enterUsec / 1_000_000))
+            : 0;
+      } else if (activeState === 'failed') {
+        svc.status = 'error';
+        svc.pid = null;
+        svc.memoryMb = 0;
+        svc.cpuPct = 0;
+        svc.uptimeSec = 0;
+      } else {
+        svc.status = 'stopped';
+        svc.pid = null;
+        svc.memoryMb = 0;
+        svc.cpuPct = 0;
+        svc.uptimeSec = 0;
+      }
+    }
+  } catch {
+    // Ignore transient systemctl polling errors
+  }
+}
+
 // ============================================================================
 // Express App & Routes
 // ============================================================================
@@ -1392,11 +1498,18 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
-  // Periodically increment running service uptimes
+  // Initial live systemd probe (on Debian 13 host)
+  await refreshLiveSystemdStatus();
+
+  // Periodically refresh real systemctl state (Debian 13) or increment simulated uptimes
   setInterval(() => {
-    for (const svc of state.services) {
-      if (svc.status === 'running') {
-        svc.uptimeSec += 5;
+    if (hostEnv.mode === 'live-debian') {
+      void refreshLiveSystemdStatus();
+    } else {
+      for (const svc of state.services) {
+        if (svc.status === 'running') {
+          svc.uptimeSec += 5;
+        }
       }
     }
   }, 5000);
@@ -1428,61 +1541,149 @@ async function startServer() {
         ? rawIaxPort
         : state.allstar.iaxPort;
 
-    const rawDuplex = Number(patch.duplex ?? state.allstar.duplex);
-    const validDuplex =
-      rawDuplex === 0 || rawDuplex === 1 || rawDuplex === 2 || rawDuplex === 3 || rawDuplex === 4
-        ? rawDuplex
-        : state.allstar.duplex;
+    const sanitizePort = (val: unknown, fallback: number): number => {
+      const n = Number(val);
+      return Number.isInteger(n) && n >= 1024 && n <= 65535 ? n : fallback;
+    };
 
+    const sanitizeDuplex = (val: unknown, fallback: AllStarNodeConfig['duplex']): AllStarNodeConfig['duplex'] => {
+      const n = Number(val);
+      return n === 0 || n === 1 || n === 2 || n === 3 || n === 4 ? n : fallback;
+    };
+
+    const sanitizeRxChannel = (
+      val: unknown,
+      fallback: AllStarNodeConfig['rxChannel']
+    ): AllStarNodeConfig['rxChannel'] =>
+      val === 'usrp' || val === 'dahdi-pseudo' || val === 'simpleusb' || val === 'usbradio'
+        ? val
+        : fallback;
+
+    const existingNodes = getAllStarNodes(state.allstar);
+    const incomingNodes =
+      Array.isArray(patch.nodes) && patch.nodes.length > 0 ? patch.nodes.slice(0, 32) : null;
+
+    let sanitizedNodes: AllStarNodeConfig[];
+    if (incomingNodes) {
+      sanitizedNodes = incomingNodes.map((raw, idx) => {
+        const fallback = existingNodes.find((n) => n.id === raw.id) ?? existingNodes[idx] ?? existingNodes[0];
+        const cleanId =
+          typeof raw.id === 'string' && raw.id.trim()
+            ? raw.id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)
+            : `asl-node-${idx + 1}`;
+        const cleanNum =
+          typeof raw.nodeNumber === 'string'
+            ? raw.nodeNumber.replace(/\D/g, '').slice(0, 7) || fallback?.nodeNumber || String(1999 + idx)
+            : fallback?.nodeNumber || String(1999 + idx);
+        return {
+          id: cleanId || `asl-node-${idx + 1}`,
+          label:
+            typeof raw.label === 'string'
+              ? raw.label.trim().slice(0, 48)
+              : fallback?.label || (idx === 0 ? 'Primary Node' : `Node ${idx + 1}`),
+          nodeNumber: cleanNum,
+          nodePassword:
+            typeof raw.nodePassword === 'string'
+              ? raw.nodePassword.trim().slice(0, 64)
+              : fallback?.nodePassword || '',
+          registrationServer:
+            typeof raw.registrationServer === 'string'
+              ? raw.registrationServer.trim().slice(0, 128) || 'register.allstarlink.org'
+              : fallback?.registrationServer || 'register.allstarlink.org',
+          enableHttpRegistration:
+            typeof raw.enableHttpRegistration === 'boolean'
+              ? raw.enableHttpRegistration
+              : fallback?.enableHttpRegistration ?? true,
+          rxChannel: sanitizeRxChannel(raw.rxChannel, fallback?.rxChannel ?? 'usrp'),
+          usrpTxPort: sanitizePort(raw.usrpTxPort, fallback?.usrpTxPort ?? 34001 + idx * 10),
+          usrpRxPort: sanitizePort(raw.usrpRxPort, fallback?.usrpRxPort ?? 32001 + idx * 10),
+          duplex: sanitizeDuplex(raw.duplex, fallback?.duplex ?? 0),
+          idRecording:
+            typeof raw.idRecording === 'string'
+              ? raw.idRecording.trim().slice(0, 64)
+              : fallback?.idRecording || `|i${state.station.callsign}`,
+          idTimeSec: Math.max(60, Math.min(3600, Number(raw.idTimeSec ?? fallback?.idTimeSec ?? 540))),
+          politeIdMs: Math.max(0, Math.min(120000, Number(raw.politeIdMs ?? fallback?.politeIdMs ?? 30000))),
+          hangTimeMs: Math.max(0, Math.min(10000, Number(raw.hangTimeMs ?? fallback?.hangTimeMs ?? 100))),
+          txTimeoutSec: Math.max(30, Math.min(1800, Number(raw.txTimeoutSec ?? fallback?.txTimeoutSec ?? 180))),
+          statpostEnabled:
+            typeof raw.statpostEnabled === 'boolean'
+              ? raw.statpostEnabled
+              : fallback?.statpostEnabled ?? true,
+          statpostUrl:
+            typeof raw.statpostUrl === 'string'
+              ? raw.statpostUrl.trim().slice(0, 160)
+              : fallback?.statpostUrl || 'http://stats.allstarlink.org/uhandler',
+        };
+      });
+    } else {
+      const cleanNode =
+        typeof patch.nodeNumber === 'string'
+          ? patch.nodeNumber.replace(/\D/g, '').slice(0, 7) || state.allstar.nodeNumber
+          : state.allstar.nodeNumber;
+      const primaryUpdated: AllStarNodeConfig = {
+        ...existingNodes[0],
+        nodeNumber: cleanNode,
+        nodePassword:
+          typeof patch.nodePassword === 'string'
+            ? patch.nodePassword.trim().slice(0, 64)
+            : state.allstar.nodePassword,
+        registrationServer:
+          typeof patch.registrationServer === 'string'
+            ? patch.registrationServer.trim().slice(0, 128) || 'register.allstarlink.org'
+            : state.allstar.registrationServer,
+        enableHttpRegistration:
+          typeof patch.enableHttpRegistration === 'boolean'
+            ? patch.enableHttpRegistration
+            : state.allstar.enableHttpRegistration,
+        rxChannel: sanitizeRxChannel(patch.rxChannel, state.allstar.rxChannel),
+        usrpTxPort: sanitizePort(patch.usrpTxPort, state.allstar.usrpTxPort ?? 34001),
+        usrpRxPort: sanitizePort(patch.usrpRxPort, state.allstar.usrpRxPort ?? 32001),
+        duplex: sanitizeDuplex(patch.duplex, state.allstar.duplex),
+        idRecording:
+          typeof patch.idRecording === 'string'
+            ? patch.idRecording.trim().slice(0, 64)
+            : state.allstar.idRecording,
+        idTimeSec: Math.max(60, Math.min(3600, Number(patch.idTimeSec ?? state.allstar.idTimeSec))),
+        politeIdMs: Math.max(0, Math.min(120000, Number(patch.politeIdMs ?? state.allstar.politeIdMs))),
+        hangTimeMs: Math.max(0, Math.min(10000, Number(patch.hangTimeMs ?? state.allstar.hangTimeMs))),
+        txTimeoutSec: Math.max(30, Math.min(1800, Number(patch.txTimeoutSec ?? state.allstar.txTimeoutSec))),
+        statpostEnabled:
+          typeof patch.statpostEnabled === 'boolean'
+            ? patch.statpostEnabled
+            : state.allstar.statpostEnabled,
+        statpostUrl:
+          typeof patch.statpostUrl === 'string'
+            ? patch.statpostUrl.trim().slice(0, 160)
+            : state.allstar.statpostUrl,
+      };
+      sanitizedNodes = [primaryUpdated, ...existingNodes.slice(1)];
+    }
+
+    const primary = sanitizedNodes[0];
     const elPatch = patch.echolink ?? ({} as Partial<AllStarConfig['echolink']>);
     const rawEann = Number(elPatch.eannMode ?? state.allstar.echolink.eannMode);
     const validEann = rawEann === 1 || rawEann === 2 || rawEann === 3 ? rawEann : state.allstar.echolink.eannMode;
 
-    const cleanNode =
-      typeof patch.nodeNumber === 'string'
-        ? patch.nodeNumber.replace(/\D/g, '').slice(0, 7) || state.allstar.nodeNumber
-        : state.allstar.nodeNumber;
-
     state.allstar = {
       ...state.allstar,
-      nodeNumber: cleanNode,
-      nodePassword:
-        typeof patch.nodePassword === 'string'
-          ? patch.nodePassword.trim().slice(0, 64)
-          : state.allstar.nodePassword,
-      registrationServer:
-        typeof patch.registrationServer === 'string'
-          ? patch.registrationServer.trim().slice(0, 128) || 'register.allstarlink.org'
-          : state.allstar.registrationServer,
-      enableHttpRegistration:
-        typeof patch.enableHttpRegistration === 'boolean'
-          ? patch.enableHttpRegistration
-          : state.allstar.enableHttpRegistration,
+      nodeNumber: primary.nodeNumber,
+      nodePassword: primary.nodePassword,
+      registrationServer: primary.registrationServer,
+      enableHttpRegistration: primary.enableHttpRegistration,
       iaxPort: validIaxPort,
-      rxChannel:
-        patch.rxChannel === 'usrp' ||
-        patch.rxChannel === 'dahdi-pseudo' ||
-        patch.rxChannel === 'simpleusb' ||
-        patch.rxChannel === 'usbradio'
-          ? patch.rxChannel
-          : state.allstar.rxChannel,
-      duplex: validDuplex,
-      idRecording:
-        typeof patch.idRecording === 'string'
-          ? patch.idRecording.trim().slice(0, 64)
-          : state.allstar.idRecording,
-      idTimeSec: Math.max(60, Math.min(3600, Number(patch.idTimeSec ?? state.allstar.idTimeSec))),
-      politeIdMs: Math.max(0, Math.min(120000, Number(patch.politeIdMs ?? state.allstar.politeIdMs))),
-      hangTimeMs: Math.max(0, Math.min(10000, Number(patch.hangTimeMs ?? state.allstar.hangTimeMs))),
-      txTimeoutSec: Math.max(30, Math.min(1800, Number(patch.txTimeoutSec ?? state.allstar.txTimeoutSec))),
-      statpostEnabled:
-        typeof patch.statpostEnabled === 'boolean'
-          ? patch.statpostEnabled
-          : state.allstar.statpostEnabled,
-      statpostUrl:
-        typeof patch.statpostUrl === 'string'
-          ? patch.statpostUrl.trim().slice(0, 160)
-          : state.allstar.statpostUrl,
+      rxChannel: primary.rxChannel,
+      usrpTxPort: primary.usrpTxPort,
+      usrpRxPort: primary.usrpRxPort,
+      duplex: primary.duplex,
+      idRecording: primary.idRecording,
+      idTimeSec: primary.idTimeSec,
+      politeIdMs: primary.politeIdMs,
+      hangTimeMs: primary.hangTimeMs,
+      txTimeoutSec: primary.txTimeoutSec,
+      statpostEnabled: primary.statpostEnabled,
+      statpostUrl: primary.statpostUrl,
+      nodes: sanitizedNodes,
       echolink: {
         ...state.allstar.echolink,
         enabled:
@@ -1503,7 +1704,7 @@ async function startServer() {
             : state.allstar.echolink.nodeNumber,
         astNode:
           typeof elPatch.astNode === 'string'
-            ? elPatch.astNode.replace(/\D/g, '').slice(0, 7) || cleanNode
+            ? elPatch.astNode.replace(/\D/g, '').slice(0, 7) || primary.nodeNumber
             : state.allstar.echolink.astNode,
         sysopName:
           typeof elPatch.sysopName === 'string'
@@ -1550,10 +1751,11 @@ async function startServer() {
     };
 
     state.installer.aslIaxPort = validIaxPort;
+    syncAnalogBridgeServices();
     appendLog(
       'asterisk.service',
       'INFO',
-      `Saved ASL3 configuration (Node ${state.allstar.nodeNumber}, IAX2 UDP ${state.allstar.iaxPort}, EchoLink ${state.allstar.echolink.enabled ? state.allstar.echolink.callsign : 'disabled'})`
+      `Saved ASL3 configuration (${sanitizedNodes.length} node(s): ${sanitizedNodes.map((n) => n.nodeNumber).join(', ')}, IAX2 UDP ${state.allstar.iaxPort}, EchoLink ${state.allstar.echolink.enabled ? state.allstar.echolink.callsign : 'disabled'})`
     );
     persistState();
     res.json(state.allstar);
@@ -1908,6 +2110,15 @@ async function startServer() {
         res.status(500).json({ error: `Failed to ${action} ${unit}` });
         return;
       }
+      await refreshLiveSystemdStatus();
+      appendLog(
+        unit,
+        action === 'stop' ? 'WARN' : 'INFO',
+        `Service ${unit}: systemctl ${action} succeeded${service.pid ? ` (PID ${service.pid})` : ''}`
+      );
+      persistState();
+      res.json(service);
+      return;
     }
 
     if (action === 'stop') {

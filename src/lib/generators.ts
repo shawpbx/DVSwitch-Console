@@ -1,5 +1,6 @@
 import type {
   AllStarConfig,
+  AllStarNodeConfig,
   BridgeConfig,
   InstallerOptions,
   PortConflict,
@@ -601,22 +602,192 @@ export function patchYsfGatewayIniCallsign(
   return output.join('\n');
 }
 
+export function getAllStarNodes(allstar: AllStarConfig): AllStarNodeConfig[] {
+  if (Array.isArray(allstar.nodes) && allstar.nodes.length > 0) {
+    return allstar.nodes;
+  }
+  return [
+    {
+      id: 'asl-node-1',
+      label: 'Primary Node',
+      nodeNumber: allstar.nodeNumber || '1999',
+      nodePassword: allstar.nodePassword || '',
+      registrationServer: allstar.registrationServer || 'register.allstarlink.org',
+      enableHttpRegistration: allstar.enableHttpRegistration,
+      rxChannel: allstar.rxChannel || 'usrp',
+      usrpTxPort: allstar.usrpTxPort ?? 34001,
+      usrpRxPort: allstar.usrpRxPort ?? 32001,
+      duplex: allstar.duplex ?? 0,
+      idRecording: allstar.idRecording || '',
+      idTimeSec: allstar.idTimeSec ?? 540,
+      politeIdMs: allstar.politeIdMs ?? 30000,
+      hangTimeMs: allstar.hangTimeMs ?? 100,
+      txTimeoutSec: allstar.txTimeoutSec ?? 180,
+      statpostEnabled: allstar.statpostEnabled ?? true,
+      statpostUrl: allstar.statpostUrl || 'http://stats.allstarlink.org/uhandler',
+    },
+  ];
+}
+
+export function getUsedUsrpPorts(
+  bridges: BridgeConfig[],
+  allstarNodes: AllStarNodeConfig[],
+  excludeNodeId?: string
+): Set<number> {
+  const used = new Set<number>();
+  for (const b of bridges) {
+    if (Number.isFinite(b.tlvRxPort) && b.tlvRxPort > 0) used.add(b.tlvRxPort);
+    if (Number.isFinite(b.tlvTxPort) && b.tlvTxPort > 0) used.add(b.tlvTxPort);
+    if (Number.isFinite(b.usrpRxPort) && b.usrpRxPort > 0) used.add(b.usrpRxPort);
+    if (Number.isFinite(b.usrpTxPort) && b.usrpTxPort > 0) used.add(b.usrpTxPort);
+  }
+  for (const node of allstarNodes) {
+    if (excludeNodeId && node.id === excludeNodeId) continue;
+    if (node.rxChannel !== 'usrp') continue;
+    if (typeof node.usrpTxPort === 'number' && Number.isFinite(node.usrpTxPort) && node.usrpTxPort > 0) {
+      used.add(node.usrpTxPort);
+    }
+    if (typeof node.usrpRxPort === 'number' && Number.isFinite(node.usrpRxPort) && node.usrpRxPort > 0) {
+      used.add(node.usrpRxPort);
+    }
+  }
+  return used;
+}
+
+export function suggestNextFreeUsrpPorts(
+  bridges: BridgeConfig[],
+  allstarNodes: AllStarNodeConfig[],
+  excludeNodeId?: string
+): { usrpTxPort: number; usrpRxPort: number } {
+  const used = getUsedUsrpPorts(bridges, allstarNodes, excludeNodeId);
+  let tx = 34001;
+  let rx = 32001;
+  let attempts = 0;
+  while ((used.has(tx) || used.has(rx) || tx === rx) && attempts < 500) {
+    tx += 10;
+    rx += 10;
+    attempts++;
+  }
+  if (used.has(tx) || used.has(rx) || tx === rx) {
+    tx = 34001;
+    rx = 32001;
+    while (used.has(tx) || used.has(rx) || tx === rx) {
+      tx += 1;
+      rx += 1;
+    }
+  }
+  return { usrpTxPort: tx, usrpRxPort: rx };
+}
+
+export interface AslUsrpConflict {
+  nodeId: string;
+  nodeNumber: string;
+  port: number;
+  reason: string;
+}
+
+export function detectAslUsrpPortConflicts(
+  bridges: BridgeConfig[],
+  allstarNodes: AllStarNodeConfig[]
+): AslUsrpConflict[] {
+  const conflicts: AslUsrpConflict[] = [];
+  const usrpNodes = allstarNodes.filter((n) => n.rxChannel === 'usrp');
+
+  // Check self-collision (TX === RX on same node) and node-to-node collisions
+  const portOwners = new Map<number, { nodeId: string; nodeNumber: string; role: string }[]>();
+  for (const node of usrpNodes) {
+    const label = node.nodeNumber.trim() || node.id;
+    const tx = node.usrpTxPort ?? 34001;
+    const rx = node.usrpRxPort ?? 32001;
+    if (tx === rx) {
+      conflicts.push({
+        nodeId: node.id,
+        nodeNumber: label,
+        port: tx,
+        reason: `Node ${label} uses the same port (${tx}) for both USRP TX and RX`,
+      });
+    }
+    const txList = portOwners.get(tx) ?? [];
+    txList.push({ nodeId: node.id, nodeNumber: label, role: 'USRP TX' });
+    portOwners.set(tx, txList);
+
+    const rxList = portOwners.get(rx) ?? [];
+    rxList.push({ nodeId: node.id, nodeNumber: label, role: 'USRP RX' });
+    portOwners.set(rx, rxList);
+  }
+
+  for (const [port, owners] of portOwners.entries()) {
+    const uniqueNodeIds = new Set(owners.map((o) => o.nodeId));
+    if (uniqueNodeIds.size > 1) {
+      const desc = owners.map((o) => `Node ${o.nodeNumber} (${o.role})`).join(' & ');
+      for (const owner of owners) {
+        conflicts.push({
+          nodeId: owner.nodeId,
+          nodeNumber: owner.nodeNumber,
+          port,
+          reason: `Port ${port} is shared across multiple ASL3 nodes: ${desc}`,
+        });
+      }
+    }
+  }
+
+  // Check collisions against bridges configured for a DIFFERENT ASL node or TLV ports
+  for (const node of usrpNodes) {
+    const nodeNum = node.nodeNumber.trim();
+    const tx = node.usrpTxPort ?? 34001;
+    const rx = node.usrpRxPort ?? 32001;
+    for (const bridge of bridges) {
+      const bridgeNode = bridge.aslNodeNumber?.trim() || '';
+      const sameLocalBridge = isLocalAslBridge(bridge) && bridgeNode !== '' && bridgeNode === nodeNum;
+      for (const [port, role] of [
+        [tx, 'USRP TX'],
+        [rx, 'USRP RX'],
+      ] as const) {
+        if (port === bridge.tlvRxPort || port === bridge.tlvTxPort) {
+          conflicts.push({
+            nodeId: node.id,
+            nodeNumber: nodeNum || node.id,
+            port,
+            reason: `Node ${nodeNum || node.id} ${role} (${port}) collides with ${bridge.name} TLV port`,
+          });
+        } else if (
+          !sameLocalBridge &&
+          (port === bridge.usrpRxPort || port === bridge.usrpTxPort)
+        ) {
+          conflicts.push({
+            nodeId: node.id,
+            nodeNumber: nodeNum || node.id,
+            port,
+            reason: `Node ${nodeNum || node.id} ${role} (${port}) is already used by bridge "${bridge.name}"${bridgeNode ? ` (ASL ${bridgeNode})` : ''}`,
+          });
+        }
+      }
+    }
+  }
+
+  return conflicts;
+}
+
 export function generateAslHttpRegistrationsConf(allstar: AllStarConfig): string {
-  const node = allstar.nodeNumber.trim() || '1999';
-  const server = allstar.registrationServer.trim() || 'register.allstarlink.org';
-  const pwd = allstar.nodePassword.trim();
-  const regLine =
-    allstar.enableHttpRegistration && pwd
-      ? `register => ${node}:${pwd}@${server}`
-      : `; register => ${node}:YOUR_NODE_PASSWORD@${server}`;
+  const nodes = getAllStarNodes(allstar);
+  const regLines = nodes.map((n) => {
+    const node = n.nodeNumber.trim() || '1999';
+    const server = n.registrationServer.trim() || 'register.allstarlink.org';
+    const pwd = n.nodePassword.trim();
+    const labelComment = n.label?.trim() ? ` ; ${n.label.trim()}` : '';
+    return n.enableHttpRegistration && pwd
+      ? `register => ${node}:${pwd}@${server}${labelComment}`
+      : `; register => ${node}:YOUR_NODE_PASSWORD@${server}${labelComment}`;
+  });
 
   return `; /etc/asterisk/rpt_http_registrations.conf — Generated for AllStarLink 3 (ASL3)
 ; ASL3 uses modern HTTP node registration instead of legacy iax.conf register lines.
+; Configured Nodes: ${nodes.map((n) => n.nodeNumber.trim() || '1999').join(', ')}
 
 [General]
 
 [registrations]
-${regLine}
+${regLines.join('\n')}
 `;
 }
 
@@ -625,56 +796,62 @@ export function generateAslNodeRptConf(
   allstar: AllStarConfig,
   bridges: BridgeConfig[]
 ): string {
-  const node = allstar.nodeNumber.trim() || '1999';
-  const matchingUsrpBridge =
-    bridges.find(
+  const nodes = getAllStarNodes(allstar);
+  const primaryNodeNum = nodes[0]?.nodeNumber.trim() || '1999';
+  const echoTargetNode = allstar.echolink.astNode.trim() || primaryNodeNum;
+
+  const stanzas = nodes.map((n, index) => {
+    const node = n.nodeNumber.trim() || String(1999 + index);
+    const matchingUsrpBridge = bridges.find(
       (b) => isLocalAslBridge(b) && (b.aslNodeNumber?.trim() || '') === node
-    ) ?? bridges.find((b) => isLocalAslBridge(b));
+    );
 
-  let rxChannelLine = 'rxchannel = DAHDI/pseudo';
-  if (allstar.rxChannel === 'usrp') {
-    const txToBridge = matchingUsrpBridge?.usrpRxPort ?? 34001;
-    const rxFromBridge = matchingUsrpBridge?.usrpTxPort ?? 32001;
-    rxChannelLine = `rxchannel = USRP/127.0.0.1:${txToBridge}:${rxFromBridge}`;
-  } else if (allstar.rxChannel === 'simpleusb') {
-    rxChannelLine = `rxchannel = SimpleUSB/usb_${node}`;
-  } else if (allstar.rxChannel === 'usbradio') {
-    rxChannelLine = `rxchannel = USBRadio/usb_${node}`;
-  }
+    let rxChannelLine = 'rxchannel = DAHDI/pseudo';
+    if (n.rxChannel === 'usrp') {
+      const txToBridge = n.usrpTxPort ?? matchingUsrpBridge?.usrpRxPort ?? 34001 + index * 10;
+      const rxFromBridge = n.usrpRxPort ?? matchingUsrpBridge?.usrpTxPort ?? 32001 + index * 10;
+      rxChannelLine = `rxchannel = USRP/127.0.0.1:${txToBridge}:${rxFromBridge}`;
+    } else if (n.rxChannel === 'simpleusb') {
+      rxChannelLine = `rxchannel = SimpleUSB/usb_${node}`;
+    } else if (n.rxChannel === 'usbradio') {
+      rxChannelLine = `rxchannel = USBRadio/usb_${node}`;
+    }
 
-  const idRec = allstar.idRecording.trim() || `|i${station.callsign}`;
-  const idTimeMs = Math.max(60, allstar.idTimeSec) * 1000;
-  const toTimeMs = Math.max(30, allstar.txTimeoutSec) * 1000;
-  const echolinkLines = allstar.echolink.enabled
-    ? `; EchoLink (chan_echolink.so) audio & telemetry settings
-erxgain = ${allstar.echolink.erxGain.toFixed(1)}
-etxgain = ${allstar.echolink.etxGain.toFixed(1)}
-eannmode = ${allstar.echolink.eannMode}`
-    : `; EchoLink disabled (enable in ASL Configuration tab to add erxgain/etxgain/eannmode)`;
+    const idRec = n.idRecording.trim() || `|i${station.callsign}`;
+    const idTimeMs = Math.max(60, n.idTimeSec) * 1000;
+    const toTimeMs = Math.max(30, n.txTimeoutSec) * 1000;
+    const statpostLines = n.statpostEnabled
+      ? `statpost_url = ${n.statpostUrl.trim() || 'http://stats.allstarlink.org/uhandler'}`
+      : `; statpost_url = http://stats.allstarlink.org/uhandler`;
 
-  const statpostLines = allstar.statpostEnabled
-    ? `statpost_url = ${allstar.statpostUrl.trim() || 'http://stats.allstarlink.org/uhandler'}`
-    : `; statpost_url = http://stats.allstarlink.org/uhandler`;
+    const isEchoNode = node === echoTargetNode;
+    const echolinkLines = isEchoNode
+      ? allstar.echolink.enabled
+        ? `\n; EchoLink (chan_echolink.so) audio & telemetry settings\nerxgain = ${allstar.echolink.erxGain.toFixed(1)}\netxgain = ${allstar.echolink.etxGain.toFixed(1)}\neannmode = ${allstar.echolink.eannMode}`
+        : `\n; EchoLink disabled (enable in ASL Configuration tab to add erxgain/etxgain/eannmode)`
+      : '';
 
-  return `; ==============================================================================
-; /etc/asterisk/rpt.d/dvswitch-asl-node.conf — AllStarLink 3 (ASL3) Node Config
-; Station: ${station.callsign} (${station.location}) · Primary Node ${node}
-; ==============================================================================
-
-[${node}](node-main)
+    const labelHeader = n.label?.trim() ? `; Node ${node} — ${n.label.trim()}\n` : '';
+    return `${labelHeader}[${node}](node-main)
 ${rxChannelLine}
-duplex = ${allstar.duplex}
+duplex = ${n.duplex}
 idrecording = ${idRec}
 idtime = ${idTimeMs}
-politeid = ${allstar.politeIdMs}
-hangtime = ${allstar.hangTimeMs}
+politeid = ${n.politeIdMs}
+hangtime = ${n.hangTimeMs}
 totime = ${toTimeMs}
 nounkeyct = 0
 holdofftelem = 0
 telemdefault = 1
-${statpostLines}
+${statpostLines}${echolinkLines}`;
+  });
 
-${echolinkLines}
+  return `; ==============================================================================
+; /etc/asterisk/rpt.d/dvswitch-asl-node.conf — AllStarLink 3 (ASL3) Node Config
+; Station: ${station.callsign} (${station.location}) · ${nodes.length} Node(s): ${nodes.map((n) => n.nodeNumber.trim() || '1999').join(', ')}
+; ==============================================================================
+
+${stanzas.join('\n\n')}
 `;
 }
 
