@@ -1397,7 +1397,7 @@ async function startServer() {
       {
         step: `Step 3/7: Preparing DEB822 DVSwitch${installAsl3 ? ' & AllStarLink 3' : ''} repositories`,
         lines: [
-          '==> Step 3/7: Prepared /etc/apt/keyrings/dvswitch-archive-keyring.gpg and /etc/apt/sources.list.d/dvswitch.sources',
+          '==> Step 3/7: Prepared /usr/share/keyrings/dvswitch-keyring.gpg and /etc/apt/sources.list.d/dvswitch.sources',
           ...(installAsl3
             ? ['    Queued official AllStarLink 3 repo package (asl-apt-repos.deb13_all.deb)']
             : []),

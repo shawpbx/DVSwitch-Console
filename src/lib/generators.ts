@@ -609,13 +609,25 @@ apt-get install -y --no-install-recommends qemu-user-static binfmt-support libc6
 `
 }
 echo "==> Step 3/7: Configuring DVSwitch${installAsl3 ? ' & AllStarLink 3 (ASL3)' : ''} APT repositories..."
-install -d -m 0755 /etc/apt/keyrings
-curl -fsSL "http://dvswitch.org/DVSwitch_Repository/dvswitch.gpg.key" \\
-  | gpg --dearmor --yes -o /etc/apt/keyrings/dvswitch-archive-keyring.gpg
-chmod 0644 /etc/apt/keyrings/dvswitch-archive-keyring.gpg
+install -d -m 0755 /usr/share/keyrings
+KEY_FILE="/usr/share/keyrings/dvswitch-keyring.gpg"
+EXPECTED_KEY_ID="72147EC1E788D4C3"
 
-# Remove legacy apt-key list files if migrating from older Debian releases
-rm -f /etc/apt/sources.list.d/dvswitch.list
+curl -fsSL "http://dvswitch.org/DVSwitch_Repository/dvswitch-keyring.gpg" -o "\${KEY_FILE}"
+chmod 0644 "\${KEY_FILE}"
+
+if [[ "$(stat -c%s "\${KEY_FILE}")" -lt 1000 ]]; then
+  echo "[ERROR] Downloaded DVSwitch keyring is too small; verify connectivity to dvswitch.org." >&2
+  exit 1
+fi
+if ! gpg --show-keys "\${KEY_FILE}" 2>/dev/null | grep -q "\${EXPECTED_KEY_ID}"; then
+  echo "[ERROR] DVSwitch GPG keyring verification failed (expected \${EXPECTED_KEY_ID})." >&2
+  exit 1
+fi
+echo "    Verified DVSwitch GPG keyring (\${EXPECTED_KEY_ID})."
+
+# Remove legacy list files and any stale repo metadata cache
+rm -f /etc/apt/sources.list.d/dvswitch.list /etc/apt/keyrings/dvswitch-archive-keyring.gpg /var/lib/apt/lists/dvswitch.org*
 
 cat > /etc/apt/sources.list.d/dvswitch.sources << 'EOF'
 Types: deb
@@ -623,7 +635,7 @@ URIs: http://dvswitch.org/DVSwitch_Repository
 Suites: bookworm
 Components: hamradio
 Architectures: ${options.architecture === 'armhf' ? 'armhf' : `${options.architecture} armhf`}
-Signed-By: /etc/apt/keyrings/dvswitch-archive-keyring.gpg
+Signed-By: /usr/share/keyrings/dvswitch-keyring.gpg
 EOF
 ${
   installAsl3
@@ -641,7 +653,7 @@ rm -f "\${ASL_REPO_DEB}"
 `
     : ''
 }
-apt-get update -qq
+apt-get update --allow-releaseinfo-change -qq
 
 echo "==> Step 4/7: Installing selected DVSwitch${installAsl3 ? ' & AllStarLink 3' : ''} packages..."
 PACKAGES=(${selectedPackages.map((p) => `"${p}"`).join(' ')})
