@@ -1,4 +1,5 @@
 import express from 'express';
+import dgram from 'node:dgram';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -574,6 +575,136 @@ function syncAnalogBridgeServices() {
 
 syncAnalogBridgeServices();
 
+function getYsfGatewayRemotePort(): number {
+  const candidates = ['/opt/YSFGateway/YSFGateway.ini', '/etc/ysfgateway'];
+  for (const iniPath of candidates) {
+    try {
+      if (!fs.existsSync(iniPath)) continue;
+      const content = fs.readFileSync(iniPath, 'utf8');
+      const sectionMatch = content.match(/\[Remote Commands\]([\s\S]*?)(?:\n\[|$)/i);
+      if (sectionMatch) {
+        const portMatch = sectionMatch[1].match(/^\s*Port\s*=\s*(\d+)/im);
+        if (portMatch) {
+          const parsed = Number(portMatch[1]);
+          if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+            return parsed;
+          }
+        }
+      }
+    } catch {
+      // Fallback to default YSFGateway Remote Commands UDP port
+    }
+  }
+  return 6073;
+}
+
+async function buildYsfGatewayCommand(
+  target: string
+): Promise<{ command: string | null; fallbackTuneArg?: string }> {
+  const trimmed = target.trim();
+  const lower = trimmed.toLowerCase();
+  if (
+    !trimmed ||
+    lower === 'disconnect' ||
+    lower === 'unlink' ||
+    trimmed === '0' ||
+    trimmed === '4000' ||
+    trimmed === '9999'
+  ) {
+    return { command: 'UnLink' };
+  }
+
+  // FCS room (e.g., FCS00101 or FCS101) — YSFGateway-20211108 expects "LinkFCS <3 or 5 digits>"
+  const fcsMatch = trimmed.match(/^fcs[-_\s]*(\d{3,5})$/i);
+  if (fcsMatch) {
+    return { command: `LinkFCS ${fcsMatch[1]}` };
+  }
+
+  // Direct host:port — resolve against YSFHosts.txt to its 5-digit reflector ID first
+  const hostPortMatch = trimmed.match(/^([^\s:]+):(\d{1,5})$/);
+  if (hostPortMatch) {
+    const [, host, port] = hostPortMatch;
+    try {
+      const dir = await getHostDirectory('YSF', false);
+      const found = dir.entries.find(
+        (e) => e.address.toLowerCase() === host.toLowerCase() && String(e.port) === port
+      );
+      if (found) {
+        const id = /^\d{1,5}$/.test(found.id) ? found.id.padStart(5, '0') : found.id;
+        return { command: `LinkYSF ${id}` };
+      }
+    } catch {
+      // Fall through to dvswitch.sh fallback
+    }
+    return { command: null, fallbackTuneArg: trimmed };
+  }
+
+  // Numeric YSF reflector ID — zero-pad to 5 digits as stored in YSFHosts.txt (e.g., 95100, 00001)
+  if (/^\d{1,5}$/.test(trimmed)) {
+    return { command: `LinkYSF ${trimmed.padStart(5, '0')}` };
+  }
+
+  // Reflector name (e.g., US-IEARG, US-AmericaLink)
+  return { command: `LinkYSF ${trimmed}` };
+}
+
+function sendUdpCommand(port: number, payload: string, host = '127.0.0.1'): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const socket = dgram.createSocket('udp4');
+    const buf = Buffer.from(payload, 'utf8');
+    socket.send(buf, 0, buf.length, port, host, (err) => {
+      socket.close();
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
+async function tuneLiveBridgeTarget(bridge: BridgeConfig, cleanTg: string): Promise<void> {
+  if (hostEnv.mode !== 'live-debian') return;
+
+  if (bridge.mode === 'YSF') {
+    // YSFGateway-20211108 (Debian 13) requires a space after LinkYSF/LinkFCS (buffer + 8U).
+    // MMDVM_Bridge sends "LinkYSF95100" without a space, which truncates the leading digit ("5100").
+    // Send the properly space-delimited remote command directly to YSFGateway's UDP Remote Commands port.
+    const { command, fallbackTuneArg } = await buildYsfGatewayCommand(cleanTg);
+    if (command) {
+      const remotePort = getYsfGatewayRemotePort();
+      try {
+        await sendUdpCommand(remotePort, command);
+        appendLog(
+          'ysfgateway.service',
+          'INFO',
+          `Sent YSFGateway remote command "${command}" to 127.0.0.1:${remotePort}`
+        );
+      } catch (err) {
+        appendLog(
+          'ysfgateway.service',
+          'WARN',
+          `Failed to send YSFGateway UDP command "${command}" to 127.0.0.1:${remotePort}: ${(err as Error).message}`
+        );
+      }
+      return;
+    }
+    if (fallbackTuneArg && fs.existsSync('/opt/MMDVM_Bridge/dvswitch.sh')) {
+      execFile('/opt/MMDVM_Bridge/dvswitch.sh', ['tune', fallbackTuneArg], () => {
+        // Best effort async tune
+      });
+    }
+    return;
+  }
+
+  if (fs.existsSync('/opt/MMDVM_Bridge/dvswitch.sh')) {
+    const abInfoCandidate = `/tmp/ABInfo_${bridge.usrpTxPort}.json`;
+    const env = fs.existsSync(abInfoCandidate)
+      ? { ...process.env, ABINFO: abInfoCandidate }
+      : process.env;
+    execFile('/opt/MMDVM_Bridge/dvswitch.sh', ['tune', cleanTg], { env }, () => {
+      // Best effort async tune
+    });
+  }
+}
+
 async function deployAllConfigurations(restartServices: boolean): Promise<DeployConfigResult> {
   const writtenFiles: string[] = [];
   const restartedServices: string[] = [];
@@ -681,6 +812,14 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         } catch (err) {
           warnings.push(`Failed to reload ${unit}: ${(err as Error).message}`);
         }
+      }
+
+      // Auto-link any enabled YSF bridge via YSFGateway's space-delimited UDP remote command
+      const enabledYsfBridge = enabledBridges.find((b) => b.mode === 'YSF' && b.talkgroup?.trim());
+      if (enabledYsfBridge) {
+        setTimeout(() => {
+          void tuneLiveBridgeTarget(enabledYsfBridge, enabledYsfBridge.talkgroup.trim());
+        }, 700);
       }
     } else {
       for (const unit of unitsToRestart) {
@@ -1149,14 +1288,14 @@ async function startServer() {
     res.json({ deleted: removed.id });
   });
 
-  app.post('/api/bridges/:id/tune', (req, res) => {
+  app.post('/api/bridges/:id/tune', async (req, res) => {
     const bridge = state.bridges.find((b) => b.id === req.params.id);
     if (!bridge) {
       res.status(404).json({ error: 'Bridge not found' });
       return;
     }
     const { talkgroup, talkgroupLabel } = req.body as { talkgroup?: string; talkgroupLabel?: string };
-    const cleanTg = String(talkgroup ?? '').trim().slice(0, 32);
+    const cleanTg = String(talkgroup ?? '').trim().slice(0, 64);
     if (!cleanTg) {
       res.status(400).json({ error: 'Talkgroup or reflector target required' });
       return;
@@ -1165,12 +1304,8 @@ async function startServer() {
     bridge.talkgroup = cleanTg;
     bridge.talkgroupLabel = (talkgroupLabel && talkgroupLabel.trim()) || (bridge.mode === 'DMR' ? `TG ${cleanTg}` : cleanTg);
 
-    // Optional live dvswitch.sh tune invocation when deployed on Debian 13
-    if (hostEnv.mode === 'live-debian' && fs.existsSync('/opt/MMDVM_Bridge/dvswitch.sh')) {
-      execFile('/opt/MMDVM_Bridge/dvswitch.sh', ['tune', cleanTg], () => {
-        // Best effort async tune
-      });
-    }
+    // On Debian 13: sends "LinkYSF <id>" directly to YSFGateway UDP 6073 for YSF, or dvswitch.sh tune for other modes
+    await tuneLiveBridgeTarget(bridge, cleanTg);
 
     appendLog('mmdvm_bridge.service', 'INFO', `Tuned "${bridge.name}" to ${bridge.talkgroupLabel} (${bridge.talkgroup})`);
     persistState();
