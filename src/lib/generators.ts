@@ -1,6 +1,9 @@
 import type {
   AllStarConfig,
   AllStarNodeConfig,
+  AnalogReflectorAbBridge,
+  AnalogReflectorAslBridge,
+  AnalogReflectorConfig,
   BridgeConfig,
   InstallerOptions,
   PortConflict,
@@ -1391,3 +1394,146 @@ ss -ulnp | grep -E ":(${[...sortedUdpPorts, ...(installAsl3 ? [aslIaxPort] : [])
 ${options.installWebGuiService ? `echo ""\necho " WebGUI Console: http://$(hostname -I | awk '{print $1}'):${options.webGuiPort}"` : ''}
 `;
 }
+
+export function generateAnalogReflectorJson(
+  config: AnalogReflectorConfig,
+  station?: StationIdentity
+): string {
+  const payload = {
+    nodeName: config.nodeName.trim() || station?.callsign || 'DVSwitch',
+    dmrID: config.dmrID.replace(/\D/g, '') || station?.dmrId || '1234567',
+    abAddress: config.abAddress.trim() || '127.0.0.1',
+    usrpTxPort: String(config.usrpTxPort || '31001').replace(/\D/g, '') || '31001',
+    usrpRxPort: String(config.usrpRxPort || '31001').replace(/\D/g, '') || '31001',
+    mobilePort: String(config.mobilePort || '52000').replace(/\D/g, '') || '52000',
+    wsPort: String(config.wsPort || '8082').replace(/\D/g, '') || '8082',
+    keyDir: config.keyDir.trim() || './ssl/',
+    siteroot: config.siteroot.trim() || './arRoot',
+    logFileName: config.logFileName.trim() || '/var/log/dvswitch/Analog_Reflector.log',
+    logLevel: String(config.logLevel ?? '2').replace(/\D/g, '') || '2',
+    disallowUnknownClients: Boolean(config.disallowUnknownClients),
+    brokerURL: config.brokerURL.trim() || 'mqtt://localhost:1883',
+    rightsMask: String(config.rightsMask ?? '4').replace(/\D/g, '') || '4',
+    autoMute: Boolean(config.autoMute),
+    clientDebugMode: Boolean(config.clientDebugMode),
+    clientModes:
+      Array.isArray(config.clientModes) && config.clientModes.length > 0
+        ? config.clientModes.map((m) => m.trim()).filter(Boolean)
+        : ['Intercom', 'DMR', 'STFU', 'DSTAR|D-Star', 'NXDN', 'P25', 'YSF', 'ASL|AllStar'],
+    bridges: {
+      asl: (config.aslBridges ?? []).map((entry) => ({
+        node: String(entry.node ?? '').replace(/\D/g, ''),
+        address: entry.address.trim() || '127.0.0.1',
+        rxPort: String(entry.rxPort ?? '').replace(/\D/g, '') || '34001',
+        txPort: String(entry.txPort ?? '').replace(/\D/g, '') || '32001',
+        rights: Number.isFinite(Number(entry.rights)) ? Number(entry.rights) : 3,
+        amiUserName: entry.amiUserName.trim() || 'admin',
+        amiSecret: entry.amiSecret ?? '',
+      })),
+      ab: (config.abBridges ?? []).map((entry) => ({
+        name: entry.name.trim() || 'DMR',
+        address: entry.address.trim() || '127.0.0.1',
+        rxPort: String(entry.rxPort ?? '').replace(/\D/g, '') || '51100',
+        txPort: String(entry.txPort ?? '').replace(/\D/g, '') || '51103',
+        rights: Number.isFinite(Number(entry.rights)) ? Number(entry.rights) : 1,
+      })),
+    },
+  };
+
+  return `${JSON.stringify(payload, null, 2)}\n`;
+}
+
+export function parseAnalogReflectorJson(
+  rawText: string,
+  fallback: AnalogReflectorConfig
+): AnalogReflectorConfig | null {
+  try {
+    const parsed = JSON.parse(rawText) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return null;
+
+    const bridgesObj =
+      parsed.bridges && typeof parsed.bridges === 'object'
+        ? (parsed.bridges as Record<string, unknown>)
+        : {};
+    const rawAsl = Array.isArray(bridgesObj.asl) ? bridgesObj.asl : null;
+    const rawAb = Array.isArray(bridgesObj.ab) ? bridgesObj.ab : null;
+
+    const aslBridges: AnalogReflectorAslBridge[] = rawAsl
+      ? rawAsl.map((item, idx) => {
+          const rec = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+          return {
+            id: `ar-asl-${idx + 1}`,
+            node: String(rec.node ?? '').replace(/\D/g, '').slice(0, 7),
+            address: String(rec.address ?? '127.0.0.1').trim() || '127.0.0.1',
+            rxPort: String(rec.rxPort ?? '34001').replace(/\D/g, '').slice(0, 5) || '34001',
+            txPort: String(rec.txPort ?? '32001').replace(/\D/g, '').slice(0, 5) || '32001',
+            rights: Number.isFinite(Number(rec.rights)) ? Number(rec.rights) : 3,
+            amiUserName: String(rec.amiUserName ?? 'admin').trim(),
+            amiSecret: String(rec.amiSecret ?? ''),
+          };
+        })
+      : fallback.aslBridges;
+
+    const abBridges: AnalogReflectorAbBridge[] = rawAb
+      ? rawAb.map((item, idx) => {
+          const rec = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+          return {
+            id: `ar-ab-${idx + 1}`,
+            name: String(rec.name ?? `Mode ${idx + 1}`).trim(),
+            address: String(rec.address ?? '127.0.0.1').trim() || '127.0.0.1',
+            rxPort: String(rec.rxPort ?? '51100').replace(/\D/g, '').slice(0, 5) || '51100',
+            txPort: String(rec.txPort ?? '51103').replace(/\D/g, '').slice(0, 5) || '51103',
+            rights: Number.isFinite(Number(rec.rights)) ? Number(rec.rights) : 1,
+          };
+        })
+      : fallback.abBridges;
+
+    return {
+      nodeName: typeof parsed.nodeName === 'string' ? parsed.nodeName.trim() : fallback.nodeName,
+      dmrID: parsed.dmrID !== undefined ? String(parsed.dmrID).replace(/\D/g, '') : fallback.dmrID,
+      abAddress: typeof parsed.abAddress === 'string' ? parsed.abAddress.trim() : fallback.abAddress,
+      usrpTxPort:
+        parsed.usrpTxPort !== undefined
+          ? String(parsed.usrpTxPort).replace(/\D/g, '')
+          : fallback.usrpTxPort,
+      usrpRxPort:
+        parsed.usrpRxPort !== undefined
+          ? String(parsed.usrpRxPort).replace(/\D/g, '')
+          : fallback.usrpRxPort,
+      mobilePort:
+        parsed.mobilePort !== undefined
+          ? String(parsed.mobilePort).replace(/\D/g, '')
+          : fallback.mobilePort,
+      wsPort:
+        parsed.wsPort !== undefined ? String(parsed.wsPort).replace(/\D/g, '') : fallback.wsPort,
+      keyDir: typeof parsed.keyDir === 'string' ? parsed.keyDir.trim() : fallback.keyDir,
+      siteroot: typeof parsed.siteroot === 'string' ? parsed.siteroot.trim() : fallback.siteroot,
+      logFileName:
+        typeof parsed.logFileName === 'string' ? parsed.logFileName.trim() : fallback.logFileName,
+      logLevel:
+        parsed.logLevel !== undefined ? String(parsed.logLevel).replace(/\D/g, '') : fallback.logLevel,
+      disallowUnknownClients:
+        typeof parsed.disallowUnknownClients === 'boolean'
+          ? parsed.disallowUnknownClients
+          : fallback.disallowUnknownClients,
+      brokerURL: typeof parsed.brokerURL === 'string' ? parsed.brokerURL.trim() : fallback.brokerURL,
+      rightsMask:
+        parsed.rightsMask !== undefined
+          ? String(parsed.rightsMask).replace(/\D/g, '')
+          : fallback.rightsMask,
+      autoMute: typeof parsed.autoMute === 'boolean' ? parsed.autoMute : fallback.autoMute,
+      clientDebugMode:
+        typeof parsed.clientDebugMode === 'boolean'
+          ? parsed.clientDebugMode
+          : fallback.clientDebugMode,
+      clientModes: Array.isArray(parsed.clientModes)
+        ? parsed.clientModes.map((m) => String(m).trim()).filter(Boolean)
+        : fallback.clientModes,
+      aslBridges,
+      abBridges,
+    };
+  } catch {
+    return null;
+  }
+}
+

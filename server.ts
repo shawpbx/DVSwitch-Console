@@ -9,6 +9,9 @@ import { fileURLToPath } from 'node:url';
 import type {
   AllStarConfig,
   AllStarNodeConfig,
+  AnalogReflectorAbBridge,
+  AnalogReflectorAslBridge,
+  AnalogReflectorConfig,
   AudioStreamTelemetry,
   BridgeConfig,
   ConsoleSnapshot,
@@ -25,6 +28,7 @@ import {
   generateAllRemoteAslRptConf,
   generateAnalogBridgeIni,
   generateAnalogBridgeTemplateUnit,
+  generateAnalogReflectorJson,
   generateAslHttpRegistrationsConf,
   generateAslNodeRptConf,
   generateDebian13InstallerScript,
@@ -44,6 +48,7 @@ import {
   getBridgeInstanceSlug,
   getYsfCallsignParts,
   isLocalAslBridge,
+  parseAnalogReflectorJson,
   patchAsteriskModulesConfForEchoLink,
   patchIaxBindPort,
   patchYsfGatewayIniCallsign,
@@ -120,6 +125,7 @@ function createInitialState(): {
   station: StationIdentity;
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
+  analogReflector: AnalogReflectorConfig;
   installer: InstallerOptions;
   services: ServiceUnit[];
   heard: HeardEntry[];
@@ -295,6 +301,44 @@ function createInitialState(): {
         permit: '',
         deny: '',
       },
+    },
+    analogReflector: {
+      nodeName: 'DVSwitch',
+      dmrID: '3100001',
+      abAddress: '127.0.0.1',
+      usrpTxPort: '31001',
+      usrpRxPort: '31001',
+      mobilePort: '52000',
+      wsPort: '8082',
+      keyDir: './ssl/',
+      siteroot: './arRoot',
+      logFileName: '/var/log/dvswitch/Analog_Reflector.log',
+      logLevel: '2',
+      disallowUnknownClients: false,
+      brokerURL: 'mqtt://localhost:1883',
+      rightsMask: '4',
+      autoMute: true,
+      clientDebugMode: false,
+      clientModes: ['Intercom', 'DMR', 'STFU', 'DSTAR|D-Star', 'NXDN', 'P25', 'YSF', 'ASL|AllStar'],
+      aslBridges: [
+        {
+          id: 'ar-asl-1',
+          node: '1999',
+          address: '127.0.0.1',
+          rxPort: '34001',
+          txPort: '32001',
+          rights: 3,
+          amiUserName: 'admin',
+          amiSecret: 'llcgi',
+        },
+      ],
+      abBridges: [
+        { id: 'ar-ab-1', name: 'DMR', address: '127.0.0.1', rxPort: '51100', txPort: '51103', rights: 1 },
+        { id: 'ar-ab-2', name: 'D-Star', address: '127.0.0.1', rxPort: '52100', txPort: '52103', rights: 1 },
+        { id: 'ar-ab-3', name: 'NXDN', address: '127.0.0.1', rxPort: '53100', txPort: '53103', rights: 1 },
+        { id: 'ar-ab-4', name: 'P25', address: '127.0.0.1', rxPort: '54100', txPort: '54103', rights: 1 },
+        { id: 'ar-ab-5', name: 'YSF', address: '127.0.0.1', rxPort: '55100', txPort: '55103', rights: 1 },
+      ],
     },
     installer: {
       architecture: 'amd64',
@@ -528,11 +572,34 @@ function loadState() {
           },
         };
         mergedAllstar.nodes = getAllStarNodes(mergedAllstar);
+        let mergedAnalogReflector: AnalogReflectorConfig = {
+          ...defaults.analogReflector,
+          ...(parsed.analogReflector ?? {}),
+          clientModes: Array.isArray(parsed.analogReflector?.clientModes)
+            ? parsed.analogReflector.clientModes
+            : defaults.analogReflector.clientModes,
+          aslBridges: Array.isArray(parsed.analogReflector?.aslBridges)
+            ? parsed.analogReflector.aslBridges
+            : defaults.analogReflector.aslBridges,
+          abBridges: Array.isArray(parsed.analogReflector?.abBridges)
+            ? parsed.analogReflector.abBridges
+            : defaults.analogReflector.abBridges,
+        };
+        if (!parsed.analogReflector && fs.existsSync('/opt/Analog_Reflector/Analog_Reflector.json')) {
+          try {
+            const diskJson = fs.readFileSync('/opt/Analog_Reflector/Analog_Reflector.json', 'utf8');
+            const imported = parseAnalogReflectorJson(diskJson, mergedAnalogReflector);
+            if (imported) mergedAnalogReflector = imported;
+          } catch {
+            // Non-fatal fallback to defaults
+          }
+        }
         return {
           ...defaults,
           ...parsed,
           bridges,
           allstar: mergedAllstar,
+          analogReflector: mergedAnalogReflector,
           installer: {
             ...defaults.installer,
             ...(parsed.installer ?? {}),
@@ -542,6 +609,15 @@ function loadState() {
     }
   } catch {
     // Fall through to defaults
+  }
+  if (fs.existsSync('/opt/Analog_Reflector/Analog_Reflector.json')) {
+    try {
+      const diskJson = fs.readFileSync('/opt/Analog_Reflector/Analog_Reflector.json', 'utf8');
+      const imported = parseAnalogReflectorJson(diskJson, defaults.analogReflector);
+      if (imported) defaults.analogReflector = imported;
+    } catch {
+      // Non-fatal fallback
+    }
   }
   return defaults;
 }
@@ -671,6 +747,15 @@ function syncAnalogBridgeServices() {
       ports: ['TCP 80 (HTTP)'],
       configPath: '/etc/allmon3/allmon3.ini',
     });
+  }
+
+  // Keep Analog_Reflector bound sockets aligned with configured wsPort / mobilePort / usrpTxPort
+  const arUnit = nonManaged.find((s) => s.unit === 'analog_reflector.service');
+  if (arUnit && state.analogReflector) {
+    arUnit.ports = [
+      `TCP ${state.analogReflector.wsPort || '8082'}`,
+      `UDP ${state.analogReflector.mobilePort || '52000'}`,
+    ];
   }
 
   // Place mmdvm_bridge first, then AllStarLink (asterisk.service), then Analog_Bridge instances, then gateways
@@ -1000,6 +1085,96 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
   return {
     deployedAt: new Date().toISOString(),
     mode: hasAsteriskDir ? 'live-debian' : 'workbench',
+    targetDir,
+    writtenFiles,
+    restartedServices,
+    warnings,
+  };
+}
+
+async function deployAnalogReflectorConfiguration(
+  restartService: boolean
+): Promise<DeployConfigResult> {
+  const writtenFiles: string[] = [];
+  const restartedServices: string[] = [];
+  const warnings: string[] = [];
+  const isLive =
+    process.platform === 'linux' &&
+    typeof process.getuid === 'function' &&
+    process.getuid() === 0 &&
+    process.env.DVSWITCH_LIVE_MODE === 'true' &&
+    fs.existsSync('/opt/Analog_Reflector');
+
+  const targetDir = isLive ? '/opt/Analog_Reflector' : DEPLOYED_CONFIG_DIR;
+  const targetFile = path.join(targetDir, 'Analog_Reflector.json');
+  const jsonContent = generateAnalogReflectorJson(state.analogReflector, state.station);
+
+  try {
+    fs.mkdirSync(targetDir, { recursive: true });
+    if (isLive && fs.existsSync(targetFile)) {
+      const backupFile = `${targetFile}.dvswitch.bak`;
+      if (!fs.existsSync(backupFile)) {
+        fs.copyFileSync(targetFile, backupFile);
+      }
+    }
+    fs.writeFileSync(targetFile, jsonContent, 'utf8');
+    writtenFiles.push(targetFile);
+
+    if (isLive) {
+      try {
+        if (state.analogReflector.wsPort) {
+          await execFileAsync('ufw', [
+            'allow',
+            `${state.analogReflector.wsPort}/tcp`,
+            'comment',
+            'Analog_Reflector WebSocket/hUC',
+          ]);
+        }
+        if (state.analogReflector.mobilePort) {
+          await execFileAsync('ufw', [
+            'allow',
+            `${state.analogReflector.mobilePort}/udp`,
+            'comment',
+            'Analog_Reflector DVSwitch Mobile',
+          ]);
+        }
+      } catch {
+        // UFW may not be installed — non-fatal
+      }
+    }
+  } catch (err) {
+    warnings.push(`Analog_Reflector.json write error: ${(err as Error).message}`);
+  }
+
+  if (restartService) {
+    if (isLive) {
+      try {
+        await execFileAsync('systemctl', ['restart', 'analog_reflector.service']);
+        restartedServices.push('analog_reflector.service');
+        await refreshLiveSystemdStatus();
+      } catch (err) {
+        warnings.push(`Failed to restart analog_reflector.service: ${(err as Error).message}`);
+      }
+    } else {
+      const svc = state.services.find((s) => s.unit === 'analog_reflector.service');
+      if (svc) {
+        svc.status = 'running';
+        svc.uptimeSec = 1;
+        restartedServices.push('analog_reflector.service');
+      }
+    }
+  }
+
+  appendLog(
+    'analog_reflector.service',
+    warnings.length > 0 ? 'WARN' : 'INFO',
+    `Wrote Analog_Reflector.json (wsPort ${state.analogReflector.wsPort}, mobilePort ${state.analogReflector.mobilePort}, ${state.analogReflector.aslBridges.length} ASL / ${state.analogReflector.abBridges.length} AB bridges)`
+  );
+  persistState();
+
+  return {
+    deployedAt: new Date().toISOString(),
+    mode: isLive ? 'live-debian' : 'workbench',
     targetDir,
     writtenFiles,
     restartedServices,
@@ -1621,6 +1796,7 @@ async function startServer() {
       station: state.station,
       bridges: state.bridges,
       allstar: state.allstar,
+      analogReflector: state.analogReflector,
       installer: state.installer,
       services: state.services,
       heard: state.heard,
@@ -1892,6 +2068,155 @@ async function startServer() {
     const restartAsterisk = req.body?.restartAsterisk !== false;
     const result = await deployAllStarConfigurations(restartAsterisk);
     res.json(result);
+  });
+
+  app.put('/api/analog-reflector', (req, res) => {
+    const body = req.body as Partial<AnalogReflectorConfig>;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Invalid Analog_Reflector configuration payload' });
+      return;
+    }
+
+    const cleanPortStr = (val: unknown, fallback: string): string => {
+      const digits = String(val ?? '').replace(/\D/g, '').slice(0, 5);
+      const num = Number(digits);
+      return digits && Number.isInteger(num) && num >= 1 && num <= 65535 ? String(num) : fallback;
+    };
+
+    const sanitizeAslBridges = (
+      rawList: unknown,
+      fallback: AnalogReflectorAslBridge[]
+    ): AnalogReflectorAslBridge[] => {
+      if (!Array.isArray(rawList)) return fallback;
+      return rawList.slice(0, 32).map((item, idx) => {
+        const rec = (item && typeof item === 'object' ? item : {}) as Partial<AnalogReflectorAslBridge>;
+        const cleanId =
+          typeof rec.id === 'string' && rec.id.trim()
+            ? rec.id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)
+            : `ar-asl-${idx + 1}`;
+        return {
+          id: cleanId || `ar-asl-${idx + 1}`,
+          node: String(rec.node ?? '').replace(/\D/g, '').slice(0, 7),
+          address: typeof rec.address === 'string' ? rec.address.trim().slice(0, 128) || '127.0.0.1' : '127.0.0.1',
+          rxPort: cleanPortStr(rec.rxPort, '34001'),
+          txPort: cleanPortStr(rec.txPort, '32001'),
+          rights: Math.max(0, Math.min(15, Number.isFinite(Number(rec.rights)) ? Number(rec.rights) : 3)),
+          amiUserName: typeof rec.amiUserName === 'string' ? rec.amiUserName.trim().slice(0, 64) : 'admin',
+          amiSecret: typeof rec.amiSecret === 'string' ? rec.amiSecret.slice(0, 128) : '',
+        };
+      });
+    };
+
+    const sanitizeAbBridges = (
+      rawList: unknown,
+      fallback: AnalogReflectorAbBridge[]
+    ): AnalogReflectorAbBridge[] => {
+      if (!Array.isArray(rawList)) return fallback;
+      return rawList.slice(0, 32).map((item, idx) => {
+        const rec = (item && typeof item === 'object' ? item : {}) as Partial<AnalogReflectorAbBridge>;
+        const cleanId =
+          typeof rec.id === 'string' && rec.id.trim()
+            ? rec.id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)
+            : `ar-ab-${idx + 1}`;
+        return {
+          id: cleanId || `ar-ab-${idx + 1}`,
+          name: typeof rec.name === 'string' ? rec.name.trim().slice(0, 32) || `Mode ${idx + 1}` : `Mode ${idx + 1}`,
+          address: typeof rec.address === 'string' ? rec.address.trim().slice(0, 128) || '127.0.0.1' : '127.0.0.1',
+          rxPort: cleanPortStr(rec.rxPort, '51100'),
+          txPort: cleanPortStr(rec.txPort, '51103'),
+          rights: Math.max(0, Math.min(15, Number.isFinite(Number(rec.rights)) ? Number(rec.rights) : 1)),
+        };
+      });
+    };
+
+    const cur = state.analogReflector;
+    const cleanClientModes = Array.isArray(body.clientModes)
+      ? body.clientModes
+          .map((m) => String(m ?? '').trim().slice(0, 32))
+          .filter(Boolean)
+          .slice(0, 24)
+      : cur.clientModes;
+
+    state.analogReflector = {
+      nodeName:
+        typeof body.nodeName === 'string' ? body.nodeName.trim().slice(0, 64) || cur.nodeName : cur.nodeName,
+      dmrID:
+        typeof body.dmrID === 'string'
+          ? body.dmrID.replace(/\D/g, '').slice(0, 9) || cur.dmrID
+          : cur.dmrID,
+      abAddress:
+        typeof body.abAddress === 'string' ? body.abAddress.trim().slice(0, 128) || '127.0.0.1' : cur.abAddress,
+      usrpTxPort: cleanPortStr(body.usrpTxPort, cur.usrpTxPort),
+      usrpRxPort: cleanPortStr(body.usrpRxPort, cur.usrpRxPort),
+      mobilePort: cleanPortStr(body.mobilePort, cur.mobilePort),
+      wsPort: cleanPortStr(body.wsPort, cur.wsPort),
+      keyDir: typeof body.keyDir === 'string' ? body.keyDir.trim().slice(0, 128) || './ssl/' : cur.keyDir,
+      siteroot: typeof body.siteroot === 'string' ? body.siteroot.trim().slice(0, 128) || './arRoot' : cur.siteroot,
+      logFileName:
+        typeof body.logFileName === 'string'
+          ? body.logFileName.trim().slice(0, 200) || '/var/log/dvswitch/Analog_Reflector.log'
+          : cur.logFileName,
+      logLevel:
+        typeof body.logLevel === 'string'
+          ? body.logLevel.replace(/\D/g, '').slice(0, 1) || cur.logLevel
+          : cur.logLevel,
+      disallowUnknownClients:
+        typeof body.disallowUnknownClients === 'boolean'
+          ? body.disallowUnknownClients
+          : cur.disallowUnknownClients,
+      brokerURL:
+        typeof body.brokerURL === 'string'
+          ? body.brokerURL.trim().slice(0, 160) || 'mqtt://localhost:1883'
+          : cur.brokerURL,
+      rightsMask:
+        typeof body.rightsMask === 'string'
+          ? body.rightsMask.replace(/\D/g, '').slice(0, 3) || cur.rightsMask
+          : cur.rightsMask,
+      autoMute: typeof body.autoMute === 'boolean' ? body.autoMute : cur.autoMute,
+      clientDebugMode:
+        typeof body.clientDebugMode === 'boolean' ? body.clientDebugMode : cur.clientDebugMode,
+      clientModes: cleanClientModes.length > 0 ? cleanClientModes : cur.clientModes,
+      aslBridges: sanitizeAslBridges(body.aslBridges, cur.aslBridges),
+      abBridges: sanitizeAbBridges(body.abBridges, cur.abBridges),
+    };
+
+    syncAnalogBridgeServices();
+    appendLog(
+      'analog_reflector.service',
+      'INFO',
+      `Saved Analog_Reflector configuration (wsPort ${state.analogReflector.wsPort}, mobilePort ${state.analogReflector.mobilePort}, ${state.analogReflector.aslBridges.length} ASL / ${state.analogReflector.abBridges.length} AB bridges)`
+    );
+    persistState();
+    res.json(state.analogReflector);
+  });
+
+  app.post('/api/analog-reflector/deploy', async (req, res) => {
+    const restartService = req.body?.restartService !== false;
+    const result = await deployAnalogReflectorConfiguration(restartService);
+    res.json(result);
+  });
+
+  app.post('/api/analog-reflector/import', (_req, res) => {
+    const hostFile = '/opt/Analog_Reflector/Analog_Reflector.json';
+    if (!fs.existsSync(hostFile)) {
+      res.status(404).json({ error: `${hostFile} was not found on this host.` });
+      return;
+    }
+    try {
+      const raw = fs.readFileSync(hostFile, 'utf8');
+      const parsed = parseAnalogReflectorJson(raw, state.analogReflector);
+      if (!parsed) {
+        res.status(400).json({ error: `${hostFile} could not be parsed as valid JSON.` });
+        return;
+      }
+      state.analogReflector = parsed;
+      syncAnalogBridgeServices();
+      persistState();
+      appendLog('analog_reflector.service', 'INFO', `Imported ${hostFile} into console configuration`);
+      res.json(state.analogReflector);
+    } catch (err) {
+      res.status(500).json({ error: `Failed to read ${hostFile}: ${(err as Error).message}` });
+    }
   });
 
   app.put('/api/station', (req, res) => {
@@ -2553,6 +2878,12 @@ async function startServer() {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.setHeader('Content-Disposition', 'attachment; filename="dvswitch-webgui.service"');
         res.send(generateWebGuiServiceUnit(state.installer));
+        return;
+      }
+      case 'Analog_Reflector.json': {
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="Analog_Reflector.json"');
+        res.send(generateAnalogReflectorJson(state.analogReflector, state.station));
         return;
       }
       case 'rpt.conf': {

@@ -249,11 +249,54 @@ export interface AllStarConfig {
   echolink: EchoLinkConfig;
 }
 
+export interface AnalogReflectorAslBridge {
+  id: string;
+  node: string;
+  address: string;
+  rxPort: string;
+  txPort: string;
+  rights: number;
+  amiUserName: string;
+  amiSecret: string;
+}
+
+export interface AnalogReflectorAbBridge {
+  id: string;
+  name: string;
+  address: string;
+  rxPort: string;
+  txPort: string;
+  rights: number;
+}
+
+export interface AnalogReflectorConfig {
+  nodeName: string;
+  dmrID: string;
+  abAddress: string;
+  usrpTxPort: string;
+  usrpRxPort: string;
+  mobilePort: string;
+  wsPort: string;
+  keyDir: string;
+  siteroot: string;
+  logFileName: string;
+  logLevel: string;
+  disallowUnknownClients: boolean;
+  brokerURL: string;
+  rightsMask: string;
+  autoMute: boolean;
+  clientDebugMode: boolean;
+  clientModes: string[];
+  aslBridges: AnalogReflectorAslBridge[];
+  abBridges: AnalogReflectorAbBridge[];
+}
+
 export interface ConsoleSnapshot {
   host: HostEnvironment;
   station: StationIdentity;
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
+  analogReflector: AnalogReflectorConfig;
   installer: InstallerOptions;
   services: ServiceUnit[];
   heard: HeardEntry[];

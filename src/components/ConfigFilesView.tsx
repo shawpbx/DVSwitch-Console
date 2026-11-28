@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type {
   AllStarConfig,
+  AnalogReflectorConfig,
   BridgeConfig,
   InstallerOptions,
   StationIdentity,
@@ -18,6 +19,7 @@ import {
   generateAllRemoteAslRptConf,
   generateAnalogBridgeIni,
   generateAnalogBridgeTemplateUnit,
+  generateAnalogReflectorJson,
   generateAslHttpRegistrationsConf,
   generateDvswitchIni,
   generateEchoLinkConf,
@@ -38,6 +40,7 @@ interface ConfigFilesViewProps {
   station: StationIdentity;
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
+  analogReflector: AnalogReflectorConfig;
   installer: InstallerOptions;
   selectedBridgeId: string;
   onSelectBridge: (id: string) => void;
@@ -73,6 +76,7 @@ export function ConfigFilesView({
   station,
   bridges,
   allstar,
+  analogReflector,
   installer,
   selectedBridgeId,
   onSelectBridge,
@@ -133,6 +137,16 @@ export function ConfigFilesView({
         description: 'YSF callsign/suffix, startup reflector, and remote control UDP listener',
         downloadHref: '/api/config/YSFGateway.ini',
         content: generateYsfGatewayIni(station, bridges),
+      },
+      {
+        id: 'analog-reflector-json',
+        category: 'dvswitch',
+        label: 'Analog_Reflector.json',
+        fileName: 'Analog_Reflector.json',
+        targetPath: '/opt/Analog_Reflector/Analog_Reflector.json',
+        description: 'Analog_Reflector WebRTC/hUC & DVSwitch Mobile hub settings and bridge tables',
+        downloadHref: '/api/config/Analog_Reflector.json',
+        content: generateAnalogReflectorJson(analogReflector, station),
       },
       {
         id: 'echolink-conf',
@@ -236,7 +250,7 @@ export function ConfigFilesView({
         content: generateWebGuiServiceUnit(installer),
       },
     ];
-  }, [allstar, bridges, installer, selectedBridge, station]);
+  }, [allstar, analogReflector, bridges, installer, selectedBridge, station]);
 
   const activeFile = files.find((f) => f.id === activeFileId) ?? files[0];
   const lineCount = activeFile.content.split('\n').length;

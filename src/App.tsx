@@ -5,6 +5,7 @@ import {
   Menu,
   Network,
   PhoneCall,
+  Radio,
   RefreshCw,
   Server,
   SlidersHorizontal,
@@ -13,6 +14,7 @@ import {
 } from 'lucide-react';
 import type {
   AllStarConfig,
+  AnalogReflectorConfig,
   AudioStreamTelemetry,
   BridgeConfig,
   ConsoleSnapshot,
@@ -27,6 +29,7 @@ import { AudioMonitorView } from './components/AudioMonitorView';
 import { BridgeConfigView } from './components/BridgeConfigView';
 import { AnalogBridgeView } from './components/AnalogBridgeView';
 import { AslConfigView } from './components/AslConfigView';
+import { AnalogReflectorView } from './components/AnalogReflectorView';
 import { InstallerView } from './components/InstallerView';
 import { ServicesLogsView } from './components/ServicesLogsView';
 import { ConfigFilesView } from './components/ConfigFilesView';
@@ -36,6 +39,7 @@ type WorkspaceTab =
   | 'bridges'
   | 'analog-bridge'
   | 'asl-config'
+  | 'analog-reflector'
   | 'installer'
   | 'services'
   | 'config-files';
@@ -69,6 +73,12 @@ const NAV_ITEMS: {
     label: 'ASL Configuration',
     breadcrumb: 'AllStarLink 3 & EchoLink',
     icon: PhoneCall,
+  },
+  {
+    id: 'analog-reflector',
+    label: 'Analog_Reflector',
+    breadcrumb: 'Analog_Reflector (WebRTC & DVSwitch Mobile)',
+    icon: Radio,
   },
   {
     id: 'installer',
@@ -330,6 +340,72 @@ export default function App() {
         : `Wrote ${result.writtenFiles.length} Asterisk config(s) & restarted Asterisk`
     );
     return result;
+  };
+
+  const handleSaveAnalogReflector = async (
+    config: AnalogReflectorConfig
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const res = await fetch('/api/analog-reflector', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(config),
+    });
+    if (!res.ok) {
+      let errMsg = 'Unable to save Analog_Reflector settings';
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body?.error) errMsg = body.error;
+      } catch {
+        // Use fallback error message
+      }
+      showNotice(errMsg);
+      return { ok: false, error: errMsg };
+    }
+    const updated = (await res.json()) as AnalogReflectorConfig;
+    setSnapshot((prev) => (prev ? { ...prev, analogReflector: updated } : prev));
+    showNotice(`Saved Analog_Reflector.json (WS ${updated.wsPort} / Mobile ${updated.mobilePort})`);
+    return { ok: true };
+  };
+
+  const handleDeployAnalogReflector = async (
+    restartService = true
+  ): Promise<DeployConfigResult | null> => {
+    const res = await fetch('/api/analog-reflector/deploy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ restartService }),
+    });
+    if (!res.ok) {
+      showNotice('Failed to write Analog_Reflector.json');
+      return null;
+    }
+    const result = (await res.json()) as DeployConfigResult;
+    await fetchSnapshot();
+    showNotice(
+      result.warnings.length > 0
+        ? 'Analog_Reflector deployed with warnings'
+        : 'Wrote Analog_Reflector.json & restarted Analog_Reflector'
+    );
+    return result;
+  };
+
+  const handleImportAnalogReflector = async (): Promise<{ ok: boolean; error?: string }> => {
+    const res = await fetch('/api/analog-reflector/import', { method: 'POST' });
+    if (!res.ok) {
+      let errMsg = 'Unable to import Analog_Reflector.json from host';
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body?.error) errMsg = body.error;
+      } catch {
+        // Use fallback error message
+      }
+      showNotice(errMsg);
+      return { ok: false, error: errMsg };
+    }
+    const imported = (await res.json()) as AnalogReflectorConfig;
+    setSnapshot((prev) => (prev ? { ...prev, analogReflector: imported } : prev));
+    showNotice('Imported /opt/Analog_Reflector/Analog_Reflector.json from host');
+    return { ok: true };
   };
 
   const handleServiceAction = async (
@@ -595,6 +671,20 @@ export default function App() {
                   />
                 )}
 
+                {activeTab === 'analog-reflector' && (
+                  <AnalogReflectorView
+                    host={snapshot.host}
+                    station={snapshot.station}
+                    bridges={snapshot.bridges}
+                    allstar={snapshot.allstar}
+                    webGuiPort={snapshot.installer.webGuiPort}
+                    config={snapshot.analogReflector}
+                    onSaveConfig={handleSaveAnalogReflector}
+                    onDeployConfig={handleDeployAnalogReflector}
+                    onImportFromHost={handleImportAnalogReflector}
+                  />
+                )}
+
                 {activeTab === 'installer' && (
                   <InstallerView
                     host={snapshot.host}
@@ -620,6 +710,7 @@ export default function App() {
                     station={snapshot.station}
                     bridges={snapshot.bridges}
                     allstar={snapshot.allstar}
+                    analogReflector={snapshot.analogReflector}
                     installer={snapshot.installer}
                     selectedBridgeId={selectedBridgeId}
                     onSelectBridge={setSelectedBridgeId}
