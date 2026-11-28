@@ -21,8 +21,9 @@ Default WebGUI port: **`8081`**
 ## Requirements
 
 - **OS**: Debian 13 (Trixie) — `amd64`, `arm64`, or `armhf`
+- **Debian Installer Components**: Select **SSH server** and **standard system utilities** during Debian 13 installation
 - **Privileges**: `root` or `sudo` access (required for APT installation, writing `/opt/*` and `/etc/asterisk/rpt.d/*`, and managing `systemd` units)
-- **Runtime**: Node.js 20+ and npm
+- **Runtime**: Node.js 20+, npm, and Python 3
 
 ---
 
