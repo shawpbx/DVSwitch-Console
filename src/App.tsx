@@ -3,6 +3,7 @@ import {
   Activity,
   Menu,
   Network,
+  PhoneCall,
   RefreshCw,
   Server,
   SlidersHorizontal,
@@ -10,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AllStarConfig,
   AudioStreamTelemetry,
   BridgeConfig,
   ConsoleSnapshot,
@@ -23,10 +25,11 @@ import type {
 import { AudioMonitorView } from './components/AudioMonitorView';
 import { BridgeConfigView } from './components/BridgeConfigView';
 import { AnalogBridgeView } from './components/AnalogBridgeView';
+import { AslConfigView } from './components/AslConfigView';
 import { InstallerView } from './components/InstallerView';
 import { ServicesLogsView } from './components/ServicesLogsView';
 
-type WorkspaceTab = 'monitor' | 'bridges' | 'analog-bridge' | 'installer' | 'services';
+type WorkspaceTab = 'monitor' | 'bridges' | 'analog-bridge' | 'asl-config' | 'installer' | 'services';
 
 const NAV_ITEMS: {
   id: WorkspaceTab;
@@ -51,6 +54,12 @@ const NAV_ITEMS: {
     label: 'Analog_Bridge.ini',
     breadcrumb: 'Analog_Bridge & AllStarLink (Local / Remote)',
     icon: SlidersHorizontal,
+  },
+  {
+    id: 'asl-config',
+    label: 'ASL Configuration',
+    breadcrumb: 'AllStarLink 3 & EchoLink',
+    icon: PhoneCall,
   },
   {
     id: 'installer',
@@ -244,6 +253,53 @@ export default function App() {
     if (!res.ok) return;
     const updated = (await res.json()) as InstallerOptions;
     setSnapshot((prev) => (prev ? { ...prev, installer: updated } : prev));
+  };
+
+  const handleSaveAllStar = async (config: AllStarConfig) => {
+    const res = await fetch('/api/allstar', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(config),
+    });
+    if (!res.ok) {
+      showNotice('Unable to save AllStarLink / EchoLink settings');
+      return;
+    }
+    const updated = (await res.json()) as AllStarConfig;
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            allstar: updated,
+            installer: { ...prev.installer, aslIaxPort: updated.iaxPort },
+          }
+        : prev
+    );
+    showNotice(
+      `Saved ASL3 node ${updated.nodeNumber} (EchoLink ${updated.echolink.enabled ? updated.echolink.callsign : 'disabled'})`
+    );
+  };
+
+  const handleDeployAllStar = async (
+    restartAsterisk = true
+  ): Promise<DeployConfigResult | null> => {
+    const res = await fetch('/api/allstar/deploy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ restartAsterisk }),
+    });
+    if (!res.ok) {
+      showNotice('Failed to write AllStarLink / EchoLink configs');
+      return null;
+    }
+    const result = (await res.json()) as DeployConfigResult;
+    await fetchSnapshot();
+    showNotice(
+      result.warnings.length > 0
+        ? `ASL3 deployed with warnings (${result.writtenFiles.length} file(s))`
+        : `Wrote ${result.writtenFiles.length} Asterisk config(s) & restarted Asterisk`
+    );
+    return result;
   };
 
   const handleServiceAction = async (
@@ -496,6 +552,16 @@ export default function App() {
                     onUpdateBridge={handleUpdateBridge}
                     onDeleteBridge={handleDeleteBridge}
                     onDeployConfigs={handleDeployConfigs}
+                  />
+                )}
+
+                {activeTab === 'asl-config' && (
+                  <AslConfigView
+                    station={snapshot.station}
+                    bridges={snapshot.bridges}
+                    allstar={snapshot.allstar}
+                    onSaveAllStar={handleSaveAllStar}
+                    onDeployAllStar={handleDeployAllStar}
                   />
                 )}
 

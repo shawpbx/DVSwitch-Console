@@ -180,10 +180,57 @@ export interface HostEnvironment {
   configWritable: boolean;
 }
 
+export type AslRxChannelType = 'usrp' | 'dahdi-pseudo' | 'simpleusb' | 'usbradio';
+
+export type AslDuplexMode = 0 | 1 | 2 | 3 | 4;
+
+export type EchoLinkAnnounceMode = 1 | 2 | 3;
+
+export interface EchoLinkConfig {
+  enabled: boolean;
+  callsign: string;
+  password: string;
+  nodeNumber: string;
+  astNode: string;
+  sysopName: string;
+  qth: string;
+  email: string;
+  maxStations: number;
+  rtcpTimeout: number;
+  confMode: boolean;
+  server1: string;
+  server2: string;
+  server3: string;
+  erxGain: number;
+  etxGain: number;
+  eannMode: EchoLinkAnnounceMode;
+  permit: string;
+  deny: string;
+}
+
+export interface AllStarConfig {
+  nodeNumber: string;
+  nodePassword: string;
+  registrationServer: string;
+  enableHttpRegistration: boolean;
+  iaxPort: number;
+  rxChannel: AslRxChannelType;
+  duplex: AslDuplexMode;
+  idRecording: string;
+  idTimeSec: number;
+  politeIdMs: number;
+  hangTimeMs: number;
+  txTimeoutSec: number;
+  statpostEnabled: boolean;
+  statpostUrl: string;
+  echolink: EchoLinkConfig;
+}
+
 export interface ConsoleSnapshot {
   host: HostEnvironment;
   station: StationIdentity;
   bridges: BridgeConfig[];
+  allstar: AllStarConfig;
   installer: InstallerOptions;
   services: ServiceUnit[];
   heard: HeardEntry[];

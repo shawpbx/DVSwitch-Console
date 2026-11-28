@@ -1,4 +1,5 @@
 import type {
+  AllStarConfig,
   BridgeConfig,
   InstallerOptions,
   PortConflict,
@@ -598,6 +599,194 @@ export function patchYsfGatewayIniCallsign(
   }
 
   return output.join('\n');
+}
+
+export function generateAslHttpRegistrationsConf(allstar: AllStarConfig): string {
+  const node = allstar.nodeNumber.trim() || '1999';
+  const server = allstar.registrationServer.trim() || 'register.allstarlink.org';
+  const pwd = allstar.nodePassword.trim();
+  const regLine =
+    allstar.enableHttpRegistration && pwd
+      ? `register => ${node}:${pwd}@${server}`
+      : `; register => ${node}:YOUR_NODE_PASSWORD@${server}`;
+
+  return `; /etc/asterisk/rpt_http_registrations.conf — Generated for AllStarLink 3 (ASL3)
+; ASL3 uses modern HTTP node registration instead of legacy iax.conf register lines.
+
+[General]
+
+[registrations]
+${regLine}
+`;
+}
+
+export function generateAslNodeRptConf(
+  station: StationIdentity,
+  allstar: AllStarConfig,
+  bridges: BridgeConfig[]
+): string {
+  const node = allstar.nodeNumber.trim() || '1999';
+  const matchingUsrpBridge =
+    bridges.find(
+      (b) => isLocalAslBridge(b) && (b.aslNodeNumber?.trim() || '') === node
+    ) ?? bridges.find((b) => isLocalAslBridge(b));
+
+  let rxChannelLine = 'rxchannel = DAHDI/pseudo';
+  if (allstar.rxChannel === 'usrp') {
+    const txToBridge = matchingUsrpBridge?.usrpRxPort ?? 34001;
+    const rxFromBridge = matchingUsrpBridge?.usrpTxPort ?? 32001;
+    rxChannelLine = `rxchannel = USRP/127.0.0.1:${txToBridge}:${rxFromBridge}`;
+  } else if (allstar.rxChannel === 'simpleusb') {
+    rxChannelLine = `rxchannel = SimpleUSB/usb_${node}`;
+  } else if (allstar.rxChannel === 'usbradio') {
+    rxChannelLine = `rxchannel = USBRadio/usb_${node}`;
+  }
+
+  const idRec = allstar.idRecording.trim() || `|i${station.callsign}`;
+  const idTimeMs = Math.max(60, allstar.idTimeSec) * 1000;
+  const toTimeMs = Math.max(30, allstar.txTimeoutSec) * 1000;
+  const echolinkLines = allstar.echolink.enabled
+    ? `; EchoLink (chan_echolink.so) audio & telemetry settings
+erxgain = ${allstar.echolink.erxGain.toFixed(1)}
+etxgain = ${allstar.echolink.etxGain.toFixed(1)}
+eannmode = ${allstar.echolink.eannMode}`
+    : `; EchoLink disabled (enable in ASL Configuration tab to add erxgain/etxgain/eannmode)`;
+
+  const statpostLines = allstar.statpostEnabled
+    ? `statpost_url = ${allstar.statpostUrl.trim() || 'http://stats.allstarlink.org/uhandler'}`
+    : `; statpost_url = http://stats.allstarlink.org/uhandler`;
+
+  return `; ==============================================================================
+; /etc/asterisk/rpt.d/dvswitch-asl-node.conf — AllStarLink 3 (ASL3) Node Config
+; Station: ${station.callsign} (${station.location}) · Primary Node ${node}
+; ==============================================================================
+
+[${node}](node-main)
+${rxChannelLine}
+duplex = ${allstar.duplex}
+idrecording = ${idRec}
+idtime = ${idTimeMs}
+politeid = ${allstar.politeIdMs}
+hangtime = ${allstar.hangTimeMs}
+totime = ${toTimeMs}
+nounkeyct = 0
+holdofftelem = 0
+telemdefault = 1
+${statpostLines}
+
+${echolinkLines}
+`;
+}
+
+export function generateEchoLinkConf(
+  station: StationIdentity,
+  allstar: AllStarConfig
+): string {
+  const el = allstar.echolink;
+  const call = (el.callsign.trim() || `${station.callsign}-L`).toUpperCase();
+  const astNode = el.astNode.trim() || allstar.nodeNumber.trim() || '1999';
+  const elNode = el.nodeNumber.trim() || '123456';
+  const freqMhz = (station.rxFrequency / 1_000_000).toFixed(4);
+  const permitLine = el.permit.trim() ? `permit = ${el.permit.trim()}` : `; permit = W1AW,K1ABC`;
+  const denyLine = el.deny.trim() ? `deny = ${el.deny.trim()}` : `; deny = `;
+
+  return `; ==============================================================================
+; /etc/asterisk/echolink.conf — EchoLink Channel Driver (chan_echolink.so)
+; Bridged to Local AllStarLink 3 Node ${astNode} (${el.enabled ? 'ENABLED' : 'DISABLED'})
+; Required Firewall Ports: UDP 5198, UDP 5199, TCP 5200
+; ==============================================================================
+
+[el0]
+confmode = ${el.confMode ? 'yes' : 'no'}
+call = ${call}
+pwd = ${el.password || 'YOUR_ECHOLINK_PASSWORD'}
+name = ${el.sysopName.trim() || station.callsign}
+qth = ${el.qth.trim() || station.location}
+email = ${el.email.trim() || 'sysop@example.com'}
+maxstns = ${Math.max(1, Math.min(200, el.maxStations || 20))}
+rtcptimeout = ${Math.max(5, Math.min(60, el.rtcpTimeout || 10))}
+node = ${elNode}
+recfile = /tmp/recorded.gsm
+astnode = ${astNode}
+context = radio-secure
+server1 = ${el.server1.trim() || 'nasouth.echolink.org'}
+server2 = ${el.server2.trim() || 'naeast.echolink.org'}
+server3 = ${el.server3.trim() || 'servers.echolink.org'}
+freq = ${freqMhz}
+tone = 0.0
+lat = ${station.latitude}
+lon = ${station.longitude}
+power = 1
+height = 1
+gain = 0
+dir = 0
+${denyLine}
+${permitLine}
+`;
+}
+
+export function generateEchoLinkModulesSnippet(allstar: AllStarConfig): string {
+  const directive = allstar.echolink.enabled
+    ? 'load => chan_echolink.so'
+    : 'noload => chan_echolink.so';
+  return `; /etc/asterisk/modules.conf — EchoLink Channel Driver Directive
+; Automatically patched in-place on your Debian 13 host without altering other modules.
+
+[modules]
+${directive} ; EchoLink Channel Driver (${allstar.echolink.enabled ? 'Enabled' : 'Disabled'})
+`;
+}
+
+export function patchAsteriskModulesConfForEchoLink(
+  existingConf: string,
+  enableEchoLink: boolean
+): string {
+  const targetLine = enableEchoLink
+    ? 'load => chan_echolink.so'
+    : 'noload => chan_echolink.so';
+  const lines = existingConf.split(/\r?\n/);
+  let found = false;
+  const out = lines.map((line) => {
+    if (/^\s*;?\s*(no)?load\s*=>\s*chan_echolink\.so\b/i.test(line)) {
+      found = true;
+      return targetLine;
+    }
+    return line;
+  });
+  if (!found) {
+    out.push('', '; Managed by DVSwitch Console (EchoLink)', targetLine);
+  }
+  return out.join('\n');
+}
+
+export function patchIaxBindPort(existingConf: string, iaxPort: number): string {
+  const lines = existingConf.split(/\r?\n/);
+  let inGeneral = false;
+  let replaced = false;
+  const out: string[] = [];
+
+  for (const line of lines) {
+    const sectionMatch = line.match(/^\s*\[([^\]]+)\]\s*$/);
+    if (sectionMatch) {
+      if (inGeneral && !replaced) {
+        out.push(`bindport = ${iaxPort}`);
+        replaced = true;
+      }
+      inGeneral = sectionMatch[1].trim().toLowerCase() === 'general';
+      out.push(line);
+      continue;
+    }
+    if (inGeneral && /^\s*;?\s*bindport\s*=/i.test(line)) {
+      out.push(`bindport = ${iaxPort}`);
+      replaced = true;
+      continue;
+    }
+    out.push(line);
+  }
+  if (inGeneral && !replaced) {
+    out.push(`bindport = ${iaxPort}`);
+  }
+  return out.join('\n');
 }
 
 export function generateWebGuiServiceUnit(options: InstallerOptions): string {

@@ -7,6 +7,7 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import type {
+  AllStarConfig,
   AudioStreamTelemetry,
   BridgeConfig,
   ConsoleSnapshot,
@@ -23,8 +24,12 @@ import {
   generateAllRemoteAslRptConf,
   generateAnalogBridgeIni,
   generateAnalogBridgeTemplateUnit,
+  generateAslHttpRegistrationsConf,
+  generateAslNodeRptConf,
   generateDebian13InstallerScript,
   generateDvswitchIni,
+  generateEchoLinkConf,
+  generateEchoLinkModulesSnippet,
   generateLocalAslRptConf,
   generateMmdvmBridgeIni,
   generateRemoteAslRptConfSnippet,
@@ -35,6 +40,8 @@ import {
   getBridgeInstanceSlug,
   getYsfCallsignParts,
   isLocalAslBridge,
+  patchAsteriskModulesConfForEchoLink,
+  patchIaxBindPort,
   patchYsfGatewayIniCallsign,
 } from './src/lib/generators.ts';
 import {
@@ -107,6 +114,7 @@ function detectHostEnvironment(): HostEnvironment {
 function createInitialState(): {
   station: StationIdentity;
   bridges: BridgeConfig[];
+  allstar: AllStarConfig;
   installer: InstallerOptions;
   services: ServiceUnit[];
   heard: HeardEntry[];
@@ -223,6 +231,43 @@ function createInitialState(): {
         minTxTimeMs: 2500,
       },
     ],
+    allstar: {
+      nodeNumber: '1999',
+      nodePassword: '',
+      registrationServer: 'register.allstarlink.org',
+      enableHttpRegistration: true,
+      iaxPort: 4569,
+      rxChannel: 'usrp',
+      duplex: 0,
+      idRecording: '|iW1AW/R',
+      idTimeSec: 540,
+      politeIdMs: 30000,
+      hangTimeMs: 100,
+      txTimeoutSec: 180,
+      statpostEnabled: true,
+      statpostUrl: 'http://stats.allstarlink.org/uhandler',
+      echolink: {
+        enabled: false,
+        callsign: 'W1AW-L',
+        password: '',
+        nodeNumber: '',
+        astNode: '1999',
+        sysopName: 'Station Operator',
+        qth: 'Newington, CT',
+        email: '',
+        maxStations: 20,
+        rtcpTimeout: 10,
+        confMode: false,
+        server1: 'nasouth.echolink.org',
+        server2: 'naeast.echolink.org',
+        server3: 'servers.echolink.org',
+        erxGain: -3,
+        etxGain: 3,
+        eannMode: 2,
+        permit: '',
+        deny: '',
+      },
+    },
     installer: {
       architecture: 'amd64',
       installMmdvmBridge: true,
@@ -447,6 +492,14 @@ function loadState() {
           ...defaults,
           ...parsed,
           bridges,
+          allstar: {
+            ...defaults.allstar,
+            ...(parsed.allstar ?? {}),
+            echolink: {
+              ...defaults.allstar.echolink,
+              ...(parsed.allstar?.echolink ?? {}),
+            },
+          },
           installer: {
             ...defaults.installer,
             ...(parsed.installer ?? {}),
@@ -706,6 +759,121 @@ async function tuneLiveBridgeTarget(bridge: BridgeConfig, cleanTg: string): Prom
       // Best effort async tune
     });
   }
+}
+
+async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<DeployConfigResult> {
+  const writtenFiles: string[] = [];
+  const restartedServices: string[] = [];
+  const warnings: string[] = [];
+  const isRootLinux =
+    process.platform === 'linux' &&
+    typeof process.getuid === 'function' &&
+    process.getuid() === 0 &&
+    process.env.DVSWITCH_LIVE_MODE === 'true';
+  const hasAsteriskDir = isRootLinux && fs.existsSync('/etc/asterisk');
+  const targetDir = hasAsteriskDir ? '/etc/asterisk' : DEPLOYED_CONFIG_DIR;
+
+  const nodeRptContent = generateAslNodeRptConf(state.station, state.allstar, state.bridges);
+  const httpRegContent = generateAslHttpRegistrationsConf(state.allstar);
+  const echolinkContent = generateEchoLinkConf(state.station, state.allstar);
+  const modulesSnippet = generateEchoLinkModulesSnippet(state.allstar);
+
+  const writeFileSafe = (filePath: string, content: string) => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, content, 'utf8');
+    writtenFiles.push(filePath);
+  };
+
+  try {
+    if (hasAsteriskDir) {
+      writeFileSafe('/etc/asterisk/rpt.d/dvswitch-asl-node.conf', nodeRptContent);
+      if (fs.existsSync('/etc/asterisk/rpt.conf')) {
+        const rptConf = fs.readFileSync('/etc/asterisk/rpt.conf', 'utf8');
+        if (!/^#tryinclude\s+rpt\.d\/\*\.conf/m.test(rptConf)) {
+          fs.appendFileSync('/etc/asterisk/rpt.conf', '\n#tryinclude rpt.d/*.conf\n', 'utf8');
+        }
+      }
+
+      if (state.allstar.enableHttpRegistration && state.allstar.nodePassword.trim()) {
+        writeFileSafe('/etc/asterisk/rpt_http_registrations.conf', httpRegContent);
+      }
+
+      if (fs.existsSync('/etc/asterisk/iax.conf')) {
+        const currentIax = fs.readFileSync('/etc/asterisk/iax.conf', 'utf8');
+        const patchedIax = patchIaxBindPort(currentIax, state.allstar.iaxPort);
+        if (patchedIax !== currentIax) {
+          writeFileSafe('/etc/asterisk/iax.conf', patchedIax);
+        }
+      }
+
+      if (state.allstar.echolink.enabled) {
+        writeFileSafe('/etc/asterisk/echolink.conf', echolinkContent);
+      }
+
+      if (fs.existsSync('/etc/asterisk/modules.conf')) {
+        const currentModules = fs.readFileSync('/etc/asterisk/modules.conf', 'utf8');
+        const patchedModules = patchAsteriskModulesConfForEchoLink(
+          currentModules,
+          state.allstar.echolink.enabled
+        );
+        if (patchedModules !== currentModules) {
+          writeFileSafe('/etc/asterisk/modules.conf', patchedModules);
+        }
+      }
+
+      // Open EchoLink & IAX2 ports in UFW if active
+      try {
+        await execFileAsync('ufw', ['allow', `${state.allstar.iaxPort}/udp`, 'comment', 'AllStarLink 3 IAX2']);
+        if (state.allstar.echolink.enabled) {
+          await execFileAsync('ufw', ['allow', '5198:5199/udp', 'comment', 'EchoLink RTP/RTCP']);
+          await execFileAsync('ufw', ['allow', '5200/tcp', 'comment', 'EchoLink Directory']);
+        }
+      } catch {
+        // UFW may not be installed yet — non-fatal
+      }
+    } else {
+      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'dvswitch-asl-node.conf'), nodeRptContent);
+      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'rpt_http_registrations.conf'), httpRegContent);
+      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'echolink.conf'), echolinkContent);
+      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'modules-echolink.conf'), modulesSnippet);
+    }
+  } catch (err) {
+    warnings.push(`ASL3/EchoLink config write error: ${(err as Error).message}`);
+  }
+
+  if (restartAsterisk) {
+    if (hasAsteriskDir) {
+      try {
+        await execFileAsync('systemctl', ['restart', 'asterisk.service']);
+        restartedServices.push('asterisk.service');
+      } catch (err) {
+        warnings.push(`Failed to restart asterisk.service: ${(err as Error).message}`);
+      }
+    } else {
+      const svc = state.services.find((s) => s.unit === 'asterisk.service');
+      if (svc) {
+        svc.status = 'running';
+        svc.uptimeSec = 1;
+        restartedServices.push('asterisk.service');
+      }
+    }
+  }
+
+  appendLog(
+    'asterisk.service',
+    warnings.length > 0 ? 'WARN' : 'INFO',
+    `Applied ASL3 node ${state.allstar.nodeNumber} config (EchoLink ${state.allstar.echolink.enabled ? `enabled as ${state.allstar.echolink.callsign}` : 'disabled'}) — ${writtenFiles.length} file(s) written`
+  );
+  persistState();
+
+  return {
+    deployedAt: new Date().toISOString(),
+    mode: hasAsteriskDir ? 'live-debian' : 'workbench',
+    targetDir,
+    writtenFiles,
+    restartedServices,
+    warnings,
+  };
 }
 
 async function deployAllConfigurations(restartServices: boolean): Promise<DeployConfigResult> {
@@ -1238,12 +1406,163 @@ async function startServer() {
       host: hostEnv,
       station: state.station,
       bridges: state.bridges,
+      allstar: state.allstar,
       installer: state.installer,
       services: state.services,
       heard: state.heard,
       logs: state.logs,
     };
     res.json(snapshot);
+  });
+
+  app.put('/api/allstar', (req, res) => {
+    const patch = req.body as Partial<AllStarConfig>;
+    if (!patch || typeof patch !== 'object') {
+      res.status(400).json({ error: 'Invalid AllStarLink configuration payload' });
+      return;
+    }
+
+    const rawIaxPort = Number(patch.iaxPort ?? state.allstar.iaxPort);
+    const validIaxPort =
+      Number.isInteger(rawIaxPort) && rawIaxPort >= 1 && rawIaxPort <= 65535
+        ? rawIaxPort
+        : state.allstar.iaxPort;
+
+    const rawDuplex = Number(patch.duplex ?? state.allstar.duplex);
+    const validDuplex =
+      rawDuplex === 0 || rawDuplex === 1 || rawDuplex === 2 || rawDuplex === 3 || rawDuplex === 4
+        ? rawDuplex
+        : state.allstar.duplex;
+
+    const elPatch = patch.echolink ?? ({} as Partial<AllStarConfig['echolink']>);
+    const rawEann = Number(elPatch.eannMode ?? state.allstar.echolink.eannMode);
+    const validEann = rawEann === 1 || rawEann === 2 || rawEann === 3 ? rawEann : state.allstar.echolink.eannMode;
+
+    const cleanNode =
+      typeof patch.nodeNumber === 'string'
+        ? patch.nodeNumber.replace(/\D/g, '').slice(0, 7) || state.allstar.nodeNumber
+        : state.allstar.nodeNumber;
+
+    state.allstar = {
+      ...state.allstar,
+      nodeNumber: cleanNode,
+      nodePassword:
+        typeof patch.nodePassword === 'string'
+          ? patch.nodePassword.trim().slice(0, 64)
+          : state.allstar.nodePassword,
+      registrationServer:
+        typeof patch.registrationServer === 'string'
+          ? patch.registrationServer.trim().slice(0, 128) || 'register.allstarlink.org'
+          : state.allstar.registrationServer,
+      enableHttpRegistration:
+        typeof patch.enableHttpRegistration === 'boolean'
+          ? patch.enableHttpRegistration
+          : state.allstar.enableHttpRegistration,
+      iaxPort: validIaxPort,
+      rxChannel:
+        patch.rxChannel === 'usrp' ||
+        patch.rxChannel === 'dahdi-pseudo' ||
+        patch.rxChannel === 'simpleusb' ||
+        patch.rxChannel === 'usbradio'
+          ? patch.rxChannel
+          : state.allstar.rxChannel,
+      duplex: validDuplex,
+      idRecording:
+        typeof patch.idRecording === 'string'
+          ? patch.idRecording.trim().slice(0, 64)
+          : state.allstar.idRecording,
+      idTimeSec: Math.max(60, Math.min(3600, Number(patch.idTimeSec ?? state.allstar.idTimeSec))),
+      politeIdMs: Math.max(0, Math.min(120000, Number(patch.politeIdMs ?? state.allstar.politeIdMs))),
+      hangTimeMs: Math.max(0, Math.min(10000, Number(patch.hangTimeMs ?? state.allstar.hangTimeMs))),
+      txTimeoutSec: Math.max(30, Math.min(1800, Number(patch.txTimeoutSec ?? state.allstar.txTimeoutSec))),
+      statpostEnabled:
+        typeof patch.statpostEnabled === 'boolean'
+          ? patch.statpostEnabled
+          : state.allstar.statpostEnabled,
+      statpostUrl:
+        typeof patch.statpostUrl === 'string'
+          ? patch.statpostUrl.trim().slice(0, 160)
+          : state.allstar.statpostUrl,
+      echolink: {
+        ...state.allstar.echolink,
+        enabled:
+          typeof elPatch.enabled === 'boolean'
+            ? elPatch.enabled
+            : state.allstar.echolink.enabled,
+        callsign:
+          typeof elPatch.callsign === 'string'
+            ? elPatch.callsign.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 12)
+            : state.allstar.echolink.callsign,
+        password:
+          typeof elPatch.password === 'string'
+            ? elPatch.password.trim().slice(0, 64)
+            : state.allstar.echolink.password,
+        nodeNumber:
+          typeof elPatch.nodeNumber === 'string'
+            ? elPatch.nodeNumber.replace(/\D/g, '').slice(0, 7)
+            : state.allstar.echolink.nodeNumber,
+        astNode:
+          typeof elPatch.astNode === 'string'
+            ? elPatch.astNode.replace(/\D/g, '').slice(0, 7) || cleanNode
+            : state.allstar.echolink.astNode,
+        sysopName:
+          typeof elPatch.sysopName === 'string'
+            ? elPatch.sysopName.trim().slice(0, 64)
+            : state.allstar.echolink.sysopName,
+        qth:
+          typeof elPatch.qth === 'string'
+            ? elPatch.qth.trim().slice(0, 64)
+            : state.allstar.echolink.qth,
+        email:
+          typeof elPatch.email === 'string'
+            ? elPatch.email.trim().slice(0, 96)
+            : state.allstar.echolink.email,
+        maxStations: Math.max(1, Math.min(200, Number(elPatch.maxStations ?? state.allstar.echolink.maxStations))),
+        rtcpTimeout: Math.max(5, Math.min(60, Number(elPatch.rtcpTimeout ?? state.allstar.echolink.rtcpTimeout))),
+        confMode:
+          typeof elPatch.confMode === 'boolean'
+            ? elPatch.confMode
+            : state.allstar.echolink.confMode,
+        server1:
+          typeof elPatch.server1 === 'string'
+            ? elPatch.server1.trim().slice(0, 96) || 'nasouth.echolink.org'
+            : state.allstar.echolink.server1,
+        server2:
+          typeof elPatch.server2 === 'string'
+            ? elPatch.server2.trim().slice(0, 96) || 'naeast.echolink.org'
+            : state.allstar.echolink.server2,
+        server3:
+          typeof elPatch.server3 === 'string'
+            ? elPatch.server3.trim().slice(0, 96) || 'servers.echolink.org'
+            : state.allstar.echolink.server3,
+        erxGain: Math.max(-12, Math.min(12, Number(elPatch.erxGain ?? state.allstar.echolink.erxGain))),
+        etxGain: Math.max(-12, Math.min(12, Number(elPatch.etxGain ?? state.allstar.echolink.etxGain))),
+        eannMode: validEann,
+        permit:
+          typeof elPatch.permit === 'string'
+            ? elPatch.permit.trim().toUpperCase().slice(0, 200)
+            : state.allstar.echolink.permit,
+        deny:
+          typeof elPatch.deny === 'string'
+            ? elPatch.deny.trim().toUpperCase().slice(0, 200)
+            : state.allstar.echolink.deny,
+      },
+    };
+
+    state.installer.aslIaxPort = validIaxPort;
+    appendLog(
+      'asterisk.service',
+      'INFO',
+      `Saved ASL3 configuration (Node ${state.allstar.nodeNumber}, IAX2 UDP ${state.allstar.iaxPort}, EchoLink ${state.allstar.echolink.enabled ? state.allstar.echolink.callsign : 'disabled'})`
+    );
+    persistState();
+    res.json(state.allstar);
+  });
+
+  app.post('/api/allstar/deploy', async (req, res) => {
+    const restartAsterisk = req.body?.restartAsterisk !== false;
+    const result = await deployAllStarConfigurations(restartAsterisk);
+    res.json(result);
   });
 
   app.put('/api/station', (req, res) => {
@@ -1913,6 +2232,30 @@ async function startServer() {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.setHeader('Content-Disposition', 'attachment; filename="dvswitch-usrp.conf"');
         res.send(generateLocalAslRptConf(state.station, state.bridges));
+        return;
+      }
+      case 'dvswitch-asl-node.conf': {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="dvswitch-asl-node.conf"');
+        res.send(generateAslNodeRptConf(state.station, state.allstar, state.bridges));
+        return;
+      }
+      case 'rpt_http_registrations.conf': {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="rpt_http_registrations.conf"');
+        res.send(generateAslHttpRegistrationsConf(state.allstar));
+        return;
+      }
+      case 'echolink.conf': {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="echolink.conf"');
+        res.send(generateEchoLinkConf(state.station, state.allstar));
+        return;
+      }
+      case 'modules-echolink.conf': {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="modules-echolink.conf"');
+        res.send(generateEchoLinkModulesSnippet(state.allstar));
         return;
       }
       default:
