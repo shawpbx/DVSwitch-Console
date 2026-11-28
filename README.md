@@ -46,11 +46,9 @@ node -v && npm -v
 
 ### 2. Clone the Repository into `/opt/dvswitch-webgui`
 
-Replace `<YOUR_GITHUB_USERNAME>/<YOUR_REPO_NAME>` with your GitHub repository URL:
-
 ```bash
 sudo mkdir -p /opt/dvswitch-webgui
-sudo git clone https://github.com/<YOUR_GITHUB_USERNAME>/<YOUR_REPO_NAME>.git /opt/dvswitch-webgui
+sudo git clone https://github.com/shawpbx/DVSwitch-Console.git /opt/dvswitch-webgui
 cd /opt/dvswitch-webgui
 ```
 
