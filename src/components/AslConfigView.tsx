@@ -26,6 +26,7 @@ import type {
 import {
   detectAslUsrpPortConflicts,
   getAllStarNodes,
+  getAslNodeFileName,
   suggestNextFreeUsrpPorts,
 } from '../lib/generators';
 
@@ -33,7 +34,7 @@ interface AslConfigViewProps {
   station: StationIdentity;
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
-  onSaveAllStar: (config: AllStarConfig) => Promise<void>;
+  onSaveAllStar: (config: AllStarConfig) => Promise<{ ok: boolean; error?: string }>;
   onDeployAllStar: (restartAsterisk?: boolean) => Promise<DeployConfigResult | null>;
 }
 
@@ -108,6 +109,7 @@ export function AslConfigView({
   const [saving, setSaving] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [savedFeedback, setSavedFeedback] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [deployResult, setDeployResult] = useState<DeployConfigResult | null>(null);
 
   useEffect(() => {
@@ -128,6 +130,39 @@ export function AslConfigView({
     () => JSON.stringify(normalizeDraft(draft)) !== JSON.stringify(normalizedInitial),
     [draft, normalizedInitial]
   );
+
+  const nodeValidation = useMemo(() => {
+    const counts = new Map<string, number>();
+    const emptyIds = new Set<string>();
+    for (const n of nodes) {
+      const clean = n.nodeNumber.replace(/\D/g, '').trim();
+      if (!clean) {
+        emptyIds.add(n.id);
+      } else {
+        counts.set(clean, (counts.get(clean) ?? 0) + 1);
+      }
+    }
+    const duplicateNumbers = new Set(
+      Array.from(counts.entries())
+        .filter(([, count]) => count > 1)
+        .map(([num]) => num)
+    );
+    const messages: string[] = [];
+    if (emptyIds.size > 0) {
+      messages.push('Every ASL3 node must have a numeric node number before saving or deploying.');
+    }
+    for (const dup of duplicateNumbers) {
+      messages.push(
+        `Duplicate node number ${dup}: multiple nodes cannot share /etc/asterisk/rpt.d/${getAslNodeFileName(dup)}.`
+      );
+    }
+    return {
+      emptyIds,
+      duplicateNumbers,
+      messages,
+      hasErrors: messages.length > 0,
+    };
+  }, [nodes]);
 
   const usrpConflicts = useMemo(
     () => detectAslUsrpPortConflicts(bridges, nodes),
@@ -223,7 +258,7 @@ export function AslConfigView({
     }
 
     const freePorts = suggestNextFreeUsrpPorts(bridges, nodes);
-    const newId = `asl-node-${Date.now()}`;
+    const newId = `asl-node-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const newNode: AllStarNodeConfig = {
       id: newId,
       label: `Node ${nodes.length + 1}`,
@@ -244,6 +279,7 @@ export function AslConfigView({
       statpostUrl: 'http://stats.allstarlink.org/uhandler',
     };
 
+    setSaveError(null);
     applyNodesUpdate((curr) => [...curr, newNode]);
     setSelectedNodeId(newId);
   };
@@ -284,9 +320,18 @@ export function AslConfigView({
 
   const handleSave = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (nodeValidation.hasErrors) {
+      setSaveError(nodeValidation.messages[0]);
+      return;
+    }
+    setSaveError(null);
     setSaving(true);
     try {
-      await onSaveAllStar(normalizeDraft(draft));
+      const res = await onSaveAllStar(normalizeDraft(draft));
+      if (!res.ok) {
+        setSaveError(res.error ?? 'Failed to save AllStarLink settings.');
+        return;
+      }
       setSavedFeedback(true);
       window.setTimeout(() => setSavedFeedback(false), 2400);
     } finally {
@@ -295,10 +340,17 @@ export function AslConfigView({
   };
 
   const handleDeploy = async () => {
+    if (nodeValidation.hasErrors) {
+      setSaveError(nodeValidation.messages[0]);
+      return;
+    }
+    setSaveError(null);
     setDeploying(true);
     try {
-      if (isDirty) {
-        await onSaveAllStar(normalizeDraft(draft));
+      const saveRes = await onSaveAllStar(normalizeDraft(draft));
+      if (!saveRes.ok) {
+        setSaveError(saveRes.error ?? 'Failed to save AllStarLink settings before deploy.');
+        return;
       }
       const result = await onDeployAllStar(true);
       if (result) {
@@ -353,7 +405,7 @@ export function AslConfigView({
           </button>
           <button
             type="button"
-            disabled={saving || deploying}
+            disabled={saving || deploying || nodeValidation.hasErrors}
             onClick={() => void handleSave()}
             className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3.5 py-2 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
@@ -362,7 +414,7 @@ export function AslConfigView({
           </button>
           <button
             type="button"
-            disabled={deploying || saving}
+            disabled={deploying || saving || nodeValidation.hasErrors}
             onClick={() => void handleDeploy()}
             className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
@@ -395,6 +447,25 @@ export function AslConfigView({
               {deployResult.warnings.join(' | ')}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Duplicate / Missing Node Number Validation Alert */}
+      {(nodeValidation.hasErrors || saveError) && (
+        <div
+          role="alert"
+          className="flex items-start gap-3 rounded-md border border-[#DC2626]/50 bg-[#261114] px-4 py-3 text-xs text-[#FCA5A5]"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#EF4444]" />
+          <div>
+            <div className="font-semibold text-[#FEE2E2]">AllStarLink Node Validation Error</div>
+            <ul className="mt-1 space-y-0.5 font-mono text-[11px]">
+              {nodeValidation.messages.map((msg) => (
+                <li key={msg}>{msg}</li>
+              ))}
+              {saveError && !nodeValidation.messages.includes(saveError) && <li>{saveError}</li>}
+            </ul>
+          </div>
         </div>
       )}
 
@@ -470,6 +541,7 @@ export function AslConfigView({
               <tr className="border-b border-[#1E2734] text-[#94A3B8]">
                 <th className="px-5 py-2.5 font-medium">Node #</th>
                 <th className="px-4 py-2.5 font-medium">Label</th>
+                <th className="px-4 py-2.5 font-medium">rpt.d Config File</th>
                 <th className="px-4 py-2.5 font-medium">RX Channel / USRP Ports</th>
                 <th className="px-4 py-2.5 font-medium">Duplex</th>
                 <th className="px-4 py-2.5 font-medium">HTTP Registration</th>
@@ -479,6 +551,10 @@ export function AslConfigView({
             <tbody className="divide-y divide-[#1A222E]">
               {nodes.map((node, index) => {
                 const isSelected = node.id === selectedNode.id;
+                const cleanNum = node.nodeNumber.replace(/\D/g, '').trim();
+                const isNodeInvalid =
+                  nodeValidation.emptyIds.has(node.id) ||
+                  (cleanNum !== '' && nodeValidation.duplicateNumbers.has(cleanNum));
                 const nodeHasConflict = usrpConflicts.some((c) => c.nodeId === node.id);
                 return (
                   <tr
@@ -488,11 +564,25 @@ export function AslConfigView({
                       isSelected ? 'bg-[#17202D]' : 'hover:bg-[#141B25]'
                     }`}
                   >
-                    <td className="px-5 py-2.5 font-mono font-semibold text-[#38BDF8] tabular-nums">
-                      {node.nodeNumber || '—'}
+                    <td
+                      className={`px-5 py-2.5 font-mono font-semibold tabular-nums ${
+                        isNodeInvalid ? 'text-[#FCA5A5]' : 'text-[#38BDF8]'
+                      }`}
+                    >
+                      {cleanNum || 'Missing'}
                     </td>
                     <td className="px-4 py-2.5 text-[#EEF2F6]">
                       {node.label?.trim() || (index === 0 ? 'Primary Node' : `Node ${index + 1}`)}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-[11px] tabular-nums">
+                      {cleanNum ? (
+                        <span className={isNodeInvalid ? 'text-[#EF4444]' : 'text-[#94A3B8]'}>
+                          {getAslNodeFileName(cleanNum)}
+                          {nodeValidation.duplicateNumbers.has(cleanNum) ? ' (Duplicate)' : ''}
+                        </span>
+                      ) : (
+                        <span className="text-[#EF4444]">Enter node #</span>
+                      )}
                     </td>
                     <td className="px-4 py-2.5 font-mono tabular-nums">
                       <span className={nodeHasConflict ? 'text-[#FCA5A5]' : 'text-[#CBD5E1]'}>

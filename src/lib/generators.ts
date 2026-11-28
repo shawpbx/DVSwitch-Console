@@ -235,14 +235,22 @@ ${footer}
 
 export function generateLocalAslRptConf(
   station: StationIdentity,
-  bridges: BridgeConfig[]
+  bridges: BridgeConfig[],
+  excludeNodeNumbers?: string[]
 ): string {
-  const localBridges = bridges.filter((b) => b.enabled && isLocalAslBridge(b));
+  const excluded = new Set(
+    (excludeNodeNumbers ?? []).map((n) => n.replace(/\D/g, '')).filter(Boolean)
+  );
+  const localBridges = bridges.filter((b) => {
+    if (!b.enabled || !isLocalAslBridge(b)) return false;
+    const nodeNum = (b.aslNodeNumber?.trim() || '1999').replace(/\D/g, '');
+    return !excluded.has(nodeNum);
+  });
 
   if (localBridges.length === 0) {
     return `; /etc/asterisk/rpt.d/dvswitch-usrp.conf — Managed by DVSwitch Console
-; No enabled Analog_Bridge instances are currently configured for Local AllStarLink 3 (127.0.0.1).
-; Switch any bridge to "Local ASL3" in the Analog_Bridge.ini tab to populate local USRP stanzas here.
+; All local AllStarLink 3 nodes are managed via dedicated /etc/asterisk/rpt.d/dvswitch-asl-<node>.conf files
+; (or no additional local-target Analog_Bridge USRP nodes are configured).
 `;
   }
 
@@ -604,7 +612,15 @@ export function patchYsfGatewayIniCallsign(
 
 export function getAllStarNodes(allstar: AllStarConfig): AllStarNodeConfig[] {
   if (Array.isArray(allstar.nodes) && allstar.nodes.length > 0) {
-    return allstar.nodes;
+    const seenIds = new Set<string>();
+    return allstar.nodes.map((node, idx) => {
+      let id = (node.id ?? '').trim() || `asl-node-${idx + 1}`;
+      if (seenIds.has(id)) {
+        id = `${id}-${idx + 1}`;
+      }
+      seenIds.add(id);
+      return id === node.id ? node : { ...node, id };
+    });
   }
   return [
     {

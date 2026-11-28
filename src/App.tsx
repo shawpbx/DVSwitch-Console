@@ -270,15 +270,24 @@ export default function App() {
     setSnapshot((prev) => (prev ? { ...prev, installer: updated } : prev));
   };
 
-  const handleSaveAllStar = async (config: AllStarConfig) => {
+  const handleSaveAllStar = async (
+    config: AllStarConfig
+  ): Promise<{ ok: boolean; error?: string }> => {
     const res = await fetch('/api/allstar', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(config),
     });
     if (!res.ok) {
-      showNotice('Unable to save AllStarLink / EchoLink settings');
-      return;
+      let errMsg = 'Unable to save AllStarLink / EchoLink settings';
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body?.error) errMsg = body.error;
+      } catch {
+        // Use fallback error message
+      }
+      showNotice(errMsg);
+      return { ok: false, error: errMsg };
     }
     const updated = (await res.json()) as AllStarConfig;
     setSnapshot((prev) =>
@@ -298,6 +307,7 @@ export default function App() {
     showNotice(
       `Saved ${nodeSummary} (EchoLink ${updated.echolink.enabled ? updated.echolink.callsign : 'disabled'})`
     );
+    return { ok: true };
   };
 
   const handleDeployAllStar = async (

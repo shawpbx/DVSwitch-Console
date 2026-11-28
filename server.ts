@@ -516,9 +516,12 @@ function loadState() {
           ...b,
           aslTargetMode: b.aslTargetMode ?? (isLocalAslBridge(b) ? 'local' : 'remote'),
         }));
+        const hasSavedNodes =
+          Array.isArray(parsed.allstar?.nodes) && parsed.allstar.nodes.length > 0;
         const mergedAllstar: AllStarConfig = {
           ...defaults.allstar,
           ...(parsed.allstar ?? {}),
+          nodes: hasSavedNodes ? parsed.allstar.nodes : undefined,
           echolink: {
             ...defaults.allstar.echolink,
             ...(parsed.allstar?.echolink ?? {}),
@@ -821,14 +824,31 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
   const targetDir = hasAsteriskDir ? '/etc/asterisk' : DEPLOYED_CONFIG_DIR;
 
   const aslNodes = getAllStarNodes(state.allstar);
-  const perNodeFiles = aslNodes.map((n, index) => ({
-    nodeNumber: n.nodeNumber.trim() || String(1999 + index),
-    fileName: getAslNodeFileName(n.nodeNumber.trim() || String(1999 + index)),
-    content: generateSingleAslNodeRptConf(state.station, state.allstar, n, state.bridges, index),
-  }));
+  const perNodeFiles: { nodeNumber: string; fileName: string; content: string }[] = [];
+  const seenFileNames = new Set<string>();
+  for (let index = 0; index < aslNodes.length; index++) {
+    const n = aslNodes[index];
+    const cleanNum = n.nodeNumber.replace(/\D/g, '').slice(0, 7);
+    if (!cleanNum) {
+      warnings.push(`Skipped ASL3 node #${index + 1} because its node number is empty.`);
+      continue;
+    }
+    const fileName = getAslNodeFileName(cleanNum);
+    if (seenFileNames.has(fileName)) {
+      warnings.push(`Skipped duplicate ASL3 node ${cleanNum} so ${fileName} would not be overwritten.`);
+      continue;
+    }
+    seenFileNames.add(fileName);
+    perNodeFiles.push({
+      nodeNumber: cleanNum,
+      fileName,
+      content: generateSingleAslNodeRptConf(state.station, state.allstar, n, state.bridges, index),
+    });
+  }
   const httpRegContent = generateAslHttpRegistrationsConf(state.allstar);
   const echolinkContent = generateEchoLinkConf(state.station, state.allstar);
   const modulesSnippet = generateEchoLinkModulesSnippet(state.allstar);
+  const managedNodeNumbers = perNodeFiles.map((f) => f.nodeNumber);
 
   const writeFileSafe = (filePath: string, content: string) => {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -841,7 +861,7 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
       const rptDir = '/etc/asterisk/rpt.d';
       fs.mkdirSync(rptDir, { recursive: true });
 
-      // Remove legacy combined file and stale per-node dvswitch-asl-*.conf files
+      // Remove legacy combined file and stale per-node dvswitch-asl-*.conf files no longer in config
       const expectedFileNames = new Set(perNodeFiles.map((f) => f.fileName));
       try {
         for (const existing of fs.readdirSync(rptDir)) {
@@ -856,9 +876,17 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
         // Non-fatal cleanup
       }
 
-      // Write each ASL3 node into /etc/asterisk/rpt.d/dvswitch-asl-<node>.conf (e.g. dvswitch-asl-1999.conf)
+      // Write each ASL3 node into its own /etc/asterisk/rpt.d/dvswitch-asl-<node>.conf file
       for (const f of perNodeFiles) {
         writeFileSafe(path.join(rptDir, f.fileName), f.content);
+      }
+
+      // Keep dvswitch-usrp.conf free of duplicate stanzas for nodes already managed in dvswitch-asl-<node>.conf
+      if (state.installer.installLocalAllStarLink || fs.existsSync(path.join(rptDir, 'dvswitch-usrp.conf'))) {
+        writeFileSafe(
+          path.join(rptDir, 'dvswitch-usrp.conf'),
+          generateLocalAslRptConf(state.station, state.bridges, managedNodeNumbers)
+        );
       }
 
       // Remove default [1999] and any managed node stanzas from /etc/asterisk/rpt.conf + ensure #tryinclude rpt.d/*.conf
@@ -918,6 +946,21 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
         // UFW may not be installed yet — non-fatal
       }
     } else {
+      const expectedFileNames = new Set(perNodeFiles.map((f) => f.fileName));
+      try {
+        if (fs.existsSync(DEPLOYED_CONFIG_DIR)) {
+          for (const existing of fs.readdirSync(DEPLOYED_CONFIG_DIR)) {
+            if (
+              existing === 'dvswitch-asl-node.conf' ||
+              (/^dvswitch-asl-\d+\.conf$/.test(existing) && !expectedFileNames.has(existing))
+            ) {
+              fs.unlinkSync(path.join(DEPLOYED_CONFIG_DIR, existing));
+            }
+          }
+        }
+      } catch {
+        // Non-fatal cleanup
+      }
       for (const f of perNodeFiles) {
         writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, f.fileName), f.content);
       }
@@ -950,7 +993,7 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
   appendLog(
     'asterisk.service',
     warnings.length > 0 ? 'WARN' : 'INFO',
-    `Applied ASL3 node ${state.allstar.nodeNumber} config (EchoLink ${state.allstar.echolink.enabled ? `enabled as ${state.allstar.echolink.callsign}` : 'disabled'}) — ${writtenFiles.length} file(s) written`
+    `Applied ASL3 node(s) ${managedNodeNumbers.join(', ')} config (EchoLink ${state.allstar.echolink.enabled ? `enabled as ${state.allstar.echolink.callsign}` : 'disabled'}) — ${writtenFiles.length} file(s) written`
   );
   persistState();
 
@@ -976,7 +1019,12 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
   const mmdvmContent = generateMmdvmBridgeIni(state.station, state.bridges);
   const dvswitchContent = generateDvswitchIni(state.bridges);
   const templateUnitContent = generateAnalogBridgeTemplateUnit();
-  const localAslContent = generateLocalAslRptConf(state.station, state.bridges);
+  const managedAslNodeNumbers = getAllStarNodes(state.allstar).map((n) => n.nodeNumber);
+  const localAslContent = generateLocalAslRptConf(
+    state.station,
+    state.bridges,
+    managedAslNodeNumbers
+  );
   const includeLocalAsl = Boolean(state.installer.installLocalAllStarLink);
 
   const writeFileSafe = (filePath: string, content: string) => {
@@ -1618,23 +1666,48 @@ async function startServer() {
 
     let sanitizedNodes: AllStarNodeConfig[];
     if (incomingNodes) {
-      sanitizedNodes = incomingNodes.map((raw, idx) => {
-        const fallback = existingNodes.find((n) => n.id === raw.id) ?? existingNodes[idx] ?? existingNodes[0];
-        const cleanId =
+      const seenIds = new Set<string>();
+      const seenNodeNumbers = new Set<string>();
+      const nextNodes: AllStarNodeConfig[] = [];
+
+      for (let idx = 0; idx < incomingNodes.length; idx++) {
+        const raw = incomingNodes[idx];
+        const fallback = existingNodes.find((n) => n.id === raw.id) ?? existingNodes[idx];
+        let cleanId =
           typeof raw.id === 'string' && raw.id.trim()
             ? raw.id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)
             : `asl-node-${idx + 1}`;
-        const cleanNum =
+        if (!cleanId || seenIds.has(cleanId)) {
+          cleanId = `asl-node-${idx + 1}-${Date.now().toString(36)}`;
+        }
+        seenIds.add(cleanId);
+
+        const rawNum =
           typeof raw.nodeNumber === 'string'
-            ? raw.nodeNumber.replace(/\D/g, '').slice(0, 7) || fallback?.nodeNumber || String(1999 + idx)
-            : fallback?.nodeNumber || String(1999 + idx);
-        return {
-          id: cleanId || `asl-node-${idx + 1}`,
+            ? raw.nodeNumber.replace(/\D/g, '').slice(0, 7)
+            : fallback?.nodeNumber?.replace(/\D/g, '').slice(0, 7) || '';
+
+        if (!rawNum) {
+          res.status(400).json({
+            error: `ASL3 node #${idx + 1} is missing a numeric node number. Enter a unique node number before saving.`,
+          });
+          return;
+        }
+        if (seenNodeNumbers.has(rawNum)) {
+          res.status(400).json({
+            error: `Duplicate AllStarLink node number ${rawNum}. Each node must have a unique node number so /etc/asterisk/rpt.d/dvswitch-asl-${rawNum}.conf is not overwritten.`,
+          });
+          return;
+        }
+        seenNodeNumbers.add(rawNum);
+
+        nextNodes.push({
+          id: cleanId,
           label:
             typeof raw.label === 'string'
               ? raw.label.trim().slice(0, 48)
               : fallback?.label || (idx === 0 ? 'Primary Node' : `Node ${idx + 1}`),
-          nodeNumber: cleanNum,
+          nodeNumber: rawNum,
           nodePassword:
             typeof raw.nodePassword === 'string'
               ? raw.nodePassword.trim().slice(0, 64)
@@ -1646,7 +1719,7 @@ async function startServer() {
           enableHttpRegistration:
             typeof raw.enableHttpRegistration === 'boolean'
               ? raw.enableHttpRegistration
-              : fallback?.enableHttpRegistration ?? true,
+              : fallback?.enableHttpRegistration ?? (idx === 0),
           rxChannel: sanitizeRxChannel(raw.rxChannel, fallback?.rxChannel ?? 'usrp'),
           usrpTxPort: sanitizePort(raw.usrpTxPort, fallback?.usrpTxPort ?? 34001 + idx * 10),
           usrpRxPort: sanitizePort(raw.usrpRxPort, fallback?.usrpRxPort ?? 32001 + idx * 10),
@@ -1667,8 +1740,9 @@ async function startServer() {
             typeof raw.statpostUrl === 'string'
               ? raw.statpostUrl.trim().slice(0, 160)
               : fallback?.statpostUrl || 'http://stats.allstarlink.org/uhandler',
-        };
-      });
+        });
+      }
+      sanitizedNodes = nextNodes;
     } else {
       const cleanNode =
         typeof patch.nodeNumber === 'string'
@@ -1991,7 +2065,12 @@ async function startServer() {
           }
         }
         if (state.installer.installLocalAllStarLink && fs.existsSync('/etc/asterisk/rpt.d')) {
-          fs.writeFileSync('/etc/asterisk/rpt.d/dvswitch-usrp.conf', generateLocalAslRptConf(state.station, state.bridges), 'utf8');
+          const managedAslNums = getAllStarNodes(state.allstar).map((n) => n.nodeNumber);
+          fs.writeFileSync(
+            '/etc/asterisk/rpt.d/dvswitch-usrp.conf',
+            generateLocalAslRptConf(state.station, state.bridges, managedAslNums),
+            'utf8'
+          );
         }
       } catch (err) {
         appendLog(getAnalogBridgeUnitName(updated), 'WARN', `Could not write live INI files: ${(err as Error).message}`);
@@ -2495,7 +2574,8 @@ async function startServer() {
       case 'dvswitch-usrp.conf': {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.setHeader('Content-Disposition', 'attachment; filename="dvswitch-usrp.conf"');
-        res.send(generateLocalAslRptConf(state.station, state.bridges));
+        const managedAslNums = getAllStarNodes(state.allstar).map((n) => n.nodeNumber);
+        res.send(generateLocalAslRptConf(state.station, state.bridges, managedAslNums));
         return;
       }
       case 'dvswitch-asl-node.conf': {

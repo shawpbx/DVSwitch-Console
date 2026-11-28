@@ -184,9 +184,13 @@ export function ConfigFilesView({
         label: 'dvswitch-usrp.conf',
         fileName: 'dvswitch-usrp.conf',
         targetPath: '/etc/asterisk/rpt.d/dvswitch-usrp.conf',
-        description: 'Local ASL3 USRP loopback stanzas for all local-target bridges',
+        description: 'Local ASL3 USRP loopback stanzas for local-target bridges not already managed in dvswitch-asl-*.conf',
         downloadHref: '/api/config/dvswitch-usrp.conf',
-        content: generateLocalAslRptConf(station, bridges),
+        content: generateLocalAslRptConf(
+          station,
+          bridges,
+          getAllStarNodes(allstar).map((n) => n.nodeNumber)
+        ),
       },
       {
         id: 'remote-rpt-single',
