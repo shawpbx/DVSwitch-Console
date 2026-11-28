@@ -791,48 +791,63 @@ ${regLines.join('\n')}
 `;
 }
 
-export function generateAslNodeRptConf(
+export function getAslNodeFileName(nodeNumber: string): string {
+  const clean = nodeNumber.replace(/\D/g, '').slice(0, 7) || '1999';
+  return `dvswitch-asl-${clean}.conf`;
+}
+
+export function generateSingleAslNodeRptConf(
   station: StationIdentity,
   allstar: AllStarConfig,
-  bridges: BridgeConfig[]
+  n: AllStarNodeConfig,
+  bridges: BridgeConfig[],
+  index = 0
 ): string {
   const nodes = getAllStarNodes(allstar);
   const primaryNodeNum = nodes[0]?.nodeNumber.trim() || '1999';
   const echoTargetNode = allstar.echolink.astNode.trim() || primaryNodeNum;
+  const node = n.nodeNumber.trim() || String(1999 + index);
+  const fileName = getAslNodeFileName(node);
 
-  const stanzas = nodes.map((n, index) => {
-    const node = n.nodeNumber.trim() || String(1999 + index);
-    const matchingUsrpBridge = bridges.find(
-      (b) => isLocalAslBridge(b) && (b.aslNodeNumber?.trim() || '') === node
-    );
+  const matchingUsrpBridge = bridges.find(
+    (b) => isLocalAslBridge(b) && (b.aslNodeNumber?.trim() || '') === node
+  );
 
-    let rxChannelLine = 'rxchannel = DAHDI/pseudo';
-    if (n.rxChannel === 'usrp') {
-      const txToBridge = n.usrpTxPort ?? matchingUsrpBridge?.usrpRxPort ?? 34001 + index * 10;
-      const rxFromBridge = n.usrpRxPort ?? matchingUsrpBridge?.usrpTxPort ?? 32001 + index * 10;
-      rxChannelLine = `rxchannel = USRP/127.0.0.1:${txToBridge}:${rxFromBridge}`;
-    } else if (n.rxChannel === 'simpleusb') {
-      rxChannelLine = `rxchannel = SimpleUSB/usb_${node}`;
-    } else if (n.rxChannel === 'usbradio') {
-      rxChannelLine = `rxchannel = USBRadio/usb_${node}`;
-    }
+  let rxChannelLine = 'rxchannel = DAHDI/pseudo';
+  if (n.rxChannel === 'usrp') {
+    const txToBridge = n.usrpTxPort ?? matchingUsrpBridge?.usrpRxPort ?? 34001 + index * 10;
+    const rxFromBridge = n.usrpRxPort ?? matchingUsrpBridge?.usrpTxPort ?? 32001 + index * 10;
+    rxChannelLine = `rxchannel = USRP/127.0.0.1:${txToBridge}:${rxFromBridge}`;
+  } else if (n.rxChannel === 'simpleusb') {
+    rxChannelLine = `rxchannel = SimpleUSB/usb_${node}`;
+  } else if (n.rxChannel === 'usbradio') {
+    rxChannelLine = `rxchannel = USBRadio/usb_${node}`;
+  }
 
-    const idRec = n.idRecording.trim() || `|i${station.callsign}`;
-    const idTimeMs = Math.max(60, n.idTimeSec) * 1000;
-    const toTimeMs = Math.max(30, n.txTimeoutSec) * 1000;
-    const statpostLines = n.statpostEnabled
-      ? `statpost_url = ${n.statpostUrl.trim() || 'http://stats.allstarlink.org/uhandler'}`
-      : `; statpost_url = http://stats.allstarlink.org/uhandler`;
+  const idRec = n.idRecording.trim() || `|i${station.callsign}`;
+  const idTimeMs = Math.max(60, n.idTimeSec) * 1000;
+  const toTimeMs = Math.max(30, n.txTimeoutSec) * 1000;
+  const statpostLines = n.statpostEnabled
+    ? `statpost_url = ${n.statpostUrl.trim() || 'http://stats.allstarlink.org/uhandler'}`
+    : `; statpost_url = http://stats.allstarlink.org/uhandler`;
 
-    const isEchoNode = node === echoTargetNode;
-    const echolinkLines = isEchoNode
-      ? allstar.echolink.enabled
-        ? `\n; EchoLink (chan_echolink.so) audio & telemetry settings\nerxgain = ${allstar.echolink.erxGain.toFixed(1)}\netxgain = ${allstar.echolink.etxGain.toFixed(1)}\neannmode = ${allstar.echolink.eannMode}`
-        : `\n; EchoLink disabled (enable in ASL Configuration tab to add erxgain/etxgain/eannmode)`
-      : '';
+  const isEchoNode = node === echoTargetNode;
+  const echolinkLines = isEchoNode
+    ? allstar.echolink.enabled
+      ? `\n; EchoLink (chan_echolink.so) audio & telemetry settings\nerxgain = ${allstar.echolink.erxGain.toFixed(1)}\netxgain = ${allstar.echolink.etxGain.toFixed(1)}\neannmode = ${allstar.echolink.eannMode}`
+      : `\n; EchoLink disabled (enable in ASL Configuration tab to add erxgain/etxgain/eannmode)`
+    : '';
 
-    const labelHeader = n.label?.trim() ? `; Node ${node} — ${n.label.trim()}\n` : '';
-    return `${labelHeader}[${node}](node-main)
+  const labelSuffix = n.label?.trim() ? ` — ${n.label.trim()}` : '';
+
+  return `; ==============================================================================
+; /etc/asterisk/rpt.d/${fileName} — AllStarLink 3 (ASL3) Node ${node}${labelSuffix}
+; Station: ${station.callsign} (${station.location})
+; Included automatically via "#tryinclude rpt.d/*.conf" in /etc/asterisk/rpt.conf
+; (Default [${node}] stanza is removed from /etc/asterisk/rpt.conf on deploy)
+; ==============================================================================
+
+[${node}](node-main)
 ${rxChannelLine}
 duplex = ${n.duplex}
 idrecording = ${idRec}
@@ -843,16 +858,59 @@ totime = ${toTimeMs}
 nounkeyct = 0
 holdofftelem = 0
 telemdefault = 1
-${statpostLines}${echolinkLines}`;
-  });
-
-  return `; ==============================================================================
-; /etc/asterisk/rpt.d/dvswitch-asl-node.conf — AllStarLink 3 (ASL3) Node Config
-; Station: ${station.callsign} (${station.location}) · ${nodes.length} Node(s): ${nodes.map((n) => n.nodeNumber.trim() || '1999').join(', ')}
-; ==============================================================================
-
-${stanzas.join('\n\n')}
+${statpostLines}${echolinkLines}
 `;
+}
+
+export function removeNodesFromRptConf(
+  existingRptConf: string,
+  nodeNumbers: string[]
+): string {
+  const targets = new Set(
+    nodeNumbers.map((n) => n.replace(/\D/g, '')).filter(Boolean)
+  );
+  if (targets.size === 0) return existingRptConf;
+
+  const lines = existingRptConf.split('\n');
+  const out: string[] = [];
+  let skipping = false;
+
+  for (const line of lines) {
+    const sectionMatch = line.match(/^\s*\[([^\]]+)\]/);
+    if (sectionMatch) {
+      const sectionName = sectionMatch[1].trim();
+      if (targets.has(sectionName)) {
+        skipping = true;
+        continue;
+      }
+      skipping = false;
+    } else if (/^\s*#(?:try)?include\b/i.test(line)) {
+      skipping = false;
+    }
+
+    if (!skipping) {
+      out.push(line);
+    }
+  }
+
+  // Collapse 3+ consecutive blank lines caused by stanza removal
+  let cleaned = out.join('\n').replace(/\n{3,}/g, '\n\n');
+  if (!/^#tryinclude\s+rpt\.d\/\*\.conf/m.test(cleaned)) {
+    cleaned = `${cleaned.trimEnd()}\n\n#tryinclude rpt.d/*.conf\n`;
+  }
+  return cleaned;
+}
+
+export function generateAslNodeRptConf(
+  station: StationIdentity,
+  allstar: AllStarConfig,
+  bridges: BridgeConfig[]
+): string {
+  const nodes = getAllStarNodes(allstar);
+  return nodes
+    .map((n, index) => generateSingleAslNodeRptConf(station, allstar, n, bridges, index).trimEnd())
+    .join('\n\n')
+    .concat('\n');
 }
 
 export function generateEchoLinkConf(
@@ -1226,9 +1284,29 @@ cat > /etc/asterisk/rpt.d/dvswitch-usrp.conf << 'EOF'
 ${localAslRptConf.trimEnd()}
 EOF
 
-if [[ -f /etc/asterisk/rpt.conf ]] && ! grep -qE '^#tryinclude[[:space:]]+rpt\\.d/\\*\\.conf' /etc/asterisk/rpt.conf; then
-  printf '\\n#tryinclude rpt.d/*.conf\\n' >> /etc/asterisk/rpt.conf
-  echo "    Added #tryinclude rpt.d/*.conf to /etc/asterisk/rpt.conf"
+if [[ -f /etc/asterisk/rpt.conf ]]; then
+  cp -n /etc/asterisk/rpt.conf /etc/asterisk/rpt.conf.dvswitch.bak || true
+  python3 - << 'PYEOF'
+import pathlib, re
+p = pathlib.Path('/etc/asterisk/rpt.conf')
+lines = p.read_text().splitlines()
+out, skipping = [], False
+for line in lines:
+    m = re.match(r'^\\s*\\[([^\\]]+)\\]', line)
+    if m:
+        skipping = (m.group(1).strip() == '1999')
+        if skipping:
+            continue
+    elif re.match(r'^\\s*#(?:try)?include\\b', line, re.I):
+        skipping = False
+    if not skipping:
+        out.append(line)
+text = re.sub(r'\\n{3,}', '\\n\\n', '\\n'.join(out))
+if not re.search(r'^#tryinclude\\s+rpt\\.d/\\*\\.conf', text, re.M):
+    text = text.rstrip() + '\\n\\n#tryinclude rpt.d/*.conf\\n'
+p.write_text(text)
+PYEOF
+  echo "    Cleaned default [1999] stanza from /etc/asterisk/rpt.conf and ensured #tryinclude rpt.d/*.conf"
 fi
 `
     : ''

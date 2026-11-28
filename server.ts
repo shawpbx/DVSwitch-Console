@@ -34,17 +34,20 @@ import {
   generateLocalAslRptConf,
   generateMmdvmBridgeIni,
   generateRemoteAslRptConfSnippet,
+  generateSingleAslNodeRptConf,
   generateWebGuiServiceUnit,
   generateYsfGatewayIni,
   getAllStarNodes,
   getAnalogBridgeFileName,
   getAnalogBridgeUnitName,
+  getAslNodeFileName,
   getBridgeInstanceSlug,
   getYsfCallsignParts,
   isLocalAslBridge,
   patchAsteriskModulesConfForEchoLink,
   patchIaxBindPort,
   patchYsfGatewayIniCallsign,
+  removeNodesFromRptConf,
 } from './src/lib/generators.ts';
 import {
   getHostDirectory,
@@ -648,7 +651,7 @@ function syncAnalogBridgeServices() {
     cpuPct: prevAsterisk ? prevAsterisk.cpuPct : 1.4,
     uptimeSec: prevAsterisk ? prevAsterisk.uptimeSec : 184340,
     ports: aslPorts,
-    configPath: '/etc/asterisk/rpt.d/dvswitch-asl-node.conf',
+    configPath: `/etc/asterisk/rpt.d/${getAslNodeFileName(aslNodeList[0] || '1999')}`,
   });
 
   if (state.installer.installLocalAllStarLink && state.installer.installAllmon3) {
@@ -817,7 +820,12 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
   const hasAsteriskDir = isRootLinux && fs.existsSync('/etc/asterisk');
   const targetDir = hasAsteriskDir ? '/etc/asterisk' : DEPLOYED_CONFIG_DIR;
 
-  const nodeRptContent = generateAslNodeRptConf(state.station, state.allstar, state.bridges);
+  const aslNodes = getAllStarNodes(state.allstar);
+  const perNodeFiles = aslNodes.map((n, index) => ({
+    nodeNumber: n.nodeNumber.trim() || String(1999 + index),
+    fileName: getAslNodeFileName(n.nodeNumber.trim() || String(1999 + index)),
+    content: generateSingleAslNodeRptConf(state.station, state.allstar, n, state.bridges, index),
+  }));
   const httpRegContent = generateAslHttpRegistrationsConf(state.allstar);
   const echolinkContent = generateEchoLinkConf(state.station, state.allstar);
   const modulesSnippet = generateEchoLinkModulesSnippet(state.allstar);
@@ -830,15 +838,46 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
 
   try {
     if (hasAsteriskDir) {
-      writeFileSafe('/etc/asterisk/rpt.d/dvswitch-asl-node.conf', nodeRptContent);
+      const rptDir = '/etc/asterisk/rpt.d';
+      fs.mkdirSync(rptDir, { recursive: true });
+
+      // Remove legacy combined file and stale per-node dvswitch-asl-*.conf files
+      const expectedFileNames = new Set(perNodeFiles.map((f) => f.fileName));
+      try {
+        for (const existing of fs.readdirSync(rptDir)) {
+          if (
+            existing === 'dvswitch-asl-node.conf' ||
+            (/^dvswitch-asl-\d+\.conf$/.test(existing) && !expectedFileNames.has(existing))
+          ) {
+            fs.unlinkSync(path.join(rptDir, existing));
+          }
+        }
+      } catch {
+        // Non-fatal cleanup
+      }
+
+      // Write each ASL3 node into /etc/asterisk/rpt.d/dvswitch-asl-<node>.conf (e.g. dvswitch-asl-1999.conf)
+      for (const f of perNodeFiles) {
+        writeFileSafe(path.join(rptDir, f.fileName), f.content);
+      }
+
+      // Remove default [1999] and any managed node stanzas from /etc/asterisk/rpt.conf + ensure #tryinclude rpt.d/*.conf
       if (fs.existsSync('/etc/asterisk/rpt.conf')) {
-        const rptConf = fs.readFileSync('/etc/asterisk/rpt.conf', 'utf8');
-        if (!/^#tryinclude\s+rpt\.d\/\*\.conf/m.test(rptConf)) {
-          fs.appendFileSync('/etc/asterisk/rpt.conf', '\n#tryinclude rpt.d/*.conf\n', 'utf8');
+        const currentRpt = fs.readFileSync('/etc/asterisk/rpt.conf', 'utf8');
+        const backupPath = '/etc/asterisk/rpt.conf.dvswitch.bak';
+        if (!fs.existsSync(backupPath)) {
+          fs.writeFileSync(backupPath, currentRpt, 'utf8');
+        }
+        const nodesToStrip = Array.from(
+          new Set(['1999', ...perNodeFiles.map((f) => f.nodeNumber)])
+        );
+        const cleanedRpt = removeNodesFromRptConf(currentRpt, nodesToStrip);
+        if (cleanedRpt !== currentRpt) {
+          writeFileSafe('/etc/asterisk/rpt.conf', cleanedRpt);
         }
       }
 
-      const anyHttpReg = getAllStarNodes(state.allstar).some(
+      const anyHttpReg = aslNodes.some(
         (n) => n.enableHttpRegistration && n.nodePassword.trim()
       );
       if (anyHttpReg) {
@@ -879,7 +918,9 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
         // UFW may not be installed yet — non-fatal
       }
     } else {
-      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'dvswitch-asl-node.conf'), nodeRptContent);
+      for (const f of perNodeFiles) {
+        writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, f.fileName), f.content);
+      }
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'rpt_http_registrations.conf'), httpRegContent);
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'echolink.conf'), echolinkContent);
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'modules-echolink.conf'), modulesSnippet);
@@ -979,9 +1020,21 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         try {
           writeFileSafe('/etc/asterisk/rpt.d/dvswitch-usrp.conf', localAslContent);
           if (fs.existsSync('/etc/asterisk/rpt.conf')) {
-            const rptConf = fs.readFileSync('/etc/asterisk/rpt.conf', 'utf8');
-            if (!/^#tryinclude\s+rpt\.d\/\*\.conf/m.test(rptConf)) {
-              fs.appendFileSync('/etc/asterisk/rpt.conf', '\n#tryinclude rpt.d/*.conf\n', 'utf8');
+            const currentRpt = fs.readFileSync('/etc/asterisk/rpt.conf', 'utf8');
+            const backupPath = '/etc/asterisk/rpt.conf.dvswitch.bak';
+            if (!fs.existsSync(backupPath)) {
+              fs.writeFileSync(backupPath, currentRpt, 'utf8');
+            }
+            const localNodesToStrip = [
+              '1999',
+              ...enabledBridges
+                .filter((b) => isLocalAslBridge(b))
+                .map((b) => b.aslNodeNumber?.trim() || '')
+                .filter(Boolean),
+            ];
+            const cleanedRpt = removeNodesFromRptConf(currentRpt, localNodesToStrip);
+            if (cleanedRpt !== currentRpt) {
+              writeFileSafe('/etc/asterisk/rpt.conf', cleanedRpt);
             }
           }
         } catch (aslErr) {
@@ -2446,8 +2499,22 @@ async function startServer() {
         return;
       }
       case 'dvswitch-asl-node.conf': {
+        const reqNodeNum = typeof req.query.nodeNumber === 'string' ? req.query.nodeNumber.replace(/\D/g, '') : '';
+        const allNodes = getAllStarNodes(state.allstar);
+        const matchedIndex = reqNodeNum
+          ? allNodes.findIndex((n) => n.nodeNumber.trim() === reqNodeNum)
+          : -1;
+        if (matchedIndex >= 0) {
+          const matchedNode = allNodes[matchedIndex];
+          const fileName = getAslNodeFileName(matchedNode.nodeNumber);
+          res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+          res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+          res.send(generateSingleAslNodeRptConf(state.station, state.allstar, matchedNode, state.bridges, matchedIndex));
+          return;
+        }
+        const primaryFile = getAslNodeFileName(allNodes[0]?.nodeNumber || '1999');
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        res.setHeader('Content-Disposition', 'attachment; filename="dvswitch-asl-node.conf"');
+        res.setHeader('Content-Disposition', `attachment; filename="${primaryFile}"`);
         res.send(generateAslNodeRptConf(state.station, state.allstar, state.bridges));
         return;
       }

@@ -19,16 +19,18 @@ import {
   generateAnalogBridgeIni,
   generateAnalogBridgeTemplateUnit,
   generateAslHttpRegistrationsConf,
-  generateAslNodeRptConf,
   generateDvswitchIni,
   generateEchoLinkConf,
   generateEchoLinkModulesSnippet,
   generateLocalAslRptConf,
   generateMmdvmBridgeIni,
   generateRemoteAslRptConfSnippet,
+  generateSingleAslNodeRptConf,
   generateWebGuiServiceUnit,
   generateYsfGatewayIni,
+  getAllStarNodes,
   getAnalogBridgeFileName,
+  getAslNodeFileName,
   getBridgeInstanceSlug,
 } from '../lib/generators';
 
@@ -41,20 +43,7 @@ interface ConfigFilesViewProps {
   onSelectBridge: (id: string) => void;
 }
 
-type ConfigFileId =
-  | 'analog-bridge-ini'
-  | 'mmdvm-bridge-ini'
-  | 'dvswitch-ini'
-  | 'ysfgateway-ini'
-  | 'echolink-conf'
-  | 'asl-node-conf'
-  | 'asl-http-reg-conf'
-  | 'modules-echolink-conf'
-  | 'local-asl-usrp-conf'
-  | 'remote-rpt-single'
-  | 'remote-rpt-all'
-  | 'analog-bridge-unit'
-  | 'webgui-unit';
+type ConfigFileId = string;
 
 type ConfigCategory = 'dvswitch' | 'allstar' | 'systemd';
 
@@ -155,16 +144,20 @@ export function ConfigFilesView({
         downloadHref: '/api/config/echolink.conf',
         content: generateEchoLinkConf(station, allstar),
       },
-      {
-        id: 'asl-node-conf',
-        category: 'allstar',
-        label: 'dvswitch-asl-node.conf',
-        fileName: 'dvswitch-asl-node.conf',
-        targetPath: '/etc/asterisk/rpt.d/dvswitch-asl-node.conf',
-        description: 'Primary AllStarLink 3 node stanza, duplex, timers, and EchoLink gains',
-        downloadHref: '/api/config/dvswitch-asl-node.conf',
-        content: generateAslNodeRptConf(station, allstar, bridges),
-      },
+      ...getAllStarNodes(allstar).map((aslNode, idx): ConfigFileMeta => {
+        const nodeNum = aslNode.nodeNumber.trim() || String(1999 + idx);
+        const fileName = getAslNodeFileName(nodeNum);
+        return {
+          id: `asl-node-${aslNode.id}`,
+          category: 'allstar',
+          label: fileName,
+          fileName,
+          targetPath: `/etc/asterisk/rpt.d/${fileName}`,
+          description: `ASL3 node ${nodeNum}${aslNode.label?.trim() ? ` (${aslNode.label.trim()})` : ''} stanza (removed from /etc/asterisk/rpt.conf on deploy)`,
+          downloadHref: `/api/config/dvswitch-asl-node.conf?nodeNumber=${encodeURIComponent(nodeNum)}`,
+          content: generateSingleAslNodeRptConf(station, allstar, aslNode, bridges, idx),
+        };
+      }),
       {
         id: 'asl-http-reg-conf',
         category: 'allstar',

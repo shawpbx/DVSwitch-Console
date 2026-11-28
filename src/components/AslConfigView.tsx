@@ -551,8 +551,12 @@ export function AslConfigView({
                   Node {selectedNode.nodeNumber || 'New'} Configuration
                 </h3>
                 <p className="text-xs text-[#94A3B8]">
-                  Stanza settings written to <span className="font-mono">dvswitch-asl-node.conf</span> and{' '}
-                  <span className="font-mono">rpt_http_registrations.conf</span>
+                  Written to{' '}
+                  <span className="font-mono text-[#CBD5E1]">
+                    /etc/asterisk/rpt.d/dvswitch-asl-{selectedNode.nodeNumber || '1999'}.conf
+                  </span>{' '}
+                  (removes duplicate <span className="font-mono">[{selectedNode.nodeNumber || '1999'}]</span> from{' '}
+                  <span className="font-mono">/etc/asterisk/rpt.conf</span> on deploy)
                 </p>
               </div>
             </div>
