@@ -32,7 +32,7 @@ Default WebGUI port: **`8081`**
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y git curl ca-certificates gnupg nodejs
+sudo apt-get install -y git curl ca-certificates gnupg python3 nodejs
 command -v npm >/dev/null 2>&1 || sudo apt-get install -y npm
 ```
 

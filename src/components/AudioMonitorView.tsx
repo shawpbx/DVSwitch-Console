@@ -1,7 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Mic,
-  Radio,
   Search,
   Sliders,
   Volume2,
@@ -23,7 +21,6 @@ interface AudioMonitorViewProps {
   onSelectBridge: (id: string) => void;
   onUpdateBridge: (id: string, patch: Partial<BridgeConfig>) => Promise<void>;
   onTuneBridge: (id: string, talkgroup: string, talkgroupLabel?: string) => Promise<void>;
-  onTestStream: (id: string, direction: 'rx' | 'tx') => Promise<void>;
 }
 
 const PRESET_TALKGROUPS: Record<string, { tg: string; label: string }[]> = {
@@ -75,7 +72,6 @@ export function AudioMonitorView({
   onSelectBridge,
   onUpdateBridge,
   onTuneBridge,
-  onTestStream,
 }: AudioMonitorViewProps) {
   const activeBridge = bridges.find((b) => b.id === selectedBridgeId) ?? bridges[0];
   const activeTelemetry = streams.find((s) => s.bridgeId === activeBridge?.id);
@@ -84,6 +80,9 @@ export function AudioMonitorView({
   const [searchQuery, setSearchQuery] = useState('');
   const [modeFilter, setModeFilter] = useState<string>('ALL');
   const [monitorAudioOn, setMonitorAudioOn] = useState(false);
+  const [monitorVolume, setMonitorVolume] = useState(1.0);
+  const [monitorStatus, setMonitorStatus] = useState<'off' | 'connecting' | 'listening' | 'receiving' | 'error'>('off');
+  const [monitorError, setMonitorError] = useState<string | null>(null);
 
   // Local slider states for smooth 0-latency feedback before committing to server
   const [localRxGain, setLocalRxGain] = useState(activeBridge?.rxAudioGain ?? 0);
@@ -97,76 +96,197 @@ export function AudioMonitorView({
     }
   }, [activeBridge?.id, activeBridge?.talkgroup, activeBridge?.rxAudioGain, activeBridge?.txAudioGain]);
 
-  // Web Audio API subtle speech-band monitor / 1kHz test tone synthesizer when operator enables audio monitor
+  // Live 8kHz Int16LE PCM USRP audio stream player (Web Audio API)
   const audioCtxRef = useRef<AudioContext | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
-  const oscRef = useRef<OscillatorNode | null>(null);
+  const nextPlayTimeRef = useRef<number>(0);
+  const receivingTimerRef = useRef<number | null>(null);
+
+  const ensureAudioContext = () => {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+
+    if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+      const ctx = new AudioCtx();
+      const gain = ctx.createGain();
+      gain.gain.value = monitorVolume;
+      gain.connect(ctx.destination);
+      audioCtxRef.current = ctx;
+      gainNodeRef.current = gain;
+      nextPlayTimeRef.current = ctx.currentTime + 0.05;
+    }
+    if (audioCtxRef.current.state === 'suspended') {
+      audioCtxRef.current.resume().catch(() => {});
+    }
+    return audioCtxRef.current;
+  };
+
+  const handleToggleMonitorAudio = () => {
+    if (monitorAudioOn) {
+      setMonitorAudioOn(false);
+      setMonitorStatus('off');
+      setMonitorError(null);
+      return;
+    }
+    // Create & resume AudioContext synchronously inside click handler to satisfy browser autoplay policy
+    const ctx = ensureAudioContext();
+    if (!ctx) {
+      setMonitorStatus('error');
+      setMonitorError('Web Audio API is not supported in this browser.');
+      return;
+    }
+    setMonitorError(null);
+    setMonitorAudioOn(true);
+  };
 
   useEffect(() => {
-    if (!monitorAudioOn) {
-      if (oscRef.current) {
-        try {
-          oscRef.current.stop();
-        } catch {
-          // Ignore already stopped
-        }
-        oscRef.current.disconnect();
-        oscRef.current = null;
+    if (gainNodeRef.current && audioCtxRef.current) {
+      gainNodeRef.current.gain.setTargetAtTime(
+        monitorVolume,
+        audioCtxRef.current.currentTime,
+        0.02
+      );
+    }
+  }, [monitorVolume]);
+
+  useEffect(() => {
+    if (!monitorAudioOn || !activeBridge?.id) {
+      if (receivingTimerRef.current !== null) {
+        window.clearTimeout(receivingTimerRef.current);
+        receivingTimerRef.current = null;
       }
       if (audioCtxRef.current) {
         audioCtxRef.current.close().catch(() => {});
         audioCtxRef.current = null;
       }
       gainNodeRef.current = null;
+      setMonitorStatus('off');
       return;
     }
 
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
+    const controller = new AbortController();
+    let cancelled = false;
 
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const filter = ctx.createBiquadFilter();
-    const gain = ctx.createGain();
+    const startLivePcmStream = async () => {
+      setMonitorStatus('connecting');
+      setMonitorError(null);
+      const ctx = ensureAudioContext();
+      if (!ctx || !gainNodeRef.current) {
+        setMonitorStatus('error');
+        setMonitorError('Unable to initialize browser AudioContext.');
+        return;
+      }
 
-    osc.type = 'triangle';
-    osc.frequency.value = 680;
-    filter.type = 'bandpass';
-    filter.frequency.value = 1100;
-    filter.Q.value = 1.6;
-    gain.gain.value = 0.0001;
+      try {
+        const res = await fetch(
+          `/api/bridges/${encodeURIComponent(activeBridge.id)}/audio-stream`,
+          { signal: controller.signal }
+        );
+        if (!res.ok) {
+          const payload = await res.json().catch(() => ({}));
+          if (!cancelled) {
+            setMonitorStatus('error');
+            setMonitorError(
+              payload.error || `Audio stream unavailable (HTTP ${res.status})`
+            );
+            setMonitorAudioOn(false);
+          }
+          return;
+        }
+        if (!res.body) {
+          if (!cancelled) {
+            setMonitorStatus('error');
+            setMonitorError('Browser does not support streaming audio response bodies.');
+            setMonitorAudioOn(false);
+          }
+          return;
+        }
 
-    osc.connect(filter);
-    filter.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
+        if (!cancelled) {
+          setMonitorStatus('listening');
+        }
 
-    audioCtxRef.current = ctx;
-    oscRef.current = osc;
-    gainNodeRef.current = gain;
+        const reader = res.body.getReader();
+        let carryByte: number | null = null;
+        nextPlayTimeRef.current = ctx.currentTime + 0.05;
+
+        while (!cancelled) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+
+          // Ensure 16-bit PCM byte alignment across arbitrary network chunks
+          let bytes: Uint8Array;
+          if (carryByte !== null) {
+            bytes = new Uint8Array(value.byteLength + 1);
+            bytes[0] = carryByte;
+            bytes.set(value, 1);
+            carryByte = null;
+          } else {
+            bytes = value;
+          }
+
+          let usableLen = bytes.byteLength;
+          if (usableLen % 2 === 1) {
+            carryByte = bytes[usableLen - 1];
+            usableLen -= 1;
+          }
+          const sampleCount = usableLen / 2;
+          if (sampleCount === 0) continue;
+
+          const audioBuffer = ctx.createBuffer(1, sampleCount, 8000);
+          const channel = audioBuffer.getChannelData(0);
+          const view = new DataView(bytes.buffer, bytes.byteOffset, usableLen);
+          for (let i = 0; i < sampleCount; i++) {
+            channel[i] = view.getInt16(i * 2, true) / 32768;
+          }
+
+          if (ctx.state === 'suspended') {
+            await ctx.resume().catch(() => {});
+          }
+
+          const now = ctx.currentTime;
+          // Keep jitter buffer tight (40ms–260ms) so live speech stays low-latency
+          if (nextPlayTimeRef.current < now + 0.015 || nextPlayTimeRef.current > now + 0.35) {
+            nextPlayTimeRef.current = now + 0.04;
+          }
+
+          const source = ctx.createBufferSource();
+          source.buffer = audioBuffer;
+          source.connect(gainNodeRef.current);
+          source.start(nextPlayTimeRef.current);
+          nextPlayTimeRef.current += audioBuffer.duration;
+
+          setMonitorStatus('receiving');
+          if (receivingTimerRef.current !== null) {
+            window.clearTimeout(receivingTimerRef.current);
+          }
+          receivingTimerRef.current = window.setTimeout(() => {
+            if (!cancelled) setMonitorStatus('listening');
+          }, 500);
+        }
+      } catch (err) {
+        if (!cancelled && (err as Error).name !== 'AbortError') {
+          setMonitorStatus('error');
+          setMonitorError((err as Error).message || 'Audio monitor stream disconnected.');
+          setMonitorAudioOn(false);
+        }
+      }
+    };
+
+    void startLivePcmStream();
 
     return () => {
-      try {
-        osc.stop();
-      } catch {
-        // Ignore
+      cancelled = true;
+      controller.abort();
+      if (receivingTimerRef.current !== null) {
+        window.clearTimeout(receivingTimerRef.current);
+        receivingTimerRef.current = null;
       }
-      ctx.close().catch(() => {});
     };
-  }, [monitorAudioOn]);
-
-  useEffect(() => {
-    if (!monitorAudioOn || !gainNodeRef.current || !oscRef.current || !audioCtxRef.current) return;
-    const isActive = activeTelemetry && activeTelemetry.state !== 'idle';
-    const levelDb = isActive
-      ? Math.max(activeTelemetry.rxLevelDb, activeTelemetry.txLevelDb)
-      : -60;
-    const linear = isActive ? Math.min(0.06, Math.pow(10, (levelDb - 14) / 20)) : 0.0001;
-    const now = audioCtxRef.current.currentTime;
-    gainNodeRef.current.gain.setTargetAtTime(linear, now, 0.04);
-    const pitch = activeTelemetry?.state === 'tx' ? 1000 : 520 + Math.abs((activeTelemetry?.waveform[0] ?? 0) * 340);
-    oscRef.current.frequency.setTargetAtTime(pitch, now, 0.05);
-  }, [monitorAudioOn, activeTelemetry]);
+  }, [monitorAudioOn, activeBridge?.id]);
 
   const filteredHeard = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -258,10 +378,36 @@ export function AudioMonitorView({
           })}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-3">
+          {monitorAudioOn && (
+            <div className="flex items-center gap-2 rounded-md border border-[#222B38] bg-[#11161D] px-2.5 py-1.5">
+              <span className="font-mono text-[11px] text-[#94A3B8]">
+                {monitorStatus === 'receiving' ? (
+                  <span className="text-[#22C55E]">Live PCM</span>
+                ) : monitorStatus === 'connecting' ? (
+                  'Connecting...'
+                ) : (
+                  `Listening UDP ${activeBridge.usrpRxPort}/${activeBridge.usrpTxPort}`
+                )}
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={1.5}
+                step={0.05}
+                value={monitorVolume}
+                onChange={(e) => setMonitorVolume(Number(e.target.value))}
+                aria-label="Monitor Audio Volume"
+                className="console-slider w-20"
+              />
+              <span className="font-mono text-[11px] text-[#CBD5E1] tabular-nums w-9 text-right">
+                {Math.round(monitorVolume * 100)}%
+              </span>
+            </div>
+          )}
           <button
             type="button"
-            onClick={() => setMonitorAudioOn((prev) => !prev)}
+            onClick={handleToggleMonitorAudio}
             className={`inline-flex items-center gap-2 rounded-md border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               monitorAudioOn
                 ? 'border-[#38BDF8] bg-[#0C2438] text-[#EEF2F6]'
@@ -271,26 +417,17 @@ export function AudioMonitorView({
             {monitorAudioOn ? <Volume2 className="h-3.5 w-3.5 text-[#38BDF8]" /> : <VolumeX className="h-3.5 w-3.5 text-[#94A3B8]" />}
             <span>{monitorAudioOn ? 'Audio Monitor On' : 'Monitor Audio'}</span>
           </button>
-          <button
-            type="button"
-            onClick={() => onTestStream(activeBridge.id, 'rx')}
-            disabled={!activeBridge.enabled}
-            className="inline-flex items-center gap-2 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#334155] hover:text-[#EEF2F6] disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Radio className="h-3.5 w-3.5 text-[#22C55E]" />
-            <span>Simulate RX</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onTestStream(activeBridge.id, 'tx')}
-            disabled={!activeBridge.enabled}
-            className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Mic className="h-3.5 w-3.5" />
-            <span>Test TX Key</span>
-          </button>
         </div>
       </div>
+
+      {monitorError && (
+        <div
+          role="alert"
+          className="rounded-md border border-[#F59E0B]/40 bg-[#1F170A] px-4 py-2.5 text-xs text-[#FCD34D]"
+        >
+          {monitorError}
+        </div>
+      )}
 
       {/* Focal Anchor: Real-Time Audio Telemetry & Oscilloscope */}
       <section className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-stretch">
@@ -608,7 +745,7 @@ export function AudioMonitorView({
               {filteredHeard.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="px-5 py-8 text-center text-[#64748B]">
-                    No transmissions match the current filter. Trigger Simulate RX or Test TX Key to verify stream capture.
+                    No transmissions match the current filter.
                   </td>
                 </tr>
               ) : (

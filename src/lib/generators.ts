@@ -298,6 +298,24 @@ export function generateAllRemoteAslRptConf(
     .join('\n\n\n') + '\n';
 }
 
+export function getYsfCallsignParts(
+  station: StationIdentity,
+  bridge?: BridgeConfig
+): { base: string; suffix: string; full: string } {
+  const suffix = (bridge?.ysfCallsignSuffix ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 3);
+  const rawBase = (bridge?.ysfCallsign?.trim() || station.callsign || 'N0CALL')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+  const base = (suffix ? rawBase.slice(0, 7) : rawBase.slice(0, 10)) || 'N0CALL';
+  const full = suffix ? `${base}-${suffix}` : base;
+  return { base, suffix, full };
+}
+
 export function generateMmdvmBridgeIni(
   station: StationIdentity,
   bridges: BridgeConfig[]
@@ -308,12 +326,16 @@ export function generateMmdvmBridgeIni(
   const dstarBridge = bridges.find((b) => b.mode === 'DSTAR' && b.enabled);
   const p25Bridge = bridges.find((b) => b.mode === 'P25' && b.enabled);
   const nxdnBridge = bridges.find((b) => b.mode === 'NXDN' && b.enabled);
+  const mmdvmCallsign =
+    !dmrBridge && ysfBridge && (ysfBridge.ysfCallsign?.trim() || ysfBridge.ysfCallsignSuffix?.trim())
+      ? getYsfCallsignParts(station, ysfBridge).full
+      : station.callsign;
 
   return `; MMDVM_Bridge.ini — Generated for Debian 13 (Trixie)
 ; Target Path: /opt/MMDVM_Bridge/MMDVM_Bridge.ini
 
 [General]
-Callsign=${station.callsign}
+Callsign=${mmdvmCallsign}
 Id=${repeaterId}
 Timeout=180
 Duplex=0
@@ -458,6 +480,124 @@ fallbackID = 1234567
 exportTG = ${nxdn.tg}
 slot = 2
 `;
+}
+
+export function generateYsfGatewayIni(
+  station: StationIdentity,
+  bridges: BridgeConfig[]
+): string {
+  const repeaterId = `${station.dmrId}${station.repeaterSuffix.padStart(2, '0')}`;
+  const ysfBridge =
+    bridges.find((b) => b.mode === 'YSF' && b.enabled) ??
+    bridges.find((b) => b.mode === 'YSF');
+  const { base, suffix, full } = getYsfCallsignParts(station, ysfBridge);
+  const startupName = ysfBridge?.talkgroupLabel?.trim() || '';
+
+  return `; YSFGateway.ini — Generated for Debian 13 (Trixie)
+; Target Path : /opt/YSFGateway/YSFGateway.ini
+; YSF Callsign: ${full}
+
+[General]
+Callsign=${base}
+Suffix=${suffix || 'RPT'}
+Id=${repeaterId}
+RptAddress=127.0.0.1
+RptPort=3200
+LocalAddress=127.0.0.1
+LocalPort=4200
+WiresXCommandPassthrough=0
+Debug=0
+Daemon=0
+
+[Info]
+RXFrequency=${station.rxFrequency}
+TXFrequency=${station.txFrequency}
+Power=1
+Latitude=${station.latitude}
+Longitude=${station.longitude}
+Height=15
+Name=${station.location}
+Description=DVSwitch Debian 13 YSF Bridge (${full})
+
+[Log]
+DisplayLevel=1
+FileLevel=1
+FilePath=/var/log/mmdvm
+FileRoot=YSFGateway
+
+[Network]
+${startupName ? `Startup=${startupName}` : '# Startup=US-AmericaLink'}
+InactivityTimeout=0
+Revert=0
+Debug=0
+
+[YSF Network]
+Enable=1
+Port=42000
+Hosts=/var/lib/mmdvm/YSFHosts.txt
+ReloadTime=60
+ParrotAddress=127.0.0.1
+ParrotPort=42012
+
+[Remote Commands]
+Enable=1
+Port=6073
+`;
+}
+
+export function patchYsfGatewayIniCallsign(
+  existingIni: string,
+  callsign: string,
+  suffix: string
+): string {
+  const lines = existingIni.split(/\r?\n/);
+  let inGeneral = false;
+  let seenGeneral = false;
+  let replacedCallsign = false;
+  let replacedSuffix = false;
+  const output: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const sectionMatch = line.match(/^\s*\[([^\]]+)\]\s*$/);
+    if (sectionMatch) {
+      if (inGeneral) {
+        if (!replacedCallsign) output.push(`Callsign=${callsign}`);
+        if (suffix && !replacedSuffix) output.push(`Suffix=${suffix}`);
+      }
+      inGeneral = sectionMatch[1].trim().toLowerCase() === 'general';
+      if (inGeneral) seenGeneral = true;
+      output.push(line);
+      continue;
+    }
+
+    if (inGeneral && /^\s*Callsign\s*=/i.test(line)) {
+      output.push(`Callsign=${callsign}`);
+      replacedCallsign = true;
+      continue;
+    }
+
+    if (inGeneral && /^\s*Suffix\s*=/i.test(line)) {
+      if (suffix) {
+        output.push(`Suffix=${suffix}`);
+      } else {
+        output.push(`# ${line.replace(/^#\s*/, '')}`);
+      }
+      replacedSuffix = true;
+      continue;
+    }
+
+    output.push(line);
+  }
+
+  if (inGeneral) {
+    if (!replacedCallsign) output.push(`Callsign=${callsign}`);
+    if (suffix && !replacedSuffix) output.push(`Suffix=${suffix}`);
+  } else if (!seenGeneral) {
+    output.unshift('[General]', `Callsign=${callsign}`, ...(suffix ? [`Suffix=${suffix}`] : []), '');
+  }
+
+  return output.join('\n');
 }
 
 export function generateWebGuiServiceUnit(options: InstallerOptions): string {

@@ -29,10 +29,13 @@ import {
   generateMmdvmBridgeIni,
   generateRemoteAslRptConfSnippet,
   generateWebGuiServiceUnit,
+  generateYsfGatewayIni,
   getAnalogBridgeFileName,
   getAnalogBridgeUnitName,
   getBridgeInstanceSlug,
+  getYsfCallsignParts,
   isLocalAslBridge,
+  patchYsfGatewayIniCallsign,
 } from './src/lib/generators.ts';
 import {
   getHostDirectory,
@@ -744,6 +747,19 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
           generateAnalogBridgeIni(state.station, bridge)
         );
       }
+      const enabledYsfForIni = enabledBridges.find((b) => b.mode === 'YSF');
+      if (enabledYsfForIni && fs.existsSync('/opt/YSFGateway/YSFGateway.ini')) {
+        try {
+          const { base, suffix } = getYsfCallsignParts(state.station, enabledYsfForIni);
+          const currentYsfIni = fs.readFileSync('/opt/YSFGateway/YSFGateway.ini', 'utf8');
+          const patchedYsfIni = patchYsfGatewayIniCallsign(currentYsfIni, base, suffix);
+          if (patchedYsfIni !== currentYsfIni) {
+            writeFileSafe('/opt/YSFGateway/YSFGateway.ini', patchedYsfIni);
+          }
+        } catch (ysfErr) {
+          warnings.push(`YSFGateway.ini callsign update warning: ${(ysfErr as Error).message}`);
+        }
+      }
       if (includeLocalAsl) {
         try {
           writeFileSafe('/etc/asterisk/rpt.d/dvswitch-usrp.conf', localAslContent);
@@ -760,6 +776,10 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
     } else {
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'MMDVM_Bridge.ini'), mmdvmContent);
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'DVSwitch.ini'), dvswitchContent);
+      writeFileSafe(
+        path.join(DEPLOYED_CONFIG_DIR, 'YSFGateway.ini'),
+        generateYsfGatewayIni(state.station, state.bridges)
+      );
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'analog_bridge@.service'), templateUnitContent);
       writeFileSafe(
         path.join(DEPLOYED_CONFIG_DIR, 'rpt-all-nodes.conf'),
@@ -783,9 +803,11 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
   syncAnalogBridgeServices();
 
   if (restartServices) {
+    const hasYsfGatewayConfigUpdate = writtenFiles.includes('/opt/YSFGateway/YSFGateway.ini');
     const unitsToRestart = [
       'mmdvm_bridge.service',
       ...enabledBridges.map((b) => getAnalogBridgeUnitName(b)),
+      ...(hasYsfGatewayConfigUpdate ? ['ysfgateway.service'] : []),
       ...(includeLocalAsl ? ['asterisk.service'] : []),
     ];
 
@@ -925,8 +947,107 @@ function startQsoOnBridge(
   );
 }
 
-if (state.bridges[0]?.enabled) {
+if (hostEnv.mode !== 'live-debian' && state.bridges[0]?.enabled) {
   startQsoOnBridge(state.bridges[0], 'rx', 12_000, SAMPLE_STATIONS[0]);
+}
+
+interface LiveTapTelemetry {
+  levelDb: number;
+  waveform: number[];
+  updatedAt: number;
+}
+
+const liveTapTelemetry = new Map<string, LiveTapTelemetry>();
+
+// Passive Linux AF_PACKET USRP voice tap (zero extra packages, zero UDP port conflicts with Asterisk/Analog_Bridge)
+const USRP_AUDIO_TAP_PYTHON = `
+import socket, struct, sys
+
+ports = {int(p) for p in sys.argv[1:] if p.isdigit()}
+if not ports:
+    sys.exit(2)
+
+sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+out = sys.stdout.buffer
+seen = []
+seen_set = set()
+
+while True:
+    frame, addr = sock.recvfrom(2048)
+    ifname = addr[0]
+    pkttype = addr[2]
+    # On Linux loopback, each packet appears twice (PACKET_OUTGOING and PACKET_HOST); keep PACKET_HOST only.
+    if ifname == 'lo' and pkttype == socket.PACKET_OUTGOING:
+        continue
+    if len(frame) < 42:
+        continue
+    eth_type = struct.unpack('!H', frame[12:14])[0]
+    ip_off = 14
+    if eth_type == 0x8100 and len(frame) >= 46:
+        eth_type = struct.unpack('!H', frame[16:18])[0]
+        ip_off = 18
+    if eth_type != 0x0800:
+        continue
+    ver_ihl = frame[ip_off]
+    if (ver_ihl >> 4) != 4:
+        continue
+    ihl = (ver_ihl & 0x0F) * 4
+    if frame[ip_off + 9] != 17:
+        continue
+    udp_off = ip_off + ihl
+    if len(frame) < udp_off + 8:
+        continue
+    src_port, dst_port, udp_len = struct.unpack('!HHH', frame[udp_off:udp_off + 6])
+    if dst_port not in ports and src_port not in ports:
+        continue
+    payload_off = udp_off + 8
+    payload_end = min(len(frame), udp_off + udp_len)
+    if payload_end - payload_off < 352:
+        continue
+    if frame[payload_off:payload_off + 4] != b'USRP':
+        continue
+    seq, _mem, _keyup, _tg, ptype = struct.unpack('!IIIII', frame[payload_off + 4:payload_off + 24])
+    # USRP_TYPE_VOICE == 0 (320 bytes = 160 samples of 8kHz 16-bit signed little-endian PCM)
+    if ptype != 0:
+        continue
+    if seq != 0:
+        key = (dst_port, seq)
+        if key in seen_set:
+            continue
+        seen.append(key)
+        seen_set.add(key)
+        if len(seen) > 32:
+            seen_set.discard(seen.pop(0))
+    try:
+        out.write(frame[payload_off + 32:payload_off + 352])
+        out.flush()
+    except BrokenPipeError:
+        break
+`;
+
+function updateLiveTapTelemetryFromPcm(bridgeId: string, pcm: Buffer) {
+  const sampleCount = Math.floor(pcm.length / 2);
+  if (sampleCount === 0) return;
+
+  let sumSq = 0;
+  for (let i = 0; i < sampleCount; i++) {
+    const sample = pcm.readInt16LE(i * 2) / 32768;
+    sumSq += sample * sample;
+  }
+  const rms = Math.sqrt(sumSq / sampleCount);
+  const levelDb = rms > 1e-5 ? Math.max(-60, Math.min(0, 20 * Math.log10(rms))) : -60;
+
+  const waveform: number[] = [];
+  for (let i = 0; i < 48; i++) {
+    const idx = Math.min(sampleCount - 1, Math.floor((i * sampleCount) / 48));
+    waveform.push(Number((pcm.readInt16LE(idx * 2) / 32768).toFixed(3)));
+  }
+
+  liveTapTelemetry.set(bridgeId, {
+    levelDb: Number(levelDb.toFixed(1)),
+    waveform,
+    updatedAt: Date.now(),
+  });
 }
 
 function codecLabelForBridge(bridge: BridgeConfig): string {
@@ -998,15 +1119,19 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
         rt.endsAt = null;
       }
 
-      // Periodically trigger realistic ham radio QSO traffic on idle enabled bridges
-      if (rt.state === 'idle' && Math.random() < 0.008) {
+      // Periodically trigger realistic ham radio QSO traffic on idle enabled bridges in workbench mode only
+      if (hostEnv.mode !== 'live-debian' && rt.state === 'idle' && Math.random() < 0.008) {
         startQsoOnBridge(bridge, 'rx', 7000 + Math.floor(Math.random() * 11000));
       }
     }
 
+    const liveTap = liveTapTelemetry.get(bridge.id);
+    const hasFreshLiveTap = Boolean(liveTap && now - liveTap.updatedAt < 850);
+
     rt.phase += 0.42;
-    const isActive = rt.state !== 'idle';
-    const isTx = rt.state === 'tx';
+    const effectiveState = hasFreshLiveTap ? 'rx' : rt.state;
+    const isActive = effectiveState !== 'idle';
+    const isTx = effectiveState === 'tx';
 
     // Speech-like cadence modulation (syllabic envelope + micro pauses)
     const syllabicEnvelope = isActive
@@ -1020,13 +1145,15 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
       : 0.015;
 
     const agcCompression = bridge.agcEnabled ? 0.45 : 1.0;
-    const rxRawDb = isActive && !isTx
+    const rxRawDb = hasFreshLiveTap && liveTap
+      ? liveTap.levelDb
+      : isActive && !isTx
       ? -18 + syllabicEnvelope * 14 + bridge.rxAudioGain * agcCompression
       : -56 + Math.random() * 2.5;
 
     const txRawDb = isActive && isTx
       ? -16 + syllabicEnvelope * 15 + bridge.txAudioGain * agcCompression
-      : isActive && rt.state === 'transcoding'
+      : isActive && effectiveState === 'transcoding'
       ? -20 + syllabicEnvelope * 12 + bridge.txAudioGain * agcCompression
       : -57 + Math.random() * 2.2;
 
@@ -1040,16 +1167,20 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
     const clipping = rxLevelDb > -1.2 || txLevelDb > -1.2;
 
     const waveform: number[] = [];
-    const activeGain = isActive ? Math.pow(10, (Math.max(rxLevelDb, txLevelDb) + 18) / 30) : 0.03;
-    const clampedAmp = Math.min(0.96, Math.max(0.02, activeGain * 0.48));
-    for (let i = 0; i < 48; i++) {
-      const t = rt.phase * 2.2 + i * 0.34;
-      const sample = isActive
-        ? (Math.sin(t) * 0.55 + Math.sin(t * 2.13 + 0.7) * 0.28 + Math.sin(t * 3.81) * 0.17) *
-          clampedAmp *
-          (0.65 + 0.35 * Math.sin(i * 0.14 + rt.phase))
-        : (Math.random() - 0.5) * 0.04;
-      waveform.push(Number(Math.max(-1, Math.min(1, sample)).toFixed(3)));
+    if (hasFreshLiveTap && liveTap) {
+      waveform.push(...liveTap.waveform);
+    } else {
+      const activeGain = isActive ? Math.pow(10, (Math.max(rxLevelDb, txLevelDb) + 18) / 30) : 0.03;
+      const clampedAmp = Math.min(0.96, Math.max(0.02, activeGain * 0.48));
+      for (let i = 0; i < 48; i++) {
+        const t = rt.phase * 2.2 + i * 0.34;
+        const sample = isActive
+          ? (Math.sin(t) * 0.55 + Math.sin(t * 2.13 + 0.7) * 0.28 + Math.sin(t * 3.81) * 0.17) *
+            clampedAmp *
+            (0.65 + 0.35 * Math.sin(i * 0.14 + rt.phase))
+          : (Math.random() - 0.5) * 0.04;
+        waveform.push(Number(Math.max(-1, Math.min(1, sample)).toFixed(3)));
+      }
     }
 
     const baseVocoderMs = bridge.vocoderEngine === 'ambe3000-usb' ? 14.2 : 21.6;
@@ -1061,7 +1192,7 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
 
     return {
       bridgeId: bridge.id,
-      state: rt.state,
+      state: effectiveState,
       rxLevelDb,
       txLevelDb,
       rxPeakDb: rt.rxPeakDb,
@@ -1176,6 +1307,14 @@ async function startServer() {
       masterPassword: input.masterPassword ?? 'passw0rd',
       talkgroup: String(input.talkgroup ?? '3100'),
       talkgroupLabel: input.talkgroupLabel ?? 'Talkgroup 3100',
+      ysfCallsign:
+        typeof input.ysfCallsign === 'string'
+          ? input.ysfCallsign.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10) || undefined
+          : undefined,
+      ysfCallsignSuffix:
+        typeof input.ysfCallsignSuffix === 'string'
+          ? input.ysfCallsignSuffix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3) || undefined
+          : undefined,
       timeslot: input.timeslot === 1 ? 1 : 2,
       colorCode: Number(input.colorCode ?? 1),
       tlvRxPort: Number(input.tlvRxPort ?? 36100),
@@ -1243,6 +1382,14 @@ async function startServer() {
         patch.instanceSlug !== undefined
           ? patch.instanceSlug.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_').slice(0, 32) || undefined
           : existing.instanceSlug,
+      ysfCallsign:
+        patch.ysfCallsign !== undefined
+          ? patch.ysfCallsign.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10) || undefined
+          : existing.ysfCallsign,
+      ysfCallsignSuffix:
+        patch.ysfCallsignSuffix !== undefined
+          ? patch.ysfCallsignSuffix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3) || undefined
+          : existing.ysfCallsignSuffix,
       txAudioGain: Math.max(-12, Math.min(12, Number(patch.txAudioGain ?? existing.txAudioGain))),
       rxAudioGain: Math.max(-12, Math.min(12, Number(patch.rxAudioGain ?? existing.rxAudioGain))),
     };
@@ -1261,6 +1408,14 @@ async function startServer() {
         }
         fs.writeFileSync('/opt/MMDVM_Bridge/MMDVM_Bridge.ini', generateMmdvmBridgeIni(state.station, state.bridges), 'utf8');
         fs.writeFileSync('/opt/MMDVM_Bridge/DVSwitch.ini', generateDvswitchIni(state.bridges), 'utf8');
+        if (updated.mode === 'YSF' && fs.existsSync('/opt/YSFGateway/YSFGateway.ini')) {
+          const { base, suffix } = getYsfCallsignParts(state.station, updated);
+          const currentYsfIni = fs.readFileSync('/opt/YSFGateway/YSFGateway.ini', 'utf8');
+          const patchedYsfIni = patchYsfGatewayIniCallsign(currentYsfIni, base, suffix);
+          if (patchedYsfIni !== currentYsfIni) {
+            fs.writeFileSync('/opt/YSFGateway/YSFGateway.ini', patchedYsfIni, 'utf8');
+          }
+        }
         if (state.installer.installLocalAllStarLink && fs.existsSync('/etc/asterisk/rpt.d')) {
           fs.writeFileSync('/etc/asterisk/rpt.d/dvswitch-usrp.conf', generateLocalAslRptConf(state.station, state.bridges), 'utf8');
         }
@@ -1310,6 +1465,87 @@ async function startServer() {
     appendLog('mmdvm_bridge.service', 'INFO', `Tuned "${bridge.name}" to ${bridge.talkgroupLabel} (${bridge.talkgroup})`);
     persistState();
     res.json(bridge);
+  });
+
+  // Live 8kHz 16-bit signed little-endian PCM stream tapped passively from Analog_Bridge USRP UDP packets
+  app.get('/api/bridges/:id/audio-stream', (req, res) => {
+    const bridge = state.bridges.find((b) => b.id === req.params.id);
+    if (!bridge) {
+      res.status(404).json({ error: 'Bridge not found' });
+      return;
+    }
+
+    const canTapLive =
+      process.platform === 'linux' &&
+      typeof process.getuid === 'function' &&
+      process.getuid() === 0;
+
+    if (!canTapLive) {
+      res.status(503).json({
+        error:
+          'Live USRP audio monitoring requires running as root on your Debian 13 host (dvswitch-webgui.service).',
+      });
+      return;
+    }
+
+    const ports = Array.from(new Set([bridge.usrpRxPort, bridge.usrpTxPort]))
+      .filter((p) => Number.isInteger(p) && p > 0 && p <= 65535)
+      .map(String);
+
+    if (ports.length === 0) {
+      res.status(400).json({ error: 'Bridge has no valid USRP UDP ports configured' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('X-Audio-Format', 'pcm_s16le');
+    res.setHeader('X-Audio-Sample-Rate', '8000');
+    res.setHeader('X-Audio-Source', 'live-usrp-tap');
+    res.flushHeaders();
+
+    const child = spawn('python3', ['-u', '-c', USRP_AUDIO_TAP_PYTHON, ...ports], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stderrBuf = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      updateLiveTapTelemetryFromPcm(bridge.id, chunk);
+      if (!res.writableEnded) {
+        res.write(chunk);
+      }
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrBuf += chunk.toString('utf8');
+    });
+
+    child.on('error', (err) => {
+      appendLog(
+        getAnalogBridgeUnitName(bridge),
+        'WARN',
+        `USRP audio tap failed to start: ${err.message}`
+      );
+      if (!res.writableEnded) res.end();
+    });
+
+    child.on('close', (code) => {
+      if (code && code !== 0 && stderrBuf.trim()) {
+        appendLog(
+          getAnalogBridgeUnitName(bridge),
+          'WARN',
+          `USRP audio tap exited (${code}): ${stderrBuf.trim().slice(0, 180)}`
+        );
+      }
+      if (!res.writableEnded) res.end();
+    });
+
+    req.on('close', () => {
+      if (!child.killed) {
+        child.kill('SIGTERM');
+      }
+    });
   });
 
   app.post('/api/bridges/:id/test-tx', (req, res) => {
@@ -1643,6 +1879,12 @@ async function startServer() {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.setHeader('Content-Disposition', 'attachment; filename="DVSwitch.ini"');
         res.send(generateDvswitchIni(state.bridges));
+        return;
+      }
+      case 'YSFGateway.ini': {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="YSFGateway.ini"');
+        res.send(generateYsfGatewayIni(state.station, state.bridges));
         return;
       }
       case 'dvswitch-webgui.service': {

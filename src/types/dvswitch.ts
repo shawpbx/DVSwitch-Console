@@ -41,6 +41,8 @@ export interface BridgeConfig {
   masterPassword: string;
   talkgroup: string;
   talkgroupLabel: string;
+  ysfCallsign?: string;
+  ysfCallsignSuffix?: string;
   timeslot: 1 | 2;
   colorCode: number;
   tlvRxPort: number;

@@ -235,24 +235,6 @@ export default function App() {
     showNotice(`Tuned ${updated.name} to ${updated.talkgroupLabel}`);
   };
 
-  const handleTestStream = async (id: string, direction: 'rx' | 'tx') => {
-    const res = await fetch(`/api/bridges/${encodeURIComponent(id)}/test-tx`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ direction, durationMs: 6500 }),
-    });
-    if (!res.ok) {
-      const payload = await res.json().catch(() => ({}));
-      showNotice(payload.error || 'Could not initiate audio stream test');
-      return;
-    }
-    showNotice(
-      direction === 'tx'
-        ? 'Keyed test TX audio stream (6.5s)'
-        : 'Triggered simulated RX QSO stream (6.5s)'
-    );
-  };
-
   const handleUpdateInstaller = async (patch: Partial<InstallerOptions>) => {
     const res = await fetch('/api/installer/options', {
       method: 'PUT',
@@ -489,7 +471,6 @@ export default function App() {
                     onSelectBridge={setSelectedBridgeId}
                     onUpdateBridge={handleUpdateBridge}
                     onTuneBridge={handleTuneBridge}
-                    onTestStream={handleTestStream}
                   />
                 )}
 

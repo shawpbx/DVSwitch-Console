@@ -22,6 +22,8 @@ import {
   generateAnalogBridgeIni,
   generateDvswitchIni,
   generateMmdvmBridgeIni,
+  generateYsfGatewayIni,
+  getYsfCallsignParts,
 } from '../lib/generators';
 
 interface BridgeConfigViewProps {
@@ -33,7 +35,7 @@ interface BridgeConfigViewProps {
   onDeleteBridge: (id: string) => Promise<void>;
 }
 
-type IniTab = 'Analog_Bridge.ini' | 'MMDVM_Bridge.ini' | 'DVSwitch.ini';
+type IniTab = 'Analog_Bridge.ini' | 'MMDVM_Bridge.ini' | 'DVSwitch.ini' | 'YSFGateway.ini';
 type DirectoryMode = 'DMR' | 'YSF' | 'P25' | 'NXDN';
 
 interface HostDirectoryEntry {
@@ -197,6 +199,9 @@ export function BridgeConfigView({
     }
     if (activeIniTab === 'MMDVM_Bridge.ini') {
       return generateMmdvmBridgeIni(stationDraft, activeBridges);
+    }
+    if (activeIniTab === 'YSFGateway.ini') {
+      return generateYsfGatewayIni(stationDraft, activeBridges);
     }
     return generateDvswitchIni(activeBridges);
   }, [activeIniTab, bridges, effectiveDraft, stationDraft]);
@@ -540,6 +545,75 @@ export function BridgeConfigView({
                 </div>
               </div>
 
+              {effectiveDraft.mode === 'YSF' && (() => {
+                const ysfPreview = getYsfCallsignParts(stationDraft, effectiveDraft);
+                const suffixLen = (effectiveDraft.ysfCallsignSuffix ?? '').length;
+                return (
+                  <div className="rounded-md border border-[#1E2734] bg-[#0B0F14]/70 p-3.5 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-medium text-[#EEF2F6]">
+                          YSF Callsign &amp; 3-Character Suffix
+                        </div>
+                        <div className="text-[11px] text-[#94A3B8]">
+                          Written to YSFGateway.ini [General] Callsign / Suffix (10-char YSF wire limit)
+                        </div>
+                      </div>
+                      <div className="rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1 font-mono text-xs text-[#38BDF8] tabular-nums">
+                        {ysfPreview.full}
+                        <span className="ml-2 text-[11px] text-[#64748B]">
+                          {ysfPreview.full.length}/10
+                        </span>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <div className="sm:col-span-2">
+                        <label className="block text-xs text-[#94A3B8]">YSF Callsign</label>
+                        <input
+                          type="text"
+                          maxLength={suffixLen > 0 ? 7 : 10}
+                          value={effectiveDraft.ysfCallsign ?? ''}
+                          placeholder={stationDraft.callsign}
+                          onChange={(e) => {
+                            const cleaned = e.target.value
+                              .toUpperCase()
+                              .replace(/[^A-Z0-9]/g, '')
+                              .slice(0, suffixLen > 0 ? 7 : 10);
+                            setBridgeDraft({
+                              ...effectiveDraft,
+                              ysfCallsign: cleaned || undefined,
+                            });
+                          }}
+                          className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#94A3B8]">
+                          3-Char Suffix (A-Z, 0-9)
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={3}
+                          value={effectiveDraft.ysfCallsignSuffix ?? ''}
+                          placeholder="e.g. RPT / 001"
+                          onChange={(e) => {
+                            const cleaned = e.target.value
+                              .toUpperCase()
+                              .replace(/[^A-Z0-9]/g, '')
+                              .slice(0, 3);
+                            setBridgeDraft({
+                              ...effectiveDraft,
+                              ysfCallsignSuffix: cleaned || undefined,
+                            });
+                          }}
+                          className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
               {/* Dynamic Host Directory Picker (BrandMeister DMR / YSF / P25 / NXDN) */}
               {activeDirMode && (
                 <div className="border-t border-[#1E2734] pt-4 space-y-3">
@@ -859,8 +933,8 @@ export function BridgeConfigView({
         {/* Right: Live Generated INI Preview */}
         <div className="lg:col-span-5 rounded-md border border-[#222B38] bg-[#11161D] flex flex-col">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#222B38] px-4 py-3">
-            <div className="flex items-center gap-1 rounded bg-[#0B0F14] p-0.5 border border-[#1E2734]">
-              {(['Analog_Bridge.ini', 'MMDVM_Bridge.ini', 'DVSwitch.ini'] as IniTab[]).map((tab) => (
+            <div className="flex flex-wrap items-center gap-1 rounded bg-[#0B0F14] p-0.5 border border-[#1E2734]">
+              {(['Analog_Bridge.ini', 'MMDVM_Bridge.ini', 'DVSwitch.ini', 'YSFGateway.ini'] as IniTab[]).map((tab) => (
                 <button
                   key={tab}
                   type="button"
