@@ -48,10 +48,16 @@ interface AnalogBridgeViewProps {
 
 type OutputTab = 'instance-ini' | 'local-asl' | 'rpt-single' | 'rpt-all' | 'systemd-template';
 
-const AUDIO_MODES: AnalogAudioMode[] = [
+const USRP_AUDIO_MODES: AnalogAudioMode[] = [
   'AUDIO_USE_AGC',
   'AUDIO_USE_GAIN',
   'AUDIO_UNITY',
+];
+
+const TLV_AUDIO_MODES: AnalogAudioMode[] = [
+  'AUDIO_UNITY',
+  'AUDIO_USE_GAIN',
+  'AUDIO_BPF',
 ];
 
 const AMBE_MODES = ['DMR', 'DMR_IPSC', 'YSFN', 'YSFW', 'DSTAR', 'P25', 'NXDN'];
@@ -257,10 +263,8 @@ export function AnalogBridgeView({
       aslNodeNumber: nodeNum,
       dvswitchPublicIp: isLocal ? '' : bridges.find((b) => b.dvswitchPublicIp)?.dvswitchPublicIp || '192.168.1.25',
       usrpAudioMode: 'AUDIO_USE_AGC',
-      tlvAudioMode: 'AUDIO_USE_AGC',
-      aslAudioMode: 'AUDIO_USE_AGC',
+      tlvAudioMode: 'AUDIO_USE_GAIN',
       usrpAgc: '-20,10,100',
-      aslAgc: '-20,10,100',
       logLevel: 2,
       exportMetadata: true,
       vocoderEngine: 'md380-emu',
@@ -304,12 +308,15 @@ export function AnalogBridgeView({
     );
   }
 
-  const defaultAudioMode: AnalogAudioMode = effectiveDraft.agcEnabled
+  const defaultUsrpAudioMode: AnalogAudioMode = effectiveDraft.agcEnabled
     ? 'AUDIO_USE_AGC'
     : 'AUDIO_USE_GAIN';
-  const usrpAudioMode = effectiveDraft.usrpAudioMode ?? defaultAudioMode;
-  const tlvAudioMode = effectiveDraft.tlvAudioMode ?? defaultAudioMode;
-  const aslAudioMode = effectiveDraft.aslAudioMode ?? defaultAudioMode;
+  const usrpAudioMode =
+    effectiveDraft.usrpAudioMode === 'AUDIO_BPF'
+      ? 'AUDIO_UNITY'
+      : effectiveDraft.usrpAudioMode ?? defaultUsrpAudioMode;
+  const rawTlvAudioMode = effectiveDraft.tlvAudioMode ?? 'AUDIO_USE_GAIN';
+  const tlvAudioMode = rawTlvAudioMode === 'AUDIO_USE_AGC' ? 'AUDIO_USE_GAIN' : rawTlvAudioMode;
 
   return (
     <div className="space-y-6">
@@ -823,7 +830,7 @@ export function AnalogBridgeView({
             {/* Audio Processing Modes & AGC */}
             <div className="border-t border-[#1E2734] pt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div>
-                <label className="block text-xs text-[#94A3B8]">usrpAudio</label>
+                <label className="block text-xs text-[#94A3B8]">usrpAudio (Digital → ASL)</label>
                 <select
                   value={usrpAudioMode}
                   onChange={(e) =>
@@ -834,7 +841,7 @@ export function AnalogBridgeView({
                   }
                   className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                 >
-                  {AUDIO_MODES.map((m) => (
+                  {USRP_AUDIO_MODES.map((m) => (
                     <option key={m} value={m}>
                       {m}
                     </option>
@@ -842,7 +849,7 @@ export function AnalogBridgeView({
                 </select>
               </div>
               <div>
-                <label className="block text-xs text-[#94A3B8]">tlvAudio</label>
+                <label className="block text-xs text-[#94A3B8]">tlvAudio (ASL → Digital)</label>
                 <select
                   value={tlvAudioMode}
                   onChange={(e) =>
@@ -853,7 +860,7 @@ export function AnalogBridgeView({
                   }
                   className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                 >
-                  {AUDIO_MODES.map((m) => (
+                  {TLV_AUDIO_MODES.map((m) => (
                     <option key={m} value={m}>
                       {m}
                     </option>
@@ -861,23 +868,13 @@ export function AnalogBridgeView({
                 </select>
               </div>
               <div>
-                <label className="block text-xs text-[#94A3B8]">aslAudio</label>
-                <select
-                  value={aslAudioMode}
-                  onChange={(e) =>
-                    setDraft({
-                      ...effectiveDraft,
-                      aslAudioMode: e.target.value as AnalogAudioMode,
-                    })
-                  }
-                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                >
-                  {AUDIO_MODES.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
+                <label className="block text-xs text-[#94A3B8]">usrpAGC (Threshold, Slope, Decay)</label>
+                <input
+                  type="text"
+                  value={effectiveDraft.usrpAgc ?? '-20,10,100'}
+                  onChange={(e) => setDraft({ ...effectiveDraft, usrpAgc: e.target.value })}
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                />
               </div>
             </div>
 
@@ -918,27 +915,6 @@ export function AnalogBridgeView({
                     setDraft({ ...effectiveDraft, rxAudioGain: Number(e.target.value) })
                   }
                   className="console-slider mt-2 w-full"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs text-[#94A3B8]">usrpAGC (Threshold, Slope, Decay)</label>
-                <input
-                  type="text"
-                  value={effectiveDraft.usrpAgc ?? '-20,10,100'}
-                  onChange={(e) => setDraft({ ...effectiveDraft, usrpAgc: e.target.value })}
-                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-[#94A3B8]">aslAGC (Threshold, Slope, Decay)</label>
-                <input
-                  type="text"
-                  value={effectiveDraft.aslAgc ?? '-20,10,100'}
-                  onChange={(e) => setDraft({ ...effectiveDraft, aslAgc: e.target.value })}
-                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                 />
               </div>
             </div>
@@ -1022,7 +998,7 @@ export function AnalogBridgeView({
               <div>
                 <label className="block text-xs text-[#94A3B8]">
                   {effectiveDraft.vocoderEngine === 'ambe3000-usb'
-                    ? 'serialDevice'
+                    ? '[DV3000] address (USB Device)'
                     : 'emulatorAddress / rxPort'}
                 </label>
                 {effectiveDraft.vocoderEngine === 'ambe3000-usb' ? (

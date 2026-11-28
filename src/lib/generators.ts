@@ -92,20 +92,27 @@ export function generateAnalogBridgeIni(
   const useSerial = bridge.vocoderEngine === 'ambe3000-usb';
   const ambeAudioGain = dbToAnalogGain(bridge.rxAudioGain);
   const usrpAudioGain = dbToAnalogGain(bridge.txAudioGain);
-  const defaultAudioMode = bridge.agcEnabled ? 'AUDIO_USE_AGC' : 'AUDIO_USE_GAIN';
-  const usrpAudio = bridge.usrpAudioMode ?? defaultAudioMode;
-  const tlvAudio = bridge.tlvAudioMode ?? defaultAudioMode;
-  const aslAudio = bridge.aslAudioMode ?? defaultAudioMode;
+  const defaultUsrpAudio = bridge.agcEnabled ? 'AUDIO_USE_AGC' : 'AUDIO_USE_GAIN';
+  const usrpAudio =
+    bridge.usrpAudioMode === 'AUDIO_BPF'
+      ? 'AUDIO_UNITY'
+      : bridge.usrpAudioMode ?? defaultUsrpAudio;
+  const rawTlvAudio = bridge.tlvAudioMode ?? 'AUDIO_USE_GAIN';
+  const tlvAudio = rawTlvAudio === 'AUDIO_USE_AGC' ? 'AUDIO_USE_GAIN' : rawTlvAudio;
   const usrpAgc = bridge.usrpAgc?.trim() || '-20,10,100';
-  const aslAgc = bridge.aslAgc?.trim() || '-20,10,100';
   const logLevel = bridge.logLevel ?? 2;
   const exportMetadata = bridge.exportMetadata ?? true;
   const vocoderBaud = bridge.vocoderBaud ?? 460800;
+  const vocoderDevice = bridge.vocoderDevice?.trim() || '/dev/ttyUSB0';
   const localAsl = isLocalAslBridge(bridge);
   const usrpAddress = localAsl ? '127.0.0.1' : bridge.usrpHost?.trim() || '127.0.0.1';
   const aslNodeNote = bridge.aslNodeNumber ? ` (ASL Node ${bridge.aslNodeNumber})` : '';
   const fileName = getAnalogBridgeFileName(bridge);
   const unitName = getAnalogBridgeUnitName(bridge);
+
+  const dv3000Block = useSerial
+    ? `address = ${vocoderDevice}\nbaud = ${vocoderBaud}\nserial = true`
+    : `address = 127.0.0.1\nrxPort = ${bridge.vocoderPort}\nserial = false`;
 
   return `; ${fileName} — Generated for Debian 13 (Trixie)
 ; Bridge Profile: ${bridge.name} (${bridge.mode} <-> ${bridge.endpointType})
@@ -143,13 +150,9 @@ usrpGain = ${usrpAudioGain}
 usrpAGC = ${usrpAgc}
 tlvAudio = ${tlvAudio}
 tlvGain = ${ambeAudioGain}
-aslAudio = ${aslAudio}
-aslAGC = ${aslAgc}
 
 [DV3000]
-address = 127.0.0.1
-rxPort = ${bridge.vocoderPort}
-${useSerial ? `serial = true\nbaud = ${vocoderBaud}\nserialDevice = ${bridge.vocoderDevice}` : `; serial = false\n; baud = ${vocoderBaud}\n; serialDevice = ${bridge.vocoderDevice}`}
+${dv3000Block}
 `;
 }
 

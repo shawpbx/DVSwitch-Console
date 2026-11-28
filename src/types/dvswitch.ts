@@ -20,7 +20,11 @@ export interface StationIdentity {
   txFrequency: number;
 }
 
-export type AnalogAudioMode = 'AUDIO_USE_AGC' | 'AUDIO_USE_GAIN' | 'AUDIO_UNITY';
+export type AnalogAudioMode =
+  | 'AUDIO_USE_AGC'
+  | 'AUDIO_USE_GAIN'
+  | 'AUDIO_UNITY'
+  | 'AUDIO_BPF';
 
 export type AslTargetMode = 'local' | 'remote';
 
