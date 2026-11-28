@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+dvswitch-console-state.json
+deployed-configs/
+host-cache/

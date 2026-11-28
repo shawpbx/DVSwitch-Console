@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
-  Download,
   Menu,
   Network,
+  RefreshCw,
   Server,
+  SlidersHorizontal,
   TerminalSquare,
   X,
 } from 'lucide-react';
@@ -12,6 +13,7 @@ import type {
   AudioStreamTelemetry,
   BridgeConfig,
   ConsoleSnapshot,
+  DeployConfigResult,
   HeardEntry,
   InstallerOptions,
   LogEntry,
@@ -20,10 +22,11 @@ import type {
 } from './types/dvswitch';
 import { AudioMonitorView } from './components/AudioMonitorView';
 import { BridgeConfigView } from './components/BridgeConfigView';
+import { AnalogBridgeView } from './components/AnalogBridgeView';
 import { InstallerView } from './components/InstallerView';
 import { ServicesLogsView } from './components/ServicesLogsView';
 
-type WorkspaceTab = 'monitor' | 'bridges' | 'installer' | 'services';
+type WorkspaceTab = 'monitor' | 'bridges' | 'analog-bridge' | 'installer' | 'services';
 
 const NAV_ITEMS: {
   id: WorkspaceTab;
@@ -42,6 +45,12 @@ const NAV_ITEMS: {
     label: 'Bridge Config',
     breadcrumb: 'Digital Voice Bridges',
     icon: Network,
+  },
+  {
+    id: 'analog-bridge',
+    label: 'Analog_Bridge.ini',
+    breadcrumb: 'Analog_Bridge & AllStarLink (Local / Remote)',
+    icon: SlidersHorizontal,
   },
   {
     id: 'installer',
@@ -66,6 +75,7 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [deployingConfigs, setDeployingConfigs] = useState(false);
 
   const showNotice = useCallback((message: string) => {
     setNotice(message);
@@ -278,6 +288,28 @@ export default function App() {
     showNotice(`${updated.label}: ${action} complete`);
   };
 
+  const handleDeployConfigs = async (): Promise<DeployConfigResult | null> => {
+    setDeployingConfigs(true);
+    try {
+      const res = await fetch('/api/config/deploy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ restartServices: true }),
+      });
+      if (!res.ok) {
+        showNotice('Failed to save & reload configs');
+        return null;
+      }
+      const result = (await res.json()) as DeployConfigResult;
+      showNotice(
+        `Saved ${result.writtenFiles.length} config files & reloaded ${result.restartedServices.length} services`
+      );
+      return result;
+    } finally {
+      setDeployingConfigs(false);
+    }
+  };
+
   const currentNav = NAV_ITEMS.find((item) => item.id === activeTab) ?? NAV_ITEMS[0];
   const activeStreamCount = streams.filter((s) => s.state !== 'idle').length;
   const runningServices =
@@ -413,14 +445,15 @@ export default function App() {
                 {notice}
               </span>
             )}
-            <a
-              href="/api/installer/script"
-              download="install-dvswitch-debian13.sh"
-              className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] transition-colors whitespace-nowrap shrink-0"
+            <button
+              type="button"
+              disabled={deployingConfigs || !snapshot}
+              onClick={handleDeployConfigs}
+              className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Download className="h-3.5 w-3.5" />
-              <span>Download Installer</span>
-            </a>
+              <RefreshCw className={`h-3.5 w-3.5 ${deployingConfigs ? 'animate-spin' : ''}`} />
+              <span>{deployingConfigs ? 'Saving...' : 'Save & Reload Configs'}</span>
+            </button>
           </div>
         </header>
 
@@ -471,12 +504,28 @@ export default function App() {
                   />
                 )}
 
+                {activeTab === 'analog-bridge' && (
+                  <AnalogBridgeView
+                    station={snapshot.station}
+                    bridges={snapshot.bridges}
+                    selectedBridgeId={selectedBridgeId}
+                    localAslEnabled={snapshot.installer.installLocalAllStarLink}
+                    onSelectBridge={setSelectedBridgeId}
+                    onAddBridge={handleAddBridge}
+                    onUpdateBridge={handleUpdateBridge}
+                    onDeleteBridge={handleDeleteBridge}
+                    onDeployConfigs={handleDeployConfigs}
+                  />
+                )}
+
                 {activeTab === 'installer' && (
                   <InstallerView
+                    host={snapshot.host}
                     station={snapshot.station}
                     bridges={snapshot.bridges}
                     options={snapshot.installer}
                     onUpdateOptions={handleUpdateInstaller}
+                    onDeployConfigs={handleDeployConfigs}
                   />
                 )}
 

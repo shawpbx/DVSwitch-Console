@@ -20,12 +20,18 @@ export interface StationIdentity {
   txFrequency: number;
 }
 
+export type AnalogAudioMode = 'AUDIO_USE_AGC' | 'AUDIO_USE_GAIN' | 'AUDIO_UNITY';
+
+export type AslTargetMode = 'local' | 'remote';
+
 export interface BridgeConfig {
   id: string;
+  instanceSlug?: string;
   name: string;
   enabled: boolean;
   mode: DigitalMode;
   endpointType: 'AllStar USRP' | 'Analog_Reflector' | 'Cross-Mode Bridge';
+  aslTargetMode?: AslTargetMode;
   masterAddress: string;
   masterPort: number;
   masterPassword: string;
@@ -38,15 +44,44 @@ export interface BridgeConfig {
   usrpRxPort: number;
   usrpTxPort: number;
   usrpHost: string;
+  aslNodeNumber?: string;
+  dvswitchPublicIp?: string;
+  usrpAudioMode?: AnalogAudioMode;
+  tlvAudioMode?: AnalogAudioMode;
+  aslAudioMode?: AnalogAudioMode;
+  usrpAgc?: string;
+  aslAgc?: string;
+  logLevel?: number;
+  exportMetadata?: boolean;
   vocoderEngine: VocoderEngine;
   vocoderPort: number;
   vocoderDevice: string;
+  vocoderBaud?: number;
   ambeMode: string;
   txAudioGain: number; // -12 to +12 dB (Analog_Bridge audio gain scalar)
   rxAudioGain: number; // -12 to +12 dB
   agcEnabled: boolean;
   jitterBufferMs: number;
   minTxTimeMs: number;
+}
+
+export interface InstallerRunState {
+  status: 'idle' | 'running' | 'completed' | 'failed';
+  executionMode: 'live-debian' | 'workbench-dry-run';
+  startedAt: string | null;
+  finishedAt: string | null;
+  exitCode: number | null;
+  currentStep: string;
+  logs: string[];
+}
+
+export interface DeployConfigResult {
+  deployedAt: string;
+  mode: 'live-debian' | 'workbench';
+  targetDir: string;
+  writtenFiles: string[];
+  restartedServices: string[];
+  warnings: string[];
 }
 
 export interface InstallerOptions {
@@ -58,6 +93,9 @@ export interface InstallerOptions {
   installP25Gateway: boolean;
   installNxdnGateway: boolean;
   installAnalogReflector: boolean;
+  installLocalAllStarLink: boolean;
+  installAllmon3: boolean;
+  aslIaxPort: number;
   installWebGuiService: boolean;
   webGuiPort: number;
   configureUfwFirewall: boolean;

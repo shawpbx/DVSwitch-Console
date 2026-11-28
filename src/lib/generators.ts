@@ -38,6 +38,51 @@ export function detectPortConflicts(bridges: BridgeConfig[]): PortConflict[] {
   return conflicts.sort((a, b) => a.port - b.port);
 }
 
+export function getBridgeInstanceSlug(bridge: BridgeConfig): string {
+  const raw =
+    bridge.instanceSlug?.trim() ||
+    `${bridge.mode.toLowerCase()}_${bridge.aslNodeNumber?.trim() || bridge.id.replace(/^bridge-/, '')}`;
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32);
+  return cleaned || bridge.mode.toLowerCase();
+}
+
+export function getAnalogBridgeFileName(bridge: BridgeConfig): string {
+  return `Analog_Bridge_${getBridgeInstanceSlug(bridge)}.ini`;
+}
+
+export function getAnalogBridgeUnitName(bridge: BridgeConfig): string {
+  return `analog_bridge@${getBridgeInstanceSlug(bridge)}.service`;
+}
+
+export function generateAnalogBridgeTemplateUnit(): string {
+  return `[Unit]
+Description=DVSwitch Analog_Bridge Multi-Instance (%i)
+After=network-online.target mmdvm_bridge.service md380-emu.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/Analog_Bridge
+ExecStart=/opt/Analog_Bridge/Analog_Bridge /opt/Analog_Bridge/Analog_Bridge_%i.ini
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+`;
+}
+
+export function isLocalAslBridge(bridge: BridgeConfig): boolean {
+  if (bridge.aslTargetMode === 'local') return true;
+  if (bridge.aslTargetMode === 'remote') return false;
+  const host = (bridge.usrpHost ?? '').trim().toLowerCase();
+  return host === '' || host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
 export function generateAnalogBridgeIni(
   station: StationIdentity,
   bridge: BridgeConfig
@@ -47,15 +92,31 @@ export function generateAnalogBridgeIni(
   const useSerial = bridge.vocoderEngine === 'ambe3000-usb';
   const ambeAudioGain = dbToAnalogGain(bridge.rxAudioGain);
   const usrpAudioGain = dbToAnalogGain(bridge.txAudioGain);
+  const defaultAudioMode = bridge.agcEnabled ? 'AUDIO_USE_AGC' : 'AUDIO_USE_GAIN';
+  const usrpAudio = bridge.usrpAudioMode ?? defaultAudioMode;
+  const tlvAudio = bridge.tlvAudioMode ?? defaultAudioMode;
+  const aslAudio = bridge.aslAudioMode ?? defaultAudioMode;
+  const usrpAgc = bridge.usrpAgc?.trim() || '-20,10,100';
+  const aslAgc = bridge.aslAgc?.trim() || '-20,10,100';
+  const logLevel = bridge.logLevel ?? 2;
+  const exportMetadata = bridge.exportMetadata ?? true;
+  const vocoderBaud = bridge.vocoderBaud ?? 460800;
+  const localAsl = isLocalAslBridge(bridge);
+  const usrpAddress = localAsl ? '127.0.0.1' : bridge.usrpHost?.trim() || '127.0.0.1';
+  const aslNodeNote = bridge.aslNodeNumber ? ` (ASL Node ${bridge.aslNodeNumber})` : '';
+  const fileName = getAnalogBridgeFileName(bridge);
+  const unitName = getAnalogBridgeUnitName(bridge);
 
-  return `; Analog_Bridge.ini — Generated for Debian 13 (Trixie)
+  return `; ${fileName} — Generated for Debian 13 (Trixie)
 ; Bridge Profile: ${bridge.name} (${bridge.mode} <-> ${bridge.endpointType})
-; Target Path: /opt/Analog_Bridge/Analog_Bridge.ini
+; USRP Target   : ${usrpAddress}${aslNodeNote}${localAsl ? ' [Local AllStarLink 3 (asterisk.service)]' : ' [Remote AllStarLink Server]'}
+; Target Path   : /opt/Analog_Bridge/${fileName}
+; Systemd Unit  : ${unitName}
 
 [GENERAL]
-logLevel = 2
+logLevel = ${logLevel}
 subscriberFile = /var/lib/dvswitch/subscriber_ids.csv
-exportMetadata = true
+exportMetadata = ${exportMetadata ? 'true' : 'false'}
 transferRootDir = /tmp
 decoderFallBack = ${useEmulator ? 'true' : 'false'}
 useEmulator = ${useEmulator ? 'true' : 'false'}
@@ -74,22 +135,164 @@ txTs = ${bridge.timeslot}
 colorCode = ${bridge.colorCode}
 
 [USRP]
-address = ${bridge.usrpHost}
+address = ${usrpAddress}
 txPort = ${bridge.usrpTxPort}
 rxPort = ${bridge.usrpRxPort}
-usrpAudio = ${bridge.agcEnabled ? 'AUDIO_USE_AGC' : 'AUDIO_USE_GAIN'}
+usrpAudio = ${usrpAudio}
 usrpGain = ${usrpAudioGain}
-usrpAGC = -20,10,100
-tlvAudio = ${bridge.agcEnabled ? 'AUDIO_USE_AGC' : 'AUDIO_USE_GAIN'}
+usrpAGC = ${usrpAgc}
+tlvAudio = ${tlvAudio}
 tlvGain = ${ambeAudioGain}
-aslAudio = ${bridge.agcEnabled ? 'AUDIO_USE_AGC' : 'AUDIO_USE_GAIN'}
-aslAGC = -20,10,100
+aslAudio = ${aslAudio}
+aslAGC = ${aslAgc}
 
 [DV3000]
 address = 127.0.0.1
 rxPort = ${bridge.vocoderPort}
-${useSerial ? `serial = true\nbaud = 460800\nserialDevice = ${bridge.vocoderDevice}` : `; serial = false\n; baud = 460800\n; serialDevice = ${bridge.vocoderDevice}`}
+${useSerial ? `serial = true\nbaud = ${vocoderBaud}\nserialDevice = ${bridge.vocoderDevice}` : `; serial = false\n; baud = ${vocoderBaud}\n; serialDevice = ${bridge.vocoderDevice}`}
 `;
+}
+
+export function generateRemoteAslRptConfSnippet(
+  station: StationIdentity,
+  bridge: BridgeConfig
+): string {
+  const node = bridge.aslNodeNumber?.trim() || '1999';
+  const localAsl = isLocalAslBridge(bridge);
+  const dvswitchIp = localAsl
+    ? '127.0.0.1'
+    : bridge.dvswitchPublicIp?.trim() || '<DEBIAN13_DVSWITCH_IP>';
+  const remoteAslIp = bridge.usrpHost?.trim() || '127.0.0.1';
+
+  const header = localAsl
+    ? `; ==============================================================================
+; Local AllStarLink 3 (ASL3) Node Stanza (/etc/asterisk/rpt.d/dvswitch-usrp.conf)
+; Paired with Debian 13 Analog_Bridge profile: ${bridge.name} (${bridge.mode})
+; ==============================================================================
+; Local loopback USRP port crossing (both services on this Debian 13 host):
+;   Analog_Bridge [USRP] txPort (${bridge.usrpTxPort}) -> Local ASL3 listens on 127.0.0.1:${bridge.usrpTxPort}
+;   Analog_Bridge [USRP] rxPort (${bridge.usrpRxPort}) <- Local ASL3 transmits to 127.0.0.1:${bridge.usrpRxPort}`
+    : `; ==============================================================================
+; Remote AllStarLink Server Configuration Snippet (/etc/asterisk/rpt.conf)
+; Paired with Debian 13 Analog_Bridge profile: ${bridge.name} (${bridge.mode})
+; ==============================================================================
+; IMPORTANT: USRP ports are crossed between Analog_Bridge and AllStarLink:
+;   Analog_Bridge.ini [USRP] txPort (${bridge.usrpTxPort}) -> Remote ASL listens on ${bridge.usrpTxPort}
+;   Analog_Bridge.ini [USRP] rxPort (${bridge.usrpRxPort}) <- Remote ASL transmits to ${bridge.usrpRxPort}`;
+
+  const footer = localAsl
+    ? `; ------------------------------------------------------------------------------
+; Local Loopback Note
+; ------------------------------------------------------------------------------
+; USRP audio stays on 127.0.0.1 between Analog_Bridge and local asterisk.service.
+; No external USRP firewall ports are required for this node.`
+    : `; ------------------------------------------------------------------------------
+; Firewall Rules Required for Remote USRP Audio
+; ------------------------------------------------------------------------------
+; 1) On the Remote AllStarLink Server (${remoteAslIp}):
+;    sudo ufw allow from ${dvswitchIp} to any port ${bridge.usrpTxPort} proto udp comment "USRP RX from DVSwitch"
+;
+; 2) On this Debian 13 DVSwitch Server (${dvswitchIp}):
+;    sudo ufw allow from ${remoteAslIp} to any port ${bridge.usrpRxPort} proto udp comment "USRP RX from Remote ASL ${node}"`;
+
+  return `${header}
+
+[${node}]
+rxchannel = USRP/${dvswitchIp}:${bridge.usrpRxPort}:${bridge.usrpTxPort}
+duplex = 0
+erxgain = -3
+etxgain = 3
+controlstates = controlstates
+scheduler = scheduler
+morse = morse
+macro = macro
+functions = functions
+phone_functions = functions
+link_functions = functions
+telemetry = telemetry
+wait_times = wait-times
+context = radio
+callerid = "${station.callsign} DVSwitch" <${node}>
+idrecording = |i${station.callsign}
+accountcode = RADIO
+hangtime = 100
+althangtime = 100
+totime = 170000
+idtime = 0
+politeid = 30000
+nounkeyct = 1
+holdofftelem = 1
+telemdefault = 0
+
+${footer}
+`;
+}
+
+export function generateLocalAslRptConf(
+  station: StationIdentity,
+  bridges: BridgeConfig[]
+): string {
+  const localBridges = bridges.filter((b) => b.enabled && isLocalAslBridge(b));
+
+  if (localBridges.length === 0) {
+    return `; /etc/asterisk/rpt.d/dvswitch-usrp.conf — Managed by DVSwitch Console
+; No enabled Analog_Bridge instances are currently configured for Local AllStarLink 3 (127.0.0.1).
+; Switch any bridge to "Local ASL3" in the Analog_Bridge.ini tab to populate local USRP stanzas here.
+`;
+  }
+
+  const stanzas = localBridges.map((bridge) => {
+    const node = bridge.aslNodeNumber?.trim() || '1999';
+    return `; Bridge: ${bridge.name} (${bridge.mode} <-> Local ASL3 via ${getAnalogBridgeFileName(bridge)})
+[${node}]
+rxchannel = USRP/127.0.0.1:${bridge.usrpRxPort}:${bridge.usrpTxPort}
+duplex = 0
+erxgain = -3
+etxgain = 3
+controlstates = controlstates
+scheduler = scheduler
+morse = morse
+macro = macro
+functions = functions
+phone_functions = functions
+link_functions = functions
+telemetry = telemetry
+wait_times = wait-times
+context = radio
+callerid = "${station.callsign} ${bridge.mode}" <${node}>
+idrecording = |i${station.callsign}
+accountcode = RADIO
+hangtime = 100
+althangtime = 100
+totime = 170000
+idtime = 0
+politeid = 30000
+nounkeyct = 1
+holdofftelem = 1
+telemdefault = 0`;
+  });
+
+  return `; ==============================================================================
+; /etc/asterisk/rpt.d/dvswitch-usrp.conf — Local AllStarLink 3 (ASL3) USRP Nodes
+; Generated by DVSwitch Debian 13 Console for ${station.callsign}
+; Included automatically via "#tryinclude rpt.d/*.conf" in /etc/asterisk/rpt.conf
+; ==============================================================================
+
+${stanzas.join('\n\n')}
+`;
+}
+
+export function generateAllRemoteAslRptConf(
+  station: StationIdentity,
+  bridges: BridgeConfig[]
+): string {
+  const enabled = bridges.filter((b) => b.enabled);
+  if (enabled.length === 0) {
+    return '; No enabled Analog_Bridge instances configured.\n';
+  }
+  return enabled
+    .map((bridge) => generateRemoteAslRptConfSnippet(station, bridge).trimEnd())
+    .join('\n\n\n') + '\n';
 }
 
 export function generateMmdvmBridgeIni(
@@ -255,9 +458,13 @@ slot = 2
 }
 
 export function generateWebGuiServiceUnit(options: InstallerOptions): string {
+  const afterDeps = options.installLocalAllStarLink
+    ? 'network-online.target mmdvm_bridge.service asterisk.service'
+    : 'network-online.target mmdvm_bridge.service analog_bridge.service';
+
   return `[Unit]
 Description=DVSwitch Debian 13 WebGUI Console
-After=network-online.target mmdvm_bridge.service analog_bridge.service
+After=${afterDeps}
 Wants=network-online.target
 
 [Service]
@@ -266,7 +473,7 @@ WorkingDirectory=/opt/dvswitch-webgui
 Environment=NODE_ENV=production
 Environment=PORT=${options.webGuiPort}
 Environment=DVSWITCH_LIVE_MODE=true
-ExecStart=/usr/bin/node /opt/dvswitch-webgui/server.ts
+ExecStart=/opt/dvswitch-webgui/node_modules/.bin/tsx /opt/dvswitch-webgui/server.ts
 Restart=on-failure
 RestartSec=3
 User=root
@@ -281,13 +488,20 @@ export function generateDebian13InstallerScript(
   bridges: BridgeConfig[],
   options: InstallerOptions
 ): string {
-  const primaryBridge = bridges.find((b) => b.enabled) ?? bridges[0];
+  const enabledBridges = bridges.filter((b) => b.enabled);
+  const primaryBridge = enabledBridges[0] ?? bridges[0];
   const analogBridgeIni = primaryBridge
     ? generateAnalogBridgeIni(station, primaryBridge)
     : '; No bridges configured';
+  const analogBridgeTemplateUnit = generateAnalogBridgeTemplateUnit();
   const mmdvmBridgeIni = generateMmdvmBridgeIni(station, bridges);
   const dvswitchIni = generateDvswitchIni(bridges);
+  const localAslRptConf = generateLocalAslRptConf(station, bridges);
   const webGuiUnit = generateWebGuiServiceUnit(options);
+
+  const installAsl3 = Boolean(options.installLocalAllStarLink);
+  const installAllmon = installAsl3 && Boolean(options.installAllmon3);
+  const aslIaxPort = options.aslIaxPort || 4569;
 
   const selectedPackages: string[] = [];
   if (options.installMmdvmBridge) selectedPackages.push('mmdvm-bridge');
@@ -301,18 +515,39 @@ export function generateDebian13InstallerScript(
   const enabledUnits: string[] = [];
   if (options.installMd380Emu) enabledUnits.push('md380-emu.service');
   if (options.installMmdvmBridge) enabledUnits.push('mmdvm_bridge.service');
-  if (options.installAnalogBridge) enabledUnits.push('analog_bridge.service');
+  if (installAsl3) enabledUnits.push('asterisk.service');
+  if (installAllmon) enabledUnits.push('allmon3.service');
+  if (options.installAnalogBridge) {
+    if (enabledBridges.length > 0) {
+      for (const b of enabledBridges) {
+        enabledUnits.push(getAnalogBridgeUnitName(b));
+      }
+    } else {
+      enabledUnits.push('analog_bridge.service');
+    }
+  }
   if (options.installYsfGateway) enabledUnits.push('ysfgateway.service');
   if (options.installP25Gateway) enabledUnits.push('p25gateway.service');
   if (options.installNxdnGateway) enabledUnits.push('nxdngateway.service');
   if (options.installAnalogReflector) enabledUnits.push('analog_reflector.service');
 
+  const multiAnalogBlocks = enabledBridges
+    .map((bridge) => {
+      const fileName = getAnalogBridgeFileName(bridge);
+      const content = generateAnalogBridgeIni(station, bridge).trimEnd();
+      return `cat > /opt/Analog_Bridge/${fileName} << 'EOF'\n${content}\nEOF`;
+    })
+    .join('\n\n');
+
   const udpPorts = new Set<number>();
-  for (const b of bridges.filter((item) => item.enabled)) {
+  for (const b of enabledBridges) {
     udpPorts.add(b.tlvRxPort);
     udpPorts.add(b.tlvTxPort);
-    udpPorts.add(b.usrpRxPort);
-    udpPorts.add(b.usrpTxPort);
+    // Expose USRP ports through UFW for remote AllStarLink bridges (local ASL3 stays on 127.0.0.1)
+    if (!isLocalAslBridge(b)) {
+      udpPorts.add(b.usrpRxPort);
+      udpPorts.add(b.usrpTxPort);
+    }
     if (b.mode === 'DMR') {
       udpPorts.add(b.masterPort);
       udpPorts.add(62032);
@@ -331,7 +566,7 @@ export function generateDebian13InstallerScript(
 
   return `#!/usr/bin/env bash
 # ==============================================================================
-# DVSwitch Digital Voice Suite Installer for Debian 13 (Trixie)
+# DVSwitch${installAsl3 ? ' + Local AllStarLink 3 (ASL3)' : ''} Installer for Debian 13 (Trixie)
 # Station: ${station.callsign} (DMR ID ${station.dmrId}${station.repeaterSuffix})
 # Target Architecture: ${options.architecture}
 # ==============================================================================
@@ -350,6 +585,7 @@ echo "==> Detecting host environment..."
 echo "    OS Codename : \${CODENAME}"
 echo "    Architecture: \${ARCH}"
 echo "    Station     : ${station.callsign} / DMR ${station.dmrId}${station.repeaterSuffix}"
+echo "    Local ASL3  : ${installAsl3 ? `Enabled (asterisk.service, IAX2 UDP ${aslIaxPort}${installAllmon ? ', Allmon3' : ''})` : 'Disabled (Remote AllStarLink mode only)'}"
 
 if [[ "\${CODENAME}" != "trixie" ]]; then
   echo "[WARN] Expected Debian 13 (trixie), detected '\${CODENAME}'. Proceeding with Trixie-safe APT keyring setup."
@@ -372,7 +608,7 @@ apt-get install -y --no-install-recommends qemu-user-static binfmt-support libc6
     : `echo "==> Step 2/7: Native architecture compatibility check complete (no emulation layer required)."
 `
 }
-echo "==> Step 3/7: Configuring DVSwitch APT repository with modern DEB822 signed-by keyring..."
+echo "==> Step 3/7: Configuring DVSwitch${installAsl3 ? ' & AllStarLink 3 (ASL3)' : ''} APT repositories..."
 install -d -m 0755 /etc/apt/keyrings
 curl -fsSL "http://dvswitch.org/DVSwitch_Repository/dvswitch.gpg.key" \\
   | gpg --dearmor --yes -o /etc/apt/keyrings/dvswitch-archive-keyring.gpg
@@ -389,10 +625,25 @@ Components: hamradio
 Architectures: ${options.architecture === 'armhf' ? 'armhf' : `${options.architecture} armhf`}
 Signed-By: /etc/apt/keyrings/dvswitch-archive-keyring.gpg
 EOF
-
+${
+  installAsl3
+    ? `
+echo "    Adding official AllStarLink 3 (ASL3) Debian repository..."
+ASL_REPO_DEB="/tmp/asl-apt-repos.deb"
+if curl -fsSL "https://repo.allstarlink.org/public/asl-apt-repos.deb13_all.deb" -o "\${ASL_REPO_DEB}"; then
+  echo "    Downloaded Debian 13 (Trixie) ASL3 repo package."
+else
+  echo "[WARN] Debian 13 ASL3 repo package unavailable; falling back to Debian 12 ASL3 repo package."
+  curl -fsSL "https://repo.allstarlink.org/public/asl-apt-repos.deb12_all.deb" -o "\${ASL_REPO_DEB}"
+fi
+dpkg -i "\${ASL_REPO_DEB}"
+rm -f "\${ASL_REPO_DEB}"
+`
+    : ''
+}
 apt-get update -qq
 
-echo "==> Step 4/7: Installing selected DVSwitch packages..."
+echo "==> Step 4/7: Installing selected DVSwitch${installAsl3 ? ' & AllStarLink 3' : ''} packages..."
 PACKAGES=(${selectedPackages.map((p) => `"${p}"`).join(' ')})
 if [[ "\${#PACKAGES[@]}" -gt 0 ]]; then
   apt-get install -y --no-install-recommends "\${PACKAGES[@]}" || {
@@ -400,13 +651,20 @@ if [[ "\${#PACKAGES[@]}" -gt 0 ]]; then
     apt-get install -y dvswitch-server
   }
 fi
-
-echo "==> Step 5/7: Writing station & bridge configuration files..."
+${
+  installAsl3
+    ? `
+echo "    Installing local AllStarLink 3 service (asl3${installAllmon ? ' + allmon3' : ''})..."
+apt-get install -y asl3${installAllmon ? ' allmon3' : ''}
+`
+    : ''
+}
+echo "==> Step 5/7: Writing station, bridge${installAsl3 ? ', & local AllStarLink 3' : ''} configuration files..."
 install -d -m 0755 /opt/Analog_Bridge /opt/MMDVM_Bridge /var/lib/dvswitch /var/log/mmdvm
 
 ${
   options.backupExistingConfigs
-    ? `for cfg in /opt/Analog_Bridge/Analog_Bridge.ini /opt/MMDVM_Bridge/MMDVM_Bridge.ini /opt/MMDVM_Bridge/DVSwitch.ini; do
+    ? `for cfg in /opt/Analog_Bridge/Analog_Bridge.ini /opt/MMDVM_Bridge/MMDVM_Bridge.ini /opt/MMDVM_Bridge/DVSwitch.ini${installAsl3 ? ' /etc/asterisk/rpt.d/dvswitch-usrp.conf' : ''}; do
   if [[ -f "\${cfg}" ]]; then
     cp -a "\${cfg}" "\${cfg}.bak.\${TIMESTAMP}"
     echo "    Backed up \${cfg} -> \${cfg}.bak.\${TIMESTAMP}"
@@ -419,6 +677,18 @@ cat > /opt/Analog_Bridge/Analog_Bridge.ini << 'EOF'
 ${analogBridgeIni.trimEnd()}
 EOF
 
+# Multi-instance Analog_Bridge profiles (supports both Local ASL3 and Remote AllStarLink targets)
+${multiAnalogBlocks}
+
+cat > /etc/systemd/system/analog_bridge@.service << 'EOF'
+${analogBridgeTemplateUnit.trimEnd()}
+EOF
+
+# Disable legacy single-instance analog_bridge.service when using multi-instance template units
+if [[ "${enabledBridges.length}" -gt 0 ]]; then
+  systemctl disable --now analog_bridge.service 2>/dev/null || true
+fi
+
 cat > /opt/MMDVM_Bridge/MMDVM_Bridge.ini << 'EOF'
 ${mmdvmBridgeIni.trimEnd()}
 EOF
@@ -426,10 +696,30 @@ EOF
 cat > /opt/MMDVM_Bridge/DVSwitch.ini << 'EOF'
 ${dvswitchIni.trimEnd()}
 EOF
+${
+  installAsl3
+    ? `
+# Local AllStarLink 3 (Asterisk app_rpt) USRP bridge drop-in configuration
+install -d -m 0755 /etc/asterisk/rpt.d
+cat > /etc/asterisk/rpt.d/dvswitch-usrp.conf << 'EOF'
+${localAslRptConf.trimEnd()}
+EOF
 
-echo "==> Updating DMR subscriber ID database..."
+if [[ -f /etc/asterisk/rpt.conf ]] && ! grep -qE '^#tryinclude[[:space:]]+rpt\\.d/\\*\\.conf' /etc/asterisk/rpt.conf; then
+  printf '\\n#tryinclude rpt.d/*.conf\\n' >> /etc/asterisk/rpt.conf
+  echo "    Added #tryinclude rpt.d/*.conf to /etc/asterisk/rpt.conf"
+fi
+`
+    : ''
+}
+echo "==> Updating DMR subscriber ID database and YSF/P25/NXDN/BrandMeister host files..."
+install -d -m 0755 /var/lib/mmdvm
 curl -fsSL "https://radioid.net/static/user.csv" -o /var/lib/dvswitch/subscriber_ids.csv || \\
   echo "[WARN] Could not refresh radioid.net subscriber_ids.csv right now; will retry on next timer run."
+curl -fsSL "https://www.pistar.uk/downloads/DMR_Hosts.txt" -o /var/lib/mmdvm/DMR_Hosts.txt || true
+curl -fsSL "https://www.pistar.uk/downloads/YSF_Hosts.txt" -o /var/lib/mmdvm/YSFHosts.txt || true
+curl -fsSL "https://www.pistar.uk/downloads/P25_Hosts.txt" -o /var/lib/mmdvm/P25Hosts.txt || true
+curl -fsSL "https://www.pistar.uk/downloads/NXDN_Hosts.txt" -o /var/lib/mmdvm/NXDNHosts.txt || true
 
 ${
   options.installWebGuiService
@@ -443,17 +733,17 @@ EOF
 }
 ${
   options.configureUfwFirewall
-    ? `echo "==> Applying UFW firewall rules for configured UDP voice & WebGUI ports..."
+    ? `echo "==> Applying UFW firewall rules for configured UDP voice, AllStarLink, & WebGUI ports..."
 if command -v ufw >/dev/null 2>&1; then
   for port in ${sortedUdpPorts.join(' ')}; do
     ufw allow "\${port}/udp" comment "DVSwitch bridge UDP" >/dev/null || true
   done
-${options.installWebGuiService ? `  ufw allow "${options.webGuiPort}/tcp" comment "DVSwitch WebGUI" >/dev/null || true` : ''}
+${installAsl3 ? `  ufw allow "${aslIaxPort}/udp" comment "AllStarLink 3 IAX2" >/dev/null || true` : ''}${installAllmon ? `\n  ufw allow "80/tcp" comment "Allmon3 Web Dashboard" >/dev/null || true` : ''}${options.installWebGuiService ? `\n  ufw allow "${options.webGuiPort}/tcp" comment "DVSwitch WebGUI" >/dev/null || true` : ''}
 fi
 `
     : ''
 }
-echo "==> Step 7/7: Reloading systemd and enabling DVSwitch services..."
+echo "==> Step 7/7: Reloading systemd and enabling DVSwitch${installAsl3 ? ' & AllStarLink 3' : ''} services..."
 systemctl daemon-reload
 
 UNITS=(${enabledUnits.map((u) => `"${u}"`).join(' ')}${options.installWebGuiService ? ' "dvswitch-webgui.service"' : ''})
@@ -465,15 +755,24 @@ done
 
 echo ""
 echo "=============================================================================="
-echo " DVSwitch Debian 13 (Trixie) Installation Complete"
+echo " DVSwitch${installAsl3 ? ' + Local AllStarLink 3' : ''} Debian 13 (Trixie) Installation Complete"
 echo "=============================================================================="
 echo " Active Services:"
 for unit in "\${UNITS[@]}"; do
   printf "   %-28s : %s\\n" "\${unit}" "$(systemctl is-active "\${unit}" 2>/dev/null || echo "inactive")"
 done
-echo ""
+${
+  installAsl3
+    ? `echo ""
+echo " Local AllStarLink 3 Configuration:"
+echo "   Node USRP Drop-in : /etc/asterisk/rpt.d/dvswitch-usrp.conf"
+echo "   IAX2 UDP Port     : ${aslIaxPort}"
+echo "   First-time setup  : Run 'sudo asl-menu' to enter your AllStarLink node registration & IAX credentials."
+`
+    : ''
+}echo ""
 echo " Listening UDP Bridge Sockets:"
-ss -ulnp | grep -E ":(${sortedUdpPorts.slice(0, 8).join('|')})\\b" || echo "   (Run 'ss -ulnp' once bridges finish initializing)"
+ss -ulnp | grep -E ":(${[...sortedUdpPorts, ...(installAsl3 ? [aslIaxPort] : [])].slice(0, 10).join('|')})\\b" || echo "   (Run 'ss -ulnp' once bridges finish initializing)"
 ${options.installWebGuiService ? `echo ""\necho " WebGUI Console: http://$(hostname -I | awk '{print $1}'):${options.webGuiPort}"` : ''}
 `;
 }

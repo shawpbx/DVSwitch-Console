@@ -1,0 +1,1190 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeftRight,
+  Check,
+  Copy,
+  Download,
+  Globe,
+  Plus,
+  RefreshCw,
+  Save,
+  Server,
+  Trash2,
+} from 'lucide-react';
+import type {
+  AnalogAudioMode,
+  AslTargetMode,
+  BridgeConfig,
+  DeployConfigResult,
+  DigitalMode,
+  StationIdentity,
+  VocoderEngine,
+} from '../types/dvswitch';
+import {
+  detectPortConflicts,
+  generateAllRemoteAslRptConf,
+  generateAnalogBridgeIni,
+  generateAnalogBridgeTemplateUnit,
+  generateLocalAslRptConf,
+  generateRemoteAslRptConfSnippet,
+  getAnalogBridgeFileName,
+  getAnalogBridgeUnitName,
+  getBridgeInstanceSlug,
+  isLocalAslBridge,
+} from '../lib/generators';
+
+interface AnalogBridgeViewProps {
+  station: StationIdentity;
+  bridges: BridgeConfig[];
+  selectedBridgeId: string;
+  localAslEnabled?: boolean;
+  onSelectBridge: (id: string) => void;
+  onAddBridge: (bridge: Partial<BridgeConfig>) => Promise<void>;
+  onUpdateBridge: (id: string, patch: Partial<BridgeConfig>) => Promise<void>;
+  onDeleteBridge: (id: string) => Promise<void>;
+  onDeployConfigs: () => Promise<DeployConfigResult | null>;
+}
+
+type OutputTab = 'instance-ini' | 'local-asl' | 'rpt-single' | 'rpt-all' | 'systemd-template';
+
+const AUDIO_MODES: AnalogAudioMode[] = [
+  'AUDIO_USE_AGC',
+  'AUDIO_USE_GAIN',
+  'AUDIO_UNITY',
+];
+
+const AMBE_MODES = ['DMR', 'DMR_IPSC', 'YSFN', 'YSFW', 'DSTAR', 'P25', 'NXDN'];
+
+const MODE_PORT_DEFAULTS: Record<DigitalMode, { tlvBase: number; masterPort: number; tg: string; label: string }> = {
+  DMR: { tlvBase: 31100, masterPort: 62031, tg: '3100', label: 'USA Nationwide' },
+  YSF: { tlvBase: 35100, masterPort: 42000, tg: '21080', label: 'US-AmericaLink' },
+  P25: { tlvBase: 34100, masterPort: 42020, tg: '10200', label: 'P25 Worldwide' },
+  DSTAR: { tlvBase: 32100, masterPort: 20010, tg: 'REF001C', label: 'REF001 C' },
+  NXDN: { tlvBase: 33100, masterPort: 42021, tg: '65000', label: 'NXDN Worldwide' },
+};
+
+function dbToScalarLabel(db: number): string {
+  const scalar = Math.pow(10, db / 20);
+  return Math.max(0.05, Math.min(4.0, scalar)).toFixed(2);
+}
+
+function findNextFreePortPair(usedPorts: Set<number>, startBase: number, step: number): [number, number] {
+  let candidate = startBase;
+  while (usedPorts.has(candidate) || usedPorts.has(candidate + 3)) {
+    candidate += step;
+  }
+  return [candidate, candidate + 3];
+}
+
+export function AnalogBridgeView({
+  station,
+  bridges,
+  selectedBridgeId,
+  localAslEnabled = true,
+  onSelectBridge,
+  onAddBridge,
+  onUpdateBridge,
+  onDeleteBridge,
+  onDeployConfigs,
+}: AnalogBridgeViewProps) {
+  const selectedBridge =
+    bridges.find((b) => b.id === selectedBridgeId) ?? bridges[0];
+
+  const [draft, setDraft] = useState<BridgeConfig | null>(selectedBridge ?? null);
+  const [newInstanceMode, setNewInstanceMode] = useState<DigitalMode>('YSF');
+  const [newInstanceTarget, setNewInstanceTarget] = useState<AslTargetMode>(
+    localAslEnabled ? 'local' : 'remote'
+  );
+  const [outputTab, setOutputTab] = useState<OutputTab>('instance-ini');
+  const [copied, setCopied] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [deploying, setDeploying] = useState(false);
+  const [deployReport, setDeployReport] = useState<DeployConfigResult | null>(null);
+
+  useEffect(() => {
+    if (selectedBridge) {
+      setDraft(selectedBridge);
+    }
+  }, [selectedBridge]);
+
+  const effectiveDraft =
+    draft && draft.id === selectedBridge?.id ? draft : selectedBridge ?? null;
+
+  const simulatedBridges = useMemo(() => {
+    if (!effectiveDraft) return bridges;
+    return bridges.map((b) => (b.id === effectiveDraft.id ? effectiveDraft : b));
+  }, [bridges, effectiveDraft]);
+
+  const conflicts = useMemo(() => detectPortConflicts(simulatedBridges), [simulatedBridges]);
+
+  const isLocalTarget = useMemo(() => {
+    if (!effectiveDraft) return true;
+    return isLocalAslBridge(effectiveDraft);
+  }, [effectiveDraft]);
+
+  const instanceFileName = effectiveDraft ? getAnalogBridgeFileName(effectiveDraft) : 'Analog_Bridge.ini';
+  const instanceUnitName = effectiveDraft ? getAnalogBridgeUnitName(effectiveDraft) : 'analog_bridge.service';
+
+  const previewText = useMemo(() => {
+    if (!effectiveDraft) return '; No Analog_Bridge instance selected';
+    if (outputTab === 'instance-ini') {
+      return generateAnalogBridgeIni(station, effectiveDraft);
+    }
+    if (outputTab === 'local-asl') {
+      return generateLocalAslRptConf(station, simulatedBridges);
+    }
+    if (outputTab === 'rpt-single') {
+      return generateRemoteAslRptConfSnippet(station, effectiveDraft);
+    }
+    if (outputTab === 'rpt-all') {
+      return generateAllRemoteAslRptConf(station, simulatedBridges);
+    }
+    return generateAnalogBridgeTemplateUnit();
+  }, [effectiveDraft, outputTab, simulatedBridges, station]);
+
+  const downloadHref = useMemo(() => {
+    if (!effectiveDraft) return '#';
+    if (outputTab === 'instance-ini') {
+      return `/api/config/Analog_Bridge.ini?bridgeId=${encodeURIComponent(effectiveDraft.id)}`;
+    }
+    if (outputTab === 'local-asl') {
+      return '/api/config/dvswitch-usrp.conf';
+    }
+    if (outputTab === 'rpt-single') {
+      return `/api/config/rpt.conf?bridgeId=${encodeURIComponent(effectiveDraft.id)}`;
+    }
+    if (outputTab === 'rpt-all') {
+      return '/api/config/rpt-all.conf';
+    }
+    return '/api/config/analog_bridge@.service';
+  }, [effectiveDraft, outputTab]);
+
+  const downloadName = useMemo(() => {
+    if (outputTab === 'instance-ini') return instanceFileName;
+    if (outputTab === 'local-asl') return 'dvswitch-usrp.conf';
+    if (outputTab === 'rpt-single' && effectiveDraft) {
+      return `rpt-${getBridgeInstanceSlug(effectiveDraft)}.conf`;
+    }
+    if (outputTab === 'rpt-all') return 'rpt-all-nodes.conf';
+    return 'analog_bridge@.service';
+  }, [effectiveDraft, instanceFileName, outputTab]);
+
+  const handleSetTargetMode = (mode: AslTargetMode) => {
+    if (!effectiveDraft) return;
+    if (mode === 'local') {
+      setDraft({
+        ...effectiveDraft,
+        aslTargetMode: 'local',
+        usrpHost: '127.0.0.1',
+      });
+    } else {
+      const currentHost = effectiveDraft.usrpHost.trim().toLowerCase();
+      const nextHost =
+        !currentHost || currentHost === '127.0.0.1' || currentHost === 'localhost'
+          ? '192.168.1.50'
+          : effectiveDraft.usrpHost;
+      setDraft({
+        ...effectiveDraft,
+        aslTargetMode: 'remote',
+        usrpHost: nextHost,
+      });
+    }
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!effectiveDraft) return;
+    setSaving(true);
+    try {
+      await onUpdateBridge(effectiveDraft.id, effectiveDraft);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveAndDeploy = async () => {
+    setDeploying(true);
+    try {
+      if (effectiveDraft) {
+        await onUpdateBridge(effectiveDraft.id, effectiveDraft);
+      }
+      const res = await onDeployConfigs();
+      if (res) setDeployReport(res);
+    } finally {
+      setDeploying(false);
+    }
+  };
+
+  const handleCreateInstance = async () => {
+    const usedPorts = new Set<number>();
+    for (const b of bridges) {
+      usedPorts.add(b.tlvRxPort);
+      usedPorts.add(b.tlvTxPort);
+      usedPorts.add(b.usrpRxPort);
+      usedPorts.add(b.usrpTxPort);
+    }
+
+    const defaults = MODE_PORT_DEFAULTS[newInstanceMode];
+    const [tlvRxPort, tlvTxPort] = findNextFreePortPair(usedPorts, defaults.tlvBase, 10);
+    let usrpTxPort = 32001;
+    let usrpRxPort = 34001;
+    while (usedPorts.has(usrpTxPort) || usedPorts.has(usrpRxPort)) {
+      usrpTxPort += 10;
+      usrpRxPort += 10;
+    }
+
+    const nodeNum = String(50001 + bridges.length);
+    const slug = `${newInstanceMode.toLowerCase()}_${nodeNum}`;
+    const isLocal = newInstanceTarget === 'local';
+
+    await onAddBridge({
+      name: `${newInstanceMode} to ${isLocal ? 'Local ASL3' : 'Remote ASL'} Node ${nodeNum}`,
+      instanceSlug: slug,
+      mode: newInstanceMode,
+      endpointType: 'AllStar USRP',
+      aslTargetMode: newInstanceTarget,
+      masterAddress:
+        newInstanceMode === 'DMR' ? '3102.master.brandmeister.network' : '127.0.0.1',
+      masterPort: defaults.masterPort,
+      talkgroup: defaults.tg,
+      talkgroupLabel: defaults.label,
+      tlvRxPort,
+      tlvTxPort,
+      usrpHost: isLocal ? '127.0.0.1' : '192.168.1.50',
+      usrpTxPort,
+      usrpRxPort,
+      aslNodeNumber: nodeNum,
+      dvswitchPublicIp: isLocal ? '' : bridges.find((b) => b.dvswitchPublicIp)?.dvswitchPublicIp || '192.168.1.25',
+      usrpAudioMode: 'AUDIO_USE_AGC',
+      tlvAudioMode: 'AUDIO_USE_AGC',
+      aslAudioMode: 'AUDIO_USE_AGC',
+      usrpAgc: '-20,10,100',
+      aslAgc: '-20,10,100',
+      logLevel: 2,
+      exportMetadata: true,
+      vocoderEngine: 'md380-emu',
+      vocoderPort: 2470,
+      vocoderBaud: 460800,
+      ambeMode: newInstanceMode === 'YSF' ? 'YSFN' : newInstanceMode,
+    });
+  };
+
+  const handleSwapPorts = () => {
+    if (!effectiveDraft) return;
+    setDraft({
+      ...effectiveDraft,
+      usrpTxPort: effectiveDraft.usrpRxPort,
+      usrpRxPort: effectiveDraft.usrpTxPort,
+    });
+  };
+
+  const handleCopy = async () => {
+    await navigator.clipboard.writeText(previewText);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
+  };
+
+  if (!effectiveDraft) {
+    return (
+      <div className="rounded-md border border-[#222B38] bg-[#11161D] p-8 text-center">
+        <h2 className="text-base font-semibold text-[#EEF2F6]">No Analog_Bridge Instances</h2>
+        <p className="mt-2 text-sm text-[#94A3B8]">
+          Create an Analog_Bridge instance to bridge a digital mode to a local or remote AllStarLink node.
+        </p>
+        <button
+          type="button"
+          onClick={handleCreateInstance}
+          className="mt-4 inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
+        >
+          <Plus className="h-3.5 w-3.5" />
+          <span>Create First Analog_Bridge Instance</span>
+        </button>
+      </div>
+    );
+  }
+
+  const defaultAudioMode: AnalogAudioMode = effectiveDraft.agcEnabled
+    ? 'AUDIO_USE_AGC'
+    : 'AUDIO_USE_GAIN';
+  const usrpAudioMode = effectiveDraft.usrpAudioMode ?? defaultAudioMode;
+  const tlvAudioMode = effectiveDraft.tlvAudioMode ?? defaultAudioMode;
+  const aslAudioMode = effectiveDraft.aslAudioMode ?? defaultAudioMode;
+
+  return (
+    <div className="space-y-6">
+      {/* Multi-Instance Analog_Bridge Directory Bar */}
+      <section className="rounded-md border border-[#222B38] bg-[#11161D]">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
+          <div>
+            <h2 className="text-sm font-semibold text-[#EEF2F6]">
+              Multi-Instance Analog_Bridge.ini Profiles ({bridges.length})
+            </h2>
+            <p className="text-xs text-[#94A3B8]">
+              Bridge each digital mode to either the local AllStarLink 3 service (127.0.0.1) or a remote AllStarLink server
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={newInstanceMode}
+              onChange={(e) => setNewInstanceMode(e.target.value as DigitalMode)}
+              aria-label="Digital mode for new Analog_Bridge instance"
+              className="rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+            >
+              <option value="DMR">DMR</option>
+              <option value="YSF">YSF</option>
+              <option value="P25">P25</option>
+              <option value="NXDN">NXDN</option>
+              <option value="DSTAR">D-STAR</option>
+            </select>
+            <select
+              value={newInstanceTarget}
+              onChange={(e) => setNewInstanceTarget(e.target.value as AslTargetMode)}
+              aria-label="AllStarLink target type for new instance"
+              className="rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+            >
+              <option value="local">Local ASL3</option>
+              <option value="remote">Remote ASL</option>
+            </select>
+            <button
+              type="button"
+              onClick={handleCreateInstance}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>Add Analog_Bridge Instance</span>
+            </button>
+            <button
+              type="button"
+              disabled={deploying}
+              onClick={handleSaveAndDeploy}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${deploying ? 'animate-spin' : ''}`} />
+              <span>{deploying ? 'Deploying...' : 'Save & Reload Without Reinstalling'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* High-density Instance Table */}
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-xs">
+            <thead>
+              <tr className="border-b border-[#1E2734] text-[#94A3B8]">
+                <th className="px-5 py-2.5 font-medium">INI File & Service Unit</th>
+                <th className="px-4 py-2.5 font-medium">Mode</th>
+                <th className="px-4 py-2.5 font-medium">AllStarLink Target</th>
+                <th className="px-4 py-2.5 font-medium">ASL Node</th>
+                <th className="px-4 py-2.5 font-medium">USRP TX / RX</th>
+                <th className="px-4 py-2.5 font-medium">TLV RX / TX</th>
+                <th className="px-5 py-2.5 font-medium text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#1A222E]">
+              {bridges.map((bridge) => {
+                const isSelected = bridge.id === effectiveDraft.id;
+                const fileName = getAnalogBridgeFileName(bridge);
+                const unitName = getAnalogBridgeUnitName(bridge);
+                const bridgeLocal = isLocalAslBridge(bridge);
+                return (
+                  <tr
+                    key={bridge.id}
+                    onClick={() => onSelectBridge(bridge.id)}
+                    className={`cursor-pointer transition-colors ${
+                      isSelected ? 'bg-[#17202D]' : 'hover:bg-[#141B25]'
+                    }`}
+                  >
+                    <td className="px-5 py-2.5">
+                      <div className="font-mono font-semibold text-[#EEF2F6]">{fileName}</div>
+                      <div className="font-mono text-[11px] text-[#64748B]">{unitName}</div>
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-[#38BDF8]">{bridge.mode}</td>
+                    <td className="px-4 py-2.5 font-mono">
+                      {bridgeLocal ? (
+                        <span className="text-[#22C55E]">Local ASL3 · 127.0.0.1</span>
+                      ) : (
+                        <span className="text-[#CBD5E1]">Remote · {bridge.usrpHost}</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-[#EEF2F6] tabular-nums">
+                      {bridge.aslNodeNumber?.trim() || '1999'}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-[#CBD5E1] tabular-nums">
+                      {bridge.usrpTxPort} / {bridge.usrpRxPort}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-[#94A3B8] tabular-nums">
+                      {bridge.tlvRxPort} / {bridge.tlvTxPort}
+                    </td>
+                    <td
+                      className="px-5 py-2.5 text-right whitespace-nowrap"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onUpdateBridge(bridge.id, { enabled: !bridge.enabled })}
+                          className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                        >
+                          {bridge.enabled ? 'Enabled' : 'Disabled'}
+                        </button>
+                        {bridges.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteBridge(bridge.id)}
+                            aria-label={`Remove ${fileName}`}
+                            className="rounded border border-[#222B38] bg-[#0B0F14] p-1 text-[#94A3B8] hover:border-[#EF4444] hover:text-[#EF4444] cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Live Deploy Confirmation Banner */}
+      {deployReport && (
+        <div className="rounded-md border border-[#16A34A]/40 bg-[#0D2118] px-4 py-3 text-xs text-[#BBF7D0]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-[#DCFCE7]">
+              Configs Saved & Reloaded Without Reinstalling ({deployReport.writtenFiles.length} files written to {deployReport.targetDir})
+            </span>
+            <span className="font-mono text-[11px] text-[#86EFAC]">
+              Reloaded: {deployReport.restartedServices.join(', ')}
+            </span>
+          </div>
+          {deployReport.warnings.length > 0 && (
+            <div className="mt-1 font-mono text-[11px] text-[#FDE68A]">
+              {deployReport.warnings.join(' · ')}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Multi-Instance Port Conflict Alert */}
+      {conflicts.length > 0 && (
+        <div
+          role="alert"
+          className="flex items-start gap-3 rounded-md border border-[#DC2626]/50 bg-[#261114] px-4 py-3 text-xs text-[#FCA5A5]"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#EF4444]" />
+          <div>
+            <div className="font-semibold text-[#FEE2E2]">
+              Port Collision Across Analog_Bridge Instances
+            </div>
+            <ul className="mt-1 space-y-0.5 font-mono">
+              {conflicts.map((conflict) => (
+                <li key={conflict.port}>
+                  UDP {conflict.port}:{' '}
+                  {conflict.usages.map((u) => `${u.bridgeName} (${u.role})`).join(' collides with ')}
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+
+      {/* USRP Port Crossover Overview */}
+      <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-3">
+          <div className="flex items-center gap-2">
+            {isLocalTarget ? (
+              <Server className="h-4 w-4 text-[#22C55E]" />
+            ) : (
+              <Globe className="h-4 w-4 text-[#38BDF8]" />
+            )}
+            <h3 className="text-sm font-semibold text-[#EEF2F6]">
+              {instanceFileName} · USRP Routing Topology
+            </h3>
+          </div>
+          <span className="font-mono text-xs tabular-nums">
+            <span className={isLocalTarget ? 'text-[#22C55E]' : 'text-[#38BDF8]'}>
+              {isLocalTarget ? 'Local AllStarLink 3 (asterisk.service)' : 'Remote AllStarLink Server'}
+            </span>
+            <span className="mx-2 text-[#475569]">·</span>
+            <span className="text-[#94A3B8]">{instanceUnitName}</span>
+          </span>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-7 items-center rounded-md border border-[#1E2734] bg-[#0D1219] p-4">
+          <div className="md:col-span-2">
+            <div className="text-xs text-[#94A3B8]">Debian 13 Instance ({effectiveDraft.mode})</div>
+            <div className="mt-1 font-mono text-xs font-semibold text-[#EEF2F6]">
+              {isLocalTarget
+                ? '127.0.0.1 (Local Loopback)'
+                : effectiveDraft.dvswitchPublicIp?.trim() || '<DEBIAN13_DVSWITCH_IP>'}
+            </div>
+            <div className="mt-0.5 font-mono text-[11px] text-[#64748B] tabular-nums">
+              RX UDP {effectiveDraft.usrpRxPort} · TX UDP {effectiveDraft.usrpTxPort}
+            </div>
+          </div>
+
+          <div className="md:col-span-3 flex flex-col items-center justify-center text-center font-mono text-[11px] tabular-nums">
+            <div className="text-[#38BDF8]">
+              TX PCM → {isLocalTarget ? '127.0.0.1' : effectiveDraft.usrpHost}:{effectiveDraft.usrpTxPort}
+            </div>
+            <div className="my-1 text-[#475569]">USRP 8kHz Signed Linear PCM (UDP)</div>
+            <div className="text-[#22C55E]">
+              ← RX PCM on :{effectiveDraft.usrpRxPort} from {isLocalTarget ? '127.0.0.1' : effectiveDraft.usrpHost}
+            </div>
+          </div>
+
+          <div className="md:col-span-2 md:text-right">
+            <div className="text-xs text-[#94A3B8]">
+              {isLocalTarget ? 'Local ASL3' : 'Remote AllStarLink'} (Node {effectiveDraft.aslNodeNumber?.trim() || '1999'})
+            </div>
+            <div className="mt-1 font-mono text-xs font-semibold text-[#EEF2F6]">
+              {isLocalTarget ? '127.0.0.1 · asterisk.service' : effectiveDraft.usrpHost}
+            </div>
+            <div className="mt-0.5 font-mono text-[11px] text-[#64748B] tabular-nums">
+              rxchannel = USRP/{isLocalTarget ? '127.0.0.1' : effectiveDraft.dvswitchPublicIp?.trim() || '<IP>'}:{effectiveDraft.usrpRxPort}:{effectiveDraft.usrpTxPort}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Main Split: Analog_Bridge.ini Form + Live Output */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
+        {/* Left: Sectioned Analog_Bridge.ini Editor */}
+        <form onSubmit={handleSave} className="lg:col-span-7 space-y-5">
+          {/* Instance Identity & [USRP] AllStarLink Target Section */}
+          <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2734] pb-3.5">
+              <div>
+                <h3 className="text-sm font-semibold text-[#EEF2F6]">
+                  [USRP] AllStarLink Connection
+                </h3>
+                <p className="text-xs text-[#94A3B8]">
+                  Choose local AllStarLink 3 (asterisk.service) or a remote AllStarLink server per instance
+                </p>
+              </div>
+              <button
+                type="submit"
+                disabled={saving}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Save className="h-3.5 w-3.5" />
+                <span>{saving ? 'Saving...' : 'Save Instance'}</span>
+              </button>
+            </div>
+
+            {/* Local vs Remote AllStarLink Target Selector */}
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => handleSetTargetMode('local')}
+                className={`flex items-start gap-2.5 rounded-md border p-3 text-left transition-colors cursor-pointer ${
+                  isLocalTarget
+                    ? 'border-[#22C55E] bg-[#0D2118]/70'
+                    : 'border-[#222B38] bg-[#0B0F14] hover:border-[#334155]'
+                }`}
+              >
+                <Server
+                  className={`mt-0.5 h-4 w-4 shrink-0 ${
+                    isLocalTarget ? 'text-[#22C55E]' : 'text-[#64748B]'
+                  }`}
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-[#EEF2F6]">
+                    Local AllStarLink 3 Service
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[#94A3B8]">
+                    Loopback USRP on 127.0.0.1 to local asterisk.service
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleSetTargetMode('remote')}
+                className={`flex items-start gap-2.5 rounded-md border p-3 text-left transition-colors cursor-pointer ${
+                  !isLocalTarget
+                    ? 'border-[#38BDF8] bg-[#0C2438]/60'
+                    : 'border-[#222B38] bg-[#0B0F14] hover:border-[#334155]'
+                }`}
+              >
+                <Globe
+                  className={`mt-0.5 h-4 w-4 shrink-0 ${
+                    !isLocalTarget ? 'text-[#38BDF8]' : 'text-[#64748B]'
+                  }`}
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-[#EEF2F6]">
+                    Remote AllStarLink Server
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[#94A3B8]">
+                    Route USRP over LAN/VPN/WAN to an external ASL node
+                  </div>
+                </div>
+              </button>
+            </div>
+
+            {isLocalTarget && !localAslEnabled && (
+              <div className="rounded-md border border-[#F59E0B]/40 bg-[#231A0B] px-3.5 py-2.5 text-xs text-[#FDE68A]">
+                Local AllStarLink 3 installation is currently disabled in the Debian 13 Installer tab. Enable it there to install <span className="font-mono">asl3</span> and auto-deploy <span className="font-mono">/etc/asterisk/rpt.d/dvswitch-usrp.conf</span>.
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <div>
+                <label className="block text-xs text-[#94A3B8]">Instance Slug (File Suffix)</label>
+                <input
+                  type="text"
+                  value={effectiveDraft.instanceSlug ?? getBridgeInstanceSlug(effectiveDraft)}
+                  onChange={(e) =>
+                    setDraft({
+                      ...effectiveDraft,
+                      instanceSlug: e.target.value.toLowerCase().replace(/[^a-z0-9_-]+/g, '_'),
+                    })
+                  }
+                  placeholder="dmr_50001"
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[#94A3B8]">Profile Label</label>
+                <input
+                  type="text"
+                  value={effectiveDraft.name}
+                  onChange={(e) => setDraft({ ...effectiveDraft, name: e.target.value })}
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[#94A3B8]">Digital Mode</label>
+                <select
+                  value={effectiveDraft.mode}
+                  onChange={(e) => {
+                    const mode = e.target.value as DigitalMode;
+                    setDraft({
+                      ...effectiveDraft,
+                      mode,
+                      ambeMode: mode === 'YSF' ? 'YSFN' : mode,
+                    });
+                  }}
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  <option value="DMR">DMR</option>
+                  <option value="YSF">YSF</option>
+                  <option value="P25">P25</option>
+                  <option value="NXDN">NXDN</option>
+                  <option value="DSTAR">D-STAR</option>
+                </select>
+              </div>
+            </div>
+
+            {isLocalTarget ? (
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 items-end">
+                <div>
+                  <label className="block text-xs text-[#94A3B8]">Local ASL3 Node #</label>
+                  <input
+                    type="text"
+                    value={effectiveDraft.aslNodeNumber ?? '50001'}
+                    onChange={(e) =>
+                      setDraft({
+                        ...effectiveDraft,
+                        aslNodeNumber: e.target.value.replace(/\D/g, '').slice(0, 7),
+                      })
+                    }
+                    placeholder="50001"
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[#94A3B8]">
+                    USRP txPort (To Local ASL3)
+                  </label>
+                  <input
+                    type="number"
+                    value={effectiveDraft.usrpTxPort}
+                    onChange={(e) =>
+                      setDraft({ ...effectiveDraft, usrpTxPort: Number(e.target.value) })
+                    }
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+                <div className="flex items-end gap-2">
+                  <div className="min-w-0 flex-1">
+                    <label className="block text-xs text-[#94A3B8]">
+                      USRP rxPort (From Local ASL3)
+                    </label>
+                    <input
+                      type="number"
+                      value={effectiveDraft.usrpRxPort}
+                      onChange={(e) =>
+                        setDraft({ ...effectiveDraft, usrpRxPort: Number(e.target.value) })
+                      }
+                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleSwapPorts}
+                    title="Swap USRP txPort and rxPort"
+                    className="inline-flex h-[34px] items-center justify-center rounded-md border border-[#222B38] bg-[#181F29] px-2.5 text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                  >
+                    <ArrowLeftRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs text-[#94A3B8]">
+                      Remote AllStarLink Server IP / FQDN (address)
+                    </label>
+                    <input
+                      type="text"
+                      value={effectiveDraft.usrpHost}
+                      onChange={(e) => setDraft({ ...effectiveDraft, usrpHost: e.target.value })}
+                      placeholder="e.g. 192.168.1.50 or asl.example.org"
+                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-[#94A3B8]">Remote ASL Node #</label>
+                    <input
+                      type="text"
+                      value={effectiveDraft.aslNodeNumber ?? '1999'}
+                      onChange={(e) =>
+                        setDraft({
+                          ...effectiveDraft,
+                          aslNodeNumber: e.target.value.replace(/\D/g, '').slice(0, 7),
+                        })
+                      }
+                      placeholder="54321"
+                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 items-end">
+                  <div>
+                    <label className="block text-xs text-[#94A3B8]">
+                      Local Debian 13 IP (for rpt.conf)
+                    </label>
+                    <input
+                      type="text"
+                      value={effectiveDraft.dvswitchPublicIp ?? ''}
+                      onChange={(e) =>
+                        setDraft({ ...effectiveDraft, dvswitchPublicIp: e.target.value })
+                      }
+                      placeholder="e.g. 192.168.1.25"
+                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-[#94A3B8]">
+                      USRP txPort (To Remote ASL)
+                    </label>
+                    <input
+                      type="number"
+                      value={effectiveDraft.usrpTxPort}
+                      onChange={(e) =>
+                        setDraft({ ...effectiveDraft, usrpTxPort: Number(e.target.value) })
+                      }
+                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                  <div className="flex items-end gap-2">
+                    <div className="min-w-0 flex-1">
+                      <label className="block text-xs text-[#94A3B8]">
+                        USRP rxPort (From Remote ASL)
+                      </label>
+                      <input
+                        type="number"
+                        value={effectiveDraft.usrpRxPort}
+                        onChange={(e) =>
+                          setDraft({ ...effectiveDraft, usrpRxPort: Number(e.target.value) })
+                        }
+                        className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleSwapPorts}
+                      title="Swap USRP txPort and rxPort"
+                      className="inline-flex h-[34px] items-center justify-center rounded-md border border-[#222B38] bg-[#181F29] px-2.5 text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                    >
+                      <ArrowLeftRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {/* Audio Processing Modes & AGC */}
+            <div className="border-t border-[#1E2734] pt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <div>
+                <label className="block text-xs text-[#94A3B8]">usrpAudio</label>
+                <select
+                  value={usrpAudioMode}
+                  onChange={(e) =>
+                    setDraft({
+                      ...effectiveDraft,
+                      usrpAudioMode: e.target.value as AnalogAudioMode,
+                    })
+                  }
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  {AUDIO_MODES.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-[#94A3B8]">tlvAudio</label>
+                <select
+                  value={tlvAudioMode}
+                  onChange={(e) =>
+                    setDraft({
+                      ...effectiveDraft,
+                      tlvAudioMode: e.target.value as AnalogAudioMode,
+                    })
+                  }
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  {AUDIO_MODES.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-[#94A3B8]">aslAudio</label>
+                <select
+                  value={aslAudioMode}
+                  onChange={(e) =>
+                    setDraft({
+                      ...effectiveDraft,
+                      aslAudioMode: e.target.value as AnalogAudioMode,
+                    })
+                  }
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  {AUDIO_MODES.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <div className="flex justify-between font-mono text-xs tabular-nums">
+                  <span className="text-[#94A3B8]">usrpGain (TX to ASL)</span>
+                  <span className="text-[#EEF2F6]">
+                    {effectiveDraft.txAudioGain >= 0 ? `+${effectiveDraft.txAudioGain}` : effectiveDraft.txAudioGain} dB · {dbToScalarLabel(effectiveDraft.txAudioGain)}x
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={-12}
+                  max={12}
+                  step={0.5}
+                  value={effectiveDraft.txAudioGain}
+                  onChange={(e) =>
+                    setDraft({ ...effectiveDraft, txAudioGain: Number(e.target.value) })
+                  }
+                  className="console-slider mt-2 w-full"
+                />
+              </div>
+              <div>
+                <div className="flex justify-between font-mono text-xs tabular-nums">
+                  <span className="text-[#94A3B8]">tlvGain (RX from Digital)</span>
+                  <span className="text-[#EEF2F6]">
+                    {effectiveDraft.rxAudioGain >= 0 ? `+${effectiveDraft.rxAudioGain}` : effectiveDraft.rxAudioGain} dB · {dbToScalarLabel(effectiveDraft.rxAudioGain)}x
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={-12}
+                  max={12}
+                  step={0.5}
+                  value={effectiveDraft.rxAudioGain}
+                  onChange={(e) =>
+                    setDraft({ ...effectiveDraft, rxAudioGain: Number(e.target.value) })
+                  }
+                  className="console-slider mt-2 w-full"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs text-[#94A3B8]">usrpAGC (Threshold, Slope, Decay)</label>
+                <input
+                  type="text"
+                  value={effectiveDraft.usrpAgc ?? '-20,10,100'}
+                  onChange={(e) => setDraft({ ...effectiveDraft, usrpAgc: e.target.value })}
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[#94A3B8]">aslAGC (Threshold, Slope, Decay)</label>
+                <input
+                  type="text"
+                  value={effectiveDraft.aslAgc ?? '-20,10,100'}
+                  onChange={(e) => setDraft({ ...effectiveDraft, aslAgc: e.target.value })}
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+            </div>
+          </section>
+
+          {/* [AMBE_AUDIO], [GENERAL] & [DV3000] Section */}
+          <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
+            <div className="border-b border-[#1E2734] pb-3">
+              <h3 className="text-sm font-semibold text-[#EEF2F6]">
+                [GENERAL], [AMBE_AUDIO] & [DV3000]
+              </h3>
+              <p className="text-xs text-[#94A3B8]">
+                Local MMDVM_Bridge TLV ports, vocoder selection, and logging options
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+              <div>
+                <label className="block text-xs text-[#94A3B8]">ambeMode</label>
+                <select
+                  value={effectiveDraft.ambeMode}
+                  onChange={(e) => setDraft({ ...effectiveDraft, ambeMode: e.target.value })}
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  {AMBE_MODES.map((mode) => (
+                    <option key={mode} value={mode}>
+                      {mode}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-[#94A3B8]">TLV txPort</label>
+                <input
+                  type="number"
+                  value={effectiveDraft.tlvTxPort}
+                  onChange={(e) => setDraft({ ...effectiveDraft, tlvTxPort: Number(e.target.value) })}
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[#94A3B8]">TLV rxPort</label>
+                <input
+                  type="number"
+                  value={effectiveDraft.tlvRxPort}
+                  onChange={(e) => setDraft({ ...effectiveDraft, tlvRxPort: Number(e.target.value) })}
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[#94A3B8]">minTxTimeMS</label>
+                <input
+                  type="number"
+                  value={effectiveDraft.minTxTimeMs}
+                  onChange={(e) =>
+                    setDraft({ ...effectiveDraft, minTxTimeMs: Number(e.target.value) })
+                  }
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <div>
+                <label className="block text-xs text-[#94A3B8]">Vocoder Engine</label>
+                <select
+                  value={effectiveDraft.vocoderEngine}
+                  onChange={(e) =>
+                    setDraft({
+                      ...effectiveDraft,
+                      vocoderEngine: e.target.value as VocoderEngine,
+                    })
+                  }
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  <option value="md380-emu">md380-emu (Software)</option>
+                  <option value="ambe3000-usb">DV3000 / ThumbDV USB</option>
+                  <option value="ambe3000-server">AMBEserver UDP</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-[#94A3B8]">
+                  {effectiveDraft.vocoderEngine === 'ambe3000-usb'
+                    ? 'serialDevice'
+                    : 'emulatorAddress / rxPort'}
+                </label>
+                {effectiveDraft.vocoderEngine === 'ambe3000-usb' ? (
+                  <input
+                    type="text"
+                    value={effectiveDraft.vocoderDevice}
+                    onChange={(e) => setDraft({ ...effectiveDraft, vocoderDevice: e.target.value })}
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                ) : (
+                  <input
+                    type="number"
+                    value={effectiveDraft.vocoderPort}
+                    onChange={(e) =>
+                      setDraft({ ...effectiveDraft, vocoderPort: Number(e.target.value) })
+                    }
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                  />
+                )}
+              </div>
+              <div>
+                <label className="block text-xs text-[#94A3B8]">
+                  {effectiveDraft.vocoderEngine === 'ambe3000-usb' ? 'Serial Baud' : 'logLevel'}
+                </label>
+                {effectiveDraft.vocoderEngine === 'ambe3000-usb' ? (
+                  <select
+                    value={effectiveDraft.vocoderBaud ?? 460800}
+                    onChange={(e) =>
+                      setDraft({ ...effectiveDraft, vocoderBaud: Number(e.target.value) })
+                    }
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    <option value={460800}>460800 (ThumbDV / AMBE3000R)</option>
+                    <option value={230400}>230400 (Legacy DV3000)</option>
+                  </select>
+                ) : (
+                  <select
+                    value={effectiveDraft.logLevel ?? 2}
+                    onChange={(e) =>
+                      setDraft({ ...effectiveDraft, logLevel: Number(e.target.value) })
+                    }
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    <option value={1}>1 — Debug</option>
+                    <option value={2}>2 — Info (Recommended)</option>
+                    <option value={3}>3 — Message</option>
+                    <option value={4}>4 — Warning</option>
+                    <option value={5}>5 — Error</option>
+                  </select>
+                )}
+              </div>
+            </div>
+
+            <label className="inline-flex items-center gap-2.5 text-xs text-[#CBD5E1] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={effectiveDraft.exportMetadata ?? true}
+                onChange={(e) =>
+                  setDraft({ ...effectiveDraft, exportMetadata: e.target.checked })
+                }
+                className="h-4 w-4 accent-[#0284C7]"
+              />
+              <span>Export callsign & talkgroup metadata to remote AllStarLink USRP (exportMetadata = true)</span>
+            </label>
+          </section>
+        </form>
+
+        {/* Right: Live Multi-Instance Output Inspector */}
+        <section className="lg:col-span-5 rounded-md border border-[#222B38] bg-[#11161D] flex flex-col">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#222B38] px-4 py-3">
+            <div className="flex flex-wrap items-center gap-1 rounded border border-[#1E2734] bg-[#0B0F14] p-0.5">
+              <button
+                type="button"
+                onClick={() => setOutputTab('instance-ini')}
+                className={`rounded px-2 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
+                  outputTab === 'instance-ini'
+                    ? 'bg-[#1D2736] text-[#EEF2F6]'
+                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                }`}
+              >
+                {instanceFileName}
+              </button>
+              <button
+                type="button"
+                onClick={() => setOutputTab('local-asl')}
+                className={`rounded px-2 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
+                  outputTab === 'local-asl'
+                    ? 'bg-[#1D2736] text-[#EEF2F6]'
+                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                }`}
+              >
+                Local ASL3
+              </button>
+              <button
+                type="button"
+                onClick={() => setOutputTab('rpt-single')}
+                className={`rounded px-2 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
+                  outputTab === 'rpt-single'
+                    ? 'bg-[#1D2736] text-[#EEF2F6]'
+                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                }`}
+              >
+                Node rpt.conf
+              </button>
+              <button
+                type="button"
+                onClick={() => setOutputTab('rpt-all')}
+                className={`rounded px-2 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
+                  outputTab === 'rpt-all'
+                    ? 'bg-[#1D2736] text-[#EEF2F6]'
+                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                }`}
+              >
+                All Nodes
+              </button>
+              <button
+                type="button"
+                onClick={() => setOutputTab('systemd-template')}
+                className={`rounded px-2 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
+                  outputTab === 'systemd-template'
+                    ? 'bg-[#1D2736] text-[#EEF2F6]'
+                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                }`}
+              >
+                systemd @
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleCopy}
+                className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+              >
+                {copied ? (
+                  <>
+                    <Check className="h-3 w-3 text-[#22C55E]" />
+                    <span>Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    <span>Copy</span>
+                  </>
+                )}
+              </button>
+              <a
+                href={downloadHref}
+                download={downloadName}
+                className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8]"
+              >
+                <Download className="h-3 w-3" />
+                <span>Download</span>
+              </a>
+            </div>
+          </div>
+
+          <pre className="max-h-[680px] overflow-auto bg-[#0D1219] p-4 font-mono text-[11.5px] leading-relaxed text-[#CBD5E1]">
+            <code>{previewText}</code>
+          </pre>
+        </section>
+      </div>
+    </div>
+  );
+}

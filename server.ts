@@ -2,33 +2,49 @@ import express from 'express';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import type {
   AudioStreamTelemetry,
   BridgeConfig,
   ConsoleSnapshot,
+  DeployConfigResult,
   HeardEntry,
   HostEnvironment,
   InstallerOptions,
+  InstallerRunState,
   LogEntry,
   ServiceUnit,
   StationIdentity,
 } from './src/types/dvswitch.ts';
 import {
+  generateAllRemoteAslRptConf,
   generateAnalogBridgeIni,
+  generateAnalogBridgeTemplateUnit,
   generateDebian13InstallerScript,
   generateDvswitchIni,
+  generateLocalAslRptConf,
   generateMmdvmBridgeIni,
+  generateRemoteAslRptConfSnippet,
   generateWebGuiServiceUnit,
+  getAnalogBridgeFileName,
+  getAnalogBridgeUnitName,
+  getBridgeInstanceSlug,
+  isLocalAslBridge,
 } from './src/lib/generators.ts';
+import {
+  getHostDirectory,
+  type HostDirectoryMode,
+} from './src/lib/hostFiles.ts';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const STATE_FILE = path.join(__dirname, 'dvswitch-console-state.json');
-const PORT = Number(process.env.PORT ?? 3000);
+const DEPLOYED_CONFIG_DIR = path.join(__dirname, 'deployed-configs');
+const DEFAULT_PORT = process.env.NODE_ENV === 'production' ? 8081 : 3000;
+const PORT = Number(process.env.PORT ?? DEFAULT_PORT);
 
 const ALLOWED_SYSTEMD_UNITS = new Set([
   'mmdvm_bridge.service',
@@ -38,7 +54,14 @@ const ALLOWED_SYSTEMD_UNITS = new Set([
   'p25gateway.service',
   'nxdngateway.service',
   'analog_reflector.service',
+  'asterisk.service',
+  'allmon3.service',
 ]);
+
+function isAllowedSystemdUnit(unit: string): boolean {
+  if (ALLOWED_SYSTEMD_UNITS.has(unit)) return true;
+  return /^analog_bridge@[a-z0-9_-]{1,32}\.service$/.test(unit);
+}
 
 function detectHostEnvironment(): HostEnvironment {
   let osRelease = `${os.type()} ${os.release()}`;
@@ -103,10 +126,12 @@ function createInitialState(): {
     bridges: [
       {
         id: 'bridge-dmr-asl',
-        name: 'BrandMeister DMR to AllStar',
+        instanceSlug: 'dmr_50001',
+        name: 'BrandMeister DMR to Local ASL3',
         enabled: true,
         mode: 'DMR',
         endpointType: 'AllStar USRP',
+        aslTargetMode: 'local',
         masterAddress: '3102.master.brandmeister.network',
         masterPort: 62031,
         masterPassword: 'passw0rd',
@@ -119,6 +144,7 @@ function createInitialState(): {
         usrpRxPort: 34001,
         usrpTxPort: 32001,
         usrpHost: '127.0.0.1',
+        aslNodeNumber: '50001',
         vocoderEngine: 'md380-emu',
         vocoderPort: 2470,
         vocoderDevice: '/dev/ttyUSB0',
@@ -131,10 +157,12 @@ function createInitialState(): {
       },
       {
         id: 'bridge-ysf-cross',
-        name: 'YSF AmericaLink Bridge',
+        instanceSlug: 'ysf_50002',
+        name: 'YSF AmericaLink to Local ASL3',
         enabled: true,
         mode: 'YSF',
         endpointType: 'Analog_Reflector',
+        aslTargetMode: 'local',
         masterAddress: '127.0.0.1',
         masterPort: 42000,
         masterPassword: '',
@@ -147,6 +175,7 @@ function createInitialState(): {
         usrpRxPort: 34011,
         usrpTxPort: 32011,
         usrpHost: '127.0.0.1',
+        aslNodeNumber: '50002',
         vocoderEngine: 'md380-emu',
         vocoderPort: 2470,
         vocoderDevice: '/dev/ttyUSB0',
@@ -159,10 +188,12 @@ function createInitialState(): {
       },
       {
         id: 'bridge-p25-link',
-        name: 'P25 Reflector 10200 Link',
+        instanceSlug: 'p25_54321',
+        name: 'P25 Reflector 10200 (Remote ASL)',
         enabled: true,
         mode: 'P25',
-        endpointType: 'Cross-Mode Bridge',
+        endpointType: 'AllStar USRP',
+        aslTargetMode: 'remote',
         masterAddress: '127.0.0.1',
         masterPort: 42020,
         masterPassword: '',
@@ -174,7 +205,9 @@ function createInitialState(): {
         tlvTxPort: 34103,
         usrpRxPort: 34021,
         usrpTxPort: 32021,
-        usrpHost: '127.0.0.1',
+        usrpHost: '192.168.1.50',
+        aslNodeNumber: '54321',
+        dvswitchPublicIp: '192.168.1.25',
         vocoderEngine: 'ambe3000-usb',
         vocoderPort: 2460,
         vocoderDevice: '/dev/ttyUSB0',
@@ -195,8 +228,11 @@ function createInitialState(): {
       installP25Gateway: true,
       installNxdnGateway: false,
       installAnalogReflector: true,
+      installLocalAllStarLink: true,
+      installAllmon3: false,
+      aslIaxPort: 4569,
       installWebGuiService: true,
-      webGuiPort: 3000,
+      webGuiPort: 8081,
       configureUfwFirewall: true,
       enableQemuArmhfCompat: true,
       backupExistingConfigs: true,
@@ -394,17 +430,30 @@ function createInitialState(): {
 }
 
 function loadState() {
+  const defaults = createInitialState();
   try {
     if (fs.existsSync(STATE_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
       if (parsed && parsed.station && Array.isArray(parsed.bridges)) {
-        return parsed as ReturnType<typeof createInitialState>;
+        const bridges: BridgeConfig[] = parsed.bridges.map((b: BridgeConfig) => ({
+          ...b,
+          aslTargetMode: b.aslTargetMode ?? (isLocalAslBridge(b) ? 'local' : 'remote'),
+        }));
+        return {
+          ...defaults,
+          ...parsed,
+          bridges,
+          installer: {
+            ...defaults.installer,
+            ...(parsed.installer ?? {}),
+          },
+        } as ReturnType<typeof createInitialState>;
       }
     }
   } catch {
     // Fall through to defaults
   }
-  return createInitialState();
+  return defaults;
 }
 
 const hostEnv = detectHostEnvironment();
@@ -429,6 +478,238 @@ function appendLog(unit: string, level: LogEntry['level'], message: string) {
   if (state.logs.length > 120) {
     state.logs.length = 120;
   }
+}
+
+let installerJob: InstallerRunState = {
+  status: 'idle',
+  executionMode:
+    process.env.DVSWITCH_LIVE_MODE === 'true' && typeof process.getuid === 'function' && process.getuid() === 0
+      ? 'live-debian'
+      : 'workbench-dry-run',
+  startedAt: null,
+  finishedAt: null,
+  exitCode: null,
+  currentStep: 'Ready to install',
+  logs: [],
+};
+
+function syncAnalogBridgeServices() {
+  const existingByUnit = new Map(state.services.map((s) => [s.unit, s]));
+  const nonManaged = state.services.filter(
+    (s) =>
+      s.unit !== 'analog_bridge.service' &&
+      !s.unit.startsWith('analog_bridge@') &&
+      s.unit !== 'asterisk.service' &&
+      s.unit !== 'allmon3.service'
+  );
+
+  const instanceUnits: ServiceUnit[] = state.bridges.map((bridge, idx) => {
+    const unit = getAnalogBridgeUnitName(bridge);
+    const fileName = getAnalogBridgeFileName(bridge);
+    const prev = existingByUnit.get(unit);
+    const localAsl = isLocalAslBridge(bridge);
+    const nodeLabel = bridge.aslNodeNumber ? `ASL ${bridge.aslNodeNumber}` : bridge.usrpHost;
+    const targetTag = localAsl ? `Local ${nodeLabel}` : `Remote ${nodeLabel} (${bridge.usrpHost})`;
+    return {
+      unit,
+      label: `Analog_Bridge (${getBridgeInstanceSlug(bridge)})`,
+      description: `${bridge.mode} ↔ ${targetTag} (${fileName})`,
+      status: prev ? prev.status : bridge.enabled ? 'running' : 'stopped',
+      pid: prev ? prev.pid : bridge.enabled ? 1480 + idx * 17 : null,
+      memoryMb: prev ? prev.memoryMb : bridge.enabled ? Number((13.4 + idx * 0.8).toFixed(1)) : 0,
+      cpuPct: prev ? prev.cpuPct : bridge.enabled ? Number((0.7 + idx * 0.1).toFixed(1)) : 0,
+      uptimeSec: prev ? prev.uptimeSec : bridge.enabled ? 184300 : 0,
+      ports: [`TLV ${bridge.tlvRxPort}/${bridge.tlvTxPort}`, `USRP ${bridge.usrpRxPort}/${bridge.usrpTxPort}`],
+      configPath: `/opt/Analog_Bridge/${fileName}`,
+    };
+  });
+
+  const aslUnits: ServiceUnit[] = [];
+  if (state.installer.installLocalAllStarLink) {
+    const prevAsterisk = existingByUnit.get('asterisk.service');
+    const localBridges = state.bridges.filter((b) => b.enabled && isLocalAslBridge(b));
+    const localNodes = localBridges.map((b) => b.aslNodeNumber?.trim() || '1999');
+    const aslPorts = [
+      `UDP ${state.installer.aslIaxPort || 4569} (IAX2)`,
+      ...localBridges.slice(0, 2).map((b) => `127.0.0.1:${b.usrpTxPort}`),
+    ];
+    aslUnits.push({
+      unit: 'asterisk.service',
+      label: 'AllStarLink 3 (Asterisk)',
+      description:
+        localNodes.length > 0
+          ? `Local ASL3 app_rpt daemon · USRP nodes: ${localNodes.join(', ')}`
+          : 'Local ASL3 app_rpt daemon (no local USRP nodes active; remote ASL mode available)',
+      status: prevAsterisk ? prevAsterisk.status : 'running',
+      pid: prevAsterisk ? prevAsterisk.pid : 1310,
+      memoryMb: prevAsterisk ? prevAsterisk.memoryMb : 46.2,
+      cpuPct: prevAsterisk ? prevAsterisk.cpuPct : 1.4,
+      uptimeSec: prevAsterisk ? prevAsterisk.uptimeSec : 184340,
+      ports: aslPorts,
+      configPath: '/etc/asterisk/rpt.d/dvswitch-usrp.conf',
+    });
+
+    if (state.installer.installAllmon3) {
+      const prevAllmon = existingByUnit.get('allmon3.service');
+      aslUnits.push({
+        unit: 'allmon3.service',
+        label: 'Allmon3 Dashboard',
+        description: 'Local AllStarLink 3 node status & control web daemon',
+        status: prevAllmon ? prevAllmon.status : 'running',
+        pid: prevAllmon ? prevAllmon.pid : 1348,
+        memoryMb: prevAllmon ? prevAllmon.memoryMb : 28.5,
+        cpuPct: prevAllmon ? prevAllmon.cpuPct : 0.4,
+        uptimeSec: prevAllmon ? prevAllmon.uptimeSec : 184330,
+        ports: ['TCP 80 (HTTP)'],
+        configPath: '/etc/allmon3/allmon3.ini',
+      });
+    }
+  }
+
+  // Place mmdvm_bridge first, then Local ASL3 services (if enabled), then Analog_Bridge instances, then gateways
+  const mmdvm = nonManaged.find((s) => s.unit === 'mmdvm_bridge.service');
+  const rest = nonManaged.filter((s) => s.unit !== 'mmdvm_bridge.service');
+  state.services = [...(mmdvm ? [mmdvm] : []), ...aslUnits, ...instanceUnits, ...rest];
+}
+
+syncAnalogBridgeServices();
+
+async function deployAllConfigurations(restartServices: boolean): Promise<DeployConfigResult> {
+  const writtenFiles: string[] = [];
+  const restartedServices: string[] = [];
+  const warnings: string[] = [];
+  const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
+  const targetDir = isLive ? '/opt' : DEPLOYED_CONFIG_DIR;
+
+  const enabledBridges = state.bridges.filter((b) => b.enabled);
+  const primaryBridge = enabledBridges[0] ?? state.bridges[0];
+  const mmdvmContent = generateMmdvmBridgeIni(state.station, state.bridges);
+  const dvswitchContent = generateDvswitchIni(state.bridges);
+  const templateUnitContent = generateAnalogBridgeTemplateUnit();
+  const localAslContent = generateLocalAslRptConf(state.station, state.bridges);
+  const includeLocalAsl = Boolean(state.installer.installLocalAllStarLink);
+
+  const writeFileSafe = (filePath: string, content: string) => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, content, 'utf8');
+    writtenFiles.push(filePath);
+  };
+
+  try {
+    if (isLive) {
+      writeFileSafe('/opt/MMDVM_Bridge/MMDVM_Bridge.ini', mmdvmContent);
+      writeFileSafe('/opt/MMDVM_Bridge/DVSwitch.ini', dvswitchContent);
+      writeFileSafe('/etc/systemd/system/analog_bridge@.service', templateUnitContent);
+      if (primaryBridge) {
+        writeFileSafe(
+          '/opt/Analog_Bridge/Analog_Bridge.ini',
+          generateAnalogBridgeIni(state.station, primaryBridge)
+        );
+      }
+      for (const bridge of state.bridges) {
+        const fileName = getAnalogBridgeFileName(bridge);
+        writeFileSafe(
+          `/opt/Analog_Bridge/${fileName}`,
+          generateAnalogBridgeIni(state.station, bridge)
+        );
+      }
+      if (includeLocalAsl) {
+        try {
+          writeFileSafe('/etc/asterisk/rpt.d/dvswitch-usrp.conf', localAslContent);
+          if (fs.existsSync('/etc/asterisk/rpt.conf')) {
+            const rptConf = fs.readFileSync('/etc/asterisk/rpt.conf', 'utf8');
+            if (!/^#tryinclude\s+rpt\.d\/\*\.conf/m.test(rptConf)) {
+              fs.appendFileSync('/etc/asterisk/rpt.conf', '\n#tryinclude rpt.d/*.conf\n', 'utf8');
+            }
+          }
+        } catch (aslErr) {
+          warnings.push(`Local ASL3 config write warning: ${(aslErr as Error).message}`);
+        }
+      }
+    } else {
+      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'MMDVM_Bridge.ini'), mmdvmContent);
+      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'DVSwitch.ini'), dvswitchContent);
+      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'analog_bridge@.service'), templateUnitContent);
+      writeFileSafe(
+        path.join(DEPLOYED_CONFIG_DIR, 'rpt-all-nodes.conf'),
+        generateAllRemoteAslRptConf(state.station, state.bridges)
+      );
+      if (includeLocalAsl) {
+        writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'dvswitch-usrp.conf'), localAslContent);
+      }
+      for (const bridge of state.bridges) {
+        const fileName = getAnalogBridgeFileName(bridge);
+        writeFileSafe(
+          path.join(DEPLOYED_CONFIG_DIR, fileName),
+          generateAnalogBridgeIni(state.station, bridge)
+        );
+      }
+    }
+  } catch (err) {
+    warnings.push(`Config write error: ${(err as Error).message}`);
+  }
+
+  syncAnalogBridgeServices();
+
+  if (restartServices) {
+    const unitsToRestart = [
+      'mmdvm_bridge.service',
+      ...enabledBridges.map((b) => getAnalogBridgeUnitName(b)),
+      ...(includeLocalAsl ? ['asterisk.service'] : []),
+    ];
+
+    if (isLive) {
+      try {
+        await execFileAsync('systemctl', ['daemon-reload']);
+      } catch (err) {
+        warnings.push(`systemctl daemon-reload warning: ${(err as Error).message}`);
+      }
+      for (const unit of unitsToRestart) {
+        try {
+          if (unit === 'asterisk.service') {
+            try {
+              await execFileAsync('asterisk', ['-rx', 'rpt reload']);
+            } catch {
+              await execFileAsync('systemctl', ['reload-or-restart', 'asterisk.service']);
+            }
+            restartedServices.push(unit);
+          } else {
+            await execFileAsync('systemctl', ['enable', '--now', unit]);
+            await execFileAsync('systemctl', ['restart', unit]);
+            restartedServices.push(unit);
+          }
+        } catch (err) {
+          warnings.push(`Failed to reload ${unit}: ${(err as Error).message}`);
+        }
+      }
+    } else {
+      for (const unit of unitsToRestart) {
+        const svc = state.services.find((s) => s.unit === unit);
+        if (svc) {
+          svc.status = 'running';
+          svc.pid = 2200 + Math.floor(Math.random() * 700);
+          svc.uptimeSec = 1;
+          restartedServices.push(unit);
+        }
+      }
+    }
+  }
+
+  appendLog(
+    'mmdvm_bridge.service',
+    warnings.length > 0 ? 'WARN' : 'INFO',
+    `Deployed ${writtenFiles.length} config file(s) without reinstalling (${restartedServices.length} service(s) reloaded)`
+  );
+  persistState();
+
+  return {
+    deployedAt: new Date().toISOString(),
+    mode: isLive ? 'live-debian' : 'workbench',
+    targetDir,
+    writtenFiles,
+    restartedServices,
+    warnings,
+  };
 }
 
 // ============================================================================
@@ -520,11 +801,16 @@ function codecLabelForBridge(bridge: BridgeConfig): string {
 function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
   const now = Date.now();
   const mmdvmRunning = state.services.find((s) => s.unit === 'mmdvm_bridge.service')?.status === 'running';
-  const analogRunning = state.services.find((s) => s.unit === 'analog_bridge.service')?.status === 'running';
   const vocoderRunning = state.services.find((s) => s.unit === 'md380-emu.service')?.status === 'running';
 
   return state.bridges.map((bridge) => {
     const rt = ensureRuntimeStream(bridge.id);
+    const instanceUnit = getAnalogBridgeUnitName(bridge);
+    const analogSvc =
+      state.services.find((s) => s.unit === instanceUnit) ??
+      state.services.find((s) => s.unit === 'analog_bridge.service');
+    const analogRunning = analogSvc ? analogSvc.status === 'running' : true;
+
     const bridgeOperational =
       bridge.enabled &&
       mmdvmRunning &&
@@ -727,12 +1013,25 @@ async function startServer() {
   app.post('/api/bridges', (req, res) => {
     const input = req.body as Partial<BridgeConfig>;
     const id = `bridge-${Date.now()}`;
+    const targetMode =
+      input.aslTargetMode === 'local' || input.aslTargetMode === 'remote'
+        ? input.aslTargetMode
+        : input.usrpHost && input.usrpHost !== '127.0.0.1' && input.usrpHost !== 'localhost'
+        ? 'remote'
+        : 'local';
+    const usrpHost = targetMode === 'local' ? '127.0.0.1' : input.usrpHost || '192.168.1.50';
+
     const newBridge: BridgeConfig = {
       id,
+      instanceSlug:
+        typeof input.instanceSlug === 'string' && input.instanceSlug.trim()
+          ? input.instanceSlug.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_').slice(0, 32)
+          : undefined,
       name: typeof input.name === 'string' && input.name.trim() ? input.name.trim().slice(0, 64) : 'New Digital Bridge',
       enabled: input.enabled ?? true,
       mode: input.mode ?? 'DMR',
       endpointType: input.endpointType ?? 'AllStar USRP',
+      aslTargetMode: targetMode,
       masterAddress: input.masterAddress ?? '3102.master.brandmeister.network',
       masterPort: Number(input.masterPort ?? 62031),
       masterPassword: input.masterPassword ?? 'passw0rd',
@@ -744,10 +1043,20 @@ async function startServer() {
       tlvTxPort: Number(input.tlvTxPort ?? 36103),
       usrpRxPort: Number(input.usrpRxPort ?? 34031),
       usrpTxPort: Number(input.usrpTxPort ?? 32031),
-      usrpHost: input.usrpHost ?? '127.0.0.1',
+      usrpHost,
+      aslNodeNumber: input.aslNodeNumber ?? '1999',
+      dvswitchPublicIp: input.dvswitchPublicIp ?? '',
+      usrpAudioMode: input.usrpAudioMode ?? 'AUDIO_USE_AGC',
+      tlvAudioMode: input.tlvAudioMode ?? 'AUDIO_USE_AGC',
+      aslAudioMode: input.aslAudioMode ?? 'AUDIO_USE_AGC',
+      usrpAgc: input.usrpAgc ?? '-20,10,100',
+      aslAgc: input.aslAgc ?? '-20,10,100',
+      logLevel: Number(input.logLevel ?? 2),
+      exportMetadata: input.exportMetadata ?? true,
       vocoderEngine: input.vocoderEngine ?? 'md380-emu',
       vocoderPort: Number(input.vocoderPort ?? 2470),
       vocoderDevice: input.vocoderDevice ?? '/dev/ttyUSB0',
+      vocoderBaud: Number(input.vocoderBaud ?? 460800),
       ambeMode: input.ambeMode ?? (input.mode ?? 'DMR'),
       txAudioGain: Number(input.txAudioGain ?? 0),
       rxAudioGain: Number(input.rxAudioGain ?? 0),
@@ -757,7 +1066,12 @@ async function startServer() {
     };
 
     state.bridges.push(newBridge);
-    appendLog('analog_bridge.service', 'INFO', `Added bridge profile "${newBridge.name}" (${newBridge.mode} TLV ${newBridge.tlvRxPort}/${newBridge.tlvTxPort})`);
+    syncAnalogBridgeServices();
+    appendLog(
+      getAnalogBridgeUnitName(newBridge),
+      'INFO',
+      `Added Analog_Bridge instance "${getAnalogBridgeFileName(newBridge)}" (${newBridge.mode} -> ${targetMode === 'local' ? 'Local ASL3' : `Remote ${newBridge.usrpHost}`}:${newBridge.usrpTxPort})`
+    );
     persistState();
     res.status(201).json(newBridge);
   });
@@ -771,28 +1085,54 @@ async function startServer() {
 
     const existing = state.bridges[idx];
     const patch = req.body as Partial<BridgeConfig>;
+    const resolvedTargetMode =
+      patch.aslTargetMode === 'local' || patch.aslTargetMode === 'remote'
+        ? patch.aslTargetMode
+        : existing.aslTargetMode ?? (isLocalAslBridge(existing) ? 'local' : 'remote');
+    const resolvedUsrpHost =
+      resolvedTargetMode === 'local'
+        ? '127.0.0.1'
+        : patch.usrpHost !== undefined
+        ? patch.usrpHost
+        : existing.usrpHost;
+
     const updated: BridgeConfig = {
       ...existing,
       ...patch,
       id: existing.id,
+      aslTargetMode: resolvedTargetMode,
+      usrpHost: resolvedUsrpHost,
+      instanceSlug:
+        patch.instanceSlug !== undefined
+          ? patch.instanceSlug.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_').slice(0, 32) || undefined
+          : existing.instanceSlug,
       txAudioGain: Math.max(-12, Math.min(12, Number(patch.txAudioGain ?? existing.txAudioGain))),
       rxAudioGain: Math.max(-12, Math.min(12, Number(patch.rxAudioGain ?? existing.rxAudioGain))),
     };
 
     state.bridges[idx] = updated;
+    syncAnalogBridgeServices();
 
-    // If running in live Debian mode with writable /opt configs, sync the primary INI
-    if (hostEnv.mode === 'live-debian' && hostEnv.configWritable && idx === 0) {
+    // If running in live Debian mode with writable /opt configs, sync the instance INI immediately
+    if (hostEnv.mode === 'live-debian' && hostEnv.configWritable) {
       try {
-        fs.writeFileSync('/opt/Analog_Bridge/Analog_Bridge.ini', generateAnalogBridgeIni(state.station, updated), 'utf8');
+        const instanceFile = getAnalogBridgeFileName(updated);
+        const content = generateAnalogBridgeIni(state.station, updated);
+        fs.writeFileSync(`/opt/Analog_Bridge/${instanceFile}`, content, 'utf8');
+        if (idx === 0) {
+          fs.writeFileSync('/opt/Analog_Bridge/Analog_Bridge.ini', content, 'utf8');
+        }
         fs.writeFileSync('/opt/MMDVM_Bridge/MMDVM_Bridge.ini', generateMmdvmBridgeIni(state.station, state.bridges), 'utf8');
         fs.writeFileSync('/opt/MMDVM_Bridge/DVSwitch.ini', generateDvswitchIni(state.bridges), 'utf8');
+        if (state.installer.installLocalAllStarLink && fs.existsSync('/etc/asterisk/rpt.d')) {
+          fs.writeFileSync('/etc/asterisk/rpt.d/dvswitch-usrp.conf', generateLocalAslRptConf(state.station, state.bridges), 'utf8');
+        }
       } catch (err) {
-        appendLog('analog_bridge.service', 'WARN', `Could not write live INI files: ${(err as Error).message}`);
+        appendLog(getAnalogBridgeUnitName(updated), 'WARN', `Could not write live INI files: ${(err as Error).message}`);
       }
     }
 
-    appendLog('analog_bridge.service', 'INFO', `Saved configuration for "${updated.name}" (TX ${updated.txAudioGain >= 0 ? '+' : ''}${updated.txAudioGain}dB, RX ${updated.rxAudioGain >= 0 ? '+' : ''}${updated.rxAudioGain}dB)`);
+    appendLog(getAnalogBridgeUnitName(updated), 'INFO', `Saved "${getAnalogBridgeFileName(updated)}" (${resolvedTargetMode === 'local' ? 'Local ASL3' : `Remote ${updated.usrpHost}`} USRP ${updated.usrpTxPort}/${updated.usrpRxPort}, TX ${updated.txAudioGain >= 0 ? '+' : ''}${updated.txAudioGain}dB, RX ${updated.rxAudioGain >= 0 ? '+' : ''}${updated.rxAudioGain}dB)`);
     persistState();
     res.json(updated);
   });
@@ -805,7 +1145,8 @@ async function startServer() {
     }
     const [removed] = state.bridges.splice(idx, 1);
     runtimeStreams.delete(removed.id);
-    appendLog('mmdvm_bridge.service', 'WARN', `Removed bridge profile "${removed.name}"`);
+    syncAnalogBridgeServices();
+    appendLog('mmdvm_bridge.service', 'WARN', `Removed bridge instance "${removed.name}" (${getAnalogBridgeFileName(removed)})`);
     persistState();
     res.json({ deleted: removed.id });
   });
@@ -856,7 +1197,7 @@ async function startServer() {
 
   app.post('/api/services/:unit/:action', async (req, res) => {
     const { unit, action } = req.params;
-    if (!ALLOWED_SYSTEMD_UNITS.has(unit)) {
+    if (!isAllowedSystemdUnit(unit)) {
       res.status(400).json({ error: 'Unknown systemd service unit' });
       return;
     }
@@ -910,11 +1251,25 @@ async function startServer() {
 
   app.put('/api/installer/options', (req, res) => {
     const patch = req.body as Partial<InstallerOptions>;
+    const rawPort = Number(patch.webGuiPort);
+    const validPort =
+      patch.webGuiPort !== undefined && Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535
+        ? rawPort
+        : state.installer.webGuiPort;
+
+    const rawIaxPort = Number(patch.aslIaxPort);
+    const validIaxPort =
+      patch.aslIaxPort !== undefined && Number.isInteger(rawIaxPort) && rawIaxPort >= 1 && rawIaxPort <= 65535
+        ? rawIaxPort
+        : state.installer.aslIaxPort ?? 4569;
+
     state.installer = {
       ...state.installer,
       ...patch,
-      webGuiPort: Math.max(1024, Math.min(65535, Number(patch.webGuiPort ?? state.installer.webGuiPort))),
+      webGuiPort: validPort,
+      aslIaxPort: validIaxPort,
     };
+    syncAnalogBridgeServices();
     persistState();
     res.json(state.installer);
   });
@@ -924,6 +1279,201 @@ async function startServer() {
     res.setHeader('Content-Type', 'text/x-shellscript; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="install-dvswitch-debian13.sh"');
     res.send(script);
+  });
+
+  // Run DVSwitch Debian 13 installation directly from the WebUI
+  app.get('/api/installer/run/status', (_req, res) => {
+    res.json(installerJob);
+  });
+
+  app.post('/api/installer/run', (req, res) => {
+    if (installerJob.status === 'running') {
+      res.status(409).json({ error: 'Installation is already running', job: installerJob });
+      return;
+    }
+
+    const canRunLive =
+      process.env.DVSWITCH_LIVE_MODE === 'true' &&
+      typeof process.getuid === 'function' &&
+      process.getuid() === 0;
+
+    const script = generateDebian13InstallerScript(state.station, state.bridges, state.installer);
+    const executionMode: InstallerRunState['executionMode'] = canRunLive
+      ? 'live-debian'
+      : 'workbench-dry-run';
+
+    installerJob = {
+      status: 'running',
+      executionMode,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      exitCode: null,
+      currentStep: 'Initializing installer...',
+      logs: [
+        `[${new Date().toISOString()}] Starting DVSwitch Debian 13 installer (${executionMode})`,
+      ],
+    };
+
+    const pushInstallLog = (line: string) => {
+      const clean = line.replace(/\r/g, '').trimEnd();
+      if (!clean) return;
+      installerJob.logs.push(clean);
+      if (installerJob.logs.length > 400) {
+        installerJob.logs.shift();
+      }
+      const stepMatch = clean.match(/==>\s*(Step\s+\d+\/\d+:.+)/);
+      if (stepMatch) {
+        installerJob.currentStep = stepMatch[1];
+      }
+    };
+
+    if (canRunLive) {
+      const tmpScript = '/tmp/install-dvswitch-debian13.sh';
+      try {
+        fs.writeFileSync(tmpScript, script, { mode: 0o755 });
+      } catch (err) {
+        installerJob.status = 'failed';
+        installerJob.exitCode = 1;
+        installerJob.finishedAt = new Date().toISOString();
+        pushInstallLog(`[ERROR] Unable to write ${tmpScript}: ${(err as Error).message}`);
+        res.status(500).json(installerJob);
+        return;
+      }
+
+      appendLog('mmdvm_bridge.service', 'INFO', 'Started live Debian 13 DVSwitch installation from WebUI');
+      const child = spawn('bash', [tmpScript], { env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' } });
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString('utf8').split('\n')) {
+          pushInstallLog(line);
+        }
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString('utf8').split('\n')) {
+          pushInstallLog(`[stderr] ${line}`);
+        }
+      });
+      child.on('close', (code) => {
+        installerJob.exitCode = code ?? 1;
+        installerJob.finishedAt = new Date().toISOString();
+        installerJob.status = code === 0 ? 'completed' : 'failed';
+        installerJob.currentStep =
+          code === 0 ? 'Installation complete' : `Failed with exit code ${code ?? 1}`;
+        if (code === 0) {
+          hostEnv.dvswitchInstalled = true;
+          hostEnv.mode = 'live-debian';
+          hostEnv.configWritable = true;
+          appendLog('mmdvm_bridge.service', 'INFO', 'Debian 13 DVSwitch installation completed successfully');
+        } else {
+          appendLog('mmdvm_bridge.service', 'ERROR', `Debian 13 DVSwitch installer exited with code ${code ?? 1}`);
+        }
+      });
+
+      res.status(202).json(installerJob);
+      return;
+    }
+
+    // Workbench / Preview dry-run execution: writes real generated script + all multi-instance INI configs locally
+    const enabledBridges = state.bridges.filter((b) => b.enabled);
+    const installAsl3 = Boolean(state.installer.installLocalAllStarLink);
+    const installAllmon = installAsl3 && Boolean(state.installer.installAllmon3);
+    const aslIaxPort = state.installer.aslIaxPort || 4569;
+
+    const dryRunSteps: { step: string; lines: string[] }[] = [
+      {
+        step: 'Step 1/7: Checking Debian 13 prerequisites',
+        lines: [
+          `==> Detecting host environment (${hostEnv.osRelease} / ${state.installer.architecture})`,
+          '    Note: Running in Workbench Dry-Run mode (set DVSWITCH_LIVE_MODE=true as root on Debian 13 to execute apt-get & systemctl live).',
+          '==> Step 1/7: Verified prerequisite packages: ca-certificates curl gnupg lsb-release jq iproute2 ufw',
+        ],
+      },
+      {
+        step: 'Step 2/7: Verifying multiarch / md380-emu layer',
+        lines: [
+          `==> Step 2/7: ${state.installer.enableQemuArmhfCompat ? `Configured armhf + qemu-user-static compatibility for ${state.installer.architecture}` : 'Native architecture check passed'}`,
+        ],
+      },
+      {
+        step: `Step 3/7: Preparing DEB822 DVSwitch${installAsl3 ? ' & AllStarLink 3' : ''} repositories`,
+        lines: [
+          '==> Step 3/7: Prepared /etc/apt/keyrings/dvswitch-archive-keyring.gpg and /etc/apt/sources.list.d/dvswitch.sources',
+          ...(installAsl3
+            ? ['    Queued official AllStarLink 3 repo package (asl-apt-repos.deb13_all.deb)']
+            : []),
+        ],
+      },
+      {
+        step: `Step 4/7: Staging DVSwitch${installAsl3 ? ' & AllStarLink 3' : ''} packages`,
+        lines: [
+          `==> Step 4/7: Packages queued: mmdvm-bridge, analog-bridge${state.installer.installMd380Emu ? ', md380-emu' : ''}${state.installer.installYsfGateway ? ', ysfgateway' : ''}${state.installer.installP25Gateway ? ', p25gateway' : ''}${state.installer.installNxdnGateway ? ', nxdngateway' : ''}${installAsl3 ? `, asl3${installAllmon ? ', allmon3' : ''}` : ''}`,
+        ],
+      },
+      {
+        step: `Step 5/7: Writing Analog_Bridge, MMDVM_Bridge${installAsl3 ? ', & Local ASL3' : ''} configs`,
+        lines: [
+          '==> Step 5/7: Writing configuration bundle to ./deployed-configs/',
+          ...enabledBridges.map(
+            (b) =>
+              `    Wrote ${getAnalogBridgeFileName(b)} -> ${isLocalAslBridge(b) ? 'Local ASL3' : `Remote ${b.usrpHost}`} Node ${b.aslNodeNumber ?? '1999'} (${b.usrpTxPort}/${b.usrpRxPort})`
+          ),
+          `    Wrote MMDVM_Bridge.ini, DVSwitch.ini, analog_bridge@.service${installAsl3 ? ', and dvswitch-usrp.conf' : ''}`,
+        ],
+      },
+      {
+        step: 'Step 6/7: Preparing WebGUI systemd unit & UFW rules',
+        lines: [
+          `==> Step 6/7: Configured dvswitch-webgui.service on TCP port ${state.installer.webGuiPort}${installAsl3 ? `, ASL3 IAX2 UDP ${aslIaxPort}` : ''}, and UFW UDP bridge rules`,
+        ],
+      },
+      {
+        step: 'Step 7/7: Enabling multi-instance systemd units',
+        lines: [
+          '==> Step 7/7: Enabled units:',
+          ...(installAsl3 ? ['    asterisk.service : active'] : []),
+          ...(installAllmon ? ['    allmon3.service : active'] : []),
+          ...enabledBridges.map((b) => `    ${getAnalogBridgeUnitName(b)} : active`),
+          '    mmdvm_bridge.service : active',
+          '==============================================================================',
+          ' Dry-Run Complete — All configs & install-dvswitch-debian13.sh staged in ./deployed-configs/',
+          '==============================================================================',
+        ],
+      },
+    ];
+
+    void deployAllConfigurations(false).then(() => {
+      try {
+        fs.mkdirSync(DEPLOYED_CONFIG_DIR, { recursive: true });
+        fs.writeFileSync(path.join(DEPLOYED_CONFIG_DIR, 'install-dvswitch-debian13.sh'), script, { mode: 0o755 });
+      } catch {
+        // Non-fatal
+      }
+    });
+
+    dryRunSteps.forEach((entry, idx) => {
+      setTimeout(() => {
+        installerJob.currentStep = entry.step;
+        for (const line of entry.lines) {
+          pushInstallLog(line);
+        }
+        if (idx === dryRunSteps.length - 1) {
+          installerJob.status = 'completed';
+          installerJob.exitCode = 0;
+          installerJob.finishedAt = new Date().toISOString();
+          installerJob.currentStep = 'Installation staging complete';
+          appendLog('mmdvm_bridge.service', 'INFO', `WebUI installer finished (${enabledBridges.length} Analog_Bridge instances staged)`);
+        }
+      }, (idx + 1) * 420);
+    });
+
+    res.status(202).json(installerJob);
+  });
+
+  // Save & Deploy all INI configs and reload services WITHOUT reinstalling DVSwitch
+  app.post('/api/config/deploy', async (req, res) => {
+    const restartServices = req.body?.restartServices !== false;
+    const result = await deployAllConfigurations(restartServices);
+    res.json(result);
   });
 
   app.get('/api/config/:file', (req, res) => {
@@ -938,9 +1488,16 @@ async function startServer() {
           res.status(404).send('; No bridge configured\n');
           return;
         }
+        const fileName = getAnalogBridgeFileName(targetBridge);
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        res.setHeader('Content-Disposition', 'attachment; filename="Analog_Bridge.ini"');
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
         res.send(generateAnalogBridgeIni(state.station, targetBridge));
+        return;
+      }
+      case 'analog_bridge@.service': {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="analog_bridge@.service"');
+        res.send(generateAnalogBridgeTemplateUnit());
         return;
       }
       case 'MMDVM_Bridge.ini': {
@@ -961,9 +1518,92 @@ async function startServer() {
         res.send(generateWebGuiServiceUnit(state.installer));
         return;
       }
+      case 'rpt.conf': {
+        if (!targetBridge) {
+          res.status(404).send('; No bridge configured\n');
+          return;
+        }
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="rpt-${getBridgeInstanceSlug(targetBridge)}.conf"`);
+        res.send(generateRemoteAslRptConfSnippet(state.station, targetBridge));
+        return;
+      }
+      case 'rpt-all.conf': {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="rpt-all-nodes.conf"');
+        res.send(generateAllRemoteAslRptConf(state.station, state.bridges));
+        return;
+      }
+      case 'dvswitch-usrp.conf': {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="dvswitch-usrp.conf"');
+        res.send(generateLocalAslRptConf(state.station, state.bridges));
+        return;
+      }
       default:
         res.status(404).json({ error: 'Unknown config file' });
     }
+  });
+
+  const VALID_HOST_MODES = new Set<HostDirectoryMode>(['DMR', 'YSF', 'P25', 'NXDN']);
+
+  app.post('/api/hosts/sync-all', async (_req, res) => {
+    const modes: HostDirectoryMode[] = ['DMR', 'YSF', 'P25', 'NXDN'];
+    const results = await Promise.all(
+      modes.map(async (mode) => {
+        const dir = await getHostDirectory(mode, true);
+        return {
+          mode: dir.mode,
+          fileName: dir.fileName,
+          source: dir.source,
+          updatedAt: dir.updatedAt,
+          count: dir.count,
+        };
+      })
+    );
+    appendLog(
+      'mmdvm_bridge.service',
+      'INFO',
+      `Synced host files: ${results.map((r) => `${r.mode}(${r.count})`).join(', ')}`
+    );
+    res.json({ results });
+  });
+
+  app.get('/api/hosts/:mode', async (req, res) => {
+    const mode = req.params.mode.toUpperCase() as HostDirectoryMode;
+    if (!VALID_HOST_MODES.has(mode)) {
+      res.status(400).json({ error: 'Unsupported host directory mode (use DMR, YSF, P25, or NXDN)' });
+      return;
+    }
+    const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const dir = await getHostDirectory(mode, refresh);
+    if (refresh) {
+      appendLog(
+        'mmdvm_bridge.service',
+        'INFO',
+        `Downloaded ${dir.fileName} (${dir.count} entries from ${dir.source})`
+      );
+    }
+    res.json({
+      mode: dir.mode,
+      fileName: dir.fileName,
+      source: dir.source,
+      updatedAt: dir.updatedAt,
+      count: dir.count,
+      entries: dir.entries,
+    });
+  });
+
+  app.get('/api/hosts/:mode/download', async (req, res) => {
+    const mode = req.params.mode.toUpperCase() as HostDirectoryMode;
+    if (!VALID_HOST_MODES.has(mode)) {
+      res.status(400).json({ error: 'Unsupported host directory mode' });
+      return;
+    }
+    const dir = await getHostDirectory(mode, false);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${dir.fileName}"`);
+    res.send(dir.rawText);
   });
 
   // Server-Sent Events (SSE) for real-time audio stream telemetry
