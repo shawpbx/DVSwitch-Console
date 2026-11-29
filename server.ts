@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
@@ -2232,6 +2233,12 @@ async function startServer() {
     }
   }, 5000);
 
+  // Prevent stale browser/proxy caching of API responses
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
   // --------------------------------------------------------------------------
   // Authentication Endpoints (public) + Bearer Token Protection for /api/*
   // --------------------------------------------------------------------------
@@ -4124,6 +4131,11 @@ async function startServer() {
     req.on('close', () => {
       clearInterval(timer);
     });
+  });
+
+  // Ensure unmatched /api/* requests always return JSON 404 instead of SPA index.html
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found' });
   });
 
   // Dev Vite middleware vs Production static dist serving

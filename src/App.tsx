@@ -153,21 +153,38 @@ export default function App() {
 
   const checkAuthStatus = useCallback(async () => {
     setAuthLoading(true);
-    try {
-      const token = getAuthToken();
-      const headers = new Headers();
-      if (token) {
-        headers.set('Authorization', `Bearer ${token}`);
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const token = getAuthToken();
+        const headers = new Headers({ Accept: 'application/json' });
+        if (token) {
+          headers.set('Authorization', `Bearer ${token}`);
+        }
+        const res = await fetch('/api/auth/status', {
+          headers,
+          cache: 'no-store',
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const contentType = res.headers.get('content-type') ?? '';
+        if (!contentType.includes('application/json')) {
+          throw new Error(
+            'The DVSwitch backend returned HTML instead of JSON for /api/auth/status. Restart the backend service (sudo systemctl restart dvswitch-webgui) or reload the page.'
+          );
+        }
+        const data = (await res.json()) as AuthStatusResponse;
+        setAuthStatus(data);
+        setAuthError(null);
+        setAuthLoading(false);
+        return;
+      } catch (err) {
+        if (attempt < maxAttempts) {
+          await new Promise((resolve) => window.setTimeout(resolve, attempt * 800));
+          continue;
+        }
+        setAuthError(`Unable to connect to DVSwitch backend: ${(err as Error).message}`);
+        setAuthLoading(false);
       }
-      const res = await fetch('/api/auth/status', { headers });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as AuthStatusResponse;
-      setAuthStatus(data);
-      setAuthError(null);
-    } catch (err) {
-      setAuthError(`Unable to connect to DVSwitch backend: ${(err as Error).message}`);
-    } finally {
-      setAuthLoading(false);
     }
   }, []);
 
@@ -196,9 +213,18 @@ export default function App() {
   const fetchSnapshot = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await authFetch('/api/state');
+      const res = await authFetch('/api/state', {
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+      });
       if (res.status === 401) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const contentType = res.headers.get('content-type') ?? '';
+      if (!contentType.includes('application/json')) {
+        throw new Error(
+          'Backend returned HTML instead of JSON for /api/state. Restart the DVSwitch backend service and retry.'
+        );
+      }
       const data = (await res.json()) as ConsoleSnapshot;
       setSnapshot(data);
       setSelectedBridgeId((prev) =>
