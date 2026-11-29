@@ -69,7 +69,7 @@ const PRIMARY_NAV_ITEMS: {
   },
   {
     id: 'analog-bridge',
-    label: 'Analog_Bridge.ini',
+    label: 'Analog_Bridge',
     breadcrumb: 'Analog_Bridge & AllStarLink (Local / Remote)',
     icon: SlidersHorizontal,
   },
@@ -121,6 +121,7 @@ const ADVANCED_SUB_TABS: {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('monitor');
+  const [monitorViewMode, setMonitorViewMode] = useState<'all' | 'single'>('all');
   const [advancedSubTab, setAdvancedSubTab] = useState<AdvancedSubTab>('analog-reflector');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [snapshot, setSnapshot] = useState<ConsoleSnapshot | null>(null);
@@ -222,7 +223,8 @@ export default function App() {
       prev ? { ...prev, bridges: [...prev.bridges, created] } : prev
     );
     setSelectedBridgeId(created.id);
-    showNotice(`Added bridge "${created.name}"`);
+    await fetchSnapshot();
+    showNotice(`Added Analog_Bridge-${getBridgeInstanceSlug(created)} + Audio Monitor`);
   };
 
   const handleUpdateBridge = async (id: string, patch: Partial<BridgeConfig>) => {
@@ -244,7 +246,8 @@ export default function App() {
           }
         : prev
     );
-    showNotice(`Updated "${updated.name}"`);
+    await fetchSnapshot();
+    showNotice(`Updated Analog_Bridge-${getBridgeInstanceSlug(updated)}`);
   };
 
   const handleDeleteBridge = async (id: string) => {
@@ -255,13 +258,24 @@ export default function App() {
       showNotice('Failed to remove bridge');
       return;
     }
+    const payload = (await res.json().catch(() => ({}))) as {
+      slug?: string;
+      stoppedServices?: string[];
+    };
     setSnapshot((prev) => {
       if (!prev) return prev;
       const remaining = prev.bridges.filter((b) => b.id !== id);
       setSelectedBridgeId((curr) => (curr === id ? remaining[0]?.id ?? '' : curr));
       return { ...prev, bridges: remaining };
     });
-    showNotice('Bridge profile removed');
+    await fetchSnapshot();
+    const label = payload.slug ? `Analog_Bridge-${payload.slug}` : 'Bridge profile';
+    const svcCount = payload.stoppedServices?.length ?? 0;
+    showNotice(
+      svcCount > 0
+        ? `Deleted ${label} & stopped/removed ${svcCount} service(s)`
+        : `Deleted ${label}`
+    );
   };
 
   const handleTuneBridge = async (
@@ -501,7 +515,12 @@ export default function App() {
               <div key={item.id}>
                 <button
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => {
+                    setActiveTab(item.id);
+                    if (item.id === 'monitor') {
+                      setMonitorViewMode('all');
+                    }
+                  }}
                   className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
                     active
                       ? 'bg-[#17202D] text-[#EEF2F6]'
@@ -515,6 +534,48 @@ export default function App() {
                   />
                   <span>{item.label}</span>
                 </button>
+
+                {item.id === 'monitor' && snapshot && snapshot.bridges.length > 0 && (
+                  <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
+                    {snapshot.bridges.map((bridge) => {
+                      const slug = getBridgeInstanceSlug(bridge);
+                      const st = streams.find((s) => s.bridgeId === bridge.id);
+                      const isMonitorActive =
+                        activeTab === 'monitor' &&
+                        monitorViewMode === 'single' &&
+                        selectedBridgeId === bridge.id;
+                      const dotColor =
+                        st?.state === 'tx'
+                          ? 'bg-[#F59E0B]'
+                          : st?.state === 'rx'
+                          ? 'bg-[#22C55E]'
+                          : st?.state === 'transcoding'
+                          ? 'bg-[#38BDF8]'
+                          : bridge.enabled
+                          ? 'bg-[#475569]'
+                          : 'bg-[#334155]';
+                      return (
+                        <button
+                          key={bridge.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedBridgeId(bridge.id);
+                            setMonitorViewMode('single');
+                            setActiveTab('monitor');
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left font-mono text-xs transition-colors cursor-pointer ${
+                            isMonitorActive
+                              ? 'bg-[#17202D] text-[#38BDF8]'
+                              : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+                          }`}
+                        >
+                          <span className="truncate">Audio-{slug}</span>
+                          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotColor}`} />
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {item.id === 'analog-bridge' && snapshot && snapshot.bridges.length > 0 && (
                   <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
@@ -620,6 +681,9 @@ export default function App() {
                       type="button"
                       onClick={() => {
                         setActiveTab(item.id);
+                        if (item.id === 'monitor') {
+                          setMonitorViewMode('all');
+                        }
                         setMobileNavOpen(false);
                       }}
                       className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium cursor-pointer ${
@@ -631,6 +695,49 @@ export default function App() {
                       <Icon className={`h-4 w-4 ${active ? 'text-[#38BDF8]' : 'text-[#64748B]'}`} />
                       <span>{item.label}</span>
                     </button>
+
+                    {item.id === 'monitor' && snapshot && snapshot.bridges.length > 0 && (
+                      <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
+                        {snapshot.bridges.map((bridge) => {
+                          const slug = getBridgeInstanceSlug(bridge);
+                          const st = streams.find((s) => s.bridgeId === bridge.id);
+                          const isMonitorActive =
+                            activeTab === 'monitor' &&
+                            monitorViewMode === 'single' &&
+                            selectedBridgeId === bridge.id;
+                          const dotColor =
+                            st?.state === 'tx'
+                              ? 'bg-[#F59E0B]'
+                              : st?.state === 'rx'
+                              ? 'bg-[#22C55E]'
+                              : st?.state === 'transcoding'
+                              ? 'bg-[#38BDF8]'
+                              : bridge.enabled
+                              ? 'bg-[#475569]'
+                              : 'bg-[#334155]';
+                          return (
+                            <button
+                              key={bridge.id}
+                              type="button"
+                              onClick={() => {
+                                setSelectedBridgeId(bridge.id);
+                                setMonitorViewMode('single');
+                                setActiveTab('monitor');
+                                setMobileNavOpen(false);
+                              }}
+                              className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left font-mono text-xs cursor-pointer ${
+                                isMonitorActive
+                                  ? 'bg-[#17202D] text-[#38BDF8]'
+                                  : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                              }`}
+                            >
+                              <span className="truncate">Audio-{slug}</span>
+                              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotColor}`} />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
 
                     {item.id === 'analog-bridge' && snapshot && snapshot.bridges.length > 0 && (
                       <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
@@ -772,7 +879,9 @@ export default function App() {
                     streams={streams}
                     heard={snapshot.heard}
                     selectedBridgeId={selectedBridgeId}
+                    viewMode={monitorViewMode}
                     onSelectBridge={setSelectedBridgeId}
+                    onChangeViewMode={setMonitorViewMode}
                     onUpdateBridge={handleUpdateBridge}
                     onTuneBridge={handleTuneBridge}
                   />

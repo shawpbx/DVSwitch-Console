@@ -33,12 +33,15 @@ import {
   generateSingleAslNodeRptConf,
   generateWebGuiServiceUnit,
   generateYsfGatewayIni,
+  generateYsfGatewayInstanceIni,
+  generateYsfGatewayTemplateUnit,
   getAllStarNodes,
   getAnalogBridgeFileName,
   getAslNodeFileName,
   getBridgeInstanceSlug,
   getDvswitchInstanceFileName,
   getMmdvmBridgeFileName,
+  getYsfGatewayFileName,
 } from '../lib/generators';
 
 interface ConfigFilesViewProps {
@@ -102,6 +105,10 @@ export function ConfigFilesView({
     const dvsInstanceFileName = selectedBridge
       ? getDvswitchInstanceFileName(selectedBridge)
       : 'node.ini';
+    const ysfInstanceFileName =
+      selectedBridge && selectedBridge.mode === 'YSF'
+        ? getYsfGatewayFileName(selectedBridge)
+        : null;
     const bridgeSlug = selectedBridge ? getBridgeInstanceSlug(selectedBridge) : 'node';
     const bridgeQuery = selectedBridge ? `?bridgeId=${encodeURIComponent(selectedBridge.id)}` : '';
 
@@ -116,7 +123,7 @@ export function ConfigFilesView({
         perBridge: true,
         downloadHref: `/api/config/mmdvm_bridge-instance.ini${bridgeQuery}`,
         content: selectedBridge
-          ? generateMmdvmBridgeInstanceIni(station, selectedBridge)
+          ? generateMmdvmBridgeInstanceIni(station, selectedBridge, bridges)
           : '; No bridge profile configured\n',
       },
       {
@@ -145,6 +152,21 @@ export function ConfigFilesView({
           ? generateAnalogBridgeIni(station, selectedBridge)
           : '; No bridge profile configured\n',
       },
+      ...(selectedBridge && ysfInstanceFileName
+        ? [
+            {
+              id: 'ysfgateway-instance-ini',
+              category: 'dvswitch' as const,
+              label: ysfInstanceFileName,
+              fileName: ysfInstanceFileName,
+              targetPath: `/opt/YSFGateway/${ysfInstanceFileName}`,
+              description: 'Per-instance YSFGateway INI with Startup reflector and isolated UDP ports',
+              perBridge: true,
+              downloadHref: `/api/config/ysfgateway-instance.ini${bridgeQuery}`,
+              content: generateYsfGatewayInstanceIni(station, selectedBridge, bridges),
+            },
+          ]
+        : []),
       {
         id: 'mmdvm-bridge-ini',
         category: 'dvswitch',
@@ -285,6 +307,16 @@ export function ConfigFilesView({
         description: 'Systemd template unit for multi-instance Analog_Bridge profiles',
         downloadHref: '/api/config/analog_bridge@.service',
         content: generateAnalogBridgeTemplateUnit(),
+      },
+      {
+        id: 'ysfgateway-unit',
+        category: 'systemd',
+        label: 'ysfgateway@.service',
+        fileName: 'ysfgateway@.service',
+        targetPath: '/etc/systemd/system/ysfgateway@.service',
+        description: 'Systemd template unit launching YSFGateway-%i.ini per YSF bridge',
+        downloadHref: '/api/config/ysfgateway@.service',
+        content: generateYsfGatewayTemplateUnit(),
       },
       {
         id: 'webgui-unit',

@@ -1,16 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowRight,
+  LayoutGrid,
+  Maximize2,
   Search,
   Sliders,
   Volume2,
   VolumeX,
-  ArrowRight,
 } from 'lucide-react';
 import type {
   AudioStreamTelemetry,
   BridgeConfig,
   HeardEntry,
 } from '../types/dvswitch';
+import { getBridgeInstanceSlug, isLocalAslBridge } from '../lib/generators';
 import { AudioScopeCanvas } from './AudioScopeCanvas';
 
 interface AudioMonitorViewProps {
@@ -18,7 +21,9 @@ interface AudioMonitorViewProps {
   streams: AudioStreamTelemetry[];
   heard: HeardEntry[];
   selectedBridgeId: string;
+  viewMode: 'all' | 'single';
   onSelectBridge: (id: string) => void;
+  onChangeViewMode: (mode: 'all' | 'single') => void;
   onUpdateBridge: (id: string, patch: Partial<BridgeConfig>) => Promise<void>;
   onTuneBridge: (id: string, talkgroup: string, talkgroupLabel?: string) => Promise<void>;
 }
@@ -41,9 +46,9 @@ const PRESET_TALKGROUPS: Record<string, { tg: string; label: string }[]> = {
     { tg: '10', label: 'Parrot Test' },
   ],
   DSTAR: [
-    { tg: 'REF001C', label: 'REF001 C Worldwide' },
-    { tg: 'REF030C', label: 'REF030 C USA' },
-    { tg: 'XRF002A', label: 'XRF002 A' },
+    { tg: 'REF001C', label: 'REF001C' },
+    { tg: 'REF030C', label: 'REF030C' },
+    { tg: 'XRF002A', label: 'XRF002A' },
   ],
   NXDN: [
     { tg: '65000', label: 'NXDN Worldwide' },
@@ -64,39 +69,41 @@ function formatTime(iso: string): string {
   }
 }
 
-export function AudioMonitorView({
-  bridges,
-  streams,
-  heard,
-  selectedBridgeId,
-  onSelectBridge,
+interface BridgeAudioMonitorPanelProps {
+  bridge: BridgeConfig;
+  telemetry?: AudioStreamTelemetry;
+  compact?: boolean;
+  onFocus?: () => void;
+  onUpdateBridge: (id: string, patch: Partial<BridgeConfig>) => Promise<void>;
+  onTuneBridge: (id: string, talkgroup: string, talkgroupLabel?: string) => Promise<void>;
+}
+
+function BridgeAudioMonitorPanel({
+  bridge,
+  telemetry,
+  compact = false,
+  onFocus,
   onUpdateBridge,
   onTuneBridge,
-}: AudioMonitorViewProps) {
-  const activeBridge = bridges.find((b) => b.id === selectedBridgeId) ?? bridges[0];
-  const activeTelemetry = streams.find((s) => s.bridgeId === activeBridge?.id);
-
-  const [tuneInput, setTuneInput] = useState(activeBridge?.talkgroup ?? '');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [modeFilter, setModeFilter] = useState<string>('ALL');
+}: BridgeAudioMonitorPanelProps) {
+  const slug = getBridgeInstanceSlug(bridge);
+  const [tuneInput, setTuneInput] = useState(bridge.talkgroup);
   const [monitorAudioOn, setMonitorAudioOn] = useState(false);
   const [monitorVolume, setMonitorVolume] = useState(1.0);
-  const [monitorStatus, setMonitorStatus] = useState<'off' | 'connecting' | 'listening' | 'receiving' | 'error'>('off');
+  const [monitorStatus, setMonitorStatus] = useState<
+    'off' | 'connecting' | 'listening' | 'receiving' | 'error'
+  >('off');
   const [monitorError, setMonitorError] = useState<string | null>(null);
-
-  // Local slider states for smooth 0-latency feedback before committing to server
-  const [localRxGain, setLocalRxGain] = useState(activeBridge?.rxAudioGain ?? 0);
-  const [localTxGain, setLocalTxGain] = useState(activeBridge?.txAudioGain ?? 0);
+  const [localRxGain, setLocalRxGain] = useState(bridge.rxAudioGain);
+  const [localTxGain, setLocalTxGain] = useState(bridge.txAudioGain);
 
   useEffect(() => {
-    if (activeBridge) {
-      setTuneInput(activeBridge.talkgroup);
-      setLocalRxGain(activeBridge.rxAudioGain);
-      setLocalTxGain(activeBridge.txAudioGain);
-    }
-  }, [activeBridge?.id, activeBridge?.talkgroup, activeBridge?.rxAudioGain, activeBridge?.txAudioGain]);
+    setTuneInput(bridge.talkgroup);
+    setLocalRxGain(bridge.rxAudioGain);
+    setLocalTxGain(bridge.txAudioGain);
+  }, [bridge.id, bridge.talkgroup, bridge.rxAudioGain, bridge.txAudioGain]);
 
-  // Live 8kHz Int16LE PCM USRP audio stream player (Web Audio API)
+  // Live 8kHz Int16LE PCM USRP audio stream player (Web Audio API) per Analog_Bridge
   const audioCtxRef = useRef<AudioContext | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
   const nextPlayTimeRef = useRef<number>(0);
@@ -130,7 +137,6 @@ export function AudioMonitorView({
       setMonitorError(null);
       return;
     }
-    // Create & resume AudioContext synchronously inside click handler to satisfy browser autoplay policy
     const ctx = ensureAudioContext();
     if (!ctx) {
       setMonitorStatus('error');
@@ -152,7 +158,7 @@ export function AudioMonitorView({
   }, [monitorVolume]);
 
   useEffect(() => {
-    if (!monitorAudioOn || !activeBridge?.id) {
+    if (!monitorAudioOn || !bridge.id) {
       if (receivingTimerRef.current !== null) {
         window.clearTimeout(receivingTimerRef.current);
         receivingTimerRef.current = null;
@@ -181,7 +187,7 @@ export function AudioMonitorView({
 
       try {
         const res = await fetch(
-          `/api/bridges/${encodeURIComponent(activeBridge.id)}/audio-stream`,
+          `/api/bridges/${encodeURIComponent(bridge.id)}/audio-stream`,
           { signal: controller.signal }
         );
         if (!res.ok) {
@@ -217,7 +223,6 @@ export function AudioMonitorView({
           if (done) break;
           if (!value || value.byteLength === 0) continue;
 
-          // Ensure 16-bit PCM byte alignment across arbitrary network chunks
           let bytes: Uint8Array;
           if (carryByte !== null) {
             bytes = new Uint8Array(value.byteLength + 1);
@@ -248,7 +253,6 @@ export function AudioMonitorView({
           }
 
           const now = ctx.currentTime;
-          // Keep jitter buffer tight (40ms–260ms) so live speech stays low-latency
           if (nextPlayTimeRef.current < now + 0.015 || nextPlayTimeRef.current > now + 0.35) {
             nextPlayTimeRef.current = now + 0.04;
           }
@@ -286,34 +290,9 @@ export function AudioMonitorView({
         receivingTimerRef.current = null;
       }
     };
-  }, [monitorAudioOn, activeBridge?.id]);
+  }, [monitorAudioOn, bridge.id]);
 
-  const filteredHeard = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return heard.filter((entry) => {
-      if (modeFilter !== 'ALL' && entry.mode !== modeFilter) return false;
-      if (!q) return true;
-      return (
-        entry.callsign.toLowerCase().includes(q) ||
-        entry.dmrId.includes(q) ||
-        entry.talkgroup.toLowerCase().includes(q) ||
-        entry.operator.toLowerCase().includes(q)
-      );
-    });
-  }, [heard, searchQuery, modeFilter]);
-
-  if (!activeBridge) {
-    return (
-      <div className="rounded-md border border-[#222B38] bg-[#11161D] p-8 text-center">
-        <h2 className="text-base font-semibold text-[#EEF2F6]">No Bridges Configured</h2>
-        <p className="mt-2 text-sm text-[#94A3B8]">
-          Add a digital voice bridge in Bridge Config to monitor audio stream status and vocoder telemetry.
-        </p>
-      </div>
-    );
-  }
-
-  const streamState = activeTelemetry?.state ?? 'idle';
+  const streamState = telemetry?.state ?? 'idle';
   const stateLabel =
     streamState === 'tx'
       ? 'TX Keyed'
@@ -321,7 +300,7 @@ export function AudioMonitorView({
       ? 'RX Active'
       : streamState === 'transcoding'
       ? 'Cross-Mode Active'
-      : activeBridge.enabled
+      : bridge.enabled
       ? 'Standby'
       : 'Disabled';
 
@@ -334,48 +313,207 @@ export function AudioMonitorView({
       ? 'text-[#38BDF8]'
       : 'text-[#94A3B8]';
 
-  const presets = PRESET_TALKGROUPS[activeBridge.mode] ?? PRESET_TALKGROUPS.DMR;
+  const presets = PRESET_TALKGROUPS[bridge.mode] ?? PRESET_TALKGROUPS.DMR;
+  const localAsl = isLocalAslBridge(bridge);
 
   const handleTuneSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!tuneInput.trim()) return;
-    await onTuneBridge(activeBridge.id, tuneInput.trim());
+    await onTuneBridge(bridge.id, tuneInput.trim());
   };
+
+  if (compact) {
+    return (
+      <article className="rounded-md border border-[#222B38] bg-[#11161D] p-4 flex flex-col justify-between gap-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="font-mono text-sm font-semibold text-[#EEF2F6] truncate">
+                Analog_Bridge-{slug}
+              </span>
+              <span className="font-mono text-[11px] text-[#38BDF8]">{bridge.mode}</span>
+            </div>
+            <p className="mt-0.5 font-mono text-[11px] text-[#94A3B8] tabular-nums truncate">
+              {localAsl ? 'Local ASL3' : bridge.usrpHost} Node {bridge.aslNodeNumber || '1999'} · USRP {bridge.usrpTxPort}/{bridge.usrpRxPort}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleToggleMonitorAudio}
+              className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                monitorAudioOn
+                  ? 'border-[#38BDF8] bg-[#0C2438] text-[#EEF2F6]'
+                  : 'border-[#222B38] bg-[#0B0F14] text-[#CBD5E1] hover:border-[#38BDF8]'
+              }`}
+            >
+              {monitorAudioOn ? (
+                <Volume2 className="h-3.5 w-3.5 text-[#38BDF8]" />
+              ) : (
+                <VolumeX className="h-3.5 w-3.5 text-[#94A3B8]" />
+              )}
+              <span>{monitorAudioOn ? 'Listening' : 'Monitor Audio'}</span>
+            </button>
+            {onFocus && (
+              <button
+                type="button"
+                onClick={onFocus}
+                title={`Focus Audio Monitor for Analog_Bridge-${slug}`}
+                className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1.5 text-[11px] text-[#94A3B8] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+              >
+                <Maximize2 className="h-3.5 w-3.5" />
+                <span>Focus</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {monitorAudioOn && (
+          <div className="flex items-center justify-between gap-2 rounded border border-[#1E2734] bg-[#0B0F14] px-3 py-1.5">
+            <span className="font-mono text-[11px] text-[#94A3B8]">
+              {monitorStatus === 'receiving' ? (
+                <span className="text-[#22C55E]">Live PCM</span>
+              ) : monitorStatus === 'connecting' ? (
+                'Connecting...'
+              ) : (
+                `Tap UDP ${bridge.usrpRxPort}/${bridge.usrpTxPort}`
+              )}
+            </span>
+            <div className="flex items-center gap-2">
+              <input
+                type="range"
+                min={0}
+                max={1.5}
+                step={0.05}
+                value={monitorVolume}
+                onChange={(e) => setMonitorVolume(Number(e.target.value))}
+                aria-label={`Volume for Analog_Bridge-${slug}`}
+                className="console-slider w-20"
+              />
+              <span className="font-mono text-[11px] text-[#CBD5E1] tabular-nums w-8 text-right">
+                {Math.round(monitorVolume * 100)}%
+              </span>
+            </div>
+          </div>
+        )}
+
+        {monitorError && (
+          <div
+            role="alert"
+            className="rounded border border-[#F59E0B]/40 bg-[#1F170A] px-3 py-2 text-[11px] text-[#FCD34D]"
+          >
+            {monitorError}
+          </div>
+        )}
+
+        {/* Active State & Callsign Row */}
+        <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs tabular-nums">
+          <div className="flex items-center gap-2">
+            <span className={`font-semibold ${stateTextClass}`}>{stateLabel}</span>
+            {telemetry?.activeCallsign ? (
+              <span className="text-[#EEF2F6] font-semibold">
+                {telemetry.activeCallsign}{' '}
+                <span className="font-normal text-[#94A3B8]">
+                  ({telemetry.streamDurationSec.toFixed(1)}s)
+                </span>
+              </span>
+            ) : (
+              <span className="text-[#64748B]">
+                {bridge.talkgroupLabel || bridge.talkgroup}
+              </span>
+            )}
+          </div>
+          {telemetry?.clipping && (
+            <span className="font-semibold text-[#EF4444]">CLIPPING</span>
+          )}
+        </div>
+
+        <AudioScopeCanvas telemetry={telemetry} />
+
+        {/* Compact Telemetry + Quick Gain */}
+        <div className="grid grid-cols-4 gap-2 border-t border-[#1E2734] pt-3 font-mono text-[11px] tabular-nums">
+          <div>
+            <div className="text-[#64748B]">Latency</div>
+            <div className="text-[#EEF2F6]">{(telemetry?.vocoderLatencyMs ?? 0).toFixed(1)} ms</div>
+          </div>
+          <div>
+            <div className="text-[#64748B]">Jitter</div>
+            <div className="text-[#EEF2F6]">{(telemetry?.jitterMs ?? 0).toFixed(1)} ms</div>
+          </div>
+          <div>
+            <div className="text-[#64748B]">Loss</div>
+            <div className="text-[#EEF2F6]">{(telemetry?.packetLossPct ?? 0).toFixed(1)}%</div>
+          </div>
+          <div>
+            <div className="text-[#64748B]">BER</div>
+            <div className="text-[#EEF2F6]">{(telemetry?.berPct ?? 0).toFixed(1)}%</div>
+          </div>
+        </div>
+
+        {/* Inline Gain & Quick Tune */}
+        <div className="grid grid-cols-1 gap-3 border-t border-[#1E2734] pt-3 sm:grid-cols-2">
+          <div>
+            <div className="flex justify-between font-mono text-[11px] tabular-nums">
+              <span className="text-[#94A3B8]">TLV RX Gain</span>
+              <span className="text-[#EEF2F6]">
+                {localRxGain >= 0 ? `+${localRxGain.toFixed(1)}` : localRxGain.toFixed(1)} dB
+              </span>
+            </div>
+            <input
+              type="range"
+              min={-12}
+              max={12}
+              step={0.5}
+              value={localRxGain}
+              onChange={(e) => setLocalRxGain(Number(e.target.value))}
+              onMouseUp={() => onUpdateBridge(bridge.id, { rxAudioGain: localRxGain })}
+              onTouchEnd={() => onUpdateBridge(bridge.id, { rxAudioGain: localRxGain })}
+              onKeyUp={() => onUpdateBridge(bridge.id, { rxAudioGain: localRxGain })}
+              className="console-slider mt-1 w-full"
+              aria-label={`TLV RX Gain for Analog_Bridge-${slug}`}
+            />
+          </div>
+          <div>
+            <div className="flex justify-between font-mono text-[11px] tabular-nums">
+              <span className="text-[#94A3B8]">USRP TX Gain</span>
+              <span className="text-[#EEF2F6]">
+                {localTxGain >= 0 ? `+${localTxGain.toFixed(1)}` : localTxGain.toFixed(1)} dB
+              </span>
+            </div>
+            <input
+              type="range"
+              min={-12}
+              max={12}
+              step={0.5}
+              value={localTxGain}
+              onChange={(e) => setLocalTxGain(Number(e.target.value))}
+              onMouseUp={() => onUpdateBridge(bridge.id, { txAudioGain: localTxGain })}
+              onTouchEnd={() => onUpdateBridge(bridge.id, { txAudioGain: localTxGain })}
+              onKeyUp={() => onUpdateBridge(bridge.id, { txAudioGain: localTxGain })}
+              className="console-slider mt-1 w-full"
+              aria-label={`USRP TX Gain for Analog_Bridge-${slug}`}
+            />
+          </div>
+        </div>
+      </article>
+    );
+  }
 
   return (
     <div className="space-y-6">
-      {/* Bridge Selector Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#222B38] pb-4">
-        <div className="flex flex-wrap items-center gap-1.5 rounded-md bg-[#11161D] p-1 border border-[#222B38]">
-          {bridges.map((bridge) => {
-            const st = streams.find((s) => s.bridgeId === bridge.id);
-            const isSelected = bridge.id === activeBridge.id;
-            const liveBusy = st && st.state !== 'idle';
-            return (
-              <button
-                key={bridge.id}
-                type="button"
-                onClick={() => onSelectBridge(bridge.id)}
-                className={`flex items-center gap-2 rounded px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  isSelected
-                    ? 'bg-[#1D2736] text-[#EEF2F6]'
-                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                }`}
-              >
-                <span className="font-mono text-[11px] text-[#38BDF8]">{bridge.mode}</span>
-                <span>{bridge.name}</span>
-                {liveBusy && (
-                  <span
-                    className={`font-mono text-[11px] ${
-                      st.state === 'tx' ? 'text-[#F59E0B]' : 'text-[#22C55E]'
-                    }`}
-                  >
-                    · {st.state.toUpperCase()}
-                  </span>
-                )}
-              </button>
-            );
-          })}
+      {/* Monitor Audio Header Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <h2 className="font-mono text-base font-semibold text-[#EEF2F6]">
+              Analog_Bridge-{slug}
+            </h2>
+            <span className="font-mono text-xs text-[#38BDF8]">{bridge.mode}</span>
+          </div>
+          <p className="mt-0.5 text-xs text-[#94A3B8] font-mono tabular-nums">
+            {bridge.name} · {localAsl ? 'Local ASL3' : bridge.usrpHost} Node {bridge.aslNodeNumber || '1999'} · USRP {bridge.usrpTxPort}/{bridge.usrpRxPort}
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
@@ -387,7 +525,7 @@ export function AudioMonitorView({
                 ) : monitorStatus === 'connecting' ? (
                   'Connecting...'
                 ) : (
-                  `Listening UDP ${activeBridge.usrpRxPort}/${activeBridge.usrpTxPort}`
+                  `Listening UDP ${bridge.usrpRxPort}/${bridge.usrpTxPort}`
                 )}
               </span>
               <input
@@ -414,7 +552,11 @@ export function AudioMonitorView({
                 : 'border-[#222B38] bg-[#11161D] text-[#CBD5E1] hover:border-[#334155]'
             }`}
           >
-            {monitorAudioOn ? <Volume2 className="h-3.5 w-3.5 text-[#38BDF8]" /> : <VolumeX className="h-3.5 w-3.5 text-[#94A3B8]" />}
+            {monitorAudioOn ? (
+              <Volume2 className="h-3.5 w-3.5 text-[#38BDF8]" />
+            ) : (
+              <VolumeX className="h-3.5 w-3.5 text-[#94A3B8]" />
+            )}
             <span>{monitorAudioOn ? 'Audio Monitor On' : 'Monitor Audio'}</span>
           </button>
         </div>
@@ -434,57 +576,57 @@ export function AudioMonitorView({
         <div className="lg:col-span-8 rounded-md border border-[#222B38] bg-[#11161D] p-5 flex flex-col justify-between">
           <div className="mb-4 flex flex-wrap items-baseline justify-between gap-3">
             <div>
-              <h2 className="text-base font-semibold text-[#EEF2F6]">
-                {activeBridge.name}
-              </h2>
+              <h3 className="text-sm font-semibold text-[#EEF2F6]">
+                Real-Time USRP Audio Scope
+              </h3>
               <p className="mt-0.5 text-xs text-[#94A3B8] font-mono tabular-nums">
-                {activeBridge.mode} · {activeBridge.endpointType} · {activeTelemetry?.codecPipeline ?? 'AMBE+2 ↔ PCM 8kHz'}
+                {bridge.mode} · {bridge.endpointType} · {telemetry?.codecPipeline ?? 'AMBE+2 ↔ PCM 8kHz'}
               </p>
             </div>
             <div className="flex items-center gap-3 font-mono text-xs tabular-nums">
-              {activeTelemetry?.clipping && (
+              {telemetry?.clipping && (
                 <span className="font-semibold text-[#EF4444]">CLIPPING</span>
               )}
               <span className={`font-semibold ${stateTextClass}`}>{stateLabel}</span>
               <span className="text-[#475569]">/</span>
               <span className="text-[#CBD5E1]">
-                {activeTelemetry?.activeTalkgroup ?? activeBridge.talkgroupLabel}
+                {telemetry?.activeTalkgroup ?? bridge.talkgroupLabel}
               </span>
             </div>
           </div>
 
-          <AudioScopeCanvas telemetry={activeTelemetry} />
+          <AudioScopeCanvas telemetry={telemetry} />
 
           {/* Live Numeric Telemetry Strip */}
           <div className="mt-4 grid grid-cols-2 gap-4 border-t border-[#1E2734] pt-4 sm:grid-cols-5">
             <div>
               <div className="text-xs text-[#94A3B8]">Vocoder Latency</div>
               <div className="mt-1 font-mono text-sm font-medium text-[#EEF2F6] tabular-nums">
-                {(activeTelemetry?.vocoderLatencyMs ?? 0).toFixed(1)} ms
+                {(telemetry?.vocoderLatencyMs ?? 0).toFixed(1)} ms
               </div>
             </div>
             <div>
               <div className="text-xs text-[#94A3B8]">Network Jitter</div>
               <div className="mt-1 font-mono text-sm font-medium text-[#EEF2F6] tabular-nums">
-                {(activeTelemetry?.jitterMs ?? 0).toFixed(1)} ms
+                {(telemetry?.jitterMs ?? 0).toFixed(1)} ms
               </div>
             </div>
             <div>
               <div className="text-xs text-[#94A3B8]">Packet Loss</div>
               <div className="mt-1 font-mono text-sm font-medium text-[#EEF2F6] tabular-nums">
-                {(activeTelemetry?.packetLossPct ?? 0).toFixed(2)}%
+                {(telemetry?.packetLossPct ?? 0).toFixed(2)}%
               </div>
             </div>
             <div>
               <div className="text-xs text-[#94A3B8]">Frame BER</div>
               <div className="mt-1 font-mono text-sm font-medium text-[#EEF2F6] tabular-nums">
-                {(activeTelemetry?.berPct ?? 0).toFixed(2)}%
+                {(telemetry?.berPct ?? 0).toFixed(2)}%
               </div>
             </div>
             <div>
               <div className="text-xs text-[#94A3B8]">Codec Bitrate</div>
               <div className="mt-1 font-mono text-sm font-medium text-[#EEF2F6] tabular-nums">
-                {(activeTelemetry?.bitrateKbps ?? 0).toFixed(1)} kbps
+                {(telemetry?.bitrateKbps ?? 0).toFixed(1)} kbps
               </div>
             </div>
           </div>
@@ -494,25 +636,25 @@ export function AudioMonitorView({
         <div className="lg:col-span-4 rounded-md border border-[#222B38] bg-[#11161D] p-5 flex flex-col justify-between gap-5">
           <div>
             <div className="text-xs font-medium text-[#94A3B8]">Active Transmission</div>
-            {activeTelemetry?.activeCallsign ? (
+            {telemetry?.activeCallsign ? (
               <div className="mt-2">
                 <div className="flex items-baseline justify-between">
                   <span className="font-mono text-2xl font-semibold tracking-tight text-[#EEF2F6]">
-                    {activeTelemetry.activeCallsign}
+                    {telemetry.activeCallsign}
                   </span>
                   <span className="font-mono text-xs text-[#94A3B8] tabular-nums">
-                    {activeTelemetry.streamDurationSec.toFixed(1)}s
+                    {telemetry.streamDurationSec.toFixed(1)}s
                   </span>
                 </div>
                 <div className="mt-1 text-xs text-[#94A3B8] font-mono tabular-nums">
-                  ID {activeTelemetry.activeDmrId} · {activeTelemetry.activeOperator} · TS{activeTelemetry.activeSlot}
+                  ID {telemetry.activeDmrId} · {telemetry.activeOperator} · TS{telemetry.activeSlot}
                 </div>
               </div>
             ) : (
               <div className="mt-2">
                 <div className="font-mono text-xl font-medium text-[#64748B]">Standby</div>
                 <div className="mt-1 text-xs text-[#64748B]">
-                  Listening on {activeBridge.talkgroupLabel} (TS{activeBridge.timeslot})
+                  Listening on {bridge.talkgroupLabel} (TS{bridge.timeslot})
                 </div>
               </div>
             )}
@@ -520,12 +662,12 @@ export function AudioMonitorView({
 
           {/* Talkgroup / Reflector Tune Control */}
           <div className="border-t border-[#1E2734] pt-4">
-            <label htmlFor="tg-tune" className="block text-xs font-medium text-[#94A3B8]">
+            <label htmlFor={`tg-tune-${bridge.id}`} className="block text-xs font-medium text-[#94A3B8]">
               Tune Talkgroup / Reflector
             </label>
             <form onSubmit={handleTuneSubmit} className="mt-2 flex gap-2">
               <input
-                id="tg-tune"
+                id={`tg-tune-${bridge.id}`}
                 type="text"
                 value={tuneInput}
                 onChange={(e) => setTuneInput(e.target.value)}
@@ -544,9 +686,9 @@ export function AudioMonitorView({
                 <button
                   key={preset.tg}
                   type="button"
-                  onClick={() => onTuneBridge(activeBridge.id, preset.tg, preset.label)}
+                  onClick={() => onTuneBridge(bridge.id, preset.tg, preset.label)}
                   className={`rounded border px-2 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
-                    activeBridge.talkgroup === preset.tg
+                    bridge.talkgroup === preset.tg
                       ? 'border-[#38BDF8] bg-[#0C2438] text-[#EEF2F6]'
                       : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8] hover:text-[#EEF2F6]'
                   }`}
@@ -567,8 +709,8 @@ export function AudioMonitorView({
               <label className="inline-flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={activeBridge.agcEnabled}
-                  onChange={(e) => onUpdateBridge(activeBridge.id, { agcEnabled: e.target.checked })}
+                  checked={bridge.agcEnabled}
+                  onChange={(e) => onUpdateBridge(bridge.id, { agcEnabled: e.target.checked })}
                   className="h-3.5 w-3.5 accent-[#0284C7]"
                 />
                 <span>AGC Limiter</span>
@@ -589,9 +731,9 @@ export function AudioMonitorView({
                 step={0.5}
                 value={localRxGain}
                 onChange={(e) => setLocalRxGain(Number(e.target.value))}
-                onMouseUp={() => onUpdateBridge(activeBridge.id, { rxAudioGain: localRxGain })}
-                onTouchEnd={() => onUpdateBridge(activeBridge.id, { rxAudioGain: localRxGain })}
-                onKeyUp={() => onUpdateBridge(activeBridge.id, { rxAudioGain: localRxGain })}
+                onMouseUp={() => onUpdateBridge(bridge.id, { rxAudioGain: localRxGain })}
+                onTouchEnd={() => onUpdateBridge(bridge.id, { rxAudioGain: localRxGain })}
+                onKeyUp={() => onUpdateBridge(bridge.id, { rxAudioGain: localRxGain })}
                 className="console-slider mt-1.5 w-full"
                 aria-label="TLV Receive Audio Gain in decibels"
               />
@@ -611,9 +753,9 @@ export function AudioMonitorView({
                 step={0.5}
                 value={localTxGain}
                 onChange={(e) => setLocalTxGain(Number(e.target.value))}
-                onMouseUp={() => onUpdateBridge(activeBridge.id, { txAudioGain: localTxGain })}
-                onTouchEnd={() => onUpdateBridge(activeBridge.id, { txAudioGain: localTxGain })}
-                onKeyUp={() => onUpdateBridge(activeBridge.id, { txAudioGain: localTxGain })}
+                onMouseUp={() => onUpdateBridge(bridge.id, { txAudioGain: localTxGain })}
+                onTouchEnd={() => onUpdateBridge(bridge.id, { txAudioGain: localTxGain })}
+                onKeyUp={() => onUpdateBridge(bridge.id, { txAudioGain: localTxGain })}
                 className="console-slider mt-1.5 w-full"
                 aria-label="USRP Transmit Audio Gain in decibels"
               />
@@ -627,18 +769,18 @@ export function AudioMonitorView({
         <div className="mb-3 flex items-baseline justify-between">
           <h3 className="text-sm font-semibold text-[#EEF2F6]">Digital Voice Signal Path</h3>
           <span className="font-mono text-xs text-[#94A3B8] tabular-nums">
-            Jitter Buffer {activeBridge.jitterBufferMs} ms · Min TX {activeBridge.minTxTimeMs} ms
+            Jitter Buffer {bridge.jitterBufferMs} ms · Min TX {bridge.minTxTimeMs} ms
           </span>
         </div>
 
         <div className="grid grid-cols-1 gap-3 md:grid-cols-9 items-center">
           <div className="md:col-span-2 border-t border-[#222B38] pt-2.5 md:border-t-0 md:pt-0">
-            <div className="text-xs text-[#94A3B8]">1. Network Master</div>
-            <div className="mt-1 font-mono text-xs text-[#EEF2F6] truncate" title={activeBridge.masterAddress}>
-              {activeBridge.masterAddress}
+            <div className="text-xs text-[#94A3B8]">1. Network Master / Gateway</div>
+            <div className="mt-1 font-mono text-xs text-[#EEF2F6] truncate" title={bridge.masterAddress}>
+              {bridge.masterAddress}
             </div>
             <div className="mt-0.5 font-mono text-[11px] text-[#64748B] tabular-nums">
-              UDP {activeBridge.masterPort} · CC{activeBridge.colorCode}
+              UDP {bridge.masterPort} · {bridge.talkgroupLabel || bridge.talkgroup}
             </div>
           </div>
 
@@ -649,10 +791,10 @@ export function AudioMonitorView({
           <div className="md:col-span-2 border-t border-[#222B38] pt-2.5 md:border-t-0 md:pt-0">
             <div className="text-xs text-[#94A3B8]">2. MMDVM_Bridge TLV</div>
             <div className="mt-1 font-mono text-xs text-[#EEF2F6] tabular-nums">
-              RX {activeBridge.tlvRxPort} / TX {activeBridge.tlvTxPort}
+              RX {bridge.tlvRxPort} / TX {bridge.tlvTxPort}
             </div>
             <div className="mt-0.5 font-mono text-[11px] text-[#64748B]">
-              127.0.0.1 · Mode {activeBridge.ambeMode}
+              127.0.0.1 · Mode {bridge.ambeMode}
             </div>
           </div>
 
@@ -663,12 +805,12 @@ export function AudioMonitorView({
           <div className="md:col-span-1 border-t border-[#222B38] pt-2.5 md:border-t-0 md:pt-0">
             <div className="text-xs text-[#94A3B8]">3. Vocoder</div>
             <div className="mt-1 font-mono text-xs text-[#EEF2F6]">
-              {activeBridge.vocoderEngine}
+              {bridge.vocoderEngine}
             </div>
             <div className="mt-0.5 font-mono text-[11px] text-[#64748B] tabular-nums">
-              {activeBridge.vocoderEngine === 'ambe3000-usb'
-                ? activeBridge.vocoderDevice
-                : `UDP ${activeBridge.vocoderPort}`}
+              {bridge.vocoderEngine === 'ambe3000-usb'
+                ? bridge.vocoderDevice
+                : `UDP ${bridge.vocoderPort}`}
             </div>
           </div>
 
@@ -679,41 +821,180 @@ export function AudioMonitorView({
           <div className="md:col-span-2 border-t border-[#222B38] pt-2.5 md:border-t-0 md:pt-0">
             <div className="text-xs text-[#94A3B8]">4. Analog_Bridge USRP</div>
             <div className="mt-1 font-mono text-xs text-[#EEF2F6] tabular-nums">
-              RX {activeBridge.usrpRxPort} / TX {activeBridge.usrpTxPort}
+              RX {bridge.usrpRxPort} / TX {bridge.usrpTxPort}
             </div>
             <div className="mt-0.5 font-mono text-[11px] text-[#64748B]">
-              {activeBridge.usrpHost} · {activeBridge.endpointType}
+              {bridge.usrpHost} · {bridge.endpointType}
             </div>
           </div>
         </div>
       </section>
+    </div>
+  );
+}
+
+export function AudioMonitorView({
+  bridges,
+  streams,
+  heard,
+  selectedBridgeId,
+  viewMode,
+  onSelectBridge,
+  onChangeViewMode,
+  onUpdateBridge,
+  onTuneBridge,
+}: AudioMonitorViewProps) {
+  const activeBridge = bridges.find((b) => b.id === selectedBridgeId) ?? bridges[0];
+  const [searchQuery, setSearchQuery] = useState('');
+  const [modeFilter, setModeFilter] = useState<string>('ALL');
+
+  const filteredHeard = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return heard.filter((entry) => {
+      if (viewMode === 'single' && activeBridge && entry.bridgeId !== activeBridge.id) {
+        return false;
+      }
+      if (modeFilter !== 'ALL' && entry.mode !== modeFilter) return false;
+      if (!q) return true;
+      return (
+        entry.callsign.toLowerCase().includes(q) ||
+        entry.dmrId.includes(q) ||
+        entry.talkgroup.toLowerCase().includes(q) ||
+        entry.operator.toLowerCase().includes(q)
+      );
+    });
+  }, [heard, searchQuery, modeFilter, viewMode, activeBridge]);
+
+  if (bridges.length === 0 || !activeBridge) {
+    return (
+      <div className="rounded-md border border-[#222B38] bg-[#11161D] p-8 text-center">
+        <h2 className="text-base font-semibold text-[#EEF2F6]">No Analog_Bridge Audio Monitors</h2>
+        <p className="mt-2 text-sm text-[#94A3B8]">
+          Add an Analog_Bridge instance to create a live USRP audio monitor and oscilloscope.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Multi-Monitor Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#222B38] pb-4">
+        <div className="flex flex-wrap items-center gap-1.5 rounded-md bg-[#11161D] p-1 border border-[#222B38]">
+          <button
+            type="button"
+            onClick={() => onChangeViewMode('all')}
+            className={`inline-flex items-center gap-1.5 rounded px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              viewMode === 'all'
+                ? 'bg-[#1D2736] text-[#EEF2F6]'
+                : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+            }`}
+          >
+            <LayoutGrid className="h-3.5 w-3.5 text-[#38BDF8]" />
+            <span>All Monitors ({bridges.length})</span>
+          </button>
+
+          {bridges.map((bridge) => {
+            const st = streams.find((s) => s.bridgeId === bridge.id);
+            const slug = getBridgeInstanceSlug(bridge);
+            const isSelected = viewMode === 'single' && bridge.id === activeBridge.id;
+            const liveBusy = st && st.state !== 'idle';
+            return (
+              <button
+                key={bridge.id}
+                type="button"
+                onClick={() => {
+                  onSelectBridge(bridge.id);
+                  onChangeViewMode('single');
+                }}
+                className={`flex items-center gap-2 rounded px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isSelected
+                    ? 'bg-[#1D2736] text-[#EEF2F6]'
+                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                }`}
+              >
+                <span className="font-mono text-[11px] text-[#38BDF8]">{bridge.mode}</span>
+                <span className="font-mono">Analog_Bridge-{slug}</span>
+                {liveBusy && (
+                  <span
+                    className={`font-mono text-[11px] ${
+                      st.state === 'tx' ? 'text-[#F59E0B]' : 'text-[#22C55E]'
+                    }`}
+                  >
+                    · {st.state.toUpperCase()}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <span className="font-mono text-xs text-[#94A3B8] tabular-nums">
+          {bridges.length} Audio Monitor{bridges.length === 1 ? '' : 's'} Active
+        </span>
+      </div>
+
+      {/* Render either one dedicated Audio Monitor card per Analog_Bridge or the Focused single monitor */}
+      {viewMode === 'all' && bridges.length > 1 ? (
+        <section className="grid grid-cols-1 gap-5 xl:grid-cols-2">
+          {bridges.map((bridge) => (
+            <BridgeAudioMonitorPanel
+              key={bridge.id}
+              bridge={bridge}
+              telemetry={streams.find((s) => s.bridgeId === bridge.id)}
+              compact
+              onFocus={() => {
+                onSelectBridge(bridge.id);
+                onChangeViewMode('single');
+              }}
+              onUpdateBridge={onUpdateBridge}
+              onTuneBridge={onTuneBridge}
+            />
+          ))}
+        </section>
+      ) : (
+        <BridgeAudioMonitorPanel
+          key={activeBridge.id}
+          bridge={activeBridge}
+          telemetry={streams.find((s) => s.bridgeId === activeBridge.id)}
+          onUpdateBridge={onUpdateBridge}
+          onTuneBridge={onTuneBridge}
+        />
+      )}
 
       {/* Last Heard / Stream Activity Table */}
       <section className="rounded-md border border-[#222B38] bg-[#11161D]">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
           <div>
-            <h3 className="text-sm font-semibold text-[#EEF2F6]">Last Heard Activity</h3>
+            <h3 className="text-sm font-semibold text-[#EEF2F6]">
+              Last Heard Activity
+              {viewMode === 'single' ? ` · Analog_Bridge-${getBridgeInstanceSlug(activeBridge)}` : ''}
+            </h3>
             <p className="text-xs text-[#94A3B8]">
-              Recent voice frames decoded across configured bridges
+              {viewMode === 'single'
+                ? `Recent voice frames decoded on Analog_Bridge-${getBridgeInstanceSlug(activeBridge)}`
+                : 'Recent voice frames decoded across all Analog_Bridge monitors'}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1 rounded-md border border-[#222B38] bg-[#0B0F14] p-0.5">
-              {['ALL', 'DMR', 'YSF', 'P25', 'DSTAR', 'NXDN'].map((mode) => (
-                <button
-                  key={mode}
-                  type="button"
-                  onClick={() => setModeFilter(mode)}
-                  className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
-                    modeFilter === mode
-                      ? 'bg-[#1D2736] text-[#EEF2F6]'
-                      : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                  }`}
-                >
-                  {mode === 'ALL' ? 'All Modes' : mode}
-                </button>
-              ))}
-            </div>
+            {viewMode === 'all' && (
+              <div className="flex items-center gap-1 rounded-md border border-[#222B38] bg-[#0B0F14] p-0.5">
+                {['ALL', 'DMR', 'YSF', 'P25', 'DSTAR', 'NXDN'].map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => setModeFilter(mode)}
+                    className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                      modeFilter === mode
+                        ? 'bg-[#1D2736] text-[#EEF2F6]'
+                        : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                    }`}
+                  >
+                    {mode === 'ALL' ? 'All Modes' : mode}
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="relative">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748B]" />
               <input

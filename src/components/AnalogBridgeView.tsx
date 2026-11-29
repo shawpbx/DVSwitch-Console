@@ -28,8 +28,38 @@ import {
   getAnalogBridgeUnitName,
   getAslNodeFileName,
   getBridgeInstanceSlug,
+  getYsfGatewayFileName,
+  getYsfGatewayUnitName,
+  getYsfStartupReflector,
   isLocalAslBridge,
 } from '../lib/generators';
+
+interface ReflectorOption {
+  id: string;
+  name: string;
+  description: string;
+  startupValue: string;
+}
+
+const STATIC_MODE_REFLECTORS: Partial<Record<DigitalMode, ReflectorOption[]>> = {
+  DMR: [
+    { id: '3100', name: 'USA Nationwide', description: 'BrandMeister TG 3100', startupValue: '3100' },
+    { id: '91', name: 'Worldwide', description: 'BrandMeister TG 91', startupValue: '91' },
+    { id: '93', name: 'North America', description: 'BrandMeister TG 93', startupValue: '93' },
+    { id: '310', name: 'TAC 310', description: 'BrandMeister TG 310', startupValue: '310' },
+    { id: '31665', name: 'TGIF Main', description: 'TGIF Network TG 31665', startupValue: '31665' },
+    { id: '9990', name: 'Parrot Echo Test', description: 'Private/Echo Test TG 9990', startupValue: '9990' },
+  ],
+  DSTAR: [
+    { id: 'REF001C', name: 'REF001C', description: 'Worldwide Mega-Reflector Module C', startupValue: 'REF001C' },
+    { id: 'REF030C', name: 'REF030C', description: 'USA Nationwide Module C', startupValue: 'REF030C' },
+    { id: 'REF004C', name: 'REF004C', description: 'International Module C', startupValue: 'REF004C' },
+    { id: 'REF014C', name: 'REF014C', description: 'Western USA Module C', startupValue: 'REF014C' },
+    { id: 'XRF002A', name: 'XRF002A', description: 'XRF002 Module A', startupValue: 'XRF002A' },
+    { id: 'XLX020C', name: 'XLX020C', description: 'XLX020 Multi-Protocol Module C', startupValue: 'XLX020C' },
+    { id: 'DCS006C', name: 'DCS006C', description: 'DCS006 USA Module C', startupValue: 'DCS006C' },
+  ],
+};
 
 interface AnalogBridgeViewProps {
   station: StationIdentity;
@@ -102,15 +132,90 @@ export function AnalogBridgeView({
   const [saving, setSaving] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [deployReport, setDeployReport] = useState<DeployConfigResult | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [reflectorsByMode, setReflectorsByMode] = useState<
+    Partial<Record<DigitalMode, { source: string; entries: ReflectorOption[] }>>
+  >({});
+  const [loadingReflectors, setLoadingReflectors] = useState(false);
+  const [reflectorFilter, setReflectorFilter] = useState('');
 
   useEffect(() => {
     if (selectedBridge) {
       setDraft(selectedBridge);
+      setConfirmDeleteId(null);
     }
   }, [selectedBridge]);
 
   const effectiveDraft =
     draft && draft.id === selectedBridge?.id ? draft : selectedBridge ?? null;
+
+  const activeMode = effectiveDraft?.mode;
+
+  const loadModeReflectors = async (mode: DigitalMode, refresh = false) => {
+    if (mode === 'DMR' || mode === 'DSTAR') return;
+    setLoadingReflectors(true);
+    try {
+      const res = await fetch(`/api/hosts/${mode}${refresh ? '?refresh=1' : ''}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        source: string;
+        entries: { id: string; name: string; description: string }[];
+      };
+      const mapped: ReflectorOption[] = data.entries.map((e) => ({
+        id: e.id,
+        name: e.name,
+        description: e.description,
+        startupValue: mode === 'YSF' ? e.name || e.id : e.id,
+      }));
+      setReflectorsByMode((prev) => ({
+        ...prev,
+        [mode]: { source: data.source, entries: mapped },
+      }));
+    } catch {
+      // Keep any cached entries
+    } finally {
+      setLoadingReflectors(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!activeMode || activeMode === 'DMR' || activeMode === 'DSTAR') return;
+    if (!reflectorsByMode[activeMode]) {
+      void loadModeReflectors(activeMode, false);
+    }
+  }, [activeMode, reflectorsByMode]);
+
+  const modeReflectorList = useMemo<ReflectorOption[]>(() => {
+    if (!activeMode) return [];
+    if (activeMode === 'DMR' || activeMode === 'DSTAR') {
+      return STATIC_MODE_REFLECTORS[activeMode] ?? [];
+    }
+    return reflectorsByMode[activeMode]?.entries ?? [];
+  }, [activeMode, reflectorsByMode]);
+
+  const filteredReflectors = useMemo<ReflectorOption[]>(() => {
+    const q = reflectorFilter.trim().toLowerCase();
+    if (!q) return modeReflectorList.slice(0, 400);
+    return modeReflectorList
+      .filter(
+        (r) =>
+          r.id.toLowerCase().includes(q) ||
+          r.name.toLowerCase().includes(q) ||
+          r.description.toLowerCase().includes(q)
+      )
+      .slice(0, 400);
+  }, [modeReflectorList, reflectorFilter]);
+
+  const handleConfirmDelete = async (bridgeId: string) => {
+    setDeletingId(bridgeId);
+    try {
+      await onDeleteBridge(bridgeId);
+      setConfirmDeleteId(null);
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   const localAslNodes = useMemo(() => getAllStarNodes(allstar), [allstar]);
 
@@ -420,7 +525,7 @@ export function AnalogBridgeView({
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
           <div>
             <h2 className="text-sm font-semibold text-[#EEF2F6]">
-              Multi-Instance Analog_Bridge.ini Profiles ({bridges.length})
+              Multi-Instance Analog_Bridge Profiles ({bridges.length})
             </h2>
             <p className="text-xs text-[#94A3B8]">
               Bridge each digital mode to either the local AllStarLink 3 service (127.0.0.1) or a remote AllStarLink server
@@ -535,11 +640,30 @@ export function AnalogBridgeView({
                         >
                           {bridge.enabled ? 'Enabled' : 'Disabled'}
                         </button>
-                        {bridges.length > 1 && (
+                        {confirmDeleteId === bridge.id ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={deletingId === bridge.id}
+                              onClick={() => void handleConfirmDelete(bridge.id)}
+                              className="rounded border border-[#DC2626] bg-[#7F1D1D] px-2 py-1 text-[11px] font-medium text-[#FEE2E2] hover:bg-[#991B1B] disabled:opacity-50 cursor-pointer"
+                            >
+                              {deletingId === bridge.id ? 'Deleting...' : 'Confirm Delete'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1 text-[11px] text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        ) : (
                           <button
                             type="button"
-                            onClick={() => onDeleteBridge(bridge.id)}
-                            aria-label={`Remove ${fileName}`}
+                            onClick={() => setConfirmDeleteId(bridge.id)}
+                            aria-label={`Delete Analog_Bridge-${slug} and stop its service`}
+                            title={`Delete Analog_Bridge-${slug} and stop/remove its services`}
                             className="rounded border border-[#222B38] bg-[#0B0F14] p-1 text-[#94A3B8] hover:border-[#EF4444] hover:text-[#EF4444] cursor-pointer"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -669,14 +793,49 @@ export function AnalogBridgeView({
                   Choose local AllStarLink 3 (asterisk.service) or a remote AllStarLink server per instance
                 </p>
               </div>
-              <button
-                type="submit"
-                disabled={saving}
-                className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Save className="h-3.5 w-3.5" />
-                <span>{saving ? 'Saving...' : 'Save Instance'}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {confirmDeleteId === effectiveDraft.id ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={deletingId === effectiveDraft.id}
+                      onClick={() => void handleConfirmDelete(effectiveDraft.id)}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#DC2626] bg-[#7F1D1D] px-3 py-2 text-xs font-medium text-[#FEE2E2] hover:bg-[#991B1B] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>
+                        {deletingId === effectiveDraft.id
+                          ? 'Stopping & Removing...'
+                          : `Confirm Delete Analog_Bridge-${getBridgeInstanceSlug(effectiveDraft)}`}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(null)}
+                      className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs font-medium text-[#94A3B8] hover:text-[#EEF2F6] whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteId(effectiveDraft.id)}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-2 text-xs font-medium text-[#FCA5A5] hover:border-[#EF4444] hover:text-[#FEE2E2] whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Delete Instance</span>
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  <span>{saving ? 'Saving...' : 'Save Instance'}</span>
+                </button>
+              </div>
             </div>
 
             {/* Local vs Remote AllStarLink Target Selector */}
@@ -767,6 +926,7 @@ export function AnalogBridgeView({
                   value={effectiveDraft.mode}
                   onChange={(e) => {
                     const mode = e.target.value as DigitalMode;
+                    const modeDefaults = MODE_PORT_DEFAULTS[mode];
                     const { tlvRxPort, tlvTxPort } = generateFreeTlvPorts(mode, effectiveDraft.id);
                     const prevPrefix = `${effectiveDraft.mode.toLowerCase()}_`;
                     const currSlug = effectiveDraft.instanceSlug?.trim() || '';
@@ -774,11 +934,15 @@ export function AnalogBridgeView({
                       currSlug && currSlug.toLowerCase().startsWith(prevPrefix)
                         ? `${mode.toLowerCase()}_${currSlug.slice(prevPrefix.length)}`
                         : effectiveDraft.instanceSlug;
+                    setReflectorFilter('');
                     setDraft({
                       ...effectiveDraft,
                       mode,
                       instanceSlug: nextSlug,
                       ambeMode: mode === 'YSF' ? 'YSFN' : mode,
+                      masterPort: modeDefaults.masterPort,
+                      talkgroup: modeDefaults.tg,
+                      talkgroupLabel: modeDefaults.label,
                       tlvRxPort,
                       tlvTxPort,
                     });
@@ -792,6 +956,177 @@ export function AnalogBridgeView({
                   <option value="DSTAR">D-STAR</option>
                 </select>
               </div>
+            </div>
+
+            {/* Mode Reflector / Startup Target Selector */}
+            <div className="rounded-md border border-[#1E2734] bg-[#0D1219] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-[#EEF2F6]">
+                    {effectiveDraft.mode === 'YSF'
+                      ? 'YSF Reflector (YSFGateway Startup=)'
+                      : effectiveDraft.mode === 'DMR'
+                      ? 'DMR Default Talkgroup'
+                      : `${effectiveDraft.mode} Reflector / Room`}
+                  </div>
+                  <div className="text-[11px] text-[#94A3B8]">
+                    Select a reflector from the {effectiveDraft.mode} list or enter a custom reflector/TG ID
+                  </div>
+                </div>
+                {(effectiveDraft.mode === 'YSF' ||
+                  effectiveDraft.mode === 'P25' ||
+                  effectiveDraft.mode === 'NXDN') && (
+                  <button
+                    type="button"
+                    disabled={loadingReflectors}
+                    onClick={() => void loadModeReflectors(effectiveDraft.mode, true)}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${loadingReflectors ? 'animate-spin' : ''}`} />
+                    <span>
+                      {loadingReflectors
+                        ? 'Refreshing...'
+                        : `Refresh ${effectiveDraft.mode} List (${modeReflectorList.length})`}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 items-end">
+                {modeReflectorList.length > 15 && (
+                  <div className="sm:col-span-3">
+                    <label
+                      htmlFor="reflector-filter-input"
+                      className="block text-[11px] text-[#94A3B8]"
+                    >
+                      Filter {effectiveDraft.mode} List
+                    </label>
+                    <input
+                      id="reflector-filter-input"
+                      type="text"
+                      value={reflectorFilter}
+                      onChange={(e) => setReflectorFilter(e.target.value)}
+                      placeholder="ID or name..."
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                )}
+                <div className={modeReflectorList.length > 15 ? 'sm:col-span-6' : 'sm:col-span-8'}>
+                  <label
+                    htmlFor="mode-reflector-select"
+                    className="block text-[11px] text-[#94A3B8]"
+                  >
+                    {effectiveDraft.mode} Reflector List
+                  </label>
+                  <select
+                    id="mode-reflector-select"
+                    value={
+                      modeReflectorList.some(
+                        (r) =>
+                          r.id === effectiveDraft.talkgroup ||
+                          r.name === effectiveDraft.talkgroupLabel
+                      )
+                        ? modeReflectorList.find(
+                            (r) =>
+                              r.id === effectiveDraft.talkgroup ||
+                              r.name === effectiveDraft.talkgroupLabel
+                          )?.id ?? ''
+                        : '__custom__'
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === '__custom__') return;
+                      const picked = modeReflectorList.find((r) => r.id === val);
+                      if (!picked) return;
+                      setDraft({
+                        ...effectiveDraft,
+                        talkgroup: picked.id,
+                        talkgroupLabel: picked.name,
+                      });
+                    }}
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    {!modeReflectorList.some(
+                      (r) =>
+                        r.id === effectiveDraft.talkgroup ||
+                        r.name === effectiveDraft.talkgroupLabel
+                    ) && (
+                      <option value="__custom__">
+                        Custom: {effectiveDraft.talkgroupLabel || effectiveDraft.talkgroup || 'None'}
+                      </option>
+                    )}
+                    {filteredReflectors.map((r) => (
+                      <option key={`${r.id}-${r.name}`} value={r.id}>
+                        {effectiveDraft.mode === 'YSF'
+                          ? `${r.id} — ${r.name}${r.description && r.description !== r.name ? ` (${r.description})` : ''}`
+                          : `${r.id} — ${r.name}${r.description ? ` (${r.description})` : ''}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className={modeReflectorList.length > 15 ? 'sm:col-span-3' : 'sm:col-span-4'}>
+                  <label
+                    htmlFor="custom-reflector-input"
+                    className="block text-[11px] text-[#94A3B8]"
+                  >
+                    {effectiveDraft.mode === 'YSF' ? 'Startup Reflector / ID' : 'Target TG / Reflector'}
+                  </label>
+                  <input
+                    id="custom-reflector-input"
+                    type="text"
+                    value={
+                      effectiveDraft.mode === 'YSF'
+                        ? effectiveDraft.talkgroupLabel || effectiveDraft.talkgroup
+                        : effectiveDraft.talkgroup
+                    }
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      if (effectiveDraft.mode === 'YSF') {
+                        const match = modeReflectorList.find(
+                          (r) =>
+                            r.id === raw.trim() ||
+                            r.name.toLowerCase() === raw.trim().toLowerCase()
+                        );
+                        setDraft({
+                          ...effectiveDraft,
+                          talkgroup: match ? match.id : raw.trim(),
+                          talkgroupLabel: match ? match.name : raw,
+                        });
+                      } else {
+                        setDraft({
+                          ...effectiveDraft,
+                          talkgroup: raw.trim(),
+                          talkgroupLabel: raw.trim()
+                            ? effectiveDraft.mode === 'DMR'
+                              ? `TG ${raw.trim()}`
+                              : raw.trim()
+                            : '',
+                        });
+                      }
+                    }}
+                    placeholder={effectiveDraft.mode === 'YSF' ? 'e.g. 95100 or US-AmericaLink' : 'e.g. 10200'}
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {effectiveDraft.mode === 'YSF' && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E2734] pt-2.5 font-mono text-[11px]">
+                  <span className="text-[#94A3B8]">
+                    Writes{' '}
+                    <span className="text-[#38BDF8]">
+                      /opt/YSFGateway/{getYsfGatewayFileName(effectiveDraft)}
+                    </span>{' '}
+                    with{' '}
+                    <span className="text-[#22C55E]">
+                      Startup={getYsfStartupReflector(effectiveDraft) || '<none>'}
+                    </span>
+                  </span>
+                  <span className="text-[#64748B]">
+                    {getYsfGatewayUnitName(effectiveDraft)}
+                  </span>
+                </div>
+              )}
             </div>
 
             {isLocalTarget ? (

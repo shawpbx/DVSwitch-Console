@@ -342,16 +342,14 @@ export function BridgeConfigView({
                       >
                         {bridge.enabled ? 'Disable' : 'Enable'}
                       </button>
-                      {bridges.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => onDeleteBridge(bridge.id)}
-                          aria-label={`Delete ${bridge.name}`}
-                          className="rounded border border-[#222B38] bg-[#0B0F14] p-1.5 text-[#94A3B8] hover:border-[#EF4444] hover:text-[#EF4444] cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => onDeleteBridge(bridge.id)}
+                        aria-label={`Delete ${bridge.name}`}
+                        className="rounded border border-[#222B38] bg-[#0B0F14] p-1.5 text-[#94A3B8] hover:border-[#EF4444] hover:text-[#EF4444] cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
                     </div>
                   </div>
                 );

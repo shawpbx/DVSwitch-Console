@@ -44,6 +44,8 @@ import {
   generateSingleAslNodeRptConf,
   generateWebGuiServiceUnit,
   generateYsfGatewayIni,
+  generateYsfGatewayInstanceIni,
+  generateYsfGatewayTemplateUnit,
   getAllStarNodes,
   getAnalogBridgeFileName,
   getAnalogBridgeUnitName,
@@ -53,6 +55,9 @@ import {
   getMmdvmBridgeFileName,
   getMmdvmBridgeUnitName,
   getYsfCallsignParts,
+  getYsfGatewayFileName,
+  getYsfGatewayUnitName,
+  getYsfInstancePorts,
   isLocalAslBridge,
   parseAnalogReflectorJson,
   patchAsteriskModulesConfForEchoLink,
@@ -85,9 +90,123 @@ const ALLOWED_SYSTEMD_UNITS = new Set([
   'allmon3.service',
 ]);
 
+function isSafeSlug(slug: string): boolean {
+  return /^[a-z0-9_-]{1,32}$/.test(slug);
+}
+
 function isAllowedSystemdUnit(unit: string): boolean {
   if (ALLOWED_SYSTEMD_UNITS.has(unit)) return true;
-  return /^(?:analog_bridge|mmdvm_bridge)@[a-z0-9_-]{1,32}\.service$/.test(unit);
+  return /^(?:analog_bridge|mmdvm_bridge|ysfgateway)@[a-z0-9_-]{1,32}\.service$/.test(unit);
+}
+
+function safeUnlinkInDir(baseDir: string, fileName: string): string | null {
+  if (!fileName || fileName.includes('/') || fileName.includes('\\') || fileName.includes('..')) {
+    return null;
+  }
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, fileName);
+  if (!resolvedTarget.startsWith(resolvedBase + path.sep)) {
+    return null;
+  }
+  try {
+    if (fs.existsSync(resolvedTarget)) {
+      fs.unlinkSync(resolvedTarget);
+      return resolvedTarget;
+    }
+  } catch {
+    // Non-fatal if file is already gone or unreadable
+  }
+  return null;
+}
+
+async function stopAndRemoveSingleUnit(unit: string, isLive: boolean): Promise<boolean> {
+  if (!isAllowedSystemdUnit(unit) || !isLive) return false;
+  let stopped = false;
+  try {
+    await execFileAsync('systemctl', ['stop', unit]);
+    stopped = true;
+  } catch {
+    // Unit may already be stopped or inactive
+  }
+  try {
+    await execFileAsync('systemctl', ['disable', unit]);
+    stopped = true;
+  } catch {
+    // Unit may already be disabled
+  }
+  const removedWant = safeUnlinkInDir('/etc/systemd/system/multi-user.target.wants', unit);
+  if (removedWant) stopped = true;
+  return stopped;
+}
+
+async function stopAndRemoveBridgeArtifacts(
+  slug: string,
+  options?: { ysfOnly?: boolean }
+): Promise<{ stoppedServices: string[]; removedFiles: string[] }> {
+  const stoppedServices: string[] = [];
+  const removedFiles: string[] = [];
+  if (!isSafeSlug(slug)) {
+    return { stoppedServices, removedFiles };
+  }
+
+  const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
+  const units = options?.ysfOnly
+    ? [`ysfgateway@${slug}.service`]
+    : [
+        `analog_bridge@${slug}.service`,
+        `mmdvm_bridge@${slug}.service`,
+        `ysfgateway@${slug}.service`,
+      ];
+
+  for (const unit of units) {
+    if (isLive) {
+      const didStop = await stopAndRemoveSingleUnit(unit, true);
+      if (didStop) stoppedServices.push(unit);
+    } else {
+      stoppedServices.push(unit);
+    }
+  }
+
+  if (isLive) {
+    const liveTargets: [string, string][] = options?.ysfOnly
+      ? [['/opt/YSFGateway', `YSFGateway-${slug}.ini`]]
+      : [
+          ['/opt/Analog_Bridge', `Analog_Bridge_${slug}.ini`],
+          ['/opt/MMDVM_Bridge', `mmdvm_bridge-${slug}.ini`],
+          ['/opt/MMDVM_Bridge', `${slug}.ini`],
+          ['/opt/YSFGateway', `YSFGateway-${slug}.ini`],
+        ];
+    for (const [dir, file] of liveTargets) {
+      const removedPath = safeUnlinkInDir(dir, file);
+      if (removedPath) removedFiles.push(removedPath);
+    }
+    try {
+      await execFileAsync('systemctl', ['daemon-reload']);
+    } catch {
+      // Non-fatal
+    }
+    try {
+      await execFileAsync('systemctl', ['reset-failed']);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  // Also clean up any staged copies in ./deployed-configs/
+  const stagedFiles = options?.ysfOnly
+    ? [`YSFGateway-${slug}.ini`]
+    : [
+        `Analog_Bridge_${slug}.ini`,
+        `mmdvm_bridge-${slug}.ini`,
+        `${slug}.ini`,
+        `YSFGateway-${slug}.ini`,
+      ];
+  for (const file of stagedFiles) {
+    const removedPath = safeUnlinkInDir(DEPLOYED_CONFIG_DIR, file);
+    if (removedPath) removedFiles.push(removedPath);
+  }
+
+  return { stoppedServices, removedFiles };
 }
 
 function detectHostEnvironment(): HostEnvironment {
@@ -672,6 +791,7 @@ function syncAnalogBridgeServices() {
       s.unit !== 'analog_bridge.service' &&
       !s.unit.startsWith('analog_bridge@') &&
       !s.unit.startsWith('mmdvm_bridge@') &&
+      !s.unit.startsWith('ysfgateway@') &&
       s.unit !== 'asterisk.service' &&
       s.unit !== 'allmon3.service'
   );
@@ -681,11 +801,12 @@ function syncAnalogBridgeServices() {
     const mmdvmFile = getMmdvmBridgeFileName(bridge);
     const dvsFile = getDvswitchInstanceFileName(bridge);
     const prev = existingByUnit.get(unit);
+    const ysfPorts = getYsfInstancePorts(bridge, state.bridges);
     const modeNetworkPort =
       bridge.mode === 'DMR'
         ? `UDP ${bridge.masterPort || 62031}`
         : bridge.mode === 'YSF'
-        ? 'UDP 3200/4200'
+        ? `UDP ${ysfPorts.rptPort}/${ysfPorts.localPort}`
         : bridge.mode === 'P25'
         ? 'UDP 32010/42020'
         : bridge.mode === 'NXDN'
@@ -704,6 +825,29 @@ function syncAnalogBridgeServices() {
       configPath: `/opt/MMDVM_Bridge/${mmdvmFile}`,
     };
   });
+
+  const ysfGatewayInstanceUnits: ServiceUnit[] = state.bridges
+    .filter((bridge) => bridge.mode === 'YSF')
+    .map((bridge, idx) => {
+      const slug = getBridgeInstanceSlug(bridge);
+      const unit = getYsfGatewayUnitName(bridge);
+      const ysfFile = getYsfGatewayFileName(bridge);
+      const prev = existingByUnit.get(unit);
+      const ysfPorts = getYsfInstancePorts(bridge, state.bridges);
+      const startupTarget = bridge.talkgroupLabel?.trim() || bridge.talkgroup?.trim() || 'Manual';
+      return {
+        unit,
+        label: `YSFGateway (${slug})`,
+        description: `YSF Reflector Gateway (${ysfFile} · Startup=${startupTarget})`,
+        status: prev ? prev.status : bridge.enabled ? 'running' : 'stopped',
+        pid: prev ? prev.pid : bridge.enabled ? 1620 + idx * 17 : null,
+        memoryMb: prev ? prev.memoryMb : bridge.enabled ? Number((9.4 + idx * 0.6).toFixed(1)) : 0,
+        cpuPct: prev ? prev.cpuPct : bridge.enabled ? Number((0.4 + idx * 0.1).toFixed(1)) : 0,
+        uptimeSec: prev ? prev.uptimeSec : bridge.enabled ? 184290 : 0,
+        ports: [`UDP ${ysfPorts.networkPort}`, `Local ${ysfPorts.localPort}/${ysfPorts.rptPort}`, `Cmd ${ysfPorts.remotePort}`],
+        configPath: `/opt/YSFGateway/${ysfFile}`,
+      };
+    });
 
   const instanceUnits: ServiceUnit[] = state.bridges.map((bridge, idx) => {
     const unit = getAnalogBridgeUnitName(bridge);
@@ -794,12 +938,13 @@ function syncAnalogBridgeServices() {
     ];
   }
 
-  // Place per-mode MMDVM_Bridge instances, then Analog_Bridge instances, then AllStarLink, then gateways
+  // Place per-mode MMDVM_Bridge instances, Analog_Bridge instances, YSFGateway instances, AllStarLink, then legacy services
   const mmdvm = nonManaged.find((s) => s.unit === 'mmdvm_bridge.service');
   const rest = nonManaged.filter((s) => s.unit !== 'mmdvm_bridge.service');
   state.services = [
     ...mmdvmInstanceUnits,
     ...instanceUnits,
+    ...ysfGatewayInstanceUnits,
     ...aslUnits,
     ...(mmdvm ? [mmdvm] : []),
     ...rest,
@@ -902,17 +1047,23 @@ async function tuneLiveBridgeTarget(bridge: BridgeConfig, cleanTg: string): Prom
     // Send the properly space-delimited remote command directly to YSFGateway's UDP Remote Commands port.
     const { command, fallbackTuneArg } = await buildYsfGatewayCommand(cleanTg);
     if (command) {
-      const remotePort = getYsfGatewayRemotePort();
+      const ysfInstanceIniPath = `/opt/YSFGateway/${getYsfGatewayFileName(bridge)}`;
+      const remotePort = fs.existsSync(ysfInstanceIniPath)
+        ? getYsfInstancePorts(bridge, state.bridges).remotePort
+        : getYsfGatewayRemotePort();
+      const targetUnit = fs.existsSync(ysfInstanceIniPath)
+        ? getYsfGatewayUnitName(bridge)
+        : 'ysfgateway.service';
       try {
         await sendUdpCommand(remotePort, command);
         appendLog(
-          'ysfgateway.service',
+          targetUnit,
           'INFO',
           `Sent YSFGateway remote command "${command}" to 127.0.0.1:${remotePort}`
         );
       } catch (err) {
         appendLog(
-          'ysfgateway.service',
+          targetUnit,
           'WARN',
           `Failed to send YSFGateway UDP command "${command}" to 127.0.0.1:${remotePort}: ${(err as Error).message}`
         );
@@ -1237,6 +1388,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
   const dvswitchContent = generateDvswitchIni(state.bridges);
   const templateUnitContent = generateAnalogBridgeTemplateUnit();
   const mmdvmTemplateUnitContent = generateMmdvmBridgeTemplateUnit();
+  const ysfTemplateUnitContent = generateYsfGatewayTemplateUnit();
   const managedAslNodeNumbers = getAllStarNodes(state.allstar).map((n) => n.nodeNumber);
   const localAslContent = generateLocalAslRptConf(
     state.station,
@@ -1257,6 +1409,9 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
       writeFileSafe('/opt/MMDVM_Bridge/DVSwitch.ini', dvswitchContent);
       writeFileSafe('/etc/systemd/system/analog_bridge@.service', templateUnitContent);
       writeFileSafe('/etc/systemd/system/mmdvm_bridge@.service', mmdvmTemplateUnitContent);
+      if (state.bridges.some((b) => b.mode === 'YSF')) {
+        writeFileSafe('/etc/systemd/system/ysfgateway@.service', ysfTemplateUnitContent);
+      }
       if (primaryBridge) {
         writeFileSafe(
           '/opt/Analog_Bridge/Analog_Bridge.ini',
@@ -1273,12 +1428,19 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         );
         writeFileSafe(
           `/opt/MMDVM_Bridge/${mmdvmFile}`,
-          generateMmdvmBridgeInstanceIni(state.station, bridge)
+          generateMmdvmBridgeInstanceIni(state.station, bridge, state.bridges)
         );
         writeFileSafe(
           `/opt/MMDVM_Bridge/${dvsFile}`,
           generateDvswitchInstanceIni(state.station, bridge)
         );
+        if (bridge.mode === 'YSF') {
+          const ysfFile = getYsfGatewayFileName(bridge);
+          writeFileSafe(
+            `/opt/YSFGateway/${ysfFile}`,
+            generateYsfGatewayInstanceIni(state.station, bridge, state.bridges)
+          );
+        }
       }
       const enabledYsfForIni = enabledBridges.find((b) => b.mode === 'YSF');
       if (enabledYsfForIni && fs.existsSync('/opt/YSFGateway/YSFGateway.ini')) {
@@ -1327,6 +1489,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
       );
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'analog_bridge@.service'), templateUnitContent);
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'mmdvm_bridge@.service'), mmdvmTemplateUnitContent);
+      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'ysfgateway@.service'), ysfTemplateUnitContent);
       writeFileSafe(
         path.join(DEPLOYED_CONFIG_DIR, 'rpt-all-nodes.conf'),
         generateAllRemoteAslRptConf(state.station, state.bridges)
@@ -1344,12 +1507,19 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         );
         writeFileSafe(
           path.join(DEPLOYED_CONFIG_DIR, mmdvmFile),
-          generateMmdvmBridgeInstanceIni(state.station, bridge)
+          generateMmdvmBridgeInstanceIni(state.station, bridge, state.bridges)
         );
         writeFileSafe(
           path.join(DEPLOYED_CONFIG_DIR, dvsFile),
           generateDvswitchInstanceIni(state.station, bridge)
         );
+        if (bridge.mode === 'YSF') {
+          const ysfFile = getYsfGatewayFileName(bridge);
+          writeFileSafe(
+            path.join(DEPLOYED_CONFIG_DIR, ysfFile),
+            generateYsfGatewayInstanceIni(state.station, bridge, state.bridges)
+          );
+        }
       }
     }
   } catch (err) {
@@ -1359,13 +1529,13 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
   syncAnalogBridgeServices();
 
   if (restartServices) {
-    const hasYsfGatewayConfigUpdate = writtenFiles.includes('/opt/YSFGateway/YSFGateway.ini');
+    const enabledYsfBridges = enabledBridges.filter((b) => b.mode === 'YSF');
     const unitsToRestart = [
       ...(enabledBridges.length > 0
         ? enabledBridges.map((b) => getMmdvmBridgeUnitName(b))
         : ['mmdvm_bridge.service']),
       ...enabledBridges.map((b) => getAnalogBridgeUnitName(b)),
-      ...(hasYsfGatewayConfigUpdate ? ['ysfgateway.service'] : []),
+      ...enabledYsfBridges.map((b) => getYsfGatewayUnitName(b)),
       ...(includeLocalAsl ? ['asterisk.service'] : []),
     ];
 
@@ -1384,6 +1554,14 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         }
         try {
           await execFileAsync('systemctl', ['disable', '--now', 'analog_bridge.service']);
+        } catch {
+          // Already stopped/disabled
+        }
+      }
+      if (enabledYsfBridges.length > 0) {
+        // Stop legacy single-instance ysfgateway.service so per-instance ysfgateway@<slug>.service owns UDP 42000/4200
+        try {
+          await execFileAsync('systemctl', ['disable', '--now', 'ysfgateway.service']);
         } catch {
           // Already stopped/disabled
         }
@@ -1407,12 +1585,13 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         }
       }
 
-      // Auto-link any enabled YSF bridge via YSFGateway's space-delimited UDP remote command
-      const enabledYsfBridge = enabledBridges.find((b) => b.mode === 'YSF' && b.talkgroup?.trim());
-      if (enabledYsfBridge) {
-        setTimeout(() => {
-          void tuneLiveBridgeTarget(enabledYsfBridge, enabledYsfBridge.talkgroup.trim());
-        }, 700);
+      // Auto-link any enabled YSF bridges via each instance's UDP remote command port
+      for (const enabledYsfBridge of enabledYsfBridges) {
+        if (enabledYsfBridge.talkgroup?.trim()) {
+          setTimeout(() => {
+            void tuneLiveBridgeTarget(enabledYsfBridge, enabledYsfBridge.talkgroup.trim());
+          }, 700);
+        }
       }
     } else {
       for (const unit of unitsToRestart) {
@@ -2478,7 +2657,7 @@ async function startServer() {
         );
         fs.writeFileSync(
           `/opt/MMDVM_Bridge/${mmdvmFile}`,
-          generateMmdvmBridgeInstanceIni(state.station, newBridge),
+          generateMmdvmBridgeInstanceIni(state.station, newBridge, state.bridges),
           'utf8'
         );
         fs.writeFileSync(
@@ -2496,6 +2675,20 @@ async function startServer() {
           generateAnalogBridgeTemplateUnit(),
           'utf8'
         );
+        if (newBridge.mode === 'YSF') {
+          fs.mkdirSync('/opt/YSFGateway', { recursive: true });
+          const ysfFile = getYsfGatewayFileName(newBridge);
+          fs.writeFileSync(
+            `/opt/YSFGateway/${ysfFile}`,
+            generateYsfGatewayInstanceIni(state.station, newBridge, state.bridges),
+            'utf8'
+          );
+          fs.writeFileSync(
+            '/etc/systemd/system/ysfgateway@.service',
+            generateYsfGatewayTemplateUnit(),
+            'utf8'
+          );
+        }
         fs.writeFileSync(
           '/opt/MMDVM_Bridge/MMDVM_Bridge.ini',
           generateMmdvmBridgeIni(state.station, state.bridges),
@@ -2518,13 +2711,13 @@ async function startServer() {
     appendLog(
       getAnalogBridgeUnitName(newBridge),
       'INFO',
-      `Added bridge "${newBridge.name}" (${getMmdvmBridgeFileName(newBridge)}, ${getDvswitchInstanceFileName(newBridge)}, ${getAnalogBridgeFileName(newBridge)})`
+      `Added bridge "${newBridge.name}" (${getMmdvmBridgeFileName(newBridge)}, ${getDvswitchInstanceFileName(newBridge)}, ${getAnalogBridgeFileName(newBridge)}${newBridge.mode === 'YSF' ? `, ${getYsfGatewayFileName(newBridge)}` : ''})`
     );
     persistState();
     res.status(201).json(newBridge);
   });
 
-  app.put('/api/bridges/:id', (req, res) => {
+  app.put('/api/bridges/:id', async (req, res) => {
     const idx = state.bridges.findIndex((b) => b.id === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Bridge not found' });
@@ -2532,6 +2725,7 @@ async function startServer() {
     }
 
     const existing = state.bridges[idx];
+    const oldSlug = getBridgeInstanceSlug(existing);
     const patch = req.body as Partial<BridgeConfig>;
     const resolvedTargetMode =
       patch.aslTargetMode === 'local' || patch.aslTargetMode === 'remote'
@@ -2587,8 +2781,16 @@ async function startServer() {
       ...((patch.mode ?? existing.mode) === 'DMR' ? { timeslot: 2 as const, colorCode: 1 } : {}),
     };
 
+    const newSlug = getBridgeInstanceSlug(updated);
     state.bridges[idx] = updated;
     syncAnalogBridgeServices();
+
+    // Clean up stale per-slug services/files if slug changed or mode switched away from YSF
+    if (oldSlug !== newSlug) {
+      await stopAndRemoveBridgeArtifacts(oldSlug);
+    } else if (existing.mode === 'YSF' && updated.mode !== 'YSF') {
+      await stopAndRemoveBridgeArtifacts(oldSlug, { ysfOnly: true });
+    }
 
     // If running in live Debian mode with writable /opt configs, sync the instance INIs immediately
     if (hostEnv.mode === 'live-debian' && hostEnv.configWritable) {
@@ -2605,7 +2807,7 @@ async function startServer() {
         }
         fs.writeFileSync(
           `/opt/MMDVM_Bridge/${mmdvmInstanceFile}`,
-          generateMmdvmBridgeInstanceIni(state.station, updated),
+          generateMmdvmBridgeInstanceIni(state.station, updated, state.bridges),
           'utf8'
         );
         fs.writeFileSync(
@@ -2623,6 +2825,20 @@ async function startServer() {
           generateAnalogBridgeTemplateUnit(),
           'utf8'
         );
+        if (updated.mode === 'YSF') {
+          fs.mkdirSync('/opt/YSFGateway', { recursive: true });
+          const ysfInstanceFile = getYsfGatewayFileName(updated);
+          fs.writeFileSync(
+            `/opt/YSFGateway/${ysfInstanceFile}`,
+            generateYsfGatewayInstanceIni(state.station, updated, state.bridges),
+            'utf8'
+          );
+          fs.writeFileSync(
+            '/etc/systemd/system/ysfgateway@.service',
+            generateYsfGatewayTemplateUnit(),
+            'utf8'
+          );
+        }
         fs.writeFileSync('/opt/MMDVM_Bridge/MMDVM_Bridge.ini', generateMmdvmBridgeIni(state.station, state.bridges), 'utf8');
         fs.writeFileSync('/opt/MMDVM_Bridge/DVSwitch.ini', generateDvswitchIni(state.bridges), 'utf8');
         if (updated.mode === 'YSF' && fs.existsSync('/opt/YSFGateway/YSFGateway.ini')) {
@@ -2649,24 +2865,59 @@ async function startServer() {
     appendLog(
       getAnalogBridgeUnitName(updated),
       'INFO',
-      `Saved ${getMmdvmBridgeFileName(updated)}, ${getDvswitchInstanceFileName(updated)}, and ${getAnalogBridgeFileName(updated)} (${resolvedTargetMode === 'local' ? 'Local ASL3' : `Remote ${updated.usrpHost}`} USRP ${updated.usrpTxPort}/${updated.usrpRxPort})`
+      `Saved ${getMmdvmBridgeFileName(updated)}, ${getDvswitchInstanceFileName(updated)}, ${getAnalogBridgeFileName(updated)}${updated.mode === 'YSF' ? `, and ${getYsfGatewayFileName(updated)}` : ''} (${resolvedTargetMode === 'local' ? 'Local ASL3' : `Remote ${updated.usrpHost}`} USRP ${updated.usrpTxPort}/${updated.usrpRxPort})`
     );
     persistState();
     res.json(updated);
   });
 
-  app.delete('/api/bridges/:id', (req, res) => {
+  app.delete('/api/bridges/:id', async (req, res) => {
     const idx = state.bridges.findIndex((b) => b.id === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Bridge not found' });
       return;
     }
     const [removed] = state.bridges.splice(idx, 1);
+    const removedSlug = getBridgeInstanceSlug(removed);
     runtimeStreams.delete(removed.id);
+    liveTapTelemetry.delete(removed.id);
+
+    const { stoppedServices, removedFiles } = await stopAndRemoveBridgeArtifacts(removedSlug);
+
+    // Refresh shared config files on live Debian so deleted instance is removed from them too
+    if (hostEnv.mode === 'live-debian' && hostEnv.configWritable) {
+      try {
+        fs.writeFileSync(
+          '/opt/MMDVM_Bridge/MMDVM_Bridge.ini',
+          generateMmdvmBridgeIni(state.station, state.bridges),
+          'utf8'
+        );
+        fs.writeFileSync(
+          '/opt/MMDVM_Bridge/DVSwitch.ini',
+          generateDvswitchIni(state.bridges),
+          'utf8'
+        );
+        if (state.installer.installLocalAllStarLink && fs.existsSync('/etc/asterisk/rpt.d')) {
+          const managedAslNums = getAllStarNodes(state.allstar).map((n) => n.nodeNumber);
+          fs.writeFileSync(
+            '/etc/asterisk/rpt.d/dvswitch-usrp.conf',
+            generateLocalAslRptConf(state.station, state.bridges, managedAslNums),
+            'utf8'
+          );
+        }
+      } catch (err) {
+        appendLog('mmdvm_bridge.service', 'WARN', `Shared config cleanup warning: ${(err as Error).message}`);
+      }
+    }
+
     syncAnalogBridgeServices();
-    appendLog('mmdvm_bridge.service', 'WARN', `Removed bridge instance "${removed.name}" (${getAnalogBridgeFileName(removed)})`);
+    appendLog(
+      'mmdvm_bridge.service',
+      'WARN',
+      `Deleted Analog_Bridge-${removedSlug} (stopped/removed: ${stoppedServices.join(', ') || 'none'}; deleted ${removedFiles.length} file(s))`
+    );
     persistState();
-    res.json({ deleted: removed.id });
+    res.json({ deleted: removed.id, slug: removedSlug, stoppedServices, removedFiles });
   });
 
   app.post('/api/bridges/:id/tune', async (req, res) => {
@@ -2685,7 +2936,21 @@ async function startServer() {
     bridge.talkgroup = cleanTg;
     bridge.talkgroupLabel = (talkgroupLabel && talkgroupLabel.trim()) || (bridge.mode === 'DMR' ? `TG ${cleanTg}` : cleanTg);
 
-    // On Debian 13: sends "LinkYSF <id>" directly to YSFGateway UDP 6073 for YSF, or dvswitch.sh tune for other modes
+    // Keep YSFGateway-<slug>.ini Startup= synced with the tuned reflector on live Debian
+    if (bridge.mode === 'YSF' && hostEnv.mode === 'live-debian' && hostEnv.configWritable) {
+      try {
+        fs.mkdirSync('/opt/YSFGateway', { recursive: true });
+        fs.writeFileSync(
+          `/opt/YSFGateway/${getYsfGatewayFileName(bridge)}`,
+          generateYsfGatewayInstanceIni(state.station, bridge, state.bridges),
+          'utf8'
+        );
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    // On Debian 13: sends "LinkYSF <id>" directly to YSFGateway UDP remote port for YSF, or dvswitch.sh tune for other modes
     await tuneLiveBridgeTarget(bridge, cleanTg);
 
     appendLog('mmdvm_bridge.service', 'INFO', `Tuned "${bridge.name}" to ${bridge.talkgroupLabel} (${bridge.talkgroup})`);
@@ -3110,6 +3375,23 @@ async function startServer() {
         res.send(generateMmdvmBridgeTemplateUnit());
         return;
       }
+      case 'ysfgateway@.service': {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="ysfgateway@.service"');
+        res.send(generateYsfGatewayTemplateUnit());
+        return;
+      }
+      case 'ysfgateway-instance.ini': {
+        if (!targetBridge) {
+          res.status(404).send('; No bridge configured\n');
+          return;
+        }
+        const fileName = getYsfGatewayFileName(targetBridge);
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+        res.send(generateYsfGatewayInstanceIni(state.station, targetBridge, state.bridges));
+        return;
+      }
       case 'mmdvm_bridge-instance.ini': {
         if (!targetBridge) {
           res.status(404).send('; No bridge configured\n');
@@ -3118,7 +3400,7 @@ async function startServer() {
         const fileName = getMmdvmBridgeFileName(targetBridge);
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
-        res.send(generateMmdvmBridgeInstanceIni(state.station, targetBridge));
+        res.send(generateMmdvmBridgeInstanceIni(state.station, targetBridge, state.bridges));
         return;
       }
       case 'dvswitch-instance.ini': {

@@ -75,6 +75,47 @@ export function getMmdvmBridgeUnitName(bridge: BridgeConfig): string {
   return `mmdvm_bridge@${getBridgeInstanceSlug(bridge)}.service`;
 }
 
+export function getYsfGatewayFileName(bridge: BridgeConfig): string {
+  return `YSFGateway-${getBridgeInstanceSlug(bridge)}.ini`;
+}
+
+export function getYsfGatewayUnitName(bridge: BridgeConfig): string {
+  return `ysfgateway@${getBridgeInstanceSlug(bridge)}.service`;
+}
+
+export function getYsfInstancePorts(
+  bridge: BridgeConfig,
+  allBridges?: BridgeConfig[]
+): { rptPort: number; localPort: number; networkPort: number; remotePort: number } {
+  const ysfList = (allBridges ?? []).filter((b) => b.mode === 'YSF');
+  const idx = Math.max(0, ysfList.findIndex((b) => b.id === bridge.id));
+  const offset = idx * 10;
+  return {
+    rptPort: 3200 + offset,
+    localPort: 4200 + offset,
+    networkPort: 42000 + offset,
+    remotePort: 6073 + offset,
+  };
+}
+
+export function generateYsfGatewayTemplateUnit(): string {
+  return `[Unit]
+Description=DVSwitch YSFGateway Multi-Instance (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/YSFGateway
+ExecStart=/opt/YSFGateway/YSFGateway /opt/YSFGateway/YSFGateway-%i.ini
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+`;
+}
+
 export function generateMmdvmBridgeTemplateUnit(): string {
   return `[Unit]
 Description=DVSwitch MMDVM_Bridge Multi-Instance (%i)
@@ -498,13 +539,15 @@ Debug=0
 
 export function generateMmdvmBridgeInstanceIni(
   station: StationIdentity,
-  bridge: BridgeConfig
+  bridge: BridgeConfig,
+  allBridges?: BridgeConfig[]
 ): string {
   const slug = getBridgeInstanceSlug(bridge);
   const fileName = getMmdvmBridgeFileName(bridge);
   const dvswitchFile = getDvswitchInstanceFileName(bridge);
   const unitName = getMmdvmBridgeUnitName(bridge);
   const resolved = resolveBridgeStation(station, bridge);
+  const ysfPorts = getYsfInstancePorts(bridge, allBridges);
 
   const isDmr = bridge.mode === 'DMR';
   const isYsf = bridge.mode === 'YSF';
@@ -521,7 +564,9 @@ export function generateMmdvmBridgeInstanceIni(
 ; Bridge Profile : ${bridge.name} (${bridge.mode} <-> ${bridge.endpointType})
 ; Target Path    : /opt/MMDVM_Bridge/${fileName}
 ; Paired DVSwitch: /opt/MMDVM_Bridge/${dvswitchFile} (DVSWITCH_INI)
-; Paired Analog  : /opt/Analog_Bridge/${getAnalogBridgeFileName(bridge)}
+; Paired Analog  : /opt/Analog_Bridge/${getAnalogBridgeFileName(bridge)}${
+    isYsf ? `\n; Paired Gateway : /opt/YSFGateway/${getYsfGatewayFileName(bridge)} (${getYsfGatewayUnitName(bridge)})` : ''
+  }
 ; Systemd Unit   : ${unitName}
 
 [General]
@@ -570,9 +615,9 @@ Enable=${isYsf ? 1 : 0}
 [System Fusion Network]
 Enable=${isYsf ? 1 : 0}
 LocalAddress=127.0.0.1
-LocalPort=3200
+LocalPort=${isYsf ? ysfPorts.rptPort : 3200}
 GatewayAddress=127.0.0.1
-GatewayPort=4200
+GatewayPort=${isYsf ? ysfPorts.localPort : 4200}
 Debug=0
 
 [D-Star]
@@ -749,6 +794,87 @@ slot = 2
 `;
 }
 
+function sanitizeIniValue(raw: string | undefined): string {
+  return (raw ?? '').replace(/[\r\n\0]+/g, ' ').trim();
+}
+
+export function getYsfStartupReflector(bridge?: BridgeConfig): string {
+  if (!bridge) return '';
+  const label = sanitizeIniValue(bridge.talkgroupLabel);
+  const tg = sanitizeIniValue(bridge.talkgroup);
+  return label || tg;
+}
+
+export function generateYsfGatewayInstanceIni(
+  station: StationIdentity,
+  bridge: BridgeConfig,
+  allBridges?: BridgeConfig[]
+): string {
+  const slug = getBridgeInstanceSlug(bridge);
+  const fileName = getYsfGatewayFileName(bridge);
+  const unitName = getYsfGatewayUnitName(bridge);
+  const resolved = resolveBridgeStation(station, bridge);
+  const { base, suffix, full } = getYsfCallsignParts(station, bridge);
+  const ports = getYsfInstancePorts(bridge, allBridges);
+  const startupReflector = getYsfStartupReflector(bridge);
+  const reflectorId = sanitizeIniValue(bridge.talkgroup);
+
+  return `; ${fileName} — Dedicated Per-Instance YSFGateway for Debian 13 (Trixie)
+; Bridge Profile : ${bridge.name} (YSF -> ASL Node ${bridge.aslNodeNumber?.trim() || '1999'})
+; Target Path    : /opt/YSFGateway/${fileName}
+; Paired MMDVM   : /opt/MMDVM_Bridge/${getMmdvmBridgeFileName(bridge)} (${getMmdvmBridgeUnitName(bridge)})
+; Paired Analog  : /opt/Analog_Bridge/${getAnalogBridgeFileName(bridge)} (${getAnalogBridgeUnitName(bridge)})
+; Systemd Unit   : ${unitName}
+; YSF Callsign   : ${full}
+
+[General]
+Callsign=${base}
+Suffix=${suffix || 'RPT'}
+Id=${resolved.repeaterId}
+RptAddress=127.0.0.1
+RptPort=${ports.rptPort}
+LocalAddress=127.0.0.1
+LocalPort=${ports.localPort}
+WiresXCommandPassthrough=0
+Debug=0
+Daemon=0
+
+[Info]
+RXFrequency=${station.rxFrequency}
+TXFrequency=${station.txFrequency}
+Power=1
+Latitude=${station.latitude}
+Longitude=${station.longitude}
+Height=15
+Name=${resolved.location}
+Description=DVSwitch YSF Bridge (${slug} · ${full})
+
+[Log]
+DisplayLevel=1
+FileLevel=1
+FilePath=/var/log/mmdvm
+FileRoot=YSFGateway_${slug}
+
+[Network]
+${reflectorId ? `; Reflector ID: ${reflectorId}\n` : ''}${startupReflector ? `Startup=${startupReflector}` : '# Startup=US-AmericaLink'}
+InactivityTimeout=0
+Revert=0
+Debug=0
+
+[YSF Network]
+Enable=1
+Port=${ports.networkPort}
+Hosts=/var/lib/mmdvm/YSFHosts.txt
+ReloadTime=60
+ParrotAddress=127.0.0.1
+ParrotPort=42012
+
+[Remote Commands]
+Enable=1
+Port=${ports.remotePort}
+`;
+}
+
 export function generateYsfGatewayIni(
   station: StationIdentity,
   bridges: BridgeConfig[]
@@ -758,7 +884,7 @@ export function generateYsfGatewayIni(
     bridges.find((b) => b.mode === 'YSF' && b.enabled) ??
     bridges.find((b) => b.mode === 'YSF');
   const { base, suffix, full } = getYsfCallsignParts(station, ysfBridge);
-  const startupName = ysfBridge?.talkgroupLabel?.trim() || '';
+  const startupName = getYsfStartupReflector(ysfBridge);
 
   return `; YSFGateway.ini — Generated for Debian 13 (Trixie)
 ; Target Path : /opt/YSFGateway/YSFGateway.ini

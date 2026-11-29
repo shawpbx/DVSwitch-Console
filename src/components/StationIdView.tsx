@@ -53,9 +53,9 @@ export function StationIdView({ station, onSaveStation }: StationIdViewProps) {
       overrideWhere: 'Optional per-bridge overrides in Bridge Parameters & YSF Callsign',
     },
     {
-      module: 'Analog_Bridge.ini (Analog_Bridge_<slug>.ini)',
+      module: 'Analog_Bridge (Analog_Bridge_<slug>.ini)',
       fields: `gatewayDmrId=${draft.dmrId || '1234567'}, repeaterID=${computedRepeaterId}`,
-      overrideWhere: 'Editable per instance under [AMBE_AUDIO] in Analog_Bridge.ini',
+      overrideWhere: 'Editable per instance under [AMBE_AUDIO] in Analog_Bridge',
     },
     {
       module: 'ASL Configuration (ASL3 & EchoLink)',
