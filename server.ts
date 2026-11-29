@@ -24,10 +24,13 @@ import type {
   HeardEntry,
   HostEnvironment,
   InstallerOptions,
+  InstallerPackageStatus,
   InstallerRunState,
   LogEntry,
+  P25ReflectorConfig,
   ServiceUnit,
   StationIdentity,
+  YsfReflectorConfig,
   ZipLookupResult,
 } from './src/types/dvswitch.ts';
 import {
@@ -46,12 +49,14 @@ import {
   generateMmdvmBridgeIni,
   generateMmdvmBridgeInstanceIni,
   generateMmdvmBridgeTemplateUnit,
+  generateP25ReflectorIni,
   generateRemoteAslRptConfSnippet,
   generateSingleAslNodeRptConf,
   generateWebGuiServiceUnit,
   generateYsfGatewayIni,
   generateYsfGatewayInstanceIni,
   generateYsfGatewayTemplateUnit,
+  generateYsfReflectorIni,
   getAllStarNodes,
   getAnalogBridgeFileName,
   getAnalogBridgeUnitName,
@@ -66,6 +71,8 @@ import {
   getYsfInstancePorts,
   isLocalAslBridge,
   parseAnalogReflectorJson,
+  parseP25ReflectorIni,
+  parseYsfReflectorIni,
   patchAsteriskModulesConfForEchoLink,
   patchIaxBindPort,
   patchYsfGatewayIniCallsign,
@@ -410,6 +417,8 @@ function createInitialState(): {
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
   analogReflector: AnalogReflectorConfig;
+  p25Reflector: P25ReflectorConfig;
+  ysfReflector: YsfReflectorConfig;
   installer: InstallerOptions;
   services: ServiceUnit[];
   heard: HeardEntry[];
@@ -592,6 +601,7 @@ function createInitialState(): {
       },
     },
     analogReflector: {
+      enableAtBoot: false,
       nodeName: 'DVSwitch',
       dmrID: '3100001',
       abAddress: '127.0.0.1',
@@ -629,6 +639,32 @@ function createInitialState(): {
         { id: 'ar-ab-5', name: 'YSF', address: '127.0.0.1', rxPort: '55100', txPort: '55103', rights: 1 },
       ],
     },
+    p25Reflector: {
+      enableAtBoot: true,
+      daemon: false,
+      port: 41000,
+      idLookupName: '/var/lib/mmdvm/DMRIds.dat',
+      idLookupTime: 24,
+      displayLevel: 0,
+      fileLevel: 1,
+      filePath: '/var/log/mmdvm',
+      fileRoot: 'P25Reflector',
+      debug: false,
+    } as P25ReflectorConfig,
+    ysfReflector: {
+      enableAtBoot: true,
+      daemon: false,
+      name: 'US-DVSWITCH',
+      description: 'DVSwitch YSF',
+      port: 42000,
+      displayLevel: 0,
+      fileLevel: 1,
+      filePath: '/var/log/YSFReflector',
+      fileRoot: 'YSFReflector',
+      debug: false,
+      blockListFile: '/etc/YSFReflector/deny.db',
+      blockListTime: 5,
+    } as YsfReflectorConfig,
     installer: {
       architecture: 'amd64',
       installMmdvmBridge: true,
@@ -639,7 +675,7 @@ function createInitialState(): {
       installNxdnGateway: false,
       installP25Reflector: false,
       installYsfReflector: false,
-      installAnalogReflector: true,
+      installAnalogReflector: false,
       installLocalAllStarLink: true,
       installAllmon3: false,
       aslIaxPort: 4569,
@@ -727,12 +763,12 @@ function createInitialState(): {
         unit: 'analog_reflector.service',
         label: 'Analog_Reflector',
         description: 'Multi-client WebRTC / DVSwitch Mobile audio reflector hub',
-        status: 'running',
-        pid: 1602,
-        memoryMb: 31.5,
-        cpuPct: 0.7,
-        uptimeSec: 184290,
-        ports: ['TCP 8080', 'UDP 12345'],
+        status: 'stopped',
+        pid: null,
+        memoryMb: 0,
+        cpuPct: 0,
+        uptimeSec: 0,
+        ports: ['TCP 8082', 'UDP 52000'],
         configPath: '/opt/Analog_Reflector/Analog_Reflector.json',
       },
     ],
@@ -866,6 +902,10 @@ function loadState() {
         let mergedAnalogReflector: AnalogReflectorConfig = {
           ...defaults.analogReflector,
           ...(parsed.analogReflector ?? {}),
+          enableAtBoot:
+            typeof parsed.analogReflector?.enableAtBoot === 'boolean'
+              ? parsed.analogReflector.enableAtBoot
+              : false,
           clientModes: Array.isArray(parsed.analogReflector?.clientModes)
             ? parsed.analogReflector.clientModes
             : defaults.analogReflector.clientModes,
@@ -880,9 +920,35 @@ function loadState() {
           try {
             const diskJson = fs.readFileSync('/opt/Analog_Reflector/Analog_Reflector.json', 'utf8');
             const imported = parseAnalogReflectorJson(diskJson, mergedAnalogReflector);
-            if (imported) mergedAnalogReflector = imported;
+            if (imported) mergedAnalogReflector = { ...imported, enableAtBoot: mergedAnalogReflector.enableAtBoot };
           } catch {
             // Non-fatal fallback to defaults
+          }
+        }
+        let mergedP25Reflector: P25ReflectorConfig = {
+          ...defaults.p25Reflector,
+          ...(parsed.p25Reflector ?? {}),
+        };
+        if (!parsed.p25Reflector && fs.existsSync('/opt/P25Reflector/P25Reflector.ini')) {
+          try {
+            const diskIni = fs.readFileSync('/opt/P25Reflector/P25Reflector.ini', 'utf8');
+            const imported = parseP25ReflectorIni(diskIni, mergedP25Reflector);
+            if (imported) mergedP25Reflector = imported;
+          } catch {
+            // Non-fatal fallback
+          }
+        }
+        let mergedYsfReflector: YsfReflectorConfig = {
+          ...defaults.ysfReflector,
+          ...(parsed.ysfReflector ?? {}),
+        };
+        if (!parsed.ysfReflector && fs.existsSync('/etc/YSFReflector/YSFReflector.ini')) {
+          try {
+            const diskIni = fs.readFileSync('/etc/YSFReflector/YSFReflector.ini', 'utf8');
+            const imported = parseYsfReflectorIni(diskIni, mergedYsfReflector);
+            if (imported) mergedYsfReflector = imported;
+          } catch {
+            // Non-fatal fallback
           }
         }
         const mergedStationRaw: StationIdentity = {
@@ -924,6 +990,8 @@ function loadState() {
           bridges,
           allstar: mergedAllstar,
           analogReflector: mergedAnalogReflector,
+          p25Reflector: mergedP25Reflector,
+          ysfReflector: mergedYsfReflector,
           installer: {
             ...defaults.installer,
             ...(parsed.installer ?? {}),
@@ -938,7 +1006,25 @@ function loadState() {
     try {
       const diskJson = fs.readFileSync('/opt/Analog_Reflector/Analog_Reflector.json', 'utf8');
       const imported = parseAnalogReflectorJson(diskJson, defaults.analogReflector);
-      if (imported) defaults.analogReflector = imported;
+      if (imported) defaults.analogReflector = { ...imported, enableAtBoot: defaults.analogReflector.enableAtBoot };
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+  if (fs.existsSync('/opt/P25Reflector/P25Reflector.ini')) {
+    try {
+      const diskIni = fs.readFileSync('/opt/P25Reflector/P25Reflector.ini', 'utf8');
+      const imported = parseP25ReflectorIni(diskIni, defaults.p25Reflector);
+      if (imported) defaults.p25Reflector = imported;
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+  if (fs.existsSync('/etc/YSFReflector/YSFReflector.ini')) {
+    try {
+      const diskIni = fs.readFileSync('/etc/YSFReflector/YSFReflector.ini', 'utf8');
+      const imported = parseYsfReflectorIni(diskIni, defaults.ysfReflector);
+      if (imported) defaults.ysfReflector = imported;
     } catch {
       // Non-fatal fallback
     }
@@ -1190,7 +1276,7 @@ function syncAnalogBridgeServices() {
       memoryMb: prevP25Ref ? prevP25Ref.memoryMb : 0,
       cpuPct: prevP25Ref ? prevP25Ref.cpuPct : 0,
       uptimeSec: prevP25Ref ? prevP25Ref.uptimeSec : 0,
-      ports: ['UDP 41000'],
+      ports: [`UDP ${state.p25Reflector?.port || 41000}`],
       configPath: '/opt/P25Reflector/P25Reflector.ini',
     });
   }
@@ -1208,7 +1294,7 @@ function syncAnalogBridgeServices() {
       memoryMb: prevYsfRef ? prevYsfRef.memoryMb : 0,
       cpuPct: prevYsfRef ? prevYsfRef.cpuPct : 0,
       uptimeSec: prevYsfRef ? prevYsfRef.uptimeSec : 0,
-      ports: ['UDP 42000'],
+      ports: [`UDP ${state.ysfReflector?.port || 42000}`],
       configPath: '/etc/YSFReflector/YSFReflector.ini',
     });
   }
@@ -1706,20 +1792,42 @@ async function deployAnalogReflectorConfiguration(
   }
 
   if (restartService) {
+    const enableAtBoot = Boolean(state.analogReflector.enableAtBoot);
     if (isLive) {
-      try {
-        await execFileAsync('systemctl', ['restart', 'analog_reflector.service']);
-        restartedServices.push('analog_reflector.service');
+      if (enableAtBoot) {
+        try {
+          await execFileAsync('systemctl', ['enable', '--now', 'analog_reflector.service']);
+          await execFileAsync('systemctl', ['restart', 'analog_reflector.service']);
+          restartedServices.push('analog_reflector.service');
+          await refreshLiveSystemdStatus();
+        } catch (err) {
+          warnings.push(`Failed to start analog_reflector.service: ${(err as Error).message}`);
+        }
+      } else {
+        try {
+          await execFileAsync('systemctl', ['disable', '--now', 'analog_reflector.service']);
+        } catch {
+          // Unit may already be stopped/disabled or not installed
+        }
+        try {
+          await execFileAsync('systemctl', ['reset-failed', 'analog_reflector.service']);
+        } catch {
+          // Non-fatal
+        }
         await refreshLiveSystemdStatus();
-      } catch (err) {
-        warnings.push(`Failed to restart analog_reflector.service: ${(err as Error).message}`);
       }
     } else {
       const svc = state.services.find((s) => s.unit === 'analog_reflector.service');
       if (svc) {
-        svc.status = 'running';
-        svc.uptimeSec = 1;
-        restartedServices.push('analog_reflector.service');
+        if (enableAtBoot) {
+          svc.status = 'running';
+          svc.uptimeSec = 1;
+          restartedServices.push('analog_reflector.service');
+        } else {
+          svc.status = 'stopped';
+          svc.pid = null;
+          svc.uptimeSec = 0;
+        }
       }
     }
   }
@@ -1727,7 +1835,185 @@ async function deployAnalogReflectorConfiguration(
   appendLog(
     'analog_reflector.service',
     warnings.length > 0 ? 'WARN' : 'INFO',
-    `Wrote Analog_Reflector.json (wsPort ${state.analogReflector.wsPort}, mobilePort ${state.analogReflector.mobilePort}, ${state.analogReflector.aslBridges.length} ASL / ${state.analogReflector.abBridges.length} AB bridges)`
+    `Wrote Analog_Reflector.json (boot ${state.analogReflector.enableAtBoot ? 'enabled' : 'disabled'}, wsPort ${state.analogReflector.wsPort}, mobilePort ${state.analogReflector.mobilePort})`
+  );
+  persistState();
+
+  return {
+    deployedAt: new Date().toISOString(),
+    mode: isLive ? 'live-debian' : 'workbench',
+    targetDir,
+    writtenFiles,
+    restartedServices,
+    warnings,
+  };
+}
+
+async function deployP25ReflectorConfiguration(applyService: boolean): Promise<DeployConfigResult> {
+  const writtenFiles: string[] = [];
+  const restartedServices: string[] = [];
+  const warnings: string[] = [];
+  const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
+  const targetDir = isLive ? '/opt/P25Reflector' : path.join(DEPLOYED_CONFIG_DIR, 'P25Reflector');
+  const targetFile = path.join(targetDir, 'P25Reflector.ini');
+
+  try {
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.writeFileSync(targetFile, generateP25ReflectorIni(state.p25Reflector), 'utf8');
+    writtenFiles.push(targetFile);
+
+    if (isLive && state.p25Reflector.port) {
+      try {
+        await execFileAsync('ufw', [
+          'allow',
+          `${state.p25Reflector.port}/udp`,
+          'comment',
+          'P25Reflector',
+        ]);
+      } catch {
+        // UFW may not be installed
+      }
+    }
+  } catch (err) {
+    warnings.push(`P25Reflector.ini write error: ${(err as Error).message}`);
+  }
+
+  if (applyService) {
+    if (isLive) {
+      if (state.p25Reflector.enableAtBoot) {
+        try {
+          await execFileAsync('systemctl', ['enable', '--now', 'p25reflector.service']);
+          await execFileAsync('systemctl', ['restart', 'p25reflector.service']);
+          restartedServices.push('p25reflector.service');
+          await refreshLiveSystemdStatus();
+        } catch (err) {
+          warnings.push(`Failed to start p25reflector.service: ${(err as Error).message}`);
+        }
+      } else {
+        try {
+          await execFileAsync('systemctl', ['disable', '--now', 'p25reflector.service']);
+        } catch {
+          // Ignore if not installed
+        }
+        try {
+          await execFileAsync('systemctl', ['reset-failed', 'p25reflector.service']);
+        } catch {
+          // Ignore
+        }
+        await refreshLiveSystemdStatus();
+      }
+    } else {
+      const svc = state.services.find((s) => s.unit === 'p25reflector.service');
+      if (svc) {
+        svc.status = state.p25Reflector.enableAtBoot ? 'running' : 'stopped';
+        svc.uptimeSec = state.p25Reflector.enableAtBoot ? 1 : 0;
+        if (state.p25Reflector.enableAtBoot) restartedServices.push('p25reflector.service');
+      }
+    }
+  }
+
+  appendLog(
+    'p25reflector.service',
+    warnings.length > 0 ? 'WARN' : 'INFO',
+    `Wrote P25Reflector.ini (UDP ${state.p25Reflector.port}, boot ${state.p25Reflector.enableAtBoot ? 'enabled' : 'disabled'})`
+  );
+  persistState();
+
+  return {
+    deployedAt: new Date().toISOString(),
+    mode: isLive ? 'live-debian' : 'workbench',
+    targetDir,
+    writtenFiles,
+    restartedServices,
+    warnings,
+  };
+}
+
+async function deployYsfReflectorConfiguration(applyService: boolean): Promise<DeployConfigResult> {
+  const writtenFiles: string[] = [];
+  const restartedServices: string[] = [];
+  const warnings: string[] = [];
+  const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
+  const targetDir = isLive ? '/etc/YSFReflector' : path.join(DEPLOYED_CONFIG_DIR, 'YSFReflector');
+  const targetFile = path.join(targetDir, 'YSFReflector.ini');
+
+  try {
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.writeFileSync(targetFile, generateYsfReflectorIni(state.ysfReflector), 'utf8');
+    writtenFiles.push(targetFile);
+
+    if (isLive) {
+      const safeLogDir =
+        state.ysfReflector.filePath &&
+        path.posix.normalize(state.ysfReflector.filePath).startsWith('/var/log/')
+          ? path.posix.normalize(state.ysfReflector.filePath)
+          : '/var/log/YSFReflector';
+      fs.mkdirSync(safeLogDir, { recursive: true });
+
+      const safeBlockFile =
+        state.ysfReflector.blockListFile &&
+        path.posix.normalize(state.ysfReflector.blockListFile).startsWith('/etc/YSFReflector/')
+          ? path.posix.normalize(state.ysfReflector.blockListFile)
+          : '/etc/YSFReflector/deny.db';
+      if (!fs.existsSync(safeBlockFile)) {
+        fs.mkdirSync(path.dirname(safeBlockFile), { recursive: true });
+        fs.writeFileSync(safeBlockFile, '', 'utf8');
+      }
+      if (state.ysfReflector.port) {
+        try {
+          await execFileAsync('ufw', [
+            'allow',
+            `${state.ysfReflector.port}/udp`,
+            'comment',
+            'YSFReflector',
+          ]);
+        } catch {
+          // UFW may not be installed
+        }
+      }
+    }
+  } catch (err) {
+    warnings.push(`YSFReflector.ini write error: ${(err as Error).message}`);
+  }
+
+  if (applyService) {
+    if (isLive) {
+      if (state.ysfReflector.enableAtBoot) {
+        try {
+          await execFileAsync('systemctl', ['enable', '--now', 'ysfreflector.service']);
+          await execFileAsync('systemctl', ['restart', 'ysfreflector.service']);
+          restartedServices.push('ysfreflector.service');
+          await refreshLiveSystemdStatus();
+        } catch (err) {
+          warnings.push(`Failed to start ysfreflector.service: ${(err as Error).message}`);
+        }
+      } else {
+        try {
+          await execFileAsync('systemctl', ['disable', '--now', 'ysfreflector.service']);
+        } catch {
+          // Ignore if not installed
+        }
+        try {
+          await execFileAsync('systemctl', ['reset-failed', 'ysfreflector.service']);
+        } catch {
+          // Ignore
+        }
+        await refreshLiveSystemdStatus();
+      }
+    } else {
+      const svc = state.services.find((s) => s.unit === 'ysfreflector.service');
+      if (svc) {
+        svc.status = state.ysfReflector.enableAtBoot ? 'running' : 'stopped';
+        svc.uptimeSec = state.ysfReflector.enableAtBoot ? 1 : 0;
+        if (state.ysfReflector.enableAtBoot) restartedServices.push('ysfreflector.service');
+      }
+    }
+  }
+
+  appendLog(
+    'ysfreflector.service',
+    warnings.length > 0 ? 'WARN' : 'INFO',
+    `Wrote YSFReflector.ini (${state.ysfReflector.name}, UDP ${state.ysfReflector.port}, boot ${state.ysfReflector.enableAtBoot ? 'enabled' : 'disabled'})`
   );
   persistState();
 
@@ -2773,6 +3059,8 @@ async function startServer() {
       bridges: state.bridges,
       allstar: state.allstar,
       analogReflector: state.analogReflector,
+      p25Reflector: state.p25Reflector,
+      ysfReflector: state.ysfReflector,
       installer: state.installer,
       services: state.services,
       heard: state.heard,
@@ -3114,6 +3402,8 @@ async function startServer() {
       : cur.clientModes;
 
     state.analogReflector = {
+      enableAtBoot:
+        typeof body.enableAtBoot === 'boolean' ? body.enableAtBoot : Boolean(cur.enableAtBoot),
       nodeName:
         typeof body.nodeName === 'string' ? body.nodeName.trim().slice(0, 64) || cur.nodeName : cur.nodeName,
       dmrID:
@@ -3160,7 +3450,7 @@ async function startServer() {
     appendLog(
       'analog_reflector.service',
       'INFO',
-      `Saved Analog_Reflector configuration (wsPort ${state.analogReflector.wsPort}, mobilePort ${state.analogReflector.mobilePort}, ${state.analogReflector.aslBridges.length} ASL / ${state.analogReflector.abBridges.length} AB bridges)`
+      `Saved Analog_Reflector configuration (boot ${state.analogReflector.enableAtBoot ? 'enabled' : 'disabled'}, wsPort ${state.analogReflector.wsPort}, mobilePort ${state.analogReflector.mobilePort})`
     );
     persistState();
     res.json(state.analogReflector);
@@ -3185,11 +3475,162 @@ async function startServer() {
         res.status(400).json({ error: `${hostFile} could not be parsed as valid JSON.` });
         return;
       }
-      state.analogReflector = parsed;
+      state.analogReflector = {
+        ...parsed,
+        enableAtBoot: Boolean(state.analogReflector.enableAtBoot),
+      };
       syncAnalogBridgeServices();
       persistState();
       appendLog('analog_reflector.service', 'INFO', `Imported ${hostFile} into console configuration`);
       res.json(state.analogReflector);
+    } catch (err) {
+      res.status(500).json({ error: `Failed to read ${hostFile}: ${(err as Error).message}` });
+    }
+  });
+
+  // P25Reflector Configuration Endpoints
+  app.put('/api/p25-reflector', (req, res) => {
+    const body = req.body as Partial<P25ReflectorConfig>;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Invalid P25Reflector configuration payload' });
+      return;
+    }
+    const cur = state.p25Reflector;
+    const clampInt = (val: unknown, fb: number, min: number, max: number) => {
+      const n = Number(val);
+      return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : fb;
+    };
+    const cleanStr = (val: unknown, fb: string, maxLen: number) =>
+      typeof val === 'string'
+        ? val.replace(/[\r\n]+/g, ' ').trim().slice(0, maxLen) || fb
+        : fb;
+
+    const cleanSafePath = (val: unknown, fb: string, allowedPrefixes: string[]) => {
+      if (typeof val !== 'string') return fb;
+      const cleaned = val.replace(/[\r\n]+/g, '').trim().slice(0, 200);
+      if (!cleaned || cleaned.includes('..') || cleaned.includes('\0')) return fb;
+      const norm = path.posix.normalize(cleaned);
+      return allowedPrefixes.some((p) => norm === p || norm.startsWith(`${p}/`)) ? norm : fb;
+    };
+
+    state.p25Reflector = {
+      enableAtBoot: typeof body.enableAtBoot === 'boolean' ? body.enableAtBoot : cur.enableAtBoot,
+      daemon: typeof body.daemon === 'boolean' ? body.daemon : cur.daemon,
+      port: clampInt(body.port, cur.port, 1, 65535),
+      idLookupName: cleanSafePath(body.idLookupName, cur.idLookupName, ['/var/lib/mmdvm', '/opt/P25Reflector', '/etc']),
+      idLookupTime: clampInt(body.idLookupTime, cur.idLookupTime, 1, 168),
+      displayLevel: clampInt(body.displayLevel, cur.displayLevel, 0, 6),
+      fileLevel: clampInt(body.fileLevel, cur.fileLevel, 0, 6),
+      filePath: cleanSafePath(body.filePath, cur.filePath, ['/var/log']),
+      fileRoot: cleanStr(body.fileRoot, cur.fileRoot, 64).replace(/[^a-zA-Z0-9._-]/g, '') || 'P25Reflector',
+      debug: typeof body.debug === 'boolean' ? body.debug : cur.debug,
+    };
+
+    syncAnalogBridgeServices();
+    appendLog('p25reflector.service', 'INFO', `Saved P25Reflector configuration (UDP ${state.p25Reflector.port})`);
+    persistState();
+    res.json(state.p25Reflector);
+  });
+
+  app.post('/api/p25-reflector/deploy', async (req, res) => {
+    const applyService = req.body?.restartService !== false;
+    const result = await deployP25ReflectorConfiguration(applyService);
+    res.json(result);
+  });
+
+  app.post('/api/p25-reflector/import', (_req, res) => {
+    const hostFile = '/opt/P25Reflector/P25Reflector.ini';
+    if (!fs.existsSync(hostFile)) {
+      res.status(404).json({ error: `${hostFile} was not found on this host.` });
+      return;
+    }
+    try {
+      const raw = fs.readFileSync(hostFile, 'utf8');
+      const parsed = parseP25ReflectorIni(raw, state.p25Reflector);
+      if (!parsed) {
+        res.status(400).json({ error: `${hostFile} could not be parsed.` });
+        return;
+      }
+      state.p25Reflector = parsed;
+      syncAnalogBridgeServices();
+      persistState();
+      appendLog('p25reflector.service', 'INFO', `Imported ${hostFile} into console configuration`);
+      res.json(state.p25Reflector);
+    } catch (err) {
+      res.status(500).json({ error: `Failed to read ${hostFile}: ${(err as Error).message}` });
+    }
+  });
+
+  // YSFReflector Configuration Endpoints
+  app.put('/api/ysf-reflector', (req, res) => {
+    const body = req.body as Partial<YsfReflectorConfig>;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Invalid YSFReflector configuration payload' });
+      return;
+    }
+    const cur = state.ysfReflector;
+    const clampInt = (val: unknown, fb: number, min: number, max: number) => {
+      const n = Number(val);
+      return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : fb;
+    };
+    const cleanStr = (val: unknown, fb: string, maxLen: number) =>
+      typeof val === 'string'
+        ? val.replace(/[\r\n]+/g, ' ').trim().slice(0, maxLen) || fb
+        : fb;
+
+    const cleanSafePath = (val: unknown, fb: string, allowedPrefixes: string[]) => {
+      if (typeof val !== 'string') return fb;
+      const cleaned = val.replace(/[\r\n]+/g, '').trim().slice(0, 200);
+      if (!cleaned || cleaned.includes('..') || cleaned.includes('\0')) return fb;
+      const norm = path.posix.normalize(cleaned);
+      return allowedPrefixes.some((p) => norm === p || norm.startsWith(`${p}/`)) ? norm : fb;
+    };
+
+    state.ysfReflector = {
+      enableAtBoot: typeof body.enableAtBoot === 'boolean' ? body.enableAtBoot : cur.enableAtBoot,
+      daemon: typeof body.daemon === 'boolean' ? body.daemon : cur.daemon,
+      name: cleanStr(body.name, cur.name, 16),
+      description: cleanStr(body.description, cur.description, 14),
+      port: clampInt(body.port, cur.port, 1, 65535),
+      displayLevel: clampInt(body.displayLevel, cur.displayLevel, 0, 6),
+      fileLevel: clampInt(body.fileLevel, cur.fileLevel, 0, 6),
+      filePath: cleanSafePath(body.filePath, cur.filePath, ['/var/log']),
+      fileRoot: cleanStr(body.fileRoot, cur.fileRoot, 64).replace(/[^a-zA-Z0-9._-]/g, '') || 'YSFReflector',
+      debug: typeof body.debug === 'boolean' ? body.debug : cur.debug,
+      blockListFile: cleanSafePath(body.blockListFile, cur.blockListFile, ['/etc/YSFReflector']),
+      blockListTime: clampInt(body.blockListTime, cur.blockListTime, 1, 1440),
+    };
+
+    syncAnalogBridgeServices();
+    appendLog('ysfreflector.service', 'INFO', `Saved YSFReflector configuration (${state.ysfReflector.name}, UDP ${state.ysfReflector.port})`);
+    persistState();
+    res.json(state.ysfReflector);
+  });
+
+  app.post('/api/ysf-reflector/deploy', async (req, res) => {
+    const applyService = req.body?.restartService !== false;
+    const result = await deployYsfReflectorConfiguration(applyService);
+    res.json(result);
+  });
+
+  app.post('/api/ysf-reflector/import', (_req, res) => {
+    const hostFile = '/etc/YSFReflector/YSFReflector.ini';
+    if (!fs.existsSync(hostFile)) {
+      res.status(404).json({ error: `${hostFile} was not found on this host.` });
+      return;
+    }
+    try {
+      const raw = fs.readFileSync(hostFile, 'utf8');
+      const parsed = parseYsfReflectorIni(raw, state.ysfReflector);
+      if (!parsed) {
+        res.status(400).json({ error: `${hostFile} could not be parsed.` });
+        return;
+      }
+      state.ysfReflector = parsed;
+      syncAnalogBridgeServices();
+      persistState();
+      appendLog('ysfreflector.service', 'INFO', `Imported ${hostFile} into console configuration`);
+      res.json(state.ysfReflector);
     } catch (err) {
       res.status(500).json({ error: `Failed to read ${hostFile}: ${(err as Error).message}` });
     }
@@ -3924,10 +4365,534 @@ async function startServer() {
   });
 
   app.get('/api/installer/script', (_req, res) => {
-    const script = generateDebian13InstallerScript(state.station, state.bridges, state.installer);
+    const script = generateDebian13InstallerScript(
+      state.station,
+      state.bridges,
+      state.installer,
+      Boolean(state.analogReflector.enableAtBoot)
+    );
     res.setHeader('Content-Type', 'text/x-shellscript; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="install-dvswitch-debian13.sh"');
     res.send(script);
+  });
+
+  // Strict allowlist of individually manageable services/packages
+  interface ManagedComponentDef {
+    key: string;
+    optionKey: keyof InstallerOptions;
+    label: string;
+    pkg: string;
+    unit: string;
+    kind: 'apt' | 'source';
+  }
+
+  const MANAGED_COMPONENTS: ManagedComponentDef[] = [
+    { key: 'mmdvm-bridge', optionKey: 'installMmdvmBridge', label: 'MMDVM_Bridge', pkg: 'mmdvm-bridge', unit: 'mmdvm_bridge.service', kind: 'apt' },
+    { key: 'analog-bridge', optionKey: 'installAnalogBridge', label: 'Analog_Bridge', pkg: 'analog-bridge', unit: 'analog_bridge.service', kind: 'apt' },
+    { key: 'md380-emu', optionKey: 'installMd380Emu', label: 'md380-emu Vocoder', pkg: 'md380-emu', unit: 'md380-emu.service', kind: 'apt' },
+    { key: 'ysfgateway', optionKey: 'installYsfGateway', label: 'YSFGateway', pkg: 'ysfgateway', unit: 'ysfgateway.service', kind: 'apt' },
+    { key: 'p25gateway', optionKey: 'installP25Gateway', label: 'P25Gateway', pkg: 'p25gateway', unit: 'p25gateway.service', kind: 'apt' },
+    { key: 'nxdngateway', optionKey: 'installNxdnGateway', label: 'NXDNGateway', pkg: 'nxdngateway', unit: 'nxdngateway.service', kind: 'apt' },
+    { key: 'p25reflector', optionKey: 'installP25Reflector', label: 'P25Reflector (DVSwitch)', pkg: 'p25reflector', unit: 'p25reflector.service', kind: 'apt' },
+    { key: 'ysfreflector', optionKey: 'installYsfReflector', label: 'YSFReflector (g4klx/YSFClients)', pkg: 'YSFClients', unit: 'ysfreflector.service', kind: 'source' },
+    { key: 'analog-reflector', optionKey: 'installAnalogReflector', label: 'Analog_Reflector', pkg: 'analog-reflector', unit: 'analog_reflector.service', kind: 'apt' },
+    { key: 'asl3', optionKey: 'installLocalAllStarLink', label: 'AllStarLink 3 (Asterisk)', pkg: 'asl3', unit: 'asterisk.service', kind: 'apt' },
+    { key: 'allmon3', optionKey: 'installAllmon3', label: 'Allmon3 Dashboard', pkg: 'allmon3', unit: 'allmon3.service', kind: 'apt' },
+  ];
+
+  const MANAGED_COMPONENT_MAP = new Map(MANAGED_COMPONENTS.map((c) => [c.key, c]));
+
+  const isLiveRoot = () =>
+    process.env.DVSWITCH_LIVE_MODE === 'true' &&
+    typeof process.getuid === 'function' &&
+    process.getuid() === 0;
+
+  async function inspectManagedPackages(refreshIndex: boolean): Promise<{
+    checkedAt: string;
+    mode: 'live-debian' | 'workbench';
+    packages: InstallerPackageStatus[];
+  }> {
+    const live = hostEnv.mode === 'live-debian';
+    if (live && refreshIndex && isLiveRoot()) {
+      try {
+        await execFileAsync('apt-get', ['update', '-qq'], { timeout: 60_000 });
+      } catch {
+        // Continue checking even if apt update had a transient mirror error
+      }
+    }
+
+    const packages: InstallerPackageStatus[] = [];
+
+    for (const comp of MANAGED_COMPONENTS) {
+      if (!live) {
+        const installed = Boolean(state.installer[comp.optionKey]);
+        const bootEnabled =
+          comp.key === 'analog-reflector'
+            ? Boolean(state.analogReflector.enableAtBoot)
+            : comp.key === 'p25reflector'
+            ? state.p25Reflector.enableAtBoot
+            : comp.key === 'ysfreflector'
+            ? state.ysfReflector.enableAtBoot
+            : installed;
+        packages.push({
+          key: comp.key,
+          optionKey: comp.optionKey,
+          label: comp.label,
+          pkg: comp.pkg,
+          unit: comp.unit,
+          kind: comp.kind,
+          installed,
+          installedVersion: installed ? (comp.kind === 'source' ? 'git-main' : '1.6.4-deb13') : null,
+          candidateVersion: comp.kind === 'source' ? 'git-main' : '1.6.4-deb13',
+          updateAvailable: false,
+          bootEnabled,
+        });
+        continue;
+      }
+
+      let bootEnabled = false;
+      try {
+        const { stdout } = await execFileAsync('systemctl', ['is-enabled', comp.unit], { timeout: 5000 });
+        bootEnabled = stdout.trim() === 'enabled';
+      } catch {
+        bootEnabled = false;
+      }
+
+      if (comp.kind === 'source') {
+        const binExists = fs.existsSync('/usr/local/bin/YSFReflector');
+        const srcDir = '/usr/local/src/YSFClients';
+        let installedVersion: string | null = binExists ? 'installed' : null;
+        let candidateVersion: string | null = null;
+        let updateAvailable = false;
+
+        if (fs.existsSync(path.join(srcDir, '.git'))) {
+          try {
+            const { stdout: localSha } = await execFileAsync(
+              'git',
+              ['-C', srcDir, 'rev-parse', '--short', 'HEAD'],
+              { timeout: 8000 }
+            );
+            if (localSha.trim()) installedVersion = localSha.trim();
+            if (refreshIndex) {
+              await execFileAsync('git', ['-C', srcDir, 'fetch', '--quiet', 'origin'], { timeout: 25_000 });
+            }
+            const { stdout: remoteSha } = await execFileAsync(
+              'git',
+              ['-C', srcDir, 'rev-parse', '--short', 'origin/master'],
+              { timeout: 8000 }
+            );
+            if (remoteSha.trim()) {
+              candidateVersion = remoteSha.trim();
+              updateAvailable = Boolean(binExists && installedVersion && candidateVersion !== installedVersion);
+            }
+          } catch {
+            // Non-fatal git inspection failure
+          }
+        }
+
+        packages.push({
+          key: comp.key,
+          optionKey: comp.optionKey,
+          label: comp.label,
+          pkg: comp.pkg,
+          unit: comp.unit,
+          kind: comp.kind,
+          installed: binExists,
+          installedVersion,
+          candidateVersion,
+          updateAvailable,
+          bootEnabled,
+        });
+        continue;
+      }
+
+      let installed = false;
+      let installedVersion: string | null = null;
+      let candidateVersion: string | null = null;
+
+      try {
+        const { stdout } = await execFileAsync(
+          'dpkg-query',
+          ['-W', '-f=${Status}\\t${Version}\\n', comp.pkg],
+          { timeout: 5000 }
+        );
+        const [statusStr, verStr] = stdout.trim().split('\t');
+        if (statusStr && statusStr.includes('install ok installed')) {
+          installed = true;
+          installedVersion = verStr?.trim() || null;
+        }
+      } catch {
+        installed = false;
+      }
+
+      try {
+        const { stdout } = await execFileAsync('apt-cache', ['policy', comp.pkg], { timeout: 5000 });
+        const candMatch = stdout.match(/^\s*Candidate:\s*(.+)$/m);
+        if (candMatch && candMatch[1].trim() !== '(none)') {
+          candidateVersion = candMatch[1].trim();
+        }
+      } catch {
+        // Ignore apt-cache lookup failure
+      }
+
+      const updateAvailable = Boolean(
+        installed &&
+          installedVersion &&
+          candidateVersion &&
+          candidateVersion !== installedVersion
+      );
+
+      packages.push({
+        key: comp.key,
+        optionKey: comp.optionKey,
+        label: comp.label,
+        pkg: comp.pkg,
+        unit: comp.unit,
+        kind: comp.kind,
+        installed,
+        installedVersion,
+        candidateVersion,
+        updateAvailable,
+        bootEnabled,
+      });
+    }
+
+    return {
+      checkedAt: new Date().toISOString(),
+      mode: live ? 'live-debian' : 'workbench',
+      packages,
+    };
+  }
+
+  function runLoggedCommand(
+    cmd: string,
+    args: string[],
+    pushLog: (line: string) => void,
+    cwd?: string
+  ): Promise<number> {
+    return new Promise((resolve) => {
+      pushLog(`$ ${cmd} ${args.join(' ')}`);
+      const child = spawn(cmd, args, {
+        cwd,
+        env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
+      });
+      child.stdout.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString('utf8').split('\n')) {
+          if (line.trim()) pushLog(line);
+        }
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString('utf8').split('\n')) {
+          if (line.trim()) pushLog(`[stderr] ${line}`);
+        }
+      });
+      child.on('error', (err) => {
+        pushLog(`[ERROR] ${err.message}`);
+        resolve(1);
+      });
+      child.on('close', (code) => {
+        resolve(code ?? 1);
+      });
+    });
+  }
+
+  async function executeSingleComponentAction(
+    comp: ManagedComponentDef,
+    action: 'install' | 'remove' | 'upgrade',
+    pushLog: (line: string) => void
+  ): Promise<number> {
+    const setInstallerFlag = (flagKey: keyof InstallerOptions, value: boolean) => {
+      (state.installer as unknown as Record<string, unknown>)[flagKey] = value;
+    };
+
+    const canRunLive = isLiveRoot();
+    if (!canRunLive) {
+      pushLog(`[workbench] Simulated ${action} for ${comp.label} (${comp.pkg}) — only this component touched.`);
+      if (action === 'install') {
+        setInstallerFlag(comp.optionKey, true);
+      } else if (action === 'remove') {
+        setInstallerFlag(comp.optionKey, false);
+      }
+      syncAnalogBridgeServices();
+      persistState();
+      return 0;
+    }
+
+    if (comp.kind === 'source') {
+      const srcDir = '/usr/local/src/YSFClients';
+      if (action === 'remove') {
+        pushLog(`Stopping and disabling ${comp.unit}...`);
+        await runLoggedCommand('systemctl', ['disable', '--now', comp.unit], pushLog);
+        await runLoggedCommand('systemctl', ['reset-failed', comp.unit], pushLog);
+        for (const f of ['/etc/systemd/system/ysfreflector.service', '/usr/local/bin/YSFReflector']) {
+          if (fs.existsSync(f)) {
+            fs.unlinkSync(f);
+            pushLog(`Removed ${f}`);
+          }
+        }
+        await runLoggedCommand('systemctl', ['daemon-reload'], pushLog);
+        state.installer.installYsfReflector = false;
+        syncAnalogBridgeServices();
+        await refreshLiveSystemdStatus();
+        persistState();
+        return 0;
+      }
+
+      // Install or upgrade YSFReflector from g4klx/YSFClients
+      let code = await runLoggedCommand('apt-get', ['install', '-y', 'git', 'build-essential'], pushLog);
+      if (code !== 0) return code;
+      fs.mkdirSync('/usr/local/src', { recursive: true });
+      if (fs.existsSync(path.join(srcDir, '.git'))) {
+        code = await runLoggedCommand('git', ['-C', srcDir, 'pull', '--ff-only'], pushLog);
+      } else {
+        code = await runLoggedCommand(
+          'git',
+          ['clone', '--depth', '1', 'https://github.com/g4klx/YSFClients.git', srcDir],
+          pushLog
+        );
+      }
+      if (code !== 0) return code;
+
+      const jobs = String(Math.max(1, os.cpus().length));
+      code = await runLoggedCommand('make', ['-C', path.join(srcDir, 'YSFReflector'), `-j${jobs}`], pushLog);
+      if (code !== 0) return code;
+
+      fs.copyFileSync(path.join(srcDir, 'YSFReflector', 'YSFReflector'), '/usr/local/bin/YSFReflector');
+      fs.chmodSync('/usr/local/bin/YSFReflector', 0o755);
+      fs.mkdirSync('/etc/YSFReflector', { recursive: true });
+      const safeYsfLogDir =
+        state.ysfReflector.filePath &&
+        path.posix.normalize(state.ysfReflector.filePath).startsWith('/var/log/')
+          ? path.posix.normalize(state.ysfReflector.filePath)
+          : '/var/log/YSFReflector';
+      fs.mkdirSync(safeYsfLogDir, { recursive: true });
+      if (!fs.existsSync('/etc/YSFReflector/YSFReflector.ini')) {
+        fs.writeFileSync('/etc/YSFReflector/YSFReflector.ini', generateYsfReflectorIni(state.ysfReflector), 'utf8');
+      }
+      const safeBlockFile =
+        state.ysfReflector.blockListFile &&
+        path.posix.normalize(state.ysfReflector.blockListFile).startsWith('/etc/YSFReflector/')
+          ? path.posix.normalize(state.ysfReflector.blockListFile)
+          : '/etc/YSFReflector/deny.db';
+      if (!fs.existsSync(safeBlockFile)) {
+        fs.writeFileSync(safeBlockFile, '', 'utf8');
+      }
+      const unitBody = `[Unit]
+Description=YSFReflector (g4klx/YSFClients)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/YSFReflector /etc/YSFReflector/YSFReflector.ini
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+`;
+      fs.writeFileSync('/etc/systemd/system/ysfreflector.service', unitBody, 'utf8');
+      await runLoggedCommand('systemctl', ['daemon-reload'], pushLog);
+      if (state.ysfReflector.enableAtBoot) {
+        await runLoggedCommand('systemctl', ['enable', '--now', 'ysfreflector.service'], pushLog);
+        await runLoggedCommand('systemctl', ['restart', 'ysfreflector.service'], pushLog);
+      } else {
+        await runLoggedCommand('systemctl', ['disable', '--now', 'ysfreflector.service'], pushLog);
+      }
+      state.installer.installYsfReflector = true;
+      syncAnalogBridgeServices();
+      await refreshLiveSystemdStatus();
+      persistState();
+      return 0;
+    }
+
+    // APT-managed single component
+    if (action === 'remove') {
+      pushLog(`Stopping and disabling ${comp.unit} before removing ${comp.pkg}...`);
+      await runLoggedCommand('systemctl', ['disable', '--now', comp.unit], pushLog);
+      await runLoggedCommand('systemctl', ['reset-failed', comp.unit], pushLog);
+      const code = await runLoggedCommand('apt-get', ['remove', '-y', comp.pkg], pushLog);
+      if (code === 0) {
+        setInstallerFlag(comp.optionKey, false);
+        syncAnalogBridgeServices();
+        await refreshLiveSystemdStatus();
+        persistState();
+      }
+      return code;
+    }
+
+    let code = await runLoggedCommand('apt-get', ['update', '-qq'], pushLog);
+    if (code !== 0) return code;
+
+    const aptArgs =
+      action === 'upgrade'
+        ? ['install', '--only-upgrade', '-y', comp.pkg]
+        : ['install', '-y', comp.pkg];
+    code = await runLoggedCommand('apt-get', aptArgs, pushLog);
+    if (code !== 0) return code;
+
+    if (action === 'install') {
+      setInstallerFlag(comp.optionKey, true);
+    }
+
+    // Apply single-service config & boot state without touching any other service
+    if (comp.key === 'p25reflector') {
+      await deployP25ReflectorConfiguration(true);
+    } else if (comp.key === 'analog-reflector') {
+      await deployAnalogReflectorConfiguration(true);
+    } else if (action === 'install') {
+      await runLoggedCommand('systemctl', ['enable', '--now', comp.unit], pushLog);
+    } else if (action === 'upgrade') {
+      try {
+        const { stdout } = await execFileAsync('systemctl', ['is-active', comp.unit]);
+        if (stdout.trim() === 'active') {
+          await runLoggedCommand('systemctl', ['restart', comp.unit], pushLog);
+        }
+      } catch {
+        // Leave stopped service stopped during upgrade
+      }
+    }
+
+    syncAnalogBridgeServices();
+    await refreshLiveSystemdStatus();
+    persistState();
+    return 0;
+  }
+
+  app.get('/api/installer/packages', async (_req, res) => {
+    const result = await inspectManagedPackages(false);
+    res.json(result);
+  });
+
+  app.post('/api/installer/check-updates', async (_req, res) => {
+    const result = await inspectManagedPackages(true);
+    const outdatedCount = result.packages.filter((p) => p.updateAvailable).length;
+    appendLog(
+      'mmdvm_bridge.service',
+      'INFO',
+      `Checked package updates: ${outdatedCount} update(s) available across ${result.packages.filter((p) => p.installed).length} installed component(s)`
+    );
+    res.json(result);
+  });
+
+  app.post('/api/installer/component', (req, res) => {
+    if (installerJob.status === 'running') {
+      res.status(409).json({ error: 'Another package or installer task is already running', job: installerJob });
+      return;
+    }
+
+    const key = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
+    const action = req.body?.action;
+    const comp = MANAGED_COMPONENT_MAP.get(key);
+    if (!comp) {
+      res.status(400).json({ error: 'Unknown or unsupported component key' });
+      return;
+    }
+    if (action !== 'install' && action !== 'remove' && action !== 'upgrade') {
+      res.status(400).json({ error: 'Action must be install, remove, or upgrade' });
+      return;
+    }
+
+    const executionMode: InstallerRunState['executionMode'] = isLiveRoot()
+      ? 'live-debian'
+      : 'workbench-dry-run';
+    const actionLabel = action === 'install' ? 'Installing' : action === 'remove' ? 'Removing' : 'Updating';
+
+    installerJob = {
+      status: 'running',
+      executionMode,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      exitCode: null,
+      currentStep: `${actionLabel} ${comp.label} only...`,
+      logs: [`[${new Date().toISOString()}] ${actionLabel} ${comp.label} (${comp.pkg}) — single-service update`],
+    };
+
+    const pushLog = (line: string) => {
+      const clean = line.replace(/\r/g, '').trimEnd();
+      if (!clean) return;
+      installerJob.logs.push(clean);
+      if (installerJob.logs.length > 400) installerJob.logs.shift();
+    };
+
+    void executeSingleComponentAction(comp, action, pushLog).then((code) => {
+      installerJob.exitCode = code;
+      installerJob.finishedAt = new Date().toISOString();
+      installerJob.status = code === 0 ? 'completed' : 'failed';
+      installerJob.currentStep =
+        code === 0
+          ? `${comp.label} ${action} completed`
+          : `${comp.label} ${action} failed (exit ${code})`;
+      appendLog(
+        comp.unit,
+        code === 0 ? 'INFO' : 'ERROR',
+        `Single-service ${action} for ${comp.label} (${comp.pkg}) exited with code ${code}`
+      );
+    });
+
+    res.status(202).json(installerJob);
+  });
+
+  app.post('/api/installer/upgrade-all', async (_req, res) => {
+    if (installerJob.status === 'running') {
+      res.status(409).json({ error: 'Another package or installer task is already running', job: installerJob });
+      return;
+    }
+
+    const status = await inspectManagedPackages(true);
+    const outdated = status.packages.filter((p) => p.installed && p.updateAvailable);
+    const executionMode: InstallerRunState['executionMode'] = isLiveRoot()
+      ? 'live-debian'
+      : 'workbench-dry-run';
+
+    if (outdated.length === 0) {
+      installerJob = {
+        status: 'completed',
+        executionMode,
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        exitCode: 0,
+        currentStep: 'All installed packages are already up to date',
+        logs: [`[${new Date().toISOString()}] Checked ${status.packages.filter((p) => p.installed).length} installed component(s): no updates available.`],
+      };
+      res.json(installerJob);
+      return;
+    }
+
+    installerJob = {
+      status: 'running',
+      executionMode,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      exitCode: null,
+      currentStep: `Updating ${outdated.length} outdated package(s)...`,
+      logs: [`[${new Date().toISOString()}] Upgrading ${outdated.map((p) => p.label).join(', ')}`],
+    };
+
+    const pushLog = (line: string) => {
+      const clean = line.replace(/\r/g, '').trimEnd();
+      if (!clean) return;
+      installerJob.logs.push(clean);
+      if (installerJob.logs.length > 400) installerJob.logs.shift();
+    };
+
+    void (async () => {
+      let lastCode = 0;
+      for (const item of outdated) {
+        const comp = MANAGED_COMPONENT_MAP.get(item.key);
+        if (!comp) continue;
+        installerJob.currentStep = `Updating ${comp.label}...`;
+        const code = await executeSingleComponentAction(comp, 'upgrade', pushLog);
+        if (code !== 0) lastCode = code;
+      }
+      installerJob.exitCode = lastCode;
+      installerJob.finishedAt = new Date().toISOString();
+      installerJob.status = lastCode === 0 ? 'completed' : 'failed';
+      installerJob.currentStep =
+        lastCode === 0 ? 'All available package updates applied' : `Completed with errors (exit ${lastCode})`;
+    })();
+
+    res.status(202).json(installerJob);
   });
 
   // Run DVSwitch Debian 13 installation directly from the WebUI
@@ -3946,7 +4911,12 @@ async function startServer() {
       typeof process.getuid === 'function' &&
       process.getuid() === 0;
 
-    const script = generateDebian13InstallerScript(state.station, state.bridges, state.installer);
+    const script = generateDebian13InstallerScript(
+      state.station,
+      state.bridges,
+      state.installer,
+      Boolean(state.analogReflector.enableAtBoot)
+    );
     const executionMode: InstallerRunState['executionMode'] = canRunLive
       ? 'live-debian'
       : 'workbench-dry-run';

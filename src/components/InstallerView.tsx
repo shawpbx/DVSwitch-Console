@@ -1,14 +1,17 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowUpCircle,
   Check,
   Copy,
-  Download,
-  Terminal,
-  ShieldCheck,
   Cpu,
+  Download,
   Play,
+  Plus,
   RefreshCw,
   Server,
+  ShieldCheck,
+  Terminal,
+  Trash2,
 } from 'lucide-react';
 import type {
   BridgeConfig,
@@ -16,6 +19,7 @@ import type {
   DeployConfigResult,
   HostEnvironment,
   InstallerOptions,
+  InstallerPackageStatus,
   InstallerRunState,
   StationIdentity,
 } from '../types/dvswitch';
@@ -30,8 +34,10 @@ interface InstallerViewProps {
   station: StationIdentity;
   bridges: BridgeConfig[];
   options: InstallerOptions;
+  analogReflectorEnableAtBoot: boolean;
   onUpdateOptions: (patch: Partial<InstallerOptions>) => Promise<void>;
   onDeployConfigs: () => Promise<DeployConfigResult | null>;
+  onRefreshSnapshot: () => Promise<void>;
 }
 
 const ARCH_OPTIONS: { value: DebianArch; label: string; detail: string }[] = [
@@ -52,13 +58,89 @@ const ARCH_OPTIONS: { value: DebianArch; label: string; detail: string }[] = [
   },
 ];
 
+interface ComponentRowDef {
+  componentKey: string;
+  optionKey: keyof InstallerOptions;
+  label: string;
+  description: string;
+  pkg: string;
+}
+
+const DVSWITCH_COMPONENTS: ComponentRowDef[] = [
+  {
+    componentKey: 'mmdvm-bridge',
+    optionKey: 'installMmdvmBridge',
+    label: 'MMDVM_Bridge',
+    description: 'Core digital voice protocol router for DMR, YSF, P25, D-STAR, and NXDN',
+    pkg: 'mmdvm-bridge',
+  },
+  {
+    componentKey: 'analog-bridge',
+    optionKey: 'installAnalogBridge',
+    label: 'Analog_Bridge (Multi-Instance)',
+    description: 'Installs Analog_Bridge + analog_bridge@.service template for all configured bridges',
+    pkg: 'analog-bridge',
+  },
+  {
+    componentKey: 'md380-emu',
+    optionKey: 'installMd380Emu',
+    label: 'md380-emu Software Vocoder',
+    description: 'AMBE+2 software vocoder daemon on UDP 2470 (no USB dongle required)',
+    pkg: 'md380-emu',
+  },
+  {
+    componentKey: 'ysfgateway',
+    optionKey: 'installYsfGateway',
+    label: 'YSFGateway',
+    description: 'Yaesu System Fusion room directory and reflector gateway',
+    pkg: 'ysfgateway',
+  },
+  {
+    componentKey: 'p25gateway',
+    optionKey: 'installP25Gateway',
+    label: 'P25Gateway',
+    description: 'APCO Project 25 reflector gateway daemon',
+    pkg: 'p25gateway',
+  },
+  {
+    componentKey: 'nxdngateway',
+    optionKey: 'installNxdnGateway',
+    label: 'NXDNGateway',
+    description: 'NXDN digital voice talkgroup reflector gateway',
+    pkg: 'nxdngateway',
+  },
+  {
+    componentKey: 'p25reflector',
+    optionKey: 'installP25Reflector',
+    label: 'P25Reflector (DVSwitch)',
+    description: 'Host your own APCO P25 reflector server (/opt/P25Reflector, UDP 41000)',
+    pkg: 'p25reflector',
+  },
+  {
+    componentKey: 'ysfreflector',
+    optionKey: 'installYsfReflector',
+    label: 'YSFReflector (g4klx/YSFClients)',
+    description: 'Compile & install C4FM YSFReflector from github.com/g4klx/YSFClients (/etc/YSFReflector, UDP 42000)',
+    pkg: 'YSFClients',
+  },
+  {
+    componentKey: 'analog-reflector',
+    optionKey: 'installAnalogReflector',
+    label: 'Analog_Reflector',
+    description: 'Multi-user WebRTC and DVSwitch Mobile audio hub (boot auto-start controlled in Analog_Reflector tab)',
+    pkg: 'analog-reflector',
+  },
+];
+
 export function InstallerView({
   host,
   station,
   bridges,
   options,
+  analogReflectorEnableAtBoot,
   onUpdateOptions,
   onDeployConfigs,
+  onRefreshSnapshot,
 }: InstallerViewProps) {
   const [copiedScript, setCopiedScript] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -71,6 +153,31 @@ export function InstallerView({
   const [startingInstall, setStartingInstall] = useState(false);
   const [deployingOnly, setDeployingOnly] = useState(false);
   const [deployResult, setDeployResult] = useState<DeployConfigResult | null>(null);
+
+  const [packages, setPackages] = useState<InstallerPackageStatus[]>([]);
+  const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [activeComponentKey, setActiveComponentKey] = useState<string | null>(null);
+  const [upgradingAll, setUpgradingAll] = useState(false);
+
+  const fetchPackages = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/installer/packages');
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        checkedAt: string;
+        packages: InstallerPackageStatus[];
+      };
+      setPackages(data.packages);
+      setLastCheckedAt(data.checkedAt);
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchPackages();
+  }, [fetchPackages, options]);
 
   useEffect(() => {
     if (!isEditingPort) {
@@ -87,18 +194,26 @@ export function InstallerView({
   // Fetch initial installer job state and poll while running
   useEffect(() => {
     let active = true;
+    let wasRunning = false;
     const fetchJob = async () => {
       try {
         const res = await authFetch('/api/installer/run/status');
         if (!res.ok || !active) return;
         const data = (await res.json()) as InstallerRunState;
         setInstallJob(data);
+        if (wasRunning && data.status !== 'running') {
+          setActiveComponentKey(null);
+          setUpgradingAll(false);
+          void fetchPackages();
+          void onRefreshSnapshot();
+        }
+        wasRunning = data.status === 'running';
       } catch {
         // Ignore transient errors
       }
     };
 
-    fetchJob();
+    void fetchJob();
     const interval = window.setInterval(() => {
       setInstallJob((curr) => {
         if (curr?.status === 'running') {
@@ -112,7 +227,7 @@ export function InstallerView({
       active = false;
       window.clearInterval(interval);
     };
-  }, []);
+  }, [fetchPackages, onRefreshSnapshot]);
 
   const parsedPort = Number(portInput);
   const hasValidPort =
@@ -152,7 +267,7 @@ export function InstallerView({
     const clamped = Math.max(1, Math.min(65535, parsed));
     setPortInput(String(clamped));
     if (clamped !== options.webGuiPort) {
-      onUpdateOptions({ webGuiPort: clamped });
+      void onUpdateOptions({ webGuiPort: clamped });
     }
   };
 
@@ -172,13 +287,19 @@ export function InstallerView({
     const clamped = Math.max(1, Math.min(65535, parsed));
     setIaxPortInput(String(clamped));
     if (clamped !== fallback) {
-      onUpdateOptions({ aslIaxPort: clamped });
+      void onUpdateOptions({ aslIaxPort: clamped });
     }
   };
 
   const generatedScript = useMemo(
-    () => generateDebian13InstallerScript(station, bridges, effectiveOptions),
-    [station, bridges, effectiveOptions]
+    () =>
+      generateDebian13InstallerScript(
+        station,
+        bridges,
+        effectiveOptions,
+        analogReflectorEnableAtBoot
+      ),
+    [station, bridges, effectiveOptions, analogReflectorEnableAtBoot]
   );
 
   const scriptLineCount = useMemo(() => generatedScript.split('\n').length, [generatedScript]);
@@ -212,6 +333,69 @@ export function InstallerView({
     }
   };
 
+  const handleCheckUpdates = async () => {
+    setCheckingUpdates(true);
+    try {
+      const res = await authFetch('/api/installer/check-updates', { method: 'POST' });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        checkedAt: string;
+        packages: InstallerPackageStatus[];
+      };
+      setPackages(data.packages);
+      setLastCheckedAt(data.checkedAt);
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
+  const handleComponentAction = async (
+    componentKey: string,
+    action: 'install' | 'remove' | 'upgrade'
+  ) => {
+    setActiveComponentKey(componentKey);
+    try {
+      const res = await authFetch('/api/installer/component', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: componentKey, action }),
+      });
+      const data = (await res.json()) as InstallerRunState | { job?: InstallerRunState };
+      if ('status' in data) {
+        setInstallJob(data);
+        if (data.status !== 'running') {
+          setActiveComponentKey(null);
+          await fetchPackages();
+          await onRefreshSnapshot();
+        }
+      } else if (data.job) {
+        setInstallJob(data.job);
+      }
+    } catch {
+      setActiveComponentKey(null);
+    }
+  };
+
+  const handleUpgradeAll = async () => {
+    setUpgradingAll(true);
+    try {
+      const res = await authFetch('/api/installer/upgrade-all', { method: 'POST' });
+      const data = (await res.json()) as InstallerRunState | { job?: InstallerRunState };
+      if ('status' in data) {
+        setInstallJob(data);
+        if (data.status !== 'running') {
+          setUpgradingAll(false);
+          await fetchPackages();
+          await onRefreshSnapshot();
+        }
+      } else if (data.job) {
+        setInstallJob(data.job);
+      }
+    } catch {
+      setUpgradingAll(false);
+    }
+  };
+
   const handleSaveConfigsOnly = async () => {
     setDeployingOnly(true);
     try {
@@ -222,67 +406,20 @@ export function InstallerView({
     }
   };
 
-  const components: {
-    key: keyof InstallerOptions;
-    label: string;
-    description: string;
-    pkg: string;
-  }[] = [
-    {
-      key: 'installMmdvmBridge',
-      label: 'MMDVM_Bridge',
-      description: 'Core digital voice protocol router for DMR, YSF, P25, D-STAR, and NXDN',
-      pkg: 'mmdvm-bridge',
-    },
-    {
-      key: 'installAnalogBridge',
-      label: 'Analog_Bridge (Multi-Instance)',
-      description: 'Installs Analog_Bridge + analog_bridge@.service template for all configured bridges',
-      pkg: 'analog-bridge',
-    },
-    {
-      key: 'installMd380Emu',
-      label: 'md380-emu Software Vocoder',
-      description: 'AMBE+2 software vocoder daemon on UDP 2470 (no USB dongle required)',
-      pkg: 'md380-emu',
-    },
-    {
-      key: 'installYsfGateway',
-      label: 'YSFGateway',
-      description: 'Yaesu System Fusion room directory and reflector gateway',
-      pkg: 'ysfgateway',
-    },
-    {
-      key: 'installP25Gateway',
-      label: 'P25Gateway',
-      description: 'APCO Project 25 reflector gateway daemon',
-      pkg: 'p25gateway',
-    },
-    {
-      key: 'installNxdnGateway',
-      label: 'NXDNGateway',
-      description: 'NXDN digital voice talkgroup reflector gateway',
-      pkg: 'nxdngateway',
-    },
-    {
-      key: 'installP25Reflector',
-      label: 'P25Reflector (DVSwitch)',
-      description: 'Host your own APCO P25 reflector server (/opt/P25Reflector, UDP 41000)',
-      pkg: 'p25reflector',
-    },
-    {
-      key: 'installYsfReflector',
-      label: 'YSFReflector (g4klx/YSFClients)',
-      description: 'Compile & install C4FM YSFReflector from github.com/g4klx/YSFClients (/etc/YSFReflector, UDP 42000)',
-      pkg: 'YSFClients',
-    },
-    {
-      key: 'installAnalogReflector',
-      label: 'Analog_Reflector',
-      description: 'Multi-user WebRTC and DVSwitch Mobile audio hub',
-      pkg: 'analog-reflector',
-    },
-  ];
+  const packageByKey = useMemo(
+    () => new Map(packages.map((p) => [p.key, p])),
+    [packages]
+  );
+
+  const outdatedCount = useMemo(
+    () => packages.filter((p) => p.installed && p.updateAvailable).length,
+    [packages]
+  );
+
+  const installedCount = useMemo(
+    () => packages.filter((p) => p.installed).length,
+    [packages]
+  );
 
   const isRunning = installJob?.status === 'running';
   const enabledBridges = bridges.filter((b) => b.enabled);
@@ -290,20 +427,91 @@ export function InstallerView({
   const localAslBridgeCount = enabledBridges.filter((b) => isLocalAslBridge(b)).length;
   const remoteAslBridgeCount = enabledBridgeCount - localAslBridgeCount;
 
+  const renderSingleServiceActions = (componentKey: string, isCheckedInScript: boolean) => {
+    const pkgInfo = packageByKey.get(componentKey);
+    const isInstalled = pkgInfo ? pkgInfo.installed : isCheckedInScript;
+    const hasUpdate = Boolean(pkgInfo?.updateAvailable);
+    const busyThis = activeComponentKey === componentKey && isRunning;
+
+    return (
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="font-mono text-[11px] text-[#94A3B8]">
+          {isInstalled ? (
+            <span className="text-[#22C55E]">
+              Installed{pkgInfo?.installedVersion ? ` · ${pkgInfo.installedVersion}` : ''}
+            </span>
+          ) : (
+            <span className="text-[#64748B]">Not installed</span>
+          )}
+          {hasUpdate && pkgInfo?.candidateVersion && (
+            <span className="ml-2 text-[#F59E0B]">
+              Update: {pkgInfo.candidateVersion}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          {isInstalled ? (
+            <>
+              {hasUpdate && (
+                <button
+                  type="button"
+                  disabled={isRunning}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    void handleComponentAction(componentKey, 'upgrade');
+                  }}
+                  className="inline-flex items-center gap-1 rounded border border-[#F59E0B]/60 bg-[#231A0B] px-2 py-1 text-[11px] font-medium text-[#FCD34D] hover:border-[#F59E0B] disabled:opacity-40 cursor-pointer"
+                >
+                  <ArrowUpCircle className="h-3 w-3" />
+                  <span>{busyThis ? 'Updating...' : 'Update'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={isRunning}
+                onClick={(e) => {
+                  e.preventDefault();
+                  void handleComponentAction(componentKey, 'remove');
+                }}
+                className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1 text-[11px] font-medium text-[#FCA5A5] hover:border-[#EF4444] disabled:opacity-40 cursor-pointer"
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>{busyThis ? 'Working...' : 'Remove'}</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={isRunning}
+              onClick={(e) => {
+                e.preventDefault();
+                void handleComponentAction(componentKey, 'install');
+              }}
+              className="inline-flex items-center gap-1 rounded border border-[#0284C7]/60 bg-[#0C2438] px-2.5 py-1 text-[11px] font-medium text-[#38BDF8] hover:border-[#38BDF8] disabled:opacity-40 cursor-pointer"
+            >
+              <Plus className="h-3 w-3" />
+              <span>{busyThis ? 'Installing...' : 'Install Only'}</span>
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-6">
-      {/* Direct WebUI Install & Zero-Reinstall Config Deploy Panel */}
+      {/* Direct WebUI Install, Package Update Checker & Zero-Reinstall Config Deploy Panel */}
       <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="max-w-2xl">
             <h2 className="text-base font-semibold text-[#EEF2F6]">
-              Systems Installer &amp; Config Deployment (Debian 13)
+              Systems Installer &amp; Single-Service Package Manager (Debian 13)
             </h2>
             <p className="mt-1.5 text-sm leading-relaxed text-[#94A3B8]">
-              Install DVSwitch directly from this WebUI on Debian 13, or save and reload all{' '}
+              Install, remove, or update individual services below without touching other daemons, check for APT &amp; source updates, or run the full Debian 13 installer for all{' '}
               <span className="font-mono text-xs text-[#CBD5E1]">{enabledBridgeCount} Analog_Bridge</span>{' '}
-              instances and <span className="font-mono text-xs text-[#CBD5E1]">MMDVM_Bridge.ini</span>{' '}
-              changes without reinstalling packages.
+              instances.
             </p>
             <div className="mt-2 font-mono text-xs text-[#94A3B8]">
               Host: {host.hostname} · {host.osRelease} ·{' '}
@@ -313,9 +521,40 @@ export function InstallerView({
                   : 'Workbench Staging Mode (runs live when started with sudo DVSWITCH_LIVE_MODE=true)'}
               </span>
             </div>
+            <div className="mt-1 font-mono text-[11px] text-[#64748B]">
+              {installedCount} installed ·{' '}
+              <span className={outdatedCount > 0 ? 'text-[#F59E0B]' : 'text-[#22C55E]'}>
+                {outdatedCount > 0
+                  ? `${outdatedCount} package update(s) available`
+                  : 'All installed packages up to date'}
+              </span>
+              {lastCheckedAt && ` · Checked ${new Date(lastCheckedAt).toLocaleTimeString()}`}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={checkingUpdates || isRunning}
+              onClick={() => void handleCheckUpdates()}
+              className="inline-flex items-center gap-2 rounded-md border border-[#222B38] bg-[#0B0F14] px-3.5 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdates ? 'animate-spin text-[#38BDF8]' : ''}`} />
+              <span>{checkingUpdates ? 'Checking...' : 'Check for Updates'}</span>
+            </button>
+
+            {outdatedCount > 0 && (
+              <button
+                type="button"
+                disabled={upgradingAll || isRunning}
+                onClick={() => void handleUpgradeAll()}
+                className="inline-flex items-center gap-2 rounded-md border border-[#F59E0B]/60 bg-[#231A0B] px-3.5 py-2 text-xs font-medium text-[#FCD34D] hover:border-[#F59E0B] disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <ArrowUpCircle className="h-3.5 w-3.5" />
+                <span>{upgradingAll ? 'Updating...' : `Update All (${outdatedCount})`}</span>
+              </button>
+            )}
+
             <button
               type="button"
               disabled={deployingOnly || isRunning}
@@ -335,9 +574,9 @@ export function InstallerView({
               <Play className="h-3.5 w-3.5" />
               <span>
                 {isRunning
-                  ? 'Installing DVSwitch...'
+                  ? 'Running Task...'
                   : host.mode === 'live-debian'
-                  ? 'Install DVSwitch Now'
+                  ? 'Run Full Installer'
                   : 'Run WebUI Installer'}
               </span>
             </button>
@@ -457,7 +696,7 @@ export function InstallerView({
                   <button
                     key={arch.value}
                     type="button"
-                    onClick={() => onUpdateOptions({ architecture: arch.value })}
+                    onClick={() => void onUpdateOptions({ architecture: arch.value })}
                     className={`w-full rounded-md border p-3 text-left transition-colors cursor-pointer ${
                       active
                         ? 'border-[#38BDF8] bg-[#0C2438]/60'
@@ -479,31 +718,36 @@ export function InstallerView({
             </div>
           </section>
 
-          {/* Package Matrix */}
+          {/* Package Matrix with Single-Service Install/Update/Remove */}
           <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5">
-            <h3 className="mb-3 text-sm font-semibold text-[#EEF2F6]">DVSwitch Components</h3>
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-[#EEF2F6]">DVSwitch &amp; Reflector Services</h3>
+              <span className="font-mono text-[11px] text-[#64748B]">Single-service actions</span>
+            </div>
             <div className="divide-y divide-[#1A222E]">
-              {components.map((comp) => {
-                const checked = Boolean(options[comp.key]);
+              {DVSWITCH_COMPONENTS.map((comp) => {
+                const checked = Boolean(options[comp.optionKey]);
                 return (
-                  <label
-                    key={comp.key}
-                    className="flex items-start gap-3 py-2.5 cursor-pointer first:pt-0 last:pb-0"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={(e) => onUpdateOptions({ [comp.key]: e.target.checked })}
-                      className="mt-0.5 h-4 w-4 accent-[#0284C7]"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-baseline justify-between gap-2">
-                        <span className="text-xs font-medium text-[#EEF2F6]">{comp.label}</span>
-                        <span className="font-mono text-[11px] text-[#64748B]">{comp.pkg}</span>
+                  <div key={comp.componentKey} className="py-3 first:pt-0 last:pb-0">
+                    <label className="flex items-start gap-3 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => void onUpdateOptions({ [comp.optionKey]: e.target.checked })}
+                        className="mt-0.5 h-4 w-4 accent-[#0284C7]"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="text-xs font-medium text-[#EEF2F6]">{comp.label}</span>
+                          <span className="font-mono text-[11px] text-[#64748B]">{comp.pkg}</span>
+                        </div>
+                        <p className="mt-0.5 text-xs text-[#94A3B8]">{comp.description}</p>
                       </div>
-                      <p className="mt-0.5 text-xs text-[#94A3B8]">{comp.description}</p>
+                    </label>
+                    <div className="pl-7">
+                      {renderSingleServiceActions(comp.componentKey, checked)}
                     </div>
-                  </label>
+                  </div>
                 );
               })}
             </div>
@@ -523,51 +767,61 @@ export function InstallerView({
               </span>
             </div>
 
-            <label className="flex items-start gap-3 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={Boolean(options.installLocalAllStarLink)}
-                onChange={(e) =>
-                  onUpdateOptions({ installLocalAllStarLink: e.target.checked })
-                }
-                className="mt-0.5 h-4 w-4 accent-[#0284C7]"
-              />
-              <div className="min-w-0 flex-1 text-xs">
-                <div className="flex items-baseline justify-between gap-2">
-                  <span className="font-medium text-[#EEF2F6]">
-                    Install Local AllStarLink 3 (asterisk.service)
-                  </span>
-                  <span className="font-mono text-[11px] text-[#64748B]">asl3</span>
+            <div>
+              <label className="flex items-start gap-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(options.installLocalAllStarLink)}
+                  onChange={(e) =>
+                    void onUpdateOptions({ installLocalAllStarLink: e.target.checked })
+                  }
+                  className="mt-0.5 h-4 w-4 accent-[#0284C7]"
+                />
+                <div className="min-w-0 flex-1 text-xs">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="font-medium text-[#EEF2F6]">
+                      Install Local AllStarLink 3 (asterisk.service)
+                    </span>
+                    <span className="font-mono text-[11px] text-[#64748B]">asl3</span>
+                  </div>
+                  <p className="mt-0.5 text-[#94A3B8]">
+                    Adds the official ASL3 Debian 13 repository, installs Asterisk + app_rpt locally, and deploys /etc/asterisk/rpt.d/dvswitch-usrp.conf.
+                  </p>
                 </div>
-                <p className="mt-0.5 text-[#94A3B8]">
-                  Adds the official ASL3 Debian 13 repository, installs Asterisk + app_rpt locally, and deploys /etc/asterisk/rpt.d/dvswitch-usrp.conf. Remote AllStarLink servers remain selectable per Analog_Bridge instance.
-                </p>
+              </label>
+              <div className="pl-7">
+                {renderSingleServiceActions('asl3', Boolean(options.installLocalAllStarLink))}
               </div>
-            </label>
+            </div>
 
             {options.installLocalAllStarLink && (
               <div className="space-y-3 border-t border-[#1E2734] pt-3 pl-7">
-                <label className="flex items-start gap-3 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(options.installAllmon3)}
-                    onChange={(e) =>
-                      onUpdateOptions({ installAllmon3: e.target.checked })
-                    }
-                    className="mt-0.5 h-4 w-4 accent-[#0284C7]"
-                  />
-                  <div className="min-w-0 flex-1 text-xs">
-                    <div className="flex items-baseline justify-between gap-2">
-                      <span className="font-medium text-[#EEF2F6]">
-                        Install Allmon3 Web Dashboard
-                      </span>
-                      <span className="font-mono text-[11px] text-[#64748B]">allmon3</span>
+                <div>
+                  <label className="flex items-start gap-3 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(options.installAllmon3)}
+                      onChange={(e) =>
+                        void onUpdateOptions({ installAllmon3: e.target.checked })
+                      }
+                      className="mt-0.5 h-4 w-4 accent-[#0284C7]"
+                    />
+                    <div className="min-w-0 flex-1 text-xs">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span className="font-medium text-[#EEF2F6]">
+                          Install Allmon3 Web Dashboard
+                        </span>
+                        <span className="font-mono text-[11px] text-[#64748B]">allmon3</span>
+                      </div>
+                      <p className="mt-0.5 text-[#94A3B8]">
+                        Optional ASL3 node monitor &amp; link control web UI (allmon3.service)
+                      </p>
                     </div>
-                    <p className="mt-0.5 text-[#94A3B8]">
-                      Optional ASL3 node monitor & link control web UI (allmon3.service)
-                    </p>
+                  </label>
+                  <div className="pl-7">
+                    {renderSingleServiceActions('allmon3', Boolean(options.installAllmon3))}
                   </div>
-                </label>
+                </div>
 
                 <div>
                   <label htmlFor="asl-iax-port" className="block text-xs text-[#94A3B8]">
@@ -605,7 +859,7 @@ export function InstallerView({
               <input
                 type="checkbox"
                 checked={options.enableQemuArmhfCompat}
-                onChange={(e) => onUpdateOptions({ enableQemuArmhfCompat: e.target.checked })}
+                onChange={(e) => void onUpdateOptions({ enableQemuArmhfCompat: e.target.checked })}
                 className="mt-0.5 h-4 w-4 accent-[#0284C7]"
               />
               <div className="text-xs">
@@ -618,7 +872,7 @@ export function InstallerView({
               <input
                 type="checkbox"
                 checked={options.configureUfwFirewall}
-                onChange={(e) => onUpdateOptions({ configureUfwFirewall: e.target.checked })}
+                onChange={(e) => void onUpdateOptions({ configureUfwFirewall: e.target.checked })}
                 className="mt-0.5 h-4 w-4 accent-[#0284C7]"
               />
               <div className="text-xs">
@@ -631,7 +885,7 @@ export function InstallerView({
               <input
                 type="checkbox"
                 checked={options.backupExistingConfigs}
-                onChange={(e) => onUpdateOptions({ backupExistingConfigs: e.target.checked })}
+                onChange={(e) => void onUpdateOptions({ backupExistingConfigs: e.target.checked })}
                 className="mt-0.5 h-4 w-4 accent-[#0284C7]"
               />
               <div className="text-xs">
@@ -645,7 +899,7 @@ export function InstallerView({
                 <input
                   type="checkbox"
                   checked={options.installWebGuiService}
-                  onChange={(e) => onUpdateOptions({ installWebGuiService: e.target.checked })}
+                  onChange={(e) => void onUpdateOptions({ installWebGuiService: e.target.checked })}
                   className="mt-0.5 h-4 w-4 accent-[#0284C7]"
                 />
                 <div className="text-xs">

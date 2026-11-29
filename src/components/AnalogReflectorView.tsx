@@ -6,6 +6,7 @@ import {
   EyeOff,
   Network,
   Plus,
+  Power,
   Radio,
   RefreshCw,
   RotateCcw,
@@ -265,6 +266,26 @@ export function AnalogReflectorView({
     }
   };
 
+  const handleDisableAtBoot = async () => {
+    setErrorMessage(null);
+    setDeploying(true);
+    try {
+      const nextDraft: AnalogReflectorConfig = { ...draft, enableAtBoot: false };
+      setDraft(nextDraft);
+      const saveRes = await onSaveConfig(nextDraft);
+      if (!saveRes.ok) {
+        setErrorMessage(saveRes.error ?? 'Failed to save boot setting.');
+        return;
+      }
+      const res = await onDeployConfig(true);
+      if (res) {
+        setDeployResult(res);
+      }
+    } finally {
+      setDeploying(false);
+    }
+  };
+
   const handleImport = async () => {
     setErrorMessage(null);
     setImporting(true);
@@ -346,7 +367,13 @@ export function AnalogReflectorView({
             className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${deploying ? 'animate-spin' : ''}`} />
-            <span>{deploying ? 'Deploying...' : 'Write JSON & Restart Analog_Reflector'}</span>
+            <span>
+              {deploying
+                ? 'Applying...'
+                : draft.enableAtBoot
+                ? 'Write JSON & Restart Analog_Reflector'
+                : 'Write JSON & Disable at Boot'}
+            </span>
           </button>
         </div>
       </div>
@@ -414,6 +441,39 @@ export function AnalogReflectorView({
             <span className="font-mono text-xs text-[#38BDF8] tabular-nums">
               WS TCP {draft.wsPort || '8082'} · Mobile UDP {draft.mobilePort || '52000'}
             </span>
+          </div>
+
+          {/* Boot Startup Policy */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#1E2734] bg-[#0B0F14] px-4 py-3">
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(draft.enableAtBoot)}
+                onChange={(e) => updateDraft({ enableAtBoot: e.target.checked })}
+                className="mt-0.5 h-3.5 w-3.5 accent-[#38BDF8]"
+              />
+              <div>
+                <div className="flex items-center gap-2 text-xs font-medium text-[#EEF2F6]">
+                  <Power className={`h-3.5 w-3.5 ${draft.enableAtBoot ? 'text-[#22C55E]' : 'text-[#94A3B8]'}`} />
+                  <span>Start analog_reflector.service automatically at boot</span>
+                </div>
+                <div className="mt-0.5 text-[11px] text-[#94A3B8]">
+                  {draft.enableAtBoot
+                    ? 'Enabled: systemd will start Analog_Reflector on Debian 13 boot and restart it on deploy.'
+                    : 'Disabled at boot: Analog_Reflector will stay stopped across reboots and will not fault unless you enable it.'}
+                </div>
+              </div>
+            </label>
+
+            <button
+              type="button"
+              disabled={deploying || saving}
+              onClick={() => void handleDisableAtBoot()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#F59E0B] hover:text-[#FDE68A] disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Power className="h-3.5 w-3.5" />
+              <span>Disable &amp; Stop Now</span>
+            </button>
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-4">

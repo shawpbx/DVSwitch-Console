@@ -25,13 +25,17 @@ import type {
   HeardEntry,
   InstallerOptions,
   LogEntry,
+  P25ReflectorConfig,
   ServiceUnit,
   StationIdentity,
+  YsfReflectorConfig,
 } from './types/dvswitch';
 import { AudioMonitorView } from './components/AudioMonitorView';
 import { AnalogBridgeView } from './components/AnalogBridgeView';
 import { AslConfigView } from './components/AslConfigView';
 import { AnalogReflectorView } from './components/AnalogReflectorView';
+import { P25ReflectorView } from './components/P25ReflectorView';
+import { YsfReflectorView } from './components/YsfReflectorView';
 import { InstallerView } from './components/InstallerView';
 import { ServicesLogsView } from './components/ServicesLogsView';
 import { StationIdView } from './components/StationIdView';
@@ -51,6 +55,8 @@ type AdvancedSubTab =
   | 'station-id'
   | 'asl-config'
   | 'analog-reflector'
+  | 'p25-reflector'
+  | 'ysf-reflector'
   | 'services'
   | 'config-files'
   | 'installer';
@@ -99,6 +105,18 @@ const ADVANCED_SUB_TABS: {
     id: 'analog-reflector',
     label: 'Analog_Reflector',
     breadcrumb: 'Analog_Reflector (WebRTC & DVSwitch Mobile)',
+    icon: Radio,
+  },
+  {
+    id: 'p25-reflector',
+    label: 'P25Reflector',
+    breadcrumb: 'P25Reflector Configuration',
+    icon: Radio,
+  },
+  {
+    id: 'ysf-reflector',
+    label: 'YSFReflector',
+    breadcrumb: 'YSFReflector Configuration',
     icon: Radio,
   },
   {
@@ -612,6 +630,138 @@ export default function App() {
     const imported = (await res.json()) as AnalogReflectorConfig;
     setSnapshot((prev) => (prev ? { ...prev, analogReflector: imported } : prev));
     showNotice('Imported /opt/Analog_Reflector/Analog_Reflector.json from host');
+    return { ok: true };
+  };
+
+  const handleSaveP25Reflector = async (
+    config: P25ReflectorConfig
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const res = await authFetch('/api/p25-reflector', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(config),
+    });
+    if (!res.ok) {
+      let errMsg = 'Unable to save P25Reflector settings';
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body?.error) errMsg = body.error;
+      } catch {
+        // Fallback error message
+      }
+      showNotice(errMsg);
+      return { ok: false, error: errMsg };
+    }
+    const updated = (await res.json()) as P25ReflectorConfig;
+    setSnapshot((prev) => (prev ? { ...prev, p25Reflector: updated } : prev));
+    showNotice(`Saved P25Reflector.ini (UDP ${updated.port})`);
+    return { ok: true };
+  };
+
+  const handleDeployP25Reflector = async (
+    restartService = true
+  ): Promise<DeployConfigResult | null> => {
+    const res = await authFetch('/api/p25-reflector/deploy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ restartService }),
+    });
+    if (!res.ok) {
+      showNotice('Failed to write P25Reflector.ini');
+      return null;
+    }
+    const result = (await res.json()) as DeployConfigResult;
+    await fetchSnapshot();
+    showNotice(
+      result.warnings.length > 0
+        ? 'P25Reflector applied with warnings'
+        : 'Wrote P25Reflector.ini & applied service state'
+    );
+    return result;
+  };
+
+  const handleImportP25Reflector = async (): Promise<{ ok: boolean; error?: string }> => {
+    const res = await authFetch('/api/p25-reflector/import', { method: 'POST' });
+    if (!res.ok) {
+      let errMsg = 'Unable to import P25Reflector.ini from host';
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body?.error) errMsg = body.error;
+      } catch {
+        // Fallback
+      }
+      showNotice(errMsg);
+      return { ok: false, error: errMsg };
+    }
+    const imported = (await res.json()) as P25ReflectorConfig;
+    setSnapshot((prev) => (prev ? { ...prev, p25Reflector: imported } : prev));
+    showNotice('Imported /opt/P25Reflector/P25Reflector.ini from host');
+    return { ok: true };
+  };
+
+  const handleSaveYsfReflector = async (
+    config: YsfReflectorConfig
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const res = await authFetch('/api/ysf-reflector', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(config),
+    });
+    if (!res.ok) {
+      let errMsg = 'Unable to save YSFReflector settings';
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body?.error) errMsg = body.error;
+      } catch {
+        // Fallback
+      }
+      showNotice(errMsg);
+      return { ok: false, error: errMsg };
+    }
+    const updated = (await res.json()) as YsfReflectorConfig;
+    setSnapshot((prev) => (prev ? { ...prev, ysfReflector: updated } : prev));
+    showNotice(`Saved YSFReflector.ini (${updated.name}, UDP ${updated.port})`);
+    return { ok: true };
+  };
+
+  const handleDeployYsfReflector = async (
+    restartService = true
+  ): Promise<DeployConfigResult | null> => {
+    const res = await authFetch('/api/ysf-reflector/deploy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ restartService }),
+    });
+    if (!res.ok) {
+      showNotice('Failed to write YSFReflector.ini');
+      return null;
+    }
+    const result = (await res.json()) as DeployConfigResult;
+    await fetchSnapshot();
+    showNotice(
+      result.warnings.length > 0
+        ? 'YSFReflector applied with warnings'
+        : 'Wrote YSFReflector.ini & applied service state'
+    );
+    return result;
+  };
+
+  const handleImportYsfReflector = async (): Promise<{ ok: boolean; error?: string }> => {
+    const res = await authFetch('/api/ysf-reflector/import', { method: 'POST' });
+    if (!res.ok) {
+      let errMsg = 'Unable to import YSFReflector.ini from host';
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body?.error) errMsg = body.error;
+      } catch {
+        // Fallback
+      }
+      showNotice(errMsg);
+      return { ok: false, error: errMsg };
+    }
+    const imported = (await res.json()) as YsfReflectorConfig;
+    setSnapshot((prev) => (prev ? { ...prev, ysfReflector: imported } : prev));
+    showNotice('Imported /etc/YSFReflector/YSFReflector.ini from host');
     return { ok: true };
   };
 
@@ -1243,6 +1393,26 @@ export default function App() {
                       />
                     )}
 
+                    {advancedSubTab === 'p25-reflector' && (
+                      <P25ReflectorView
+                        host={snapshot.host}
+                        config={snapshot.p25Reflector}
+                        onSaveConfig={handleSaveP25Reflector}
+                        onDeployConfig={handleDeployP25Reflector}
+                        onImportFromHost={handleImportP25Reflector}
+                      />
+                    )}
+
+                    {advancedSubTab === 'ysf-reflector' && (
+                      <YsfReflectorView
+                        host={snapshot.host}
+                        config={snapshot.ysfReflector}
+                        onSaveConfig={handleSaveYsfReflector}
+                        onDeployConfig={handleDeployYsfReflector}
+                        onImportFromHost={handleImportYsfReflector}
+                      />
+                    )}
+
                     {advancedSubTab === 'services' && (
                       <ServicesLogsView
                         host={snapshot.host}
@@ -1270,8 +1440,10 @@ export default function App() {
                         station={snapshot.station}
                         bridges={snapshot.bridges}
                         options={snapshot.installer}
+                        analogReflectorEnableAtBoot={Boolean(snapshot.analogReflector.enableAtBoot)}
                         onUpdateOptions={handleUpdateInstaller}
                         onDeployConfigs={handleDeployConfigs}
+                        onRefreshSnapshot={fetchSnapshot}
                       />
                     )}
                   </div>

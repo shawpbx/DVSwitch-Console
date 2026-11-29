@@ -163,6 +163,20 @@ export interface InstallerOptions {
   vocoderDevicePath: string;
 }
 
+export interface InstallerPackageStatus {
+  key: string;
+  optionKey: keyof InstallerOptions;
+  label: string;
+  pkg: string;
+  unit: string;
+  kind: 'apt' | 'source';
+  installed: boolean;
+  installedVersion: string | null;
+  candidateVersion: string | null;
+  updateAvailable: boolean;
+  bootEnabled?: boolean;
+}
+
 export interface AudioStreamTelemetry {
   bridgeId: string;
   state: StreamState;
@@ -323,6 +337,7 @@ export interface AnalogReflectorAbBridge {
 }
 
 export interface AnalogReflectorConfig {
+  enableAtBoot?: boolean;
   nodeName: string;
   dmrID: string;
   abAddress: string;
@@ -344,12 +359,42 @@ export interface AnalogReflectorConfig {
   abBridges: AnalogReflectorAbBridge[];
 }
 
+export interface P25ReflectorConfig {
+  enableAtBoot: boolean;
+  daemon: boolean;
+  port: number;
+  idLookupName: string;
+  idLookupTime: number;
+  displayLevel: number;
+  fileLevel: number;
+  filePath: string;
+  fileRoot: string;
+  debug: boolean;
+}
+
+export interface YsfReflectorConfig {
+  enableAtBoot: boolean;
+  daemon: boolean;
+  name: string;
+  description: string;
+  port: number;
+  displayLevel: number;
+  fileLevel: number;
+  filePath: string;
+  fileRoot: string;
+  debug: boolean;
+  blockListFile: string;
+  blockListTime: number;
+}
+
 export interface ConsoleSnapshot {
   host: HostEnvironment;
   station: StationIdentity;
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
   analogReflector: AnalogReflectorConfig;
+  p25Reflector: P25ReflectorConfig;
+  ysfReflector: YsfReflectorConfig;
   installer: InstallerOptions;
   services: ServiceUnit[];
   heard: HeardEntry[];
