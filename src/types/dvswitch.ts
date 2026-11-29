@@ -11,13 +11,59 @@ export type StreamState = 'idle' | 'rx' | 'tx' | 'transcoding';
 export interface StationIdentity {
   callsign: string;
   dmrId: string;
+  nxdnId?: string;
   repeaterSuffix: string;
+  ysfSuffix?: string;
+  zipCode?: string;
   location: string;
   gridSquare: string;
   latitude: number;
   longitude: number;
   rxFrequency: number;
   txFrequency: number;
+  configured?: boolean;
+}
+
+export interface AuthStatusResponse {
+  needsSetup: boolean;
+  envManaged: boolean;
+  authenticated: boolean;
+  username: string | null;
+  stationConfigured: boolean;
+}
+
+export interface CallsignRadioIdEntry {
+  id: string;
+  callsign: string;
+  name: string;
+  city: string;
+  state: string;
+  country: string;
+}
+
+export interface CallsignLookupResult {
+  callsign: string;
+  found: boolean;
+  dmrId: string | null;
+  nxdnId: string | null;
+  dmrEntries: CallsignRadioIdEntry[];
+  nxdnEntries: CallsignRadioIdEntry[];
+  name: string;
+  city: string;
+  state: string;
+  country: string;
+  location: string;
+}
+
+export interface ZipLookupResult {
+  zipCode: string;
+  country: string;
+  placeName: string;
+  state: string;
+  location: string;
+  gridSquare: string;
+  latitude: number;
+  longitude: number;
 }
 
 export type AnalogAudioMode =

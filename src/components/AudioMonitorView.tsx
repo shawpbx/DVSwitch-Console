@@ -14,6 +14,7 @@ import type {
   HeardEntry,
 } from '../types/dvswitch';
 import { getBridgeInstanceSlug, isLocalAslBridge } from '../lib/generators';
+import { authFetch } from '../lib/auth';
 import { AudioScopeCanvas } from './AudioScopeCanvas';
 
 interface AudioMonitorViewProps {
@@ -186,7 +187,7 @@ function BridgeAudioMonitorPanel({
       }
 
       try {
-        const res = await fetch(
+        const res = await authFetch(
           `/api/bridges/${encodeURIComponent(bridge.id)}/audio-stream`,
           { signal: controller.signal }
         );

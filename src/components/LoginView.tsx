@@ -1,0 +1,225 @@
+import { useState } from 'react';
+import { Eye, EyeOff, KeyRound, Lock, Radio, ShieldCheck, UserPlus } from 'lucide-react';
+import { setAuthToken } from '../lib/auth';
+
+interface LoginViewProps {
+  needsSetup: boolean;
+  envManaged: boolean;
+  onAuthenticated: (result: { username: string; stationConfigured: boolean }) => void;
+}
+
+export function LoginView({
+  needsSetup,
+  envManaged,
+  onAuthenticated,
+}: LoginViewProps) {
+  const [username, setUsername] = useState('admin');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+
+    const cleanUser = username.trim();
+    if (!cleanUser) {
+      setError('Enter a username.');
+      return;
+    }
+    if (!password) {
+      setError('Enter a password.');
+      return;
+    }
+
+    if (needsSetup) {
+      if (password.length < 8) {
+        setError('Admin password must be at least 8 characters.');
+        return;
+      }
+      if (password !== confirmPassword) {
+        setError('Passwords do not match.');
+        return;
+      }
+    }
+
+    setSubmitting(true);
+    try {
+      const endpoint = needsSetup ? '/api/auth/setup' : '/api/auth/login';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: cleanUser, password }),
+      });
+
+      const body = (await res.json().catch(() => ({}))) as {
+        token?: string;
+        username?: string;
+        stationConfigured?: boolean;
+        error?: string;
+      };
+
+      if (!res.ok || !body.token) {
+        setError(body.error ?? (needsSetup ? 'Unable to initialize admin account.' : 'Invalid username or password.'));
+        return;
+      }
+
+      setAuthToken(body.token);
+      setPassword('');
+      setConfirmPassword('');
+      onAuthenticated({
+        username: body.username ?? cleanUser,
+        stationConfigured: Boolean(body.stationConfigured),
+      });
+    } catch {
+      setError('Unable to reach the DVSwitch backend server.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#0B0F14] text-[#EEF2F6] flex flex-col items-center justify-center px-4 py-10">
+      <div className="w-full max-w-md space-y-6">
+        {/* Console Brand Header */}
+        <div className="flex items-center gap-3">
+          <div className="flex h-10 w-10 items-center justify-center rounded-md border border-[#222B38] bg-[#11161D] text-[#38BDF8]">
+            <Radio className="h-5 w-5" />
+          </div>
+          <div>
+            <h1 className="font-display text-lg font-bold tracking-tight text-[#EEF2F6]">
+              DVSwitch Console
+            </h1>
+            <p className="font-mono text-xs text-[#94A3B8]">
+              Digital Voice Bridge &amp; AllStarLink 3 Controller
+            </p>
+          </div>
+        </div>
+
+        {/* Auth Card */}
+        <form
+          onSubmit={handleSubmit}
+          className="rounded-md border border-[#222B38] bg-[#11161D] p-6 space-y-5"
+        >
+          <div className="border-b border-[#1E2734] pb-4">
+            <div className="flex items-center gap-2 text-sm font-semibold text-[#EEF2F6]">
+              {needsSetup ? (
+                <>
+                  <UserPlus className="h-4 w-4 text-[#38BDF8]" />
+                  <span>Create Console Admin Account</span>
+                </>
+              ) : (
+                <>
+                  <Lock className="h-4 w-4 text-[#38BDF8]" />
+                  <span>Operator Sign In</span>
+                </>
+              )}
+            </div>
+            <p className="mt-1 text-xs text-[#94A3B8]">
+              {needsSetup
+                ? 'Set an administrator username and password to secure this DVSwitch console before configuring your station.'
+                : envManaged
+                ? 'Authentication is managed by the server DVSWITCH_ADMIN_PASSWORD environment variable.'
+                : 'Sign in with your console administrator credentials to access bridges, audio monitors, and system settings.'}
+            </p>
+          </div>
+
+          {error && (
+            <div
+              role="alert"
+              className="rounded-md border border-[#DC2626]/50 bg-[#261114] px-3.5 py-2.5 text-xs text-[#FCA5A5]"
+            >
+              {error}
+            </div>
+          )}
+
+          <div className="space-y-4">
+            <div>
+              <label htmlFor="login-username" className="block text-xs text-[#94A3B8]">
+                Username
+              </label>
+              <input
+                id="login-username"
+                type="text"
+                autoComplete="username"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="admin"
+                required
+                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="login-password" className="block text-xs text-[#94A3B8]">
+                Password
+              </label>
+              <div className="relative mt-1.5">
+                <input
+                  id="login-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete={needsSetup ? 'new-password' : 'current-password'}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder={needsSetup ? 'Minimum 8 characters' : 'Enter password'}
+                  required
+                  className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 pr-10 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#64748B] hover:text-[#CBD5E1] cursor-pointer"
+                >
+                  {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+            </div>
+
+            {needsSetup && (
+              <div>
+                <label htmlFor="login-confirm-password" className="block text-xs text-[#94A3B8]">
+                  Confirm Password
+                </label>
+                <input
+                  id="login-confirm-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Re-enter password"
+                  required
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+            )}
+          </div>
+
+          <button
+            type="submit"
+            disabled={submitting}
+            className="flex w-full items-center justify-center gap-2 rounded-md bg-[#0284C7] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 transition-colors cursor-pointer"
+          >
+            {needsSetup ? (
+              <>
+                <ShieldCheck className="h-4 w-4" />
+                <span>{submitting ? 'Creating Account...' : 'Create Admin Account & Continue'}</span>
+              </>
+            ) : (
+              <>
+                <KeyRound className="h-4 w-4" />
+                <span>{submitting ? 'Signing In...' : 'Sign In to Console'}</span>
+              </>
+            )}
+          </button>
+        </form>
+
+        <p className="text-center font-mono text-[11px] text-[#64748B]">
+          Session tokens are held in memory only and cleared on sign out.
+        </p>
+      </div>
+    </div>
+  );
+}

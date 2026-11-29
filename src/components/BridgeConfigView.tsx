@@ -22,6 +22,7 @@ import {
   getMmdvmBridgeFileName,
   getYsfCallsignParts,
 } from '../lib/generators';
+import { authFetch, downloadAuthenticatedFile } from '../lib/auth';
 
 interface BridgeConfigViewProps {
   station: StationIdentity;
@@ -102,7 +103,7 @@ export function BridgeConfigView({
   const loadHostDirectory = useCallback(async (mode: DirectoryMode, refresh = false) => {
     setLoadingHostMode(mode);
     try {
-      const res = await fetch(`/api/hosts/${mode}${refresh ? '?refresh=1' : ''}`);
+      const res = await authFetch(`/api/hosts/${mode}${refresh ? '?refresh=1' : ''}`);
       if (!res.ok) return;
       const data = (await res.json()) as HostDirectoryState;
       setHostDirectories((prev) => ({ ...prev, [mode]: data }));
@@ -120,7 +121,7 @@ export function BridgeConfigView({
   const handleSyncAllHosts = async () => {
     setSyncingAllHosts(true);
     try {
-      await fetch('/api/hosts/sync-all', { method: 'POST' });
+      await authFetch('/api/hosts/sync-all', { method: 'POST' });
       await Promise.all(SUPPORTED_HOST_MODES.map((m) => loadHostDirectory(m, false)));
     } finally {
       setSyncingAllHosts(false);
@@ -244,15 +245,20 @@ export function BridgeConfigView({
 
         <div className="flex flex-wrap items-center gap-2">
           {SUPPORTED_HOST_MODES.map((mode) => (
-            <a
+            <button
               key={mode}
-              href={`/api/hosts/${mode}/download`}
-              download={mode === 'DMR' ? 'DMR_Hosts.txt' : `${mode}Hosts.txt`}
-              className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] whitespace-nowrap shrink-0"
+              type="button"
+              onClick={() =>
+                void downloadAuthenticatedFile(
+                  `/api/hosts/${mode}/download`,
+                  mode === 'DMR' ? 'DMR_Hosts.txt' : `${mode}Hosts.txt`
+                )
+              }
+              className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Download className="h-3 w-3 text-[#94A3B8]" />
               <span>{mode === 'DMR' ? 'BM DMR' : `${mode}Hosts.txt`}</span>
-            </a>
+            </button>
           ))}
 
           <button
@@ -642,14 +648,19 @@ export function BridgeConfigView({
                         />
                         <span>Update List</span>
                       </button>
-                      <a
-                        href={`/api/hosts/${activeDirMode}/download`}
-                        download={activeDirectory?.fileName ?? `${activeDirMode}Hosts.txt`}
-                        className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8]"
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void downloadAuthenticatedFile(
+                            `/api/hosts/${activeDirMode}/download`,
+                            activeDirectory?.fileName ?? `${activeDirMode}Hosts.txt`
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
                       >
                         <Download className="h-3 w-3" />
                         <span>Download {activeDirectory?.fileName ?? `${activeDirMode}Hosts.txt`}</span>
-                      </a>
+                      </button>
                     </div>
                   </div>
 

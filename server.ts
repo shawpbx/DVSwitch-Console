@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,7 +14,10 @@ import type {
   AnalogReflectorAslBridge,
   AnalogReflectorConfig,
   AudioStreamTelemetry,
+  AuthStatusResponse,
   BridgeConfig,
+  CallsignLookupResult,
+  CallsignRadioIdEntry,
   ConsoleSnapshot,
   DeployConfigResult,
   HeardEntry,
@@ -23,6 +27,7 @@ import type {
   LogEntry,
   ServiceUnit,
   StationIdentity,
+  ZipLookupResult,
 } from './src/types/dvswitch.ts';
 import {
   generateAllRemoteAslRptConf,
@@ -246,7 +251,147 @@ function detectHostEnvironment(): HostEnvironment {
   };
 }
 
+interface StoredAuthRecord {
+  username: string;
+  passwordHash: string;
+  updatedAt: string;
+}
+
+interface ActiveSession {
+  username: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const LOGIN_WINDOW_MS = 5 * 60 * 1000;
+const MAX_LOGIN_FAILURES = 15;
+
+const activeSessions = new Map<string, ActiveSession>();
+const loginFailures = new Map<string, { count: number; resetAt: number }>();
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function verifyEnvPassword(input: string, expected: string): boolean {
+  const inputDigest = crypto.createHash('sha256').update(input, 'utf8').digest();
+  const expectedDigest = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(inputDigest, expectedDigest);
+}
+
+function createSession(username: string): string {
+  const now = Date.now();
+  // Prune expired sessions
+  for (const [key, sess] of activeSessions.entries()) {
+    if (sess.expiresAt <= now) {
+      activeSessions.delete(key);
+    }
+  }
+  const token = crypto.randomBytes(32).toString('hex');
+  activeSessions.set(token, {
+    username,
+    createdAt: now,
+    expiresAt: now + SESSION_TTL_MS,
+  });
+  return token;
+}
+
+function extractBearerToken(req: express.Request): string | null {
+  const header = req.headers.authorization;
+  if (typeof header !== 'string') return null;
+  const match = header.match(/^Bearer\s+([A-Za-z0-9._-]{32,128})$/);
+  return match ? match[1] : null;
+}
+
+function getSessionFromRequest(req: express.Request): ActiveSession | null {
+  const token = extractBearerToken(req);
+  if (!token) return null;
+  const session = activeSessions.get(token);
+  if (!session) return null;
+  if (session.expiresAt <= Date.now()) {
+    activeSessions.delete(token);
+    return null;
+  }
+  return session;
+}
+
+function isLoginRateLimited(clientKey: string): boolean {
+  const now = Date.now();
+  const entry = loginFailures.get(clientKey);
+  if (!entry) return false;
+  if (entry.resetAt <= now) {
+    loginFailures.delete(clientKey);
+    return false;
+  }
+  return entry.count >= MAX_LOGIN_FAILURES;
+}
+
+function recordLoginFailure(clientKey: string) {
+  const now = Date.now();
+  const entry = loginFailures.get(clientKey);
+  if (!entry || entry.resetAt <= now) {
+    loginFailures.set(clientKey, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function clearLoginFailures(clientKey: string) {
+  loginFailures.delete(clientKey);
+}
+
+function isStationConfigured(station: StationIdentity): boolean {
+  const hasCore = Boolean(station.callsign?.trim() && station.dmrId?.trim());
+  if (!hasCore) return false;
+  if (typeof station.configured === 'boolean') {
+    return station.configured;
+  }
+  const cleanCall = station.callsign.trim().toUpperCase();
+  const cleanDmr = station.dmrId.trim();
+  return (
+    cleanCall !== 'W1AW' &&
+    cleanCall !== 'N0CALL' &&
+    cleanDmr !== '3100001' &&
+    cleanDmr !== '1234567'
+  );
+}
+
+function latLonToGridSquare(lat: number, lon: number): string {
+  const clampedLat = Math.max(-89.9999, Math.min(89.9999, lat));
+  const clampedLon = Math.max(-179.9999, Math.min(179.9999, lon));
+  const adjLon = clampedLon + 180;
+  const adjLat = clampedLat + 90;
+
+  const fieldLon = String.fromCharCode(65 + Math.floor(adjLon / 20));
+  const fieldLat = String.fromCharCode(65 + Math.floor(adjLat / 10));
+  const squareLon = Math.floor((adjLon % 20) / 2);
+  const squareLat = Math.floor(adjLat % 10);
+  const subLon = String.fromCharCode(97 + Math.floor(((adjLon % 2) / 2) * 24));
+  const subLat = String.fromCharCode(97 + Math.floor((adjLat % 1) * 24));
+
+  return `${fieldLon}${fieldLat}${squareLon}${squareLat}${subLon}${subLat}`;
+}
+
 function createInitialState(): {
+  auth: StoredAuthRecord | null;
   station: StationIdentity;
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
@@ -260,16 +405,21 @@ function createInitialState(): {
   const fmt = (msAgo: number) => new Date(now - msAgo).toISOString();
 
   return {
+    auth: null,
     station: {
-      callsign: 'W1AW',
-      dmrId: '3100001',
+      callsign: '',
+      dmrId: '',
+      nxdnId: '',
       repeaterSuffix: '11',
-      location: 'Newington, CT',
-      gridSquare: 'FN31pr',
+      ysfSuffix: 'RPT',
+      location: '',
+      gridSquare: '',
+      zipCode: '',
       latitude: 41.7147,
       longitude: -72.7272,
       rxFrequency: 444550000,
       txFrequency: 444550000,
+      configured: false,
     },
     bridges: [
       {
@@ -719,9 +869,42 @@ function loadState() {
             // Non-fatal fallback to defaults
           }
         }
+        const mergedStationRaw: StationIdentity = {
+          ...defaults.station,
+          ...(parsed.station ?? {}),
+          nxdnId: typeof parsed.station?.nxdnId === 'string' ? parsed.station.nxdnId : '',
+          ysfSuffix:
+            typeof parsed.station?.ysfSuffix === 'string'
+              ? parsed.station.ysfSuffix
+              : defaults.station.ysfSuffix,
+          zipCode: typeof parsed.station?.zipCode === 'string' ? parsed.station.zipCode : '',
+          configured:
+            typeof parsed.station?.configured === 'boolean'
+              ? parsed.station.configured
+              : undefined,
+        };
+        const mergedStation: StationIdentity = {
+          ...mergedStationRaw,
+          configured: isStationConfigured(mergedStationRaw),
+        };
+        const loadedAuth: StoredAuthRecord | null =
+          parsed.auth &&
+          typeof parsed.auth.username === 'string' &&
+          typeof parsed.auth.passwordHash === 'string'
+            ? {
+                username: parsed.auth.username,
+                passwordHash: parsed.auth.passwordHash,
+                updatedAt:
+                  typeof parsed.auth.updatedAt === 'string'
+                    ? parsed.auth.updatedAt
+                    : new Date().toISOString(),
+              }
+            : null;
         return {
           ...defaults,
           ...parsed,
+          auth: loadedAuth,
+          station: mergedStation,
           bridges,
           allstar: mergedAllstar,
           analogReflector: mergedAnalogReflector,
@@ -2049,10 +2232,326 @@ async function startServer() {
     }
   }, 5000);
 
+  // --------------------------------------------------------------------------
+  // Authentication Endpoints (public) + Bearer Token Protection for /api/*
+  // --------------------------------------------------------------------------
+  app.get('/api/auth/status', (req, res) => {
+    const envPassword = (process.env.DVSWITCH_ADMIN_PASSWORD ?? '').trim();
+    const envManaged = envPassword.length > 0;
+    const needsSetup = !envManaged && !state.auth;
+    const session = getSessionFromRequest(req);
+    const payload: AuthStatusResponse = {
+      authenticated: Boolean(session),
+      needsSetup,
+      envManaged,
+      username: session?.username ?? null,
+      stationConfigured: session ? isStationConfigured(state.station) : false,
+    };
+    res.json(payload);
+  });
+
+  app.post('/api/auth/setup', (req, res) => {
+    const envPassword = (process.env.DVSWITCH_ADMIN_PASSWORD ?? '').trim();
+    if (envPassword.length > 0 || state.auth) {
+      res.status(409).json({
+        error: 'Admin login is already configured. Please sign in instead.',
+      });
+      return;
+    }
+
+    const body = req.body as { username?: unknown; password?: unknown };
+    const rawUser = typeof body?.username === 'string' ? body.username.trim() : 'admin';
+    const username = rawUser || 'admin';
+    const password = typeof body?.password === 'string' ? body.password : '';
+
+    if (!/^[a-zA-Z0-9._-]{2,32}$/.test(username)) {
+      res.status(400).json({
+        error: 'Username must be 2–32 characters using letters, numbers, dots, underscores, or hyphens.',
+      });
+      return;
+    }
+    if (password.length < 8 || password.length > 128) {
+      res.status(400).json({
+        error: 'Password must be between 8 and 128 characters.',
+      });
+      return;
+    }
+
+    state.auth = {
+      username,
+      passwordHash: hashPassword(password),
+      updatedAt: new Date().toISOString(),
+    };
+    persistState();
+
+    const token = createSession(username);
+    appendLog('mmdvm_bridge.service', 'INFO', `Initialized console admin account (${username})`);
+    res.status(201).json({
+      token,
+      username,
+      stationConfigured: isStationConfigured(state.station),
+    });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const clientKey = req.ip || req.socket.remoteAddress || 'unknown';
+    if (isLoginRateLimited(clientKey)) {
+      res.status(429).json({
+        error: 'Too many failed sign-in attempts. Wait a few minutes and try again.',
+      });
+      return;
+    }
+
+    const body = req.body as { username?: unknown; password?: unknown };
+    const username = typeof body?.username === 'string' ? body.username.trim() : '';
+    const password = typeof body?.password === 'string' ? body.password : '';
+
+    if (!username || !password) {
+      res.status(400).json({ error: 'Username and password are required.' });
+      return;
+    }
+
+    const envPassword = (process.env.DVSWITCH_ADMIN_PASSWORD ?? '').trim();
+    const envUser = (process.env.DVSWITCH_ADMIN_USER ?? '').trim() || 'admin';
+
+    if (envPassword.length > 0) {
+      const userOk = username.toLowerCase() === envUser.toLowerCase();
+      const passOk = verifyEnvPassword(password, envPassword);
+      if (!userOk || !passOk) {
+        recordLoginFailure(clientKey);
+        res.status(401).json({ error: 'Invalid username or password.' });
+        return;
+      }
+      clearLoginFailures(clientKey);
+      const token = createSession(envUser);
+      res.json({
+        token,
+        username: envUser,
+        stationConfigured: isStationConfigured(state.station),
+      });
+      return;
+    }
+
+    if (!state.auth) {
+      res.status(409).json({
+        error: 'Admin account has not been initialized yet. Create your admin account first.',
+      });
+      return;
+    }
+
+    const userOk = username.toLowerCase() === state.auth.username.toLowerCase();
+    const passOk = verifyPassword(password, state.auth.passwordHash);
+    if (!userOk || !passOk) {
+      recordLoginFailure(clientKey);
+      res.status(401).json({ error: 'Invalid username or password.' });
+      return;
+    }
+
+    clearLoginFailures(clientKey);
+    const token = createSession(state.auth.username);
+    res.json({
+      token,
+      username: state.auth.username,
+      stationConfigured: isStationConfigured(state.station),
+    });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const token = extractBearerToken(req);
+    if (token) {
+      activeSessions.delete(token);
+    }
+    res.json({ ok: true });
+  });
+
+  // Require valid Bearer session for all remaining /api/* routes
+  app.use('/api', (req, res, next) => {
+    const session = getSessionFromRequest(req);
+    if (!session) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    next();
+  });
+
+  // --------------------------------------------------------------------------
+  // Station Lookup Helpers (RadioID DMR/NXDN + Zippopotam Zip -> Grid Square)
+  // --------------------------------------------------------------------------
+  app.get('/api/lookup/callsign/:callsign', async (req, res) => {
+    const clean = String(req.params.callsign ?? '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '');
+    if (!/^[A-Z0-9]{3,10}$/.test(clean)) {
+      res.status(400).json({ error: 'Enter a valid amateur radio callsign (3–10 alphanumeric characters).' });
+      return;
+    }
+
+    interface RadioIdRow {
+      id?: number | string;
+      callsign?: string;
+      fname?: string;
+      surname?: string;
+      name?: string;
+      city?: string;
+      state?: string;
+      country?: string;
+    }
+
+    const fetchRadioId = async (kind: 'dmr' | 'nxdn'): Promise<CallsignRadioIdEntry[]> => {
+      const endpoint =
+        kind === 'dmr'
+          ? `https://radioid.net/api/dmr/user/?callsign=${encodeURIComponent(clean)}`
+          : `https://radioid.net/api/nxdn/user/?callsign=${encodeURIComponent(clean)}`;
+      const response = await fetch(endpoint, {
+        headers: { Accept: 'application/json', 'User-Agent': 'DVSwitch-Console/1.0' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!response.ok) return [];
+      const data = (await response.json()) as { results?: RadioIdRow[] };
+      if (!Array.isArray(data?.results)) return [];
+      const seen = new Set<string>();
+      const entries: CallsignRadioIdEntry[] = [];
+      for (const row of data.results) {
+        const idStr = String(row.id ?? '').replace(/\D/g, '');
+        if (!idStr || seen.has(idStr)) continue;
+        seen.add(idStr);
+        const fullName = [row.fname, row.surname].filter(Boolean).join(' ').trim() || row.name?.trim() || '';
+        entries.push({
+          id: idStr,
+          callsign: String(row.callsign ?? clean).trim().toUpperCase(),
+          name: fullName,
+          city: String(row.city ?? '').trim(),
+          state: String(row.state ?? '').trim(),
+          country: String(row.country ?? '').trim(),
+        });
+      }
+      return entries;
+    };
+
+    try {
+      const [dmrRes, nxdnRes] = await Promise.allSettled([
+        fetchRadioId('dmr'),
+        fetchRadioId('nxdn'),
+      ]);
+
+      const dmrEntries = dmrRes.status === 'fulfilled' ? dmrRes.value : [];
+      const nxdnEntries = nxdnRes.status === 'fulfilled' ? nxdnRes.value : [];
+      const primary = dmrEntries[0] ?? nxdnEntries[0] ?? null;
+
+      const locationParts = primary
+        ? [primary.city, primary.state || primary.country].filter(Boolean)
+        : [];
+
+      const payload: CallsignLookupResult = {
+        callsign: clean,
+        found: dmrEntries.length > 0 || nxdnEntries.length > 0,
+        dmrId: dmrEntries[0]?.id ?? null,
+        nxdnId: nxdnEntries[0]?.id ?? null,
+        dmrEntries,
+        nxdnEntries,
+        name: primary?.name ?? '',
+        city: primary?.city ?? '',
+        state: primary?.state ?? '',
+        country: primary?.country ?? '',
+        location: locationParts.join(', '),
+      };
+      res.json(payload);
+    } catch {
+      res.status(502).json({
+        error: 'Unable to reach RadioID.net right now. You can still enter your DMR and NXDN IDs manually.',
+      });
+    }
+  });
+
+  app.get('/api/lookup/zipcode', async (req, res) => {
+    const rawZip = typeof req.query.zip === 'string' ? req.query.zip.trim() : '';
+    const rawCountry =
+      typeof req.query.country === 'string' ? req.query.country.trim().toLowerCase() : 'us';
+
+    if (!/^[A-Za-z0-9 -]{3,12}$/.test(rawZip)) {
+      res.status(400).json({ error: 'Enter a valid postal / ZIP code (e.g. 06111 or 90210).' });
+      return;
+    }
+    if (!/^[a-z]{2}$/.test(rawCountry)) {
+      res.status(400).json({ error: 'Country must be a 2-letter ISO code (e.g. us, ca, gb).' });
+      return;
+    }
+
+    // For Canadian postal codes, Zippopotam indexes by the 3-char FSA prefix (e.g. K1A)
+    const normalizedZip =
+      rawCountry === 'ca' ? rawZip.replace(/\s+/g, '').slice(0, 3).toUpperCase() : rawZip;
+
+    try {
+      const endpoint = `https://api.zippopotam.us/${rawCountry}/${encodeURIComponent(normalizedZip)}`;
+      const response = await fetch(endpoint, {
+        headers: { Accept: 'application/json', 'User-Agent': 'DVSwitch-Console/1.0' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (response.status === 404) {
+        res.status(404).json({ error: `No location found for postal code "${rawZip}" (${rawCountry.toUpperCase()}).` });
+        return;
+      }
+      if (!response.ok) {
+        res.status(502).json({ error: 'Postal code lookup service returned an error.' });
+        return;
+      }
+
+      const data = (await response.json()) as {
+        'post code'?: string;
+        country?: string;
+        places?: Array<{
+          'place name'?: string;
+          longitude?: string;
+          latitude?: string;
+          state?: string;
+          'state abbreviation'?: string;
+        }>;
+      };
+
+      const place = Array.isArray(data.places) ? data.places[0] : undefined;
+      if (!place) {
+        res.status(404).json({ error: `No coordinates available for postal code "${rawZip}".` });
+        return;
+      }
+
+      const lat = Number(place.latitude);
+      const lon = Number(place.longitude);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+        res.status(502).json({ error: 'Postal lookup returned invalid coordinates.' });
+        return;
+      }
+
+      const city = String(place['place name'] ?? '').trim();
+      const region = String(place['state abbreviation'] || place.state || '').trim();
+      const location = [city, region || data.country || ''].filter(Boolean).join(', ');
+      const gridSquare = latLonToGridSquare(lat, lon);
+
+      const payload: ZipLookupResult = {
+        zipCode: rawZip,
+        country: rawCountry.toUpperCase(),
+        placeName: city,
+        state: region,
+        location,
+        latitude: Number(lat.toFixed(4)),
+        longitude: Number(lon.toFixed(4)),
+        gridSquare,
+      };
+      res.json(payload);
+    } catch {
+      res.status(502).json({
+        error: 'Unable to reach postal code lookup service right now. You can enter Grid Square manually.',
+      });
+    }
+  });
+
   app.get('/api/state', (_req, res) => {
     const snapshot: ConsoleSnapshot = {
       host: hostEnv,
-      station: state.station,
+      station: {
+        ...state.station,
+        configured: isStationConfigured(state.station),
+      },
       bridges: state.bridges,
       allstar: state.allstar,
       analogReflector: state.analogReflector,
@@ -2486,16 +2985,42 @@ async function startServer() {
     }
 
     const prev = { ...state.station };
+    const nextCallsign =
+      typeof body.callsign === 'string'
+        ? body.callsign.trim().toUpperCase().replace(/[^A-Z0-9/-]/g, '').slice(0, 12)
+        : state.station.callsign;
+    const nextDmrId =
+      typeof body.dmrId === 'string'
+        ? body.dmrId.replace(/\D/g, '').slice(0, 9)
+        : state.station.dmrId;
+
+    if (!nextCallsign || !nextDmrId) {
+      res.status(400).json({ error: 'Station Callsign and DMR / CCS7 ID are required.' });
+      return;
+    }
+
     const next: StationIdentity = {
       ...state.station,
-      callsign: typeof body.callsign === 'string' ? body.callsign.trim().toUpperCase().slice(0, 12) : state.station.callsign,
-      dmrId: typeof body.dmrId === 'string' ? body.dmrId.replace(/\D/g, '').slice(0, 9) : state.station.dmrId,
+      callsign: nextCallsign,
+      dmrId: nextDmrId,
+      nxdnId:
+        typeof body.nxdnId === 'string'
+          ? body.nxdnId.replace(/\D/g, '').slice(0, 7)
+          : state.station.nxdnId ?? '',
       repeaterSuffix:
         typeof body.repeaterSuffix === 'string'
           ? body.repeaterSuffix.replace(/\D/g, '').slice(0, 2)
           : state.station.repeaterSuffix,
+      ysfSuffix:
+        typeof body.ysfSuffix === 'string'
+          ? body.ysfSuffix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3)
+          : state.station.ysfSuffix ?? 'RPT',
       location: typeof body.location === 'string' ? body.location.trim().slice(0, 64) : state.station.location,
       gridSquare: typeof body.gridSquare === 'string' ? body.gridSquare.trim().slice(0, 10) : state.station.gridSquare,
+      zipCode:
+        typeof body.zipCode === 'string'
+          ? body.zipCode.trim().slice(0, 16)
+          : state.station.zipCode ?? '',
       latitude: typeof body.latitude === 'number' && Number.isFinite(body.latitude) ? body.latitude : state.station.latitude,
       longitude: typeof body.longitude === 'number' && Number.isFinite(body.longitude) ? body.longitude : state.station.longitude,
       rxFrequency:
@@ -2506,13 +3031,14 @@ async function startServer() {
         typeof body.txFrequency === 'number' && Number.isFinite(body.txFrequency)
           ? body.txFrequency
           : state.station.txFrequency,
+      configured: true,
     };
 
     state.station = next;
 
     // Cascade Station ID defaults to any module fields that still hold previous defaults or placeholders
     if (next.callsign && next.callsign !== prev.callsign) {
-      const oldIdRecs = new Set(['', `|i${prev.callsign}/R`, `|i${prev.callsign}`]);
+      const oldIdRecs = new Set(['', '|iW1AW/R', '|iN0CALL/R', `|i${prev.callsign}/R`, `|i${prev.callsign}`]);
       const nextIdRec = `|i${next.callsign}/R`;
       if (Array.isArray(state.allstar.nodes)) {
         state.allstar.nodes = state.allstar.nodes.map((node) =>
@@ -2525,36 +3051,40 @@ async function startServer() {
         state.allstar.idRecording = nextIdRec;
       }
 
-      const oldEchoCalls = new Set(['', `${prev.callsign}-L`, prev.callsign]);
+      const oldEchoCalls = new Set(['', 'W1AW-L', 'N0CALL-L', `${prev.callsign}-L`, prev.callsign]);
       if (oldEchoCalls.has((state.allstar.echolink.callsign ?? '').trim().toUpperCase())) {
         state.allstar.echolink.callsign = `${next.callsign}-L`;
       }
-      const oldSysops = new Set(['', `${prev.callsign} Sysop`, prev.callsign]);
+      const oldSysops = new Set(['', 'Station Operator', `${prev.callsign} Sysop`, prev.callsign]);
       if (oldSysops.has((state.allstar.echolink.sysopName ?? '').trim())) {
         state.allstar.echolink.sysopName = `${next.callsign} Sysop`;
       }
 
-      const oldArNames = new Set(['', 'DVSwitch', prev.callsign]);
+      const oldArNames = new Set(['', 'DVSwitch', 'W1AW', prev.callsign]);
       if (oldArNames.has((state.analogReflector.nodeName ?? '').trim())) {
         state.analogReflector.nodeName = next.callsign;
       }
     }
 
     if (next.location && next.location !== prev.location) {
-      const oldQths = new Set(['', prev.location]);
+      const oldQths = new Set(['', 'Newington, CT', prev.location]);
       if (oldQths.has((state.allstar.echolink.qth ?? '').trim())) {
         state.allstar.echolink.qth = next.location;
       }
     }
 
     if (next.dmrId && next.dmrId !== prev.dmrId) {
-      const oldArIds = new Set(['', '1234567', prev.dmrId]);
+      const oldArIds = new Set(['', '1234567', '3100001', prev.dmrId]);
       if (oldArIds.has((state.analogReflector.dmrID ?? '').trim())) {
         state.analogReflector.dmrID = next.dmrId;
       }
     }
 
-    appendLog('mmdvm_bridge.service', 'INFO', `Updated station identity: ${state.station.callsign} (DMR ${state.station.dmrId}${state.station.repeaterSuffix})`);
+    appendLog(
+      'mmdvm_bridge.service',
+      'INFO',
+      `Updated station identity: ${state.station.callsign} (DMR ${state.station.dmrId}${state.station.repeaterSuffix}${state.station.nxdnId ? `, NXDN ${state.station.nxdnId}` : ''}${state.station.ysfSuffix ? `, YSF -${state.station.ysfSuffix}` : ''})`
+    );
     persistState();
     res.json(state.station);
   });

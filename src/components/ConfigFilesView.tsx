@@ -43,6 +43,7 @@ import {
   getMmdvmBridgeFileName,
   getYsfGatewayFileName,
 } from '../lib/generators';
+import { downloadAuthenticatedFile } from '../lib/auth';
 
 interface ConfigFilesViewProps {
   station: StationIdentity;
@@ -476,14 +477,19 @@ export function ConfigFilesView({
                     </>
                   )}
                 </button>
-                <a
-                  href={activeFile.downloadHref}
-                  download={activeFile.fileName}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] whitespace-nowrap"
+                <button
+                  type="button"
+                  onClick={() =>
+                    void downloadAuthenticatedFile(
+                      activeFile.downloadHref,
+                      activeFile.fileName
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] whitespace-nowrap cursor-pointer"
                 >
                   <Download className="h-3.5 w-3.5" />
                   <span>Download</span>
-                </a>
+                </button>
               </div>
             </div>
 

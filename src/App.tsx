@@ -3,6 +3,7 @@ import {
   Activity,
   BadgeCheck,
   FileCode2,
+  LogOut,
   Menu,
   Network,
   PhoneCall,
@@ -18,6 +19,7 @@ import type {
   AllStarConfig,
   AnalogReflectorConfig,
   AudioStreamTelemetry,
+  AuthStatusResponse,
   BridgeConfig,
   ConsoleSnapshot,
   DeployConfigResult,
@@ -36,16 +38,23 @@ import { InstallerView } from './components/InstallerView';
 import { ServicesLogsView } from './components/ServicesLogsView';
 import { StationIdView } from './components/StationIdView';
 import { ConfigFilesView } from './components/ConfigFilesView';
+import { LoginView } from './components/LoginView';
 import { getBridgeInstanceSlug } from './lib/generators';
+import {
+  authFetch,
+  clearAuthToken,
+  getAuthToken,
+  subscribeAuthExpired,
+} from './lib/auth';
 
 type PrimaryTab = 'monitor' | 'bridges' | 'analog-bridge' | 'asl-config';
 
 type AdvancedSubTab =
-  | 'analog-reflector'
-  | 'installer'
-  | 'services'
   | 'station-id'
-  | 'config-files';
+  | 'analog-reflector'
+  | 'services'
+  | 'config-files'
+  | 'installer';
 
 type WorkspaceTab = PrimaryTab | 'advanced';
 
@@ -88,16 +97,16 @@ const ADVANCED_SUB_TABS: {
   icon: typeof Activity;
 }[] = [
   {
+    id: 'station-id',
+    label: 'Station ID',
+    breadcrumb: 'Station Identity & Defaults',
+    icon: BadgeCheck,
+  },
+  {
     id: 'analog-reflector',
     label: 'Analog_Reflector',
     breadcrumb: 'Analog_Reflector (WebRTC & DVSwitch Mobile)',
     icon: Radio,
-  },
-  {
-    id: 'installer',
-    label: 'Debian 13 Installer',
-    breadcrumb: 'Debian 13 Trixie Installer',
-    icon: TerminalSquare,
   },
   {
     id: 'services',
@@ -106,23 +115,26 @@ const ADVANCED_SUB_TABS: {
     icon: Server,
   },
   {
-    id: 'station-id',
-    label: 'Station ID',
-    breadcrumb: 'Station Identity & Defaults',
-    icon: BadgeCheck,
-  },
-  {
     id: 'config-files',
     label: 'Configuration Files',
     breadcrumb: 'Live Generated Configuration Files',
     icon: FileCode2,
   },
+  {
+    id: 'installer',
+    label: 'Systems Installer',
+    breadcrumb: 'Systems Installer (Debian 13)',
+    icon: TerminalSquare,
+  },
 ];
 
 export default function App() {
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('monitor');
   const [monitorViewMode, setMonitorViewMode] = useState<'all' | 'single'>('all');
-  const [advancedSubTab, setAdvancedSubTab] = useState<AdvancedSubTab>('analog-reflector');
+  const [advancedSubTab, setAdvancedSubTab] = useState<AdvancedSubTab>('station-id');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [snapshot, setSnapshot] = useState<ConsoleSnapshot | null>(null);
   const [streams, setStreams] = useState<AudioStreamTelemetry[]>([]);
@@ -139,9 +151,53 @@ export default function App() {
     }, 3200);
   }, []);
 
-  const fetchSnapshot = useCallback(async () => {
+  const checkAuthStatus = useCallback(async () => {
+    setAuthLoading(true);
     try {
-      const res = await fetch('/api/state');
+      const token = getAuthToken();
+      const headers = new Headers();
+      if (token) {
+        headers.set('Authorization', `Bearer ${token}`);
+      }
+      const res = await fetch('/api/auth/status', { headers });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as AuthStatusResponse;
+      setAuthStatus(data);
+      setAuthError(null);
+    } catch (err) {
+      setAuthError(`Unable to connect to DVSwitch backend: ${(err as Error).message}`);
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkAuthStatus();
+  }, [checkAuthStatus]);
+
+  useEffect(() => {
+    return subscribeAuthExpired(() => {
+      setSnapshot(null);
+      setStreams([]);
+      setAuthStatus((prev) =>
+        prev
+          ? { ...prev, authenticated: false, username: null }
+          : {
+              authenticated: false,
+              needsSetup: false,
+              envManaged: false,
+              username: null,
+              stationConfigured: false,
+            }
+      );
+    });
+  }, []);
+
+  const fetchSnapshot = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await authFetch('/api/state');
+      if (res.status === 401) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as ConsoleSnapshot;
       setSnapshot(data);
@@ -157,59 +213,154 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    fetchSnapshot();
-  }, [fetchSnapshot]);
+    if (!authStatus?.authenticated) {
+      setSnapshot(null);
+      setStreams([]);
+      return;
+    }
+    void fetchSnapshot();
+  }, [authStatus?.authenticated, fetchSnapshot]);
 
-  // Real-time Server-Sent Events subscription for audio telemetry, Last Heard, services, and logs
+  // Authenticated Server-Sent Events stream for real-time audio telemetry, Last Heard, services, and logs
   useEffect(() => {
-    const es = new EventSource('/api/telemetry/stream');
-    es.onmessage = (event) => {
+    if (!authStatus?.authenticated) return;
+
+    let cancelled = false;
+    let retryTimer: number | null = null;
+    let activeController: AbortController | null = null;
+
+    const connect = async () => {
+      if (cancelled) return;
+      activeController = new AbortController();
       try {
-        const payload = JSON.parse(event.data) as {
-          streams: AudioStreamTelemetry[];
-          heard: HeardEntry[];
-          logs: LogEntry[];
-          services: ServiceUnit[];
-        };
-        setStreams(payload.streams);
-        setSnapshot((prev) =>
-          prev
-            ? {
-                ...prev,
-                heard: payload.heard,
-                logs: payload.logs,
-                services: payload.services,
-              }
-            : prev
-        );
+        const res = await authFetch('/api/telemetry/stream', {
+          headers: { Accept: 'text/event-stream' },
+          signal: activeController.signal,
+        });
+        if (!res.ok || !res.body) {
+          if (res.status === 401) return;
+          throw new Error(`HTTP ${res.status}`);
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!cancelled) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          let separatorIndex = buffer.indexOf('\n\n');
+          while (separatorIndex !== -1) {
+            const rawFrame = buffer.slice(0, separatorIndex);
+            buffer = buffer.slice(separatorIndex + 2);
+            separatorIndex = buffer.indexOf('\n\n');
+
+            const dataLine = rawFrame
+              .split('\n')
+              .find((line) => line.startsWith('data:'));
+            if (!dataLine) continue;
+            const jsonStr = dataLine.slice(5).trim();
+            if (!jsonStr) continue;
+            try {
+              const payload = JSON.parse(jsonStr) as {
+                streams: AudioStreamTelemetry[];
+                heard: HeardEntry[];
+                logs: LogEntry[];
+                services: ServiceUnit[];
+              };
+              setStreams(payload.streams);
+              setSnapshot((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      heard: payload.heard,
+                      logs: payload.logs,
+                      services: payload.services,
+                    }
+                  : prev
+              );
+            } catch {
+              // Ignore malformed frame
+            }
+          }
+        }
       } catch {
-        // Ignore malformed frame
+        // Reconnect below if not cancelled
+      }
+
+      if (!cancelled && getAuthToken()) {
+        retryTimer = window.setTimeout(() => {
+          void connect();
+        }, 2500);
       }
     };
 
+    void connect();
+
     return () => {
-      es.close();
+      cancelled = true;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+      }
+      activeController?.abort();
     };
-  }, []);
+  }, [authStatus?.authenticated]);
+
+  const handleAuthenticated = (result: { username: string; stationConfigured: boolean }) => {
+    setAuthStatus((prev) => ({
+      authenticated: true,
+      needsSetup: false,
+      envManaged: prev?.envManaged ?? false,
+      username: result.username,
+      stationConfigured: result.stationConfigured,
+    }));
+  };
+
+  const handleLogout = async () => {
+    try {
+      await authFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Ignore network errors on sign out
+    }
+    clearAuthToken();
+    setSnapshot(null);
+    setStreams([]);
+    setMobileNavOpen(false);
+    setAuthStatus((prev) =>
+      prev
+        ? { ...prev, authenticated: false, username: null }
+        : {
+            authenticated: false,
+            needsSetup: false,
+            envManaged: false,
+            username: null,
+            stationConfigured: false,
+          }
+    );
+  };
 
   const handleSaveStation = async (station: StationIdentity) => {
-    const res = await fetch('/api/station', {
+    const res = await authFetch('/api/station', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(station),
     });
     if (!res.ok) {
-      showNotice('Failed to save station identity');
+      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      showNotice(body.error ?? 'Failed to save station identity');
       return;
     }
     const updated = (await res.json()) as StationIdentity;
     setSnapshot((prev) => (prev ? { ...prev, station: updated } : prev));
+    setAuthStatus((prev) => (prev ? { ...prev, stationConfigured: true } : prev));
     await fetchSnapshot();
     showNotice(`Saved station ${updated.callsign} (DMR ${updated.dmrId})`);
   };
 
   const handleAddBridge = async (bridge: Partial<BridgeConfig>) => {
-    const res = await fetch('/api/bridges', {
+    const res = await authFetch('/api/bridges', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(bridge),
@@ -228,7 +379,7 @@ export default function App() {
   };
 
   const handleUpdateBridge = async (id: string, patch: Partial<BridgeConfig>) => {
-    const res = await fetch(`/api/bridges/${encodeURIComponent(id)}`, {
+    const res = await authFetch(`/api/bridges/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -251,7 +402,7 @@ export default function App() {
   };
 
   const handleDeleteBridge = async (id: string) => {
-    const res = await fetch(`/api/bridges/${encodeURIComponent(id)}`, {
+    const res = await authFetch(`/api/bridges/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
     if (!res.ok) {
@@ -283,7 +434,7 @@ export default function App() {
     talkgroup: string,
     talkgroupLabel?: string
   ) => {
-    const res = await fetch(`/api/bridges/${encodeURIComponent(id)}/tune`, {
+    const res = await authFetch(`/api/bridges/${encodeURIComponent(id)}/tune`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ talkgroup, talkgroupLabel }),
@@ -305,7 +456,7 @@ export default function App() {
   };
 
   const handleUpdateInstaller = async (patch: Partial<InstallerOptions>) => {
-    const res = await fetch('/api/installer/options', {
+    const res = await authFetch('/api/installer/options', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -318,7 +469,7 @@ export default function App() {
   const handleSaveAllStar = async (
     config: AllStarConfig
   ): Promise<{ ok: boolean; error?: string }> => {
-    const res = await fetch('/api/allstar', {
+    const res = await authFetch('/api/allstar', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(config),
@@ -358,7 +509,7 @@ export default function App() {
   const handleDeployAllStar = async (
     restartAsterisk = true
   ): Promise<DeployConfigResult | null> => {
-    const res = await fetch('/api/allstar/deploy', {
+    const res = await authFetch('/api/allstar/deploy', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ restartAsterisk }),
@@ -380,7 +531,7 @@ export default function App() {
   const handleSaveAnalogReflector = async (
     config: AnalogReflectorConfig
   ): Promise<{ ok: boolean; error?: string }> => {
-    const res = await fetch('/api/analog-reflector', {
+    const res = await authFetch('/api/analog-reflector', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(config),
@@ -405,7 +556,7 @@ export default function App() {
   const handleDeployAnalogReflector = async (
     restartService = true
   ): Promise<DeployConfigResult | null> => {
-    const res = await fetch('/api/analog-reflector/deploy', {
+    const res = await authFetch('/api/analog-reflector/deploy', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ restartService }),
@@ -425,7 +576,7 @@ export default function App() {
   };
 
   const handleImportAnalogReflector = async (): Promise<{ ok: boolean; error?: string }> => {
-    const res = await fetch('/api/analog-reflector/import', { method: 'POST' });
+    const res = await authFetch('/api/analog-reflector/import', { method: 'POST' });
     if (!res.ok) {
       let errMsg = 'Unable to import Analog_Reflector.json from host';
       try {
@@ -447,7 +598,7 @@ export default function App() {
     unit: string,
     action: 'start' | 'stop' | 'restart'
   ) => {
-    const res = await fetch(
+    const res = await authFetch(
       `/api/services/${encodeURIComponent(unit)}/${encodeURIComponent(action)}`,
       { method: 'POST' }
     );
@@ -470,7 +621,7 @@ export default function App() {
   const handleDeployConfigs = async (): Promise<DeployConfigResult | null> => {
     setDeployingConfigs(true);
     try {
-      const res = await fetch('/api/config/deploy', {
+      const res = await authFetch('/api/config/deploy', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ restartServices: true }),
@@ -496,6 +647,88 @@ export default function App() {
   const activeStreamCount = streams.filter((s) => s.state !== 'idle').length;
   const runningServices =
     snapshot?.services.filter((s) => s.status === 'running').length ?? 0;
+
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-[#0B0F14] text-[#EEF2F6] flex items-center justify-center px-6">
+        <div className="w-full max-w-md space-y-3">
+          <div className="h-10 rounded-md border border-[#222B38] bg-[#11161D] animate-pulse" />
+          <div className="h-44 rounded-md border border-[#222B38] bg-[#11161D] animate-pulse" />
+        </div>
+      </div>
+    );
+  }
+
+  if (authError || !authStatus) {
+    return (
+      <div className="min-h-screen bg-[#0B0F14] text-[#EEF2F6] flex items-center justify-center px-6">
+        <div className="w-full max-w-md rounded-md border border-[#DC2626]/50 bg-[#261114] p-6 text-sm text-[#FCA5A5]">
+          <div className="font-semibold text-[#FEE2E2]">Connection Error</div>
+          <p className="mt-1">{authError ?? 'Unable to verify authentication status.'}</p>
+          <button
+            type="button"
+            onClick={() => void checkAuthStatus()}
+            className="mt-4 rounded-md border border-[#DC2626] px-3.5 py-2 text-xs font-medium text-[#FEE2E2] hover:bg-[#DC2626]/20 cursor-pointer"
+          >
+            Retry Connection
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authStatus.authenticated) {
+    return (
+      <LoginView
+        needsSetup={authStatus.needsSetup}
+        envManaged={authStatus.envManaged}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
+  // Mandatory Station ID setup gate when Station ID has not been configured yet
+  if (snapshot && !snapshot.station.configured) {
+    return (
+      <div className="min-h-screen bg-[#0B0F14] text-[#EEF2F6] flex flex-col">
+        <header className="flex h-14 items-center justify-between gap-4 border-b border-[#222B38] bg-[#0E131A] px-6 shrink-0">
+          <div className="flex items-center gap-2 text-sm min-w-0">
+            <span className="font-display font-bold text-[#EEF2F6] whitespace-nowrap">
+              DVSwitch Console
+            </span>
+            <span className="text-[#475569]">/</span>
+            <span className="font-medium text-[#38BDF8] truncate">
+              Required Station ID Setup
+            </span>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            {authStatus.username && (
+              <span className="hidden sm:inline font-mono text-xs text-[#94A3B8]">
+                {authStatus.username}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        </header>
+        <main className="flex-1 overflow-y-auto px-6 py-8">
+          <div className="mx-auto max-w-[1040px]">
+            <StationIdView
+              station={snapshot.station}
+              onSaveStation={handleSaveStation}
+              onboardingMode
+            />
+          </div>
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#0B0F14] text-[#EEF2F6] flex">
@@ -633,11 +866,22 @@ export default function App() {
           </button>
         </div>
 
-        {/* Quiet Host & Station Summary */}
+        {/* Quiet Host & Station Summary + Sign Out */}
         {snapshot && (
           <div className="border-t border-[#222B38] px-5 py-4 text-xs space-y-2">
-            <div className="font-mono text-[#EEF2F6] font-semibold">
-              {snapshot.station.callsign} · {snapshot.station.dmrId}
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-mono text-[#EEF2F6] font-semibold truncate">
+                {snapshot.station.callsign} · {snapshot.station.dmrId}
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                title="Sign out"
+                className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#11161D] px-2 py-1 font-mono text-[11px] text-[#94A3B8] hover:border-[#38BDF8] hover:text-[#EEF2F6] shrink-0 cursor-pointer"
+              >
+                <LogOut className="h-3 w-3" />
+                <span>Sign Out</span>
+              </button>
             </div>
             <div className="font-mono text-[11px] text-[#94A3B8] tabular-nums">
               {runningServices}/{snapshot.services.length} daemons ·{' '}
@@ -775,7 +1019,7 @@ export default function App() {
                 );
               })}
             </nav>
-            <div className="border-t border-[#222B38] px-3 py-3">
+            <div className="border-t border-[#222B38] px-3 py-3 space-y-1">
               <button
                 type="button"
                 onClick={() => {
@@ -794,6 +1038,14 @@ export default function App() {
                   }`}
                 />
                 <span>Advanced Settings</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6] cursor-pointer"
+              >
+                <LogOut className="h-4 w-4 text-[#64748B]" />
+                <span>Sign Out</span>
               </button>
             </div>
           </aside>

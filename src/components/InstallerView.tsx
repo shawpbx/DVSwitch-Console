@@ -23,6 +23,7 @@ import {
   generateDebian13InstallerScript,
   isLocalAslBridge,
 } from '../lib/generators';
+import { authFetch, downloadAuthenticatedFile } from '../lib/auth';
 
 interface InstallerViewProps {
   host: HostEnvironment;
@@ -88,7 +89,7 @@ export function InstallerView({
     let active = true;
     const fetchJob = async () => {
       try {
-        const res = await fetch('/api/installer/run/status');
+        const res = await authFetch('/api/installer/run/status');
         if (!res.ok || !active) return;
         const data = (await res.json()) as InstallerRunState;
         setInstallJob(data);
@@ -199,7 +200,7 @@ export function InstallerView({
   const handleRunInstallerFromWebUi = async () => {
     setStartingInstall(true);
     try {
-      const res = await fetch('/api/installer/run', { method: 'POST' });
+      const res = await authFetch('/api/installer/run', { method: 'POST' });
       const data = (await res.json()) as InstallerRunState | { job?: InstallerRunState };
       if ('status' in data) {
         setInstallJob(data);
@@ -284,7 +285,7 @@ export function InstallerView({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="max-w-2xl">
             <h2 className="text-base font-semibold text-[#EEF2F6]">
-              Debian 13 (Trixie) WebUI Installer & Config Deployment
+              Systems Installer &amp; Config Deployment (Debian 13)
             </h2>
             <p className="mt-1.5 text-sm leading-relaxed text-[#94A3B8]">
               Install DVSwitch directly from this WebUI on Debian 13, or save and reload all{' '}
@@ -397,22 +398,32 @@ export function InstallerView({
                 </>
               )}
             </button>
-            <a
-              href="/api/config/dvswitch-webgui.service"
-              download="dvswitch-webgui.service"
-              className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] whitespace-nowrap shrink-0"
+            <button
+              type="button"
+              onClick={() =>
+                void downloadAuthenticatedFile(
+                  '/api/config/dvswitch-webgui.service',
+                  'dvswitch-webgui.service'
+                )
+              }
+              className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Download className="h-3 w-3" />
               <span>WebGUI Unit</span>
-            </a>
-            <a
-              href="/api/installer/script"
-              download="install-dvswitch-debian13.sh"
-              className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] whitespace-nowrap shrink-0"
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                void downloadAuthenticatedFile(
+                  '/api/installer/script',
+                  'install-dvswitch-debian13.sh'
+                )
+              }
+              className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Download className="h-3 w-3" />
               <span>Download .sh</span>
-            </a>
+            </button>
           </div>
         </div>
       </section>
@@ -682,14 +693,19 @@ export function InstallerView({
                   </>
                 )}
               </button>
-              <a
-                href="/api/installer/script"
-                download="install-dvswitch-debian13.sh"
-                className="inline-flex items-center gap-1.5 rounded bg-[#0284C7] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1]"
+              <button
+                type="button"
+                onClick={() =>
+                  void downloadAuthenticatedFile(
+                    '/api/installer/script',
+                    'install-dvswitch-debian13.sh'
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded bg-[#0284C7] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
               >
                 <Download className="h-3.5 w-3.5" />
                 <span>Download .sh</span>
-              </a>
+              </button>
             </div>
           </div>
 

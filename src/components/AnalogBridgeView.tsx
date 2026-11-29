@@ -33,6 +33,7 @@ import {
   getYsfStartupReflector,
   isLocalAslBridge,
 } from '../lib/generators';
+import { authFetch } from '../lib/auth';
 
 interface ReflectorOption {
   id: string;
@@ -156,7 +157,7 @@ export function AnalogBridgeView({
     if (mode === 'DMR' || mode === 'DSTAR') return;
     setLoadingReflectors(true);
     try {
-      const res = await fetch(`/api/hosts/${mode}${refresh ? '?refresh=1' : ''}`);
+      const res = await authFetch(`/api/hosts/${mode}${refresh ? '?refresh=1' : ''}`);
       if (!res.ok) return;
       const data = (await res.json()) as {
         source: string;
@@ -891,7 +892,7 @@ export function AnalogBridgeView({
 
             {isLocalTarget && !localAslEnabled && (
               <div className="rounded-md border border-[#F59E0B]/40 bg-[#231A0B] px-3.5 py-2.5 text-xs text-[#FDE68A]">
-                Local AllStarLink 3 installation is currently disabled in the Debian 13 Installer tab. Enable it there to install <span className="font-mono">asl3</span> and auto-deploy <span className="font-mono">/etc/asterisk/rpt.d/dvswitch-usrp.conf</span>.
+                Local AllStarLink 3 installation is currently disabled in the Systems Installer tab. Enable it there to install <span className="font-mono">asl3</span> and auto-deploy <span className="font-mono">/etc/asterisk/rpt.d/dvswitch-usrp.conf</span>.
               </div>
             )}
 

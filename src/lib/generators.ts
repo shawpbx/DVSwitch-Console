@@ -166,7 +166,9 @@ export function resolveBridgeStation(
 ): {
   callsign: string;
   dmrId: string;
+  nxdnId: string;
   repeaterSuffix: string;
+  ysfSuffix: string;
   repeaterId: string;
   gridSquare: string;
   location: string;
@@ -176,15 +178,20 @@ export function resolveBridgeStation(
     bridge?.dmrIdOverride?.replace(/\D/g, '') ||
     station.dmrId?.replace(/\D/g, '') ||
     '1234567';
+  const nxdnId = (station.nxdnId ?? '').replace(/\D/g, '').slice(0, 7);
   const rawSuffix =
     bridge?.repeaterSuffixOverride?.replace(/\D/g, '') ||
     station.repeaterSuffix?.replace(/\D/g, '') ||
     '01';
   const repeaterSuffix = rawSuffix.padStart(2, '0').slice(0, 2);
+  const ysfSuffix = (bridge?.ysfCallsignSuffix?.trim() || station.ysfSuffix?.trim() || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 3);
   const repeaterId = `${dmrId}${repeaterSuffix}`;
   const gridSquare = bridge?.gridSquareOverride?.trim() || station.gridSquare || '';
   const location = bridge?.locationOverride?.trim() || station.location || '';
-  return { callsign, dmrId, repeaterSuffix, repeaterId, gridSquare, location };
+  return { callsign, dmrId, nxdnId, repeaterSuffix, ysfSuffix, repeaterId, gridSquare, location };
 }
 
 export function generateAnalogBridgeIni(
@@ -414,7 +421,11 @@ export function getYsfCallsignParts(
   station: StationIdentity,
   bridge?: BridgeConfig
 ): { base: string; suffix: string; full: string } {
-  const suffix = (bridge?.ysfCallsignSuffix ?? '')
+  const rawSuffix =
+    bridge?.ysfCallsignSuffix !== undefined
+      ? bridge.ysfCallsignSuffix
+      : station.ysfSuffix ?? '';
+  const suffix = rawSuffix
     .trim()
     .toUpperCase()
     .replace(/[^A-Z0-9]/g, '')
@@ -726,7 +737,7 @@ slot = 2
 address = 127.0.0.1
 txPort = ${nxdn.tx}
 rxPort = ${nxdn.rx}
-fallbackID = ${fallbackId}
+fallbackID = ${resolved.nxdnId || fallbackId}
 exportTG = ${nxdn.tg}
 slot = 2
 `;
