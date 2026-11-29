@@ -36,6 +36,7 @@ import { InstallerView } from './components/InstallerView';
 import { ServicesLogsView } from './components/ServicesLogsView';
 import { StationIdView } from './components/StationIdView';
 import { ConfigFilesView } from './components/ConfigFilesView';
+import { getBridgeInstanceSlug } from './lib/generators';
 
 type PrimaryTab = 'monitor' | 'bridges' | 'analog-bridge' | 'asl-config';
 
@@ -492,28 +493,61 @@ export default function App() {
           </span>
         </div>
 
-        <nav className="flex-1 px-3 py-4 space-y-1" aria-label="Primary Workspace">
+        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1" aria-label="Primary Workspace">
           {PRIMARY_NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = item.id === activeTab;
             return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                  active
-                    ? 'bg-[#17202D] text-[#EEF2F6]'
-                    : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
-                }`}
-              >
-                <Icon
-                  className={`h-4 w-4 shrink-0 ${
-                    active ? 'text-[#38BDF8]' : 'text-[#64748B]'
+              <div key={item.id}>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    active
+                      ? 'bg-[#17202D] text-[#EEF2F6]'
+                      : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
                   }`}
-                />
-                <span>{item.label}</span>
-              </button>
+                >
+                  <Icon
+                    className={`h-4 w-4 shrink-0 ${
+                      active ? 'text-[#38BDF8]' : 'text-[#64748B]'
+                    }`}
+                  />
+                  <span>{item.label}</span>
+                </button>
+
+                {item.id === 'analog-bridge' && snapshot && snapshot.bridges.length > 0 && (
+                  <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
+                    {snapshot.bridges.map((bridge) => {
+                      const slug = getBridgeInstanceSlug(bridge);
+                      const isBridgeActive =
+                        activeTab === 'analog-bridge' && selectedBridgeId === bridge.id;
+                      return (
+                        <button
+                          key={bridge.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedBridgeId(bridge.id);
+                            setActiveTab('analog-bridge');
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left font-mono text-xs transition-colors cursor-pointer ${
+                            isBridgeActive
+                              ? 'bg-[#17202D] text-[#38BDF8]'
+                              : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+                          }`}
+                        >
+                          <span className="truncate">Analog_Bridge-{slug}</span>
+                          <span
+                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                              bridge.enabled ? 'bg-[#22C55E]' : 'bg-[#475569]'
+                            }`}
+                          />
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             );
           })}
         </nav>
@@ -576,27 +610,61 @@ export default function App() {
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <nav className="flex-1 px-3 py-4 space-y-1">
+            <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
               {PRIMARY_NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const active = item.id === activeTab;
                 return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveTab(item.id);
-                      setMobileNavOpen(false);
-                    }}
-                    className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium cursor-pointer ${
-                      active
-                        ? 'bg-[#17202D] text-[#EEF2F6]'
-                        : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                    }`}
-                  >
-                    <Icon className={`h-4 w-4 ${active ? 'text-[#38BDF8]' : 'text-[#64748B]'}`} />
-                    <span>{item.label}</span>
-                  </button>
+                  <div key={item.id}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab(item.id);
+                        setMobileNavOpen(false);
+                      }}
+                      className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium cursor-pointer ${
+                        active
+                          ? 'bg-[#17202D] text-[#EEF2F6]'
+                          : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                      }`}
+                    >
+                      <Icon className={`h-4 w-4 ${active ? 'text-[#38BDF8]' : 'text-[#64748B]'}`} />
+                      <span>{item.label}</span>
+                    </button>
+
+                    {item.id === 'analog-bridge' && snapshot && snapshot.bridges.length > 0 && (
+                      <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
+                        {snapshot.bridges.map((bridge) => {
+                          const slug = getBridgeInstanceSlug(bridge);
+                          const isBridgeActive =
+                            activeTab === 'analog-bridge' && selectedBridgeId === bridge.id;
+                          return (
+                            <button
+                              key={bridge.id}
+                              type="button"
+                              onClick={() => {
+                                setSelectedBridgeId(bridge.id);
+                                setActiveTab('analog-bridge');
+                                setMobileNavOpen(false);
+                              }}
+                              className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left font-mono text-xs cursor-pointer ${
+                                isBridgeActive
+                                  ? 'bg-[#17202D] text-[#38BDF8]'
+                                  : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                              }`}
+                            >
+                              <span className="truncate">Analog_Bridge-{slug}</span>
+                              <span
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                  bridge.enabled ? 'bg-[#22C55E]' : 'bg-[#475569]'
+                                }`}
+                              />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 );
               })}
             </nav>

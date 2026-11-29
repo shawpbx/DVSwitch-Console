@@ -7,6 +7,7 @@ import {
   RefreshCw,
   Save,
   Server,
+  Shuffle,
   Trash2,
 } from 'lucide-react';
 import type {
@@ -135,28 +136,114 @@ export function AnalogBridgeView({
   const instanceFileName = effectiveDraft ? getAnalogBridgeFileName(effectiveDraft) : 'Analog_Bridge.ini';
   const instanceUnitName = effectiveDraft ? getAnalogBridgeUnitName(effectiveDraft) : 'analog_bridge.service';
 
-  const handleSelectLocalAslNode = (nodeId: string) => {
-    if (!effectiveDraft || !nodeId) return;
-    const node = localAslNodes.find((n) => n.id === nodeId);
-    if (!node) return;
-    const nodeNum = node.nodeNumber.trim();
+  const buildUsedPortSet = (excludeBridgeId?: string, excludeAslNodeNum?: string): Set<number> => {
+    const used = new Set<number>();
+    for (const b of bridges) {
+      if (excludeBridgeId && b.id === excludeBridgeId) continue;
+      if (b.tlvRxPort > 0) used.add(b.tlvRxPort);
+      if (b.tlvTxPort > 0) used.add(b.tlvTxPort);
+      if (b.usrpRxPort > 0) used.add(b.usrpRxPort);
+      if (b.usrpTxPort > 0) used.add(b.usrpTxPort);
+    }
+    for (const node of localAslNodes) {
+      if (excludeAslNodeNum && node.nodeNumber.trim() === excludeAslNodeNum.trim()) continue;
+      if (node.rxChannel !== 'usrp') continue;
+      if (node.usrpTxPort && node.usrpTxPort > 0) used.add(node.usrpTxPort);
+      if (node.usrpRxPort && node.usrpRxPort > 0) used.add(node.usrpRxPort);
+    }
+    return used;
+  };
+
+  const generateFreeTlvPorts = (mode: DigitalMode, excludeBridgeId?: string) => {
+    const used = buildUsedPortSet(excludeBridgeId);
+    const defaults = MODE_PORT_DEFAULTS[mode];
+    const [tlvRxPort, tlvTxPort] = findNextFreePortPair(used, defaults.tlvBase, 10);
+    return { tlvRxPort, tlvTxPort };
+  };
+
+  const generateFreeUsrpPorts = (excludeBridgeId?: string, excludeAslNodeNum?: string) => {
+    const used = buildUsedPortSet(excludeBridgeId, excludeAslNodeNum);
+    let usrpTxPort = 32001;
+    let usrpRxPort = 34001;
+    while (used.has(usrpTxPort) || used.has(usrpRxPort) || usrpTxPort === usrpRxPort) {
+      usrpTxPort += 10;
+      usrpRxPort += 10;
+    }
+    return { usrpTxPort, usrpRxPort };
+  };
+
+  const handleAutoGenerateUsrpPorts = () => {
+    if (!effectiveDraft) return;
+    const { usrpTxPort, usrpRxPort } = generateFreeUsrpPorts(
+      effectiveDraft.id,
+      effectiveDraft.aslNodeNumber
+    );
+    setDraft({
+      ...effectiveDraft,
+      usrpTxPort,
+      usrpRxPort,
+    });
+  };
+
+  const handleAutoGenerateTlvPorts = () => {
+    if (!effectiveDraft) return;
+    const { tlvRxPort, tlvTxPort } = generateFreeTlvPorts(effectiveDraft.mode, effectiveDraft.id);
+    setDraft({
+      ...effectiveDraft,
+      tlvRxPort,
+      tlvTxPort,
+    });
+  };
+
+  const handleSelectLocalAslNodeByNumber = (nodeNum: string) => {
+    if (!effectiveDraft) return;
+    const cleanNum = nodeNum.trim();
+    const node = localAslNodes.find((n) => n.nodeNumber.trim() === cleanNum);
+    if (!node) {
+      setDraft({
+        ...effectiveDraft,
+        aslTargetMode: 'local',
+        usrpHost: '127.0.0.1',
+        aslNodeNumber: cleanNum,
+      });
+      return;
+    }
+
     // Cross USRP ports between Local ASL3 (rxchannel = USRP/127.0.0.1:aslTx:aslRx) and Analog_Bridge:
     //   Analog_Bridge txPort (To Local ASL3)   = ASL3 node.usrpRxPort
     //   Analog_Bridge rxPort (From Local ASL3) = ASL3 node.usrpTxPort
-    const nextUsrpTxPort =
-      typeof node.usrpRxPort === 'number' && node.usrpRxPort > 0
-        ? node.usrpRxPort
-        : effectiveDraft.usrpTxPort;
-    const nextUsrpRxPort =
-      typeof node.usrpTxPort === 'number' && node.usrpTxPort > 0
-        ? node.usrpTxPort
-        : effectiveDraft.usrpRxPort;
+    let nextUsrpTxPort = effectiveDraft.usrpTxPort;
+    let nextUsrpRxPort = effectiveDraft.usrpRxPort;
+    if (
+      node.rxChannel === 'usrp' &&
+      typeof node.usrpRxPort === 'number' &&
+      node.usrpRxPort > 0 &&
+      typeof node.usrpTxPort === 'number' &&
+      node.usrpTxPort > 0
+    ) {
+      nextUsrpTxPort = node.usrpRxPort;
+      nextUsrpRxPort = node.usrpTxPort;
+    } else {
+      const free = generateFreeUsrpPorts(effectiveDraft.id, cleanNum);
+      nextUsrpTxPort = free.usrpTxPort;
+      nextUsrpRxPort = free.usrpRxPort;
+    }
+
+    // Keep slug synced if it currently follows <mode>_<oldNode>
+    const prevNode = (effectiveDraft.aslNodeNumber ?? '').trim();
+    const currSlug = effectiveDraft.instanceSlug?.trim() || '';
+    const modePrefix = `${effectiveDraft.mode.toLowerCase()}_`;
+    const nextSlug =
+      currSlug && prevNode && currSlug === `${modePrefix}${prevNode}`
+        ? `${modePrefix}${cleanNum}`
+        : effectiveDraft.instanceSlug;
 
     setDraft({
       ...effectiveDraft,
       aslTargetMode: 'local',
       usrpHost: '127.0.0.1',
-      aslNodeNumber: nodeNum,
+      aslNodeNumber: cleanNum,
+      instanceSlug: nextSlug,
       usrpTxPort: nextUsrpTxPort,
       usrpRxPort: nextUsrpRxPort,
     });
@@ -209,16 +296,8 @@ export function AnalogBridgeView({
   };
 
   const handleCreateInstance = async () => {
-    const usedPorts = new Set<number>();
-    for (const b of bridges) {
-      usedPorts.add(b.tlvRxPort);
-      usedPorts.add(b.tlvTxPort);
-      usedPorts.add(b.usrpRxPort);
-      usedPorts.add(b.usrpTxPort);
-    }
-
     const defaults = MODE_PORT_DEFAULTS[newInstanceMode];
-    const [tlvRxPort, tlvTxPort] = findNextFreePortPair(usedPorts, defaults.tlvBase, 10);
+    const { tlvRxPort, tlvTxPort } = generateFreeTlvPorts(newInstanceMode);
     const isLocal = newInstanceTarget === 'local';
     const assignedLocalNodeNums = new Set(
       bridges
@@ -239,16 +318,32 @@ export function AnalogBridgeView({
 
     if (unassignedLocalNode && unassignedLocalNode.nodeNumber.trim()) {
       nodeNum = unassignedLocalNode.nodeNumber.trim();
-      usrpTxPort = unassignedLocalNode.usrpRxPort ?? 32001;
-      usrpRxPort = unassignedLocalNode.usrpTxPort ?? 34001;
-    } else {
-      while (usedPorts.has(usrpTxPort) || usedPorts.has(usrpRxPort)) {
-        usrpTxPort += 10;
-        usrpRxPort += 10;
+      if (
+        unassignedLocalNode.rxChannel === 'usrp' &&
+        unassignedLocalNode.usrpRxPort &&
+        unassignedLocalNode.usrpTxPort
+      ) {
+        usrpTxPort = unassignedLocalNode.usrpRxPort;
+        usrpRxPort = unassignedLocalNode.usrpTxPort;
+      } else {
+        const free = generateFreeUsrpPorts(undefined, nodeNum);
+        usrpTxPort = free.usrpTxPort;
+        usrpRxPort = free.usrpRxPort;
       }
+    } else {
+      const free = generateFreeUsrpPorts();
+      usrpTxPort = free.usrpTxPort;
+      usrpRxPort = free.usrpRxPort;
     }
 
-    const slug = `${newInstanceMode.toLowerCase()}_${nodeNum}`;
+    const baseSlug = `${newInstanceMode.toLowerCase()}_${nodeNum}`;
+    const existingSlugs = new Set(bridges.map((b) => getBridgeInstanceSlug(b)));
+    let slug = baseSlug;
+    let suffix = 2;
+    while (existingSlugs.has(slug)) {
+      slug = `${baseSlug}_${suffix}`;
+      suffix += 1;
+    }
 
     await onAddBridge({
       name: `${newInstanceMode} to ${isLocal ? 'Local ASL3' : 'Remote ASL'} Node ${nodeNum}`,
@@ -391,6 +486,7 @@ export function AnalogBridgeView({
             <tbody className="divide-y divide-[#1A222E]">
               {bridges.map((bridge) => {
                 const isSelected = bridge.id === effectiveDraft.id;
+                const slug = getBridgeInstanceSlug(bridge);
                 const fileName = getAnalogBridgeFileName(bridge);
                 const unitName = getAnalogBridgeUnitName(bridge);
                 const bridgeLocal = isLocalAslBridge(bridge);
@@ -403,8 +499,12 @@ export function AnalogBridgeView({
                     }`}
                   >
                     <td className="px-5 py-2.5">
-                      <div className="font-mono font-semibold text-[#EEF2F6]">{fileName}</div>
-                      <div className="font-mono text-[11px] text-[#64748B]">{unitName}</div>
+                      <div className="font-mono font-semibold text-[#EEF2F6]">
+                        Analog_Bridge-{slug}
+                      </div>
+                      <div className="font-mono text-[11px] text-[#64748B]">
+                        {fileName} · {unitName}
+                      </div>
                     </td>
                     <td className="px-4 py-2.5 font-mono text-[#38BDF8]">{bridge.mode}</td>
                     <td className="px-4 py-2.5 font-mono">
@@ -667,10 +767,20 @@ export function AnalogBridgeView({
                   value={effectiveDraft.mode}
                   onChange={(e) => {
                     const mode = e.target.value as DigitalMode;
+                    const { tlvRxPort, tlvTxPort } = generateFreeTlvPorts(mode, effectiveDraft.id);
+                    const prevPrefix = `${effectiveDraft.mode.toLowerCase()}_`;
+                    const currSlug = effectiveDraft.instanceSlug?.trim() || '';
+                    const nextSlug =
+                      currSlug && currSlug.toLowerCase().startsWith(prevPrefix)
+                        ? `${mode.toLowerCase()}_${currSlug.slice(prevPrefix.length)}`
+                        : effectiveDraft.instanceSlug;
                     setDraft({
                       ...effectiveDraft,
                       mode,
+                      instanceSlug: nextSlug,
                       ambeMode: mode === 'YSF' ? 'YSFN' : mode,
+                      tlvRxPort,
+                      tlvTxPort,
                     });
                   }}
                   className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
@@ -685,95 +795,38 @@ export function AnalogBridgeView({
             </div>
 
             {isLocalTarget ? (
-              <div className="space-y-4">
-                <div className="rounded-md border border-[#1E2734] bg-[#0B0F14]/80 p-3.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label
-                      htmlFor="local-asl-node-select"
-                      className="text-xs font-medium text-[#EEF2F6]"
-                    >
-                      Local Host Configured ASL3 Node
-                    </label>
-                    <span className="font-mono text-[11px] text-[#64748B]">
-                      {localAslNodes.length} local node{localAslNodes.length === 1 ? '' : 's'} configured in ASL Configuration
-                    </span>
-                  </div>
-                  <select
-                    id="local-asl-node-select"
-                    value={matchedLocalAslNode?.id ?? ''}
-                    onChange={(e) => handleSelectLocalAslNode(e.target.value)}
-                    className="mt-2 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                  >
-                    <option value="">-- Custom / Manual Node &amp; USRP Ports --</option>
-                    {localAslNodes.map((node, index) => {
-                      const num = node.nodeNumber.trim() || String(1999 + index);
-                      const label = node.label?.trim() || (index === 0 ? 'Primary Node' : `Node ${index + 1}`);
-                      const portInfo =
-                        node.rxChannel === 'usrp'
-                          ? `USRP · Bridge TX ${node.usrpRxPort ?? 32001} / RX ${node.usrpTxPort ?? 34001}`
-                          : node.rxChannel.toUpperCase();
-                      return (
-                        <option key={node.id} value={node.id}>
-                          Node {num} — {label} ({portInfo})
-                        </option>
-                      );
-                    })}
-                  </select>
-                  {matchedLocalAslNode ? (
-                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
-                      <span className="text-[#94A3B8]">
-                        Linked to{' '}
-                        <span className="text-[#CBD5E1]">
-                          /etc/asterisk/rpt.d/{getAslNodeFileName(matchedLocalAslNode.nodeNumber)}
-                        </span>
-                      </span>
-                      {matchedLocalAslNode.rxChannel !== 'usrp' ? (
-                        <span className="text-[#F59E0B]">
-                          ASL3 node driver is {matchedLocalAslNode.rxChannel} — switch to USRP in ASL Configuration for audio
-                        </span>
-                      ) : effectiveDraft.usrpTxPort !== (matchedLocalAslNode.usrpRxPort ?? 32001) ||
-                        effectiveDraft.usrpRxPort !== (matchedLocalAslNode.usrpTxPort ?? 34001) ? (
-                        <span className="inline-flex items-center gap-2 text-[#F59E0B]">
-                          <span>
-                            ASL3 expects Bridge TX {matchedLocalAslNode.usrpRxPort ?? 32001} / RX{' '}
-                            {matchedLocalAslNode.usrpTxPort ?? 34001}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => handleSelectLocalAslNode(matchedLocalAslNode.id)}
-                            className="rounded border border-[#F59E0B]/50 bg-[#231A0B] px-2 py-0.5 text-[11px] text-[#FDE68A] hover:border-[#F59E0B] cursor-pointer"
-                          >
-                            Sync Ports
-                          </button>
-                        </span>
-                      ) : (
-                        <span className="text-[#22C55E]">
-                          USRP ports crossed automatically with ASL3 node {matchedLocalAslNode.nodeNumber}
-                        </span>
-                      )}
-                    </div>
-                  ) : (
-                    <p className="mt-1.5 text-[11px] text-[#64748B]">
-                      Pick a configured local ASL3 node above to auto-populate the node number and crossed USRP TX/RX ports, or enter values manually below.
-                    </p>
-                  )}
-                </div>
-
+              <div className="space-y-3">
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 items-end">
                   <div>
-                    <label className="block text-xs text-[#94A3B8]">Local ASL3 Node #</label>
-                    <input
-                      type="text"
-                      value={effectiveDraft.aslNodeNumber ?? '50001'}
-                      onChange={(e) =>
-                        setDraft({
-                          ...effectiveDraft,
-                          aslNodeNumber: e.target.value.replace(/\D/g, '').slice(0, 7),
-                        })
-                      }
-                      placeholder="50001"
+                    <label htmlFor="local-asl-node-select" className="block text-xs text-[#94A3B8]">
+                      Local ASL3 Node #
+                    </label>
+                    <select
+                      id="local-asl-node-select"
+                      value={effectiveDraft.aslNodeNumber?.trim() || ''}
+                      onChange={(e) => handleSelectLocalAslNodeByNumber(e.target.value)}
                       className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                    />
+                    >
+                      {!matchedLocalAslNode && (effectiveDraft.aslNodeNumber ?? '').trim() && (
+                        <option value={effectiveDraft.aslNodeNumber?.trim()}>
+                          Node {effectiveDraft.aslNodeNumber?.trim()} (Not in ASL Configuration)
+                        </option>
+                      )}
+                      {localAslNodes.map((node, index) => {
+                        const num = node.nodeNumber.trim() || String(1999 + index);
+                        const label =
+                          node.label?.trim() || (index === 0 ? 'Primary Node' : `Node ${index + 1}`);
+                        const portInfo =
+                          node.rxChannel === 'usrp'
+                            ? `USRP ${node.usrpRxPort ?? 32001}/${node.usrpTxPort ?? 34001}`
+                            : node.rxChannel.toUpperCase();
+                        return (
+                          <option key={node.id} value={num}>
+                            {num} — {label} ({portInfo})
+                          </option>
+                        );
+                      })}
+                    </select>
                   </div>
                   <div>
                     <label className="block text-xs text-[#94A3B8]">
@@ -788,7 +841,7 @@ export function AnalogBridgeView({
                       className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
                     />
                   </div>
-                  <div className="flex items-end gap-2">
+                  <div className="flex items-end gap-1.5">
                     <div className="min-w-0 flex-1">
                       <label className="block text-xs text-[#94A3B8]">
                         USRP rxPort (From Local ASL3)
@@ -804,14 +857,64 @@ export function AnalogBridgeView({
                     </div>
                     <button
                       type="button"
+                      onClick={handleAutoGenerateUsrpPorts}
+                      title="Auto-generate next free USRP TX / RX port pair"
+                      className="inline-flex h-[34px] items-center gap-1 rounded-md border border-[#222B38] bg-[#181F29] px-2.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] whitespace-nowrap cursor-pointer"
+                    >
+                      <Shuffle className="h-3.5 w-3.5 text-[#38BDF8]" />
+                      <span>Auto</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={handleSwapPorts}
                       title="Swap USRP txPort and rxPort"
-                      className="inline-flex h-[34px] items-center justify-center rounded-md border border-[#222B38] bg-[#181F29] px-2.5 text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                      className="inline-flex h-[34px] items-center justify-center rounded-md border border-[#222B38] bg-[#181F29] px-2 text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
                     >
                       <ArrowLeftRight className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 </div>
+
+                {matchedLocalAslNode ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#1E2734] bg-[#0B0F14]/80 px-3.5 py-2 font-mono text-[11px]">
+                    <span className="text-[#94A3B8]">
+                      Linked to{' '}
+                      <span className="text-[#CBD5E1]">
+                        /etc/asterisk/rpt.d/{getAslNodeFileName(matchedLocalAslNode.nodeNumber)}
+                      </span>
+                    </span>
+                    {matchedLocalAslNode.rxChannel !== 'usrp' ? (
+                      <span className="text-[#F59E0B]">
+                        ASL3 node driver is {matchedLocalAslNode.rxChannel} — switch to USRP in ASL Configuration for audio
+                      </span>
+                    ) : effectiveDraft.usrpTxPort !== (matchedLocalAslNode.usrpRxPort ?? 32001) ||
+                      effectiveDraft.usrpRxPort !== (matchedLocalAslNode.usrpTxPort ?? 34001) ? (
+                      <span className="inline-flex items-center gap-2 text-[#F59E0B]">
+                        <span>
+                          ASL3 expects Bridge TX {matchedLocalAslNode.usrpRxPort ?? 32001} / RX{' '}
+                          {matchedLocalAslNode.usrpTxPort ?? 34001}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleSelectLocalAslNodeByNumber(matchedLocalAslNode.nodeNumber)
+                          }
+                          className="rounded border border-[#F59E0B]/50 bg-[#231A0B] px-2 py-0.5 text-[11px] text-[#FDE68A] hover:border-[#F59E0B] cursor-pointer"
+                        >
+                          Sync Ports
+                        </button>
+                      </span>
+                    ) : (
+                      <span className="text-[#22C55E]">
+                        USRP ports crossed automatically with ASL3 node {matchedLocalAslNode.nodeNumber}
+                      </span>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[#64748B]">
+                    Select any configured ASL3 node from the dropdown above to populate the node number and crossed USRP TX/RX ports.
+                  </p>
+                )}
               </div>
             ) : (
               <>
@@ -873,7 +976,7 @@ export function AnalogBridgeView({
                       className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
                     />
                   </div>
-                  <div className="flex items-end gap-2">
+                  <div className="flex items-end gap-1.5">
                     <div className="min-w-0 flex-1">
                       <label className="block text-xs text-[#94A3B8]">
                         USRP rxPort (From Remote ASL)
@@ -889,9 +992,18 @@ export function AnalogBridgeView({
                     </div>
                     <button
                       type="button"
+                      onClick={handleAutoGenerateUsrpPorts}
+                      title="Auto-generate next free USRP TX / RX port pair"
+                      className="inline-flex h-[34px] items-center gap-1 rounded-md border border-[#222B38] bg-[#181F29] px-2.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] whitespace-nowrap cursor-pointer"
+                    >
+                      <Shuffle className="h-3.5 w-3.5 text-[#38BDF8]" />
+                      <span>Auto</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={handleSwapPorts}
                       title="Swap USRP txPort and rxPort"
-                      className="inline-flex h-[34px] items-center justify-center rounded-md border border-[#222B38] bg-[#181F29] px-2.5 text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                      className="inline-flex h-[34px] items-center justify-center rounded-md border border-[#222B38] bg-[#181F29] px-2 text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
                     >
                       <ArrowLeftRight className="h-3.5 w-3.5" />
                     </button>
@@ -995,13 +1107,24 @@ export function AnalogBridgeView({
 
           {/* [AMBE_AUDIO], [GENERAL] & [DV3000] Section */}
           <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
-            <div className="border-b border-[#1E2734] pb-3">
-              <h3 className="text-sm font-semibold text-[#EEF2F6]">
-                [GENERAL], [AMBE_AUDIO] & [DV3000]
-              </h3>
-              <p className="text-xs text-[#94A3B8]">
-                Local MMDVM_Bridge TLV ports, vocoder selection, and logging options
-              </p>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E2734] pb-3">
+              <div>
+                <h3 className="text-sm font-semibold text-[#EEF2F6]">
+                  [GENERAL], [AMBE_AUDIO] & [DV3000]
+                </h3>
+                <p className="text-xs text-[#94A3B8]">
+                  Local MMDVM_Bridge TLV ports, vocoder selection, and logging options
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleAutoGenerateTlvPorts}
+                title="Auto-generate next free TLV TX / RX port pair for this mode"
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Shuffle className="h-3.5 w-3.5 text-[#38BDF8]" />
+                <span>Auto-Generate TLV Ports</span>
+              </button>
             </div>
 
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
