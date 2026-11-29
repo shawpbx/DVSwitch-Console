@@ -79,11 +79,23 @@ import {
   parseMmdvmLogDirectory,
   type LiveLogActiveStream,
 } from './src/lib/mmdvmLogParser.ts';
+import {
+  addUser,
+  findUserByUsername,
+  getUsersFilePath,
+  loadUsersFile,
+  validatePassword,
+  validateUsername,
+  verifyEnvPassword,
+  verifyPassword,
+  type ConsoleUserRole,
+} from './src/lib/userStore.ts';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const STATE_FILE = path.join(__dirname, 'dvswitch-console-state.json');
+const USERS_FILE = getUsersFilePath(__dirname);
 const DEPLOYED_CONFIG_DIR = path.join(__dirname, 'deployed-configs');
 const MMDVM_LOG_DIR = (process.env.DVSWITCH_MMDVM_LOG_DIR ?? '/var/log/mmdvm').trim() || '/var/log/mmdvm';
 const DEFAULT_PORT = process.env.NODE_ENV === 'production' ? 8081 : 3000;
@@ -265,6 +277,8 @@ interface StoredAuthRecord {
 
 interface ActiveSession {
   username: string;
+  role: ConsoleUserRole;
+  authSource: 'env' | 'store';
   createdAt: number;
   expiresAt: number;
 }
@@ -276,34 +290,11 @@ const MAX_LOGIN_FAILURES = 15;
 const activeSessions = new Map<string, ActiveSession>();
 const loginFailures = new Map<string, { count: number; resetAt: number }>();
 
-function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `scrypt$${salt}$${derived}`;
-}
-
-function verifyPassword(password: string, storedHash: string): boolean {
-  const parts = storedHash.split('$');
-  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
-  const [, salt, expectedHex] = parts;
-  if (!salt || !expectedHex) return false;
-  try {
-    const derived = crypto.scryptSync(password, salt, 64);
-    const expected = Buffer.from(expectedHex, 'hex');
-    if (derived.length !== expected.length) return false;
-    return crypto.timingSafeEqual(derived, expected);
-  } catch {
-    return false;
-  }
-}
-
-function verifyEnvPassword(input: string, expected: string): boolean {
-  const inputDigest = crypto.createHash('sha256').update(input, 'utf8').digest();
-  const expectedDigest = crypto.createHash('sha256').update(expected, 'utf8').digest();
-  return crypto.timingSafeEqual(inputDigest, expectedDigest);
-}
-
-function createSession(username: string): string {
+function createSession(
+  username: string,
+  role: ConsoleUserRole = 'admin',
+  authSource: 'env' | 'store' = 'store'
+): string {
   const now = Date.now();
   // Prune expired sessions
   for (const [key, sess] of activeSessions.entries()) {
@@ -314,6 +305,8 @@ function createSession(username: string): string {
   const token = crypto.randomBytes(32).toString('hex');
   activeSessions.set(token, {
     username,
+    role,
+    authSource,
     createdAt: now,
     expiresAt: now + SESSION_TTL_MS,
   });
@@ -335,6 +328,19 @@ function getSessionFromRequest(req: express.Request): ActiveSession | null {
   if (session.expiresAt <= Date.now()) {
     activeSessions.delete(token);
     return null;
+  }
+  if (session.authSource === 'store') {
+    const users = loadUsersFile(USERS_FILE);
+    const user = findUserByUsername(users, session.username);
+    if (!user) {
+      activeSessions.delete(token);
+      return null;
+    }
+    const updatedMs = Date.parse(user.updatedAt);
+    if (Number.isFinite(updatedMs) && updatedMs > session.createdAt) {
+      activeSessions.delete(token);
+      return null;
+    }
   }
   return session;
 }
@@ -938,6 +944,11 @@ function loadState() {
 
 const hostEnv = detectHostEnvironment();
 const state = loadState();
+// Migrate any legacy single-admin record from state.json into dedicated dvswitch-users.json
+loadUsersFile(USERS_FILE, state.auth);
+if (state.auth && fs.existsSync(USERS_FILE)) {
+  state.auth = null;
+}
 if (hostEnv.mode === 'live-debian') {
   // On live Debian 13 hosts, Last Heard is populated strictly from /var/log/mmdvm/ logs
   state.heard = [];
@@ -2400,7 +2411,8 @@ async function startServer() {
   app.get('/api/auth/status', (req, res) => {
     const envPassword = (process.env.DVSWITCH_ADMIN_PASSWORD ?? '').trim();
     const envManaged = envPassword.length > 0;
-    const needsSetup = !envManaged && !state.auth;
+    const storedUsers = loadUsersFile(USERS_FILE);
+    const needsSetup = !envManaged && storedUsers.length === 0;
     const session = getSessionFromRequest(req);
     const payload: AuthStatusResponse = {
       authenticated: Boolean(session),
@@ -2414,7 +2426,8 @@ async function startServer() {
 
   app.post('/api/auth/setup', (req, res) => {
     const envPassword = (process.env.DVSWITCH_ADMIN_PASSWORD ?? '').trim();
-    if (envPassword.length > 0 || state.auth) {
+    const storedUsers = loadUsersFile(USERS_FILE);
+    if (envPassword.length > 0 || storedUsers.length > 0) {
       res.status(409).json({
         error: 'Admin login is already configured. Please sign in instead.',
       });
@@ -2426,33 +2439,32 @@ async function startServer() {
     const username = rawUser || 'admin';
     const password = typeof body?.password === 'string' ? body.password : '';
 
-    if (!/^[a-zA-Z0-9._-]{2,32}$/.test(username)) {
-      res.status(400).json({
-        error: 'Username must be 2–32 characters using letters, numbers, dots, underscores, or hyphens.',
-      });
+    const userErr = validateUsername(username);
+    if (userErr) {
+      res.status(400).json({ error: userErr });
       return;
     }
-    if (password.length < 8 || password.length > 128) {
-      res.status(400).json({
-        error: 'Password must be between 8 and 128 characters.',
-      });
+    const passErr = validatePassword(password);
+    if (passErr) {
+      res.status(400).json({ error: passErr });
       return;
     }
 
-    state.auth = {
-      username,
-      passwordHash: hashPassword(password),
-      updatedAt: new Date().toISOString(),
-    };
-    persistState();
+    try {
+      const created = addUser(USERS_FILE, username, password, 'admin');
+      state.auth = null;
+      persistState();
 
-    const token = createSession(username);
-    appendLog('mmdvm_bridge.service', 'INFO', `Initialized console admin account (${username})`);
-    res.status(201).json({
-      token,
-      username,
-      stationConfigured: isStationConfigured(state.station),
-    });
+      const token = createSession(created.username, created.role, 'store');
+      appendLog('mmdvm_bridge.service', 'INFO', `Initialized console admin account (${created.username})`);
+      res.status(201).json({
+        token,
+        username: created.username,
+        stationConfigured: isStationConfigured(state.station),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create admin account.' });
+    }
   });
 
   app.post('/api/auth/login', (req, res) => {
@@ -2476,16 +2488,15 @@ async function startServer() {
     const envPassword = (process.env.DVSWITCH_ADMIN_PASSWORD ?? '').trim();
     const envUser = (process.env.DVSWITCH_ADMIN_USER ?? '').trim() || 'admin';
 
-    if (envPassword.length > 0) {
-      const userOk = username.toLowerCase() === envUser.toLowerCase();
-      const passOk = verifyEnvPassword(password, envPassword);
-      if (!userOk || !passOk) {
+    // Env-managed admin credentials take precedence for the configured env admin username
+    if (envPassword.length > 0 && username.toLowerCase() === envUser.toLowerCase()) {
+      if (!verifyEnvPassword(password, envPassword)) {
         recordLoginFailure(clientKey);
         res.status(401).json({ error: 'Invalid username or password.' });
         return;
       }
       clearLoginFailures(clientKey);
-      const token = createSession(envUser);
+      const token = createSession(envUser, 'admin', 'env');
       res.json({
         token,
         username: envUser,
@@ -2494,26 +2505,26 @@ async function startServer() {
       return;
     }
 
-    if (!state.auth) {
+    const storedUsers = loadUsersFile(USERS_FILE);
+    if (storedUsers.length === 0 && envPassword.length === 0) {
       res.status(409).json({
         error: 'Admin account has not been initialized yet. Create your admin account first.',
       });
       return;
     }
 
-    const userOk = username.toLowerCase() === state.auth.username.toLowerCase();
-    const passOk = verifyPassword(password, state.auth.passwordHash);
-    if (!userOk || !passOk) {
+    const matchedUser = findUserByUsername(storedUsers, username);
+    if (!matchedUser || !verifyPassword(password, matchedUser.passwordHash)) {
       recordLoginFailure(clientKey);
       res.status(401).json({ error: 'Invalid username or password.' });
       return;
     }
 
     clearLoginFailures(clientKey);
-    const token = createSession(state.auth.username);
+    const token = createSession(matchedUser.username, matchedUser.role, 'store');
     res.json({
       token,
-      username: state.auth.username,
+      username: matchedUser.username,
       stationConfigured: isStationConfigured(state.station),
     });
   });
@@ -4336,8 +4347,17 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
