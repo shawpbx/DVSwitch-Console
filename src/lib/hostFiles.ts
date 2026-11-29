@@ -22,6 +22,8 @@ export interface HostDirectoryResult {
   count: number;
   entries: HostDirectoryEntry[];
   rawText: string;
+  livePath: string;
+  writtenToHost: boolean;
 }
 
 const __filename = fileURLToPath(import.meta.url);
@@ -208,7 +210,7 @@ function parseHostFile(mode: HostDirectoryMode, raw: string): HostDirectoryEntry
 
 const memoryCache = new Map<HostDirectoryMode, HostDirectoryResult>();
 
-function writeCacheFiles(mode: HostDirectoryMode, rawText: string) {
+function writeCacheFiles(mode: HostDirectoryMode, rawText: string): boolean {
   const meta = HOST_SOURCES[mode];
   try {
     fs.mkdirSync(CACHE_DIR, { recursive: true });
@@ -217,17 +219,27 @@ function writeCacheFiles(mode: HostDirectoryMode, rawText: string) {
     // Non-fatal in read-only directories
   }
 
-  // Also sync directly to /var/lib/mmdvm/ when running on live Debian 13 with write access
-  if (process.env.DVSWITCH_LIVE_MODE === 'true') {
-    try {
-      const dir = path.dirname(meta.livePath);
+  // Also sync directly to /var/lib/mmdvm/ (and /var/lib/dvswitch/ if present) on live Debian hosts
+  let writtenToHost = false;
+  try {
+    const dir = path.dirname(meta.livePath);
+    const shouldWriteLive =
+      process.env.DVSWITCH_LIVE_MODE === 'true' ||
+      fs.existsSync('/opt/MMDVM_Bridge') ||
+      fs.existsSync(dir);
+    if (shouldWriteLive) {
+      if (!fs.existsSync(dir) && process.env.DVSWITCH_LIVE_MODE === 'true') {
+        fs.mkdirSync(dir, { recursive: true });
+      }
       if (fs.existsSync(dir)) {
         fs.writeFileSync(meta.livePath, rawText, 'utf8');
+        writtenToHost = true;
       }
-    } catch {
-      // Ignore if non-root or read-only
     }
+  } catch {
+    // Ignore if non-root or read-only
   }
+  return writtenToHost;
 }
 
 function readDiskCache(mode: HostDirectoryMode): { rawText: string; mtime: string } | null {
@@ -269,6 +281,8 @@ export async function getHostDirectory(
           count: entries.length,
           entries,
           rawText: onDisk.rawText,
+          livePath: meta.livePath,
+          writtenToHost: fs.existsSync(meta.livePath),
         };
         memoryCache.set(mode, result);
         return result;
@@ -287,7 +301,7 @@ export async function getHostDirectory(
       const rawText = await response.text();
       const entries = parseHostFile(mode, rawText);
       if (entries.length > 0) {
-        writeCacheFiles(mode, rawText);
+        const writtenToHost = writeCacheFiles(mode, rawText);
         const result: HostDirectoryResult = {
           mode,
           fileName: meta.fileName,
@@ -296,6 +310,8 @@ export async function getHostDirectory(
           count: entries.length,
           entries,
           rawText,
+          livePath: meta.livePath,
+          writtenToHost,
         };
         memoryCache.set(mode, result);
         return result;
@@ -308,6 +324,7 @@ export async function getHostDirectory(
   // Resilient fallback if offline or upstream mirrors are unreachable
   const fallbackRaw = FALLBACK_RAW[mode];
   const fallbackEntries = parseHostFile(mode, fallbackRaw);
+  const writtenToHost = writeCacheFiles(mode, fallbackRaw);
   const fallbackResult: HostDirectoryResult = {
     mode,
     fileName: meta.fileName,
@@ -316,6 +333,8 @@ export async function getHostDirectory(
     count: fallbackEntries.length,
     entries: fallbackEntries,
     rawText: fallbackRaw,
+    livePath: meta.livePath,
+    writtenToHost,
   };
   memoryCache.set(mode, fallbackResult);
   return fallbackResult;

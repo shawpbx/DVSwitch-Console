@@ -2,13 +2,27 @@ import { useMemo, useState } from 'react';
 import {
   Check,
   Copy,
+  Download,
   Pause,
   Play,
+  RefreshCw,
   RotateCw,
   Search,
   Square,
+  X,
 } from 'lucide-react';
 import type { HostEnvironment, LogEntry, ServiceUnit } from '../types/dvswitch';
+import { authFetch } from '../lib/auth';
+
+interface HostSyncItem {
+  mode: string;
+  fileName: string;
+  source: string;
+  updatedAt: string;
+  count: number;
+  livePath?: string;
+  writtenToHost?: boolean;
+}
 
 interface ServicesLogsViewProps {
   host: HostEnvironment;
@@ -53,6 +67,9 @@ export function ServicesLogsView({
   const [paused, setPaused] = useState(false);
   const [frozenLogs, setFrozenLogs] = useState<LogEntry[]>([]);
   const [copiedLogs, setCopiedLogs] = useState(false);
+  const [syncingHosts, setSyncingHosts] = useState(false);
+  const [hostSyncResults, setHostSyncResults] = useState<HostSyncItem[] | null>(null);
+  const [hostSyncError, setHostSyncError] = useState<string | null>(null);
 
   const visibleLogsSource = paused ? frozenLogs : logs;
 
@@ -96,6 +113,29 @@ export function ServicesLogsView({
     setTimeout(() => setCopiedLogs(false), 1800);
   };
 
+  const handleSyncAllHostFiles = async () => {
+    setSyncingHosts(true);
+    setHostSyncError(null);
+    try {
+      const res = await authFetch('/api/hosts/sync-all', { method: 'POST' });
+      const payload = (await res.json().catch(() => ({}))) as {
+        results?: HostSyncItem[];
+        error?: string;
+      };
+      if (!res.ok || !Array.isArray(payload.results)) {
+        setHostSyncError(payload.error ?? `Host file sync failed (HTTP ${res.status}).`);
+        return;
+      }
+      setHostSyncResults(payload.results);
+    } catch (err) {
+      setHostSyncError(
+        err instanceof Error ? err.message : 'Unable to reach DVSwitch backend for host sync.'
+      );
+    } finally {
+      setSyncingHosts(false);
+    }
+  };
+
   const runningCount = services.filter((s) => s.status === 'running').length;
 
   return (
@@ -109,12 +149,84 @@ export function ServicesLogsView({
               {runningCount} of {services.length} active · Host {host.hostname} ({host.osRelease})
             </p>
           </div>
-          <div className="text-xs text-[#94A3B8] font-mono">
-            {host.mode === 'live-debian'
-              ? 'Live systemctl control active'
-              : 'Workbench simulation · Deploy to Debian 13 for live systemctl'}
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="text-xs text-[#94A3B8] font-mono">
+              {host.mode === 'live-debian'
+                ? 'Live systemctl control active'
+                : 'Workbench simulation · Deploy to Debian 13 for live systemctl'}
+            </span>
+            <button
+              type="button"
+              disabled={syncingHosts}
+              onClick={() => void handleSyncAllHostFiles()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#0284C7]/60 bg-[#0C2438] px-3 py-1.5 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] hover:bg-[#10304B] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {syncingHosts ? (
+                <RefreshCw className="h-3.5 w-3.5 text-[#38BDF8] animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5 text-[#38BDF8]" />
+              )}
+              <span>{syncingHosts ? 'Updating Host Files...' : 'Update All Host Files'}</span>
+            </button>
           </div>
         </div>
+
+        {hostSyncError && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-3 border-b border-[#DC2626]/40 bg-[#261114] px-5 py-2.5 text-xs text-[#FCA5A5]"
+          >
+            <span>{hostSyncError}</span>
+            <button
+              type="button"
+              onClick={() => setHostSyncError(null)}
+              aria-label="Dismiss error"
+              className="text-[#FCA5A5] hover:text-white cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {hostSyncResults && (
+          <div className="border-b border-[#222B38] bg-[#0D141C] px-5 py-3">
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <div className="flex items-center gap-2 text-xs font-medium text-[#EEF2F6]">
+                <Check className="h-3.5 w-3.5 text-[#22C55E]" />
+                <span>Host Files Updated (DMR, YSF, P25, NXDN)</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHostSyncResults(null)}
+                aria-label="Dismiss host update summary"
+                className="text-[#64748B] hover:text-[#CBD5E1] cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              {hostSyncResults.map((item) => (
+                <div
+                  key={item.mode}
+                  className="rounded border border-[#1E2734] bg-[#11161D] px-3 py-2 font-mono text-[11px]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[#EEF2F6]">{item.fileName}</span>
+                    <span className="text-[#38BDF8] tabular-nums">{item.count} hosts</span>
+                  </div>
+                  <div className="mt-1 text-[#94A3B8] truncate" title={item.source}>
+                    Source: {item.source}
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-[#64748B] truncate">
+                    {item.writtenToHost
+                      ? `Synced to ${item.livePath}`
+                      : 'Cached locally (host-cache/)'}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left text-xs">

@@ -4258,13 +4258,16 @@ async function startServer() {
           source: dir.source,
           updatedAt: dir.updatedAt,
           count: dir.count,
+          livePath: dir.livePath,
+          writtenToHost: dir.writtenToHost,
         };
       })
     );
+    const liveCount = results.filter((r) => r.writtenToHost).length;
     appendLog(
       'mmdvm_bridge.service',
       'INFO',
-      `Synced host files: ${results.map((r) => `${r.mode}(${r.count})`).join(', ')}`
+      `Updated host files (${liveCount > 0 ? 'synced to /var/lib/mmdvm/' : 'cached'}): ${results.map((r) => `${r.fileName}(${r.count})`).join(', ')}`
     );
     res.json({ results });
   });
