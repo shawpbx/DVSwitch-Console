@@ -5,7 +5,6 @@ import {
   FileCode2,
   LogOut,
   Menu,
-  Network,
   PhoneCall,
   Radio,
   RefreshCw,
@@ -30,7 +29,6 @@ import type {
   StationIdentity,
 } from './types/dvswitch';
 import { AudioMonitorView } from './components/AudioMonitorView';
-import { BridgeConfigView } from './components/BridgeConfigView';
 import { AnalogBridgeView } from './components/AnalogBridgeView';
 import { AslConfigView } from './components/AslConfigView';
 import { AnalogReflectorView } from './components/AnalogReflectorView';
@@ -47,10 +45,11 @@ import {
   subscribeAuthExpired,
 } from './lib/auth';
 
-type PrimaryTab = 'monitor' | 'bridges' | 'analog-bridge' | 'asl-config';
+type PrimaryTab = 'monitor' | 'analog-bridge';
 
 type AdvancedSubTab =
   | 'station-id'
+  | 'asl-config'
   | 'analog-reflector'
   | 'services'
   | 'config-files'
@@ -71,22 +70,10 @@ const PRIMARY_NAV_ITEMS: {
     icon: Activity,
   },
   {
-    id: 'bridges',
-    label: 'Bridge Config',
-    breadcrumb: 'Digital Voice Bridges',
-    icon: Network,
-  },
-  {
     id: 'analog-bridge',
     label: 'Analog_Bridge',
     breadcrumb: 'Analog_Bridge & AllStarLink (Local / Remote)',
     icon: SlidersHorizontal,
-  },
-  {
-    id: 'asl-config',
-    label: 'ASL Configuration',
-    breadcrumb: 'AllStarLink 3 & EchoLink',
-    icon: PhoneCall,
   },
 ];
 
@@ -101,6 +88,12 @@ const ADVANCED_SUB_TABS: {
     label: 'Station ID',
     breadcrumb: 'Station Identity & Defaults',
     icon: BadgeCheck,
+  },
+  {
+    id: 'asl-config',
+    label: 'ASL Configuration',
+    breadcrumb: 'AllStarLink 3 & EchoLink',
+    icon: PhoneCall,
   },
   {
     id: 'analog-reflector',
@@ -424,7 +417,35 @@ export default function App() {
         : prev
     );
     await fetchSnapshot();
-    showNotice(`Updated Analog_Bridge-${getBridgeInstanceSlug(updated)}`);
+    const slug = getBridgeInstanceSlug(updated);
+    if (patch.enabled === false) {
+      showNotice(`Disabled & stopped Analog_Bridge-${slug}`);
+    } else if (patch.enabled === true) {
+      showNotice(`Enabled & started Analog_Bridge-${slug}`);
+    } else {
+      showNotice(`Updated Analog_Bridge-${slug}`);
+    }
+  };
+
+  const handleStopDisabledInstances = async () => {
+    const res = await authFetch('/api/bridges/stop-disabled', {
+      method: 'POST',
+    });
+    if (!res.ok) {
+      showNotice('Failed to stop disabled instances');
+      return;
+    }
+    const payload = (await res.json().catch(() => ({}))) as {
+      stoppedInstances?: string[];
+      stoppedServices?: string[];
+    };
+    await fetchSnapshot();
+    const count = payload.stoppedInstances?.length ?? 0;
+    showNotice(
+      count > 0
+        ? `Stopped ${count} disabled instance(s) (${payload.stoppedServices?.length ?? 0} services)`
+        : 'All disabled instances are already stopped'
+    );
   };
 
   const handleDeleteBridge = async (id: string) => {
@@ -1165,16 +1186,6 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'bridges' && (
-                  <BridgeConfigView
-                    station={snapshot.station}
-                    bridges={snapshot.bridges}
-                    onAddBridge={handleAddBridge}
-                    onUpdateBridge={handleUpdateBridge}
-                    onDeleteBridge={handleDeleteBridge}
-                  />
-                )}
-
                 {activeTab === 'analog-bridge' && (
                   <AnalogBridgeView
                     station={snapshot.station}
@@ -1186,17 +1197,8 @@ export default function App() {
                     onAddBridge={handleAddBridge}
                     onUpdateBridge={handleUpdateBridge}
                     onDeleteBridge={handleDeleteBridge}
+                    onStopDisabledInstances={handleStopDisabledInstances}
                     onDeployConfigs={handleDeployConfigs}
-                  />
-                )}
-
-                {activeTab === 'asl-config' && (
-                  <AslConfigView
-                    station={snapshot.station}
-                    bridges={snapshot.bridges}
-                    allstar={snapshot.allstar}
-                    onSaveAllStar={handleSaveAllStar}
-                    onDeployAllStar={handleDeployAllStar}
                   />
                 )}
 
@@ -1235,6 +1237,23 @@ export default function App() {
                       })}
                     </div>
 
+                    {advancedSubTab === 'station-id' && (
+                      <StationIdView
+                        station={snapshot.station}
+                        onSaveStation={handleSaveStation}
+                      />
+                    )}
+
+                    {advancedSubTab === 'asl-config' && (
+                      <AslConfigView
+                        station={snapshot.station}
+                        bridges={snapshot.bridges}
+                        allstar={snapshot.allstar}
+                        onSaveAllStar={handleSaveAllStar}
+                        onDeployAllStar={handleDeployAllStar}
+                      />
+                    )}
+
                     {advancedSubTab === 'analog-reflector' && (
                       <AnalogReflectorView
                         host={snapshot.host}
@@ -1249,30 +1268,12 @@ export default function App() {
                       />
                     )}
 
-                    {advancedSubTab === 'installer' && (
-                      <InstallerView
-                        host={snapshot.host}
-                        station={snapshot.station}
-                        bridges={snapshot.bridges}
-                        options={snapshot.installer}
-                        onUpdateOptions={handleUpdateInstaller}
-                        onDeployConfigs={handleDeployConfigs}
-                      />
-                    )}
-
                     {advancedSubTab === 'services' && (
                       <ServicesLogsView
                         host={snapshot.host}
                         services={snapshot.services}
                         logs={snapshot.logs}
                         onServiceAction={handleServiceAction}
-                      />
-                    )}
-
-                    {advancedSubTab === 'station-id' && (
-                      <StationIdView
-                        station={snapshot.station}
-                        onSaveStation={handleSaveStation}
                       />
                     )}
 
@@ -1285,6 +1286,17 @@ export default function App() {
                         installer={snapshot.installer}
                         selectedBridgeId={selectedBridgeId}
                         onSelectBridge={setSelectedBridgeId}
+                      />
+                    )}
+
+                    {advancedSubTab === 'installer' && (
+                      <InstallerView
+                        host={snapshot.host}
+                        station={snapshot.station}
+                        bridges={snapshot.bridges}
+                        options={snapshot.installer}
+                        onUpdateOptions={handleUpdateInstaller}
+                        onDeployConfigs={handleDeployConfigs}
                       />
                     )}
                   </div>

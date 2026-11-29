@@ -279,14 +279,14 @@ export function StationIdView({
 
   const defaultInheritanceRows = [
     {
-      module: 'Bridge Config (mmdvm_bridge-<slug>.ini & <slug>.ini)',
+      module: 'MMDVM_Bridge (mmdvm_bridge-<slug>.ini & <slug>.ini)',
       fields: `Callsign=${cleanCallsign}, Id=${computedRepeaterId}, NXDN fallbackID=${draft.nxdnId || '—'}, Grid=${draft.gridSquare || '—'}`,
-      overrideWhere: 'Optional per-bridge overrides in Bridge Parameters & YSF Callsign',
+      overrideWhere: 'Optional per-instance overrides in Analog_Bridge',
     },
     {
       module: 'YSFGateway (YSFGateway-<slug>.ini)',
       fields: `Callsign=${cleanCallsign}, Suffix=${cleanYsfSuffix || 'RPT'} (${computedYsfCallsign})`,
-      overrideWhere: 'Editable per YSF bridge in Bridge Config or Analog_Bridge',
+      overrideWhere: 'Editable per YSF instance in Analog_Bridge',
     },
     {
       module: 'Analog_Bridge (Analog_Bridge_<slug>.ini)',

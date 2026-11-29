@@ -4,10 +4,13 @@ import {
   ArrowLeftRight,
   Globe,
   Plus,
+  Power,
+  PowerOff,
   RefreshCw,
   Save,
   Server,
   Shuffle,
+  Square,
   Trash2,
 } from 'lucide-react';
 import type {
@@ -72,6 +75,7 @@ interface AnalogBridgeViewProps {
   onAddBridge: (bridge: Partial<BridgeConfig>) => Promise<void>;
   onUpdateBridge: (id: string, patch: Partial<BridgeConfig>) => Promise<void>;
   onDeleteBridge: (id: string) => Promise<void>;
+  onStopDisabledInstances?: () => Promise<void>;
   onDeployConfigs: () => Promise<DeployConfigResult | null>;
 }
 
@@ -120,6 +124,7 @@ export function AnalogBridgeView({
   onAddBridge,
   onUpdateBridge,
   onDeleteBridge,
+  onStopDisabledInstances,
   onDeployConfigs,
 }: AnalogBridgeViewProps) {
   const selectedBridge =
@@ -135,6 +140,8 @@ export function AnalogBridgeView({
   const [deployReport, setDeployReport] = useState<DeployConfigResult | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [stoppingDisabled, setStoppingDisabled] = useState(false);
   const [reflectorsByMode, setReflectorsByMode] = useState<
     Partial<Record<DigitalMode, { source: string; entries: ReflectorOption[] }>>
   >({});
@@ -519,6 +526,28 @@ export function AnalogBridgeView({
   const rawTlvAudioMode = effectiveDraft.tlvAudioMode ?? 'AUDIO_USE_GAIN';
   const tlvAudioMode = rawTlvAudioMode === 'AUDIO_USE_AGC' ? 'AUDIO_USE_GAIN' : rawTlvAudioMode;
 
+  const enabledCount = bridges.filter((b) => b.enabled).length;
+  const disabledCount = bridges.length - enabledCount;
+
+  const handleToggleEnabled = async (bridge: BridgeConfig) => {
+    setTogglingId(bridge.id);
+    try {
+      await onUpdateBridge(bridge.id, { enabled: !bridge.enabled });
+    } finally {
+      setTogglingId(null);
+    }
+  };
+
+  const handleStopDisabled = async () => {
+    if (!onStopDisabledInstances) return;
+    setStoppingDisabled(true);
+    try {
+      await onStopDisabledInstances();
+    } finally {
+      setStoppingDisabled(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Multi-Instance Analog_Bridge Directory Bar */}
@@ -527,9 +556,12 @@ export function AnalogBridgeView({
           <div>
             <h2 className="text-sm font-semibold text-[#EEF2F6]">
               Multi-Instance Analog_Bridge Profiles ({bridges.length})
+              <span className="ml-2 font-mono text-[11px] font-normal text-[#94A3B8]">
+                {enabledCount} enabled · {disabledCount} disabled
+              </span>
             </h2>
             <p className="text-xs text-[#94A3B8]">
-              Bridge each digital mode to either the local AllStarLink 3 service (127.0.0.1) or a remote AllStarLink server
+              Bridge each digital mode to either the local AllStarLink 3 service (127.0.0.1) or a remote AllStarLink server. Disabling an instance immediately stops its services.
             </p>
           </div>
 
@@ -563,6 +595,21 @@ export function AnalogBridgeView({
               <Plus className="h-3.5 w-3.5" />
               <span>Add Analog_Bridge Instance</span>
             </button>
+            {disabledCount > 0 && onStopDisabledInstances && (
+              <button
+                type="button"
+                disabled={stoppingDisabled}
+                onClick={() => void handleStopDisabled()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/40 bg-[#231A0B] px-3 py-1.5 text-xs font-medium text-[#FDE68A] hover:border-[#F59E0B] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Square className="h-3 w-3" />
+                <span>
+                  {stoppingDisabled
+                    ? 'Stopping...'
+                    : `Stop Disabled (${disabledCount})`}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               disabled={deploying}
@@ -580,7 +627,8 @@ export function AnalogBridgeView({
           <table className="w-full border-collapse text-left text-xs">
             <thead>
               <tr className="border-b border-[#1E2734] text-[#94A3B8]">
-                <th className="px-5 py-2.5 font-medium">INI File & Service Unit</th>
+                <th className="px-5 py-2.5 font-medium">INI File &amp; Service Unit</th>
+                <th className="px-4 py-2.5 font-medium">Status</th>
                 <th className="px-4 py-2.5 font-medium">Mode</th>
                 <th className="px-4 py-2.5 font-medium">AllStarLink Target</th>
                 <th className="px-4 py-2.5 font-medium">ASL Node</th>
@@ -596,13 +644,14 @@ export function AnalogBridgeView({
                 const fileName = getAnalogBridgeFileName(bridge);
                 const unitName = getAnalogBridgeUnitName(bridge);
                 const bridgeLocal = isLocalAslBridge(bridge);
+                const isToggling = togglingId === bridge.id;
                 return (
                   <tr
                     key={bridge.id}
                     onClick={() => onSelectBridge(bridge.id)}
                     className={`cursor-pointer transition-colors ${
                       isSelected ? 'bg-[#17202D]' : 'hover:bg-[#141B25]'
-                    }`}
+                    } ${!bridge.enabled ? 'opacity-70' : ''}`}
                   >
                     <td className="px-5 py-2.5">
                       <div className="font-mono font-semibold text-[#EEF2F6]">
@@ -611,6 +660,19 @@ export function AnalogBridgeView({
                       <div className="font-mono text-[11px] text-[#64748B]">
                         {fileName} · {unitName}
                       </div>
+                    </td>
+                    <td className="px-4 py-2.5 font-mono whitespace-nowrap">
+                      {bridge.enabled ? (
+                        <span className="inline-flex items-center gap-1.5 text-[#22C55E]">
+                          <span className="h-1.5 w-1.5 rounded-full bg-[#22C55E]" />
+                          Enabled
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 text-[#94A3B8]">
+                          <span className="h-1.5 w-1.5 rounded-full bg-[#64748B]" />
+                          Disabled (Stopped)
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-2.5 font-mono text-[#38BDF8]">{bridge.mode}</td>
                     <td className="px-4 py-2.5 font-mono">
@@ -636,10 +698,30 @@ export function AnalogBridgeView({
                       <div className="inline-flex items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => onUpdateBridge(bridge.id, { enabled: !bridge.enabled })}
-                          className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                          disabled={isToggling}
+                          onClick={() => void handleToggleEnabled(bridge)}
+                          title={
+                            bridge.enabled
+                              ? `Disable Analog_Bridge-${slug} and stop its services`
+                              : `Enable Analog_Bridge-${slug} and start its services`
+                          }
+                          className={`inline-flex items-center gap-1 rounded border px-2.5 py-1 text-[11px] font-medium disabled:opacity-50 cursor-pointer ${
+                            bridge.enabled
+                              ? 'border-[#F59E0B]/40 bg-[#231A0B] text-[#FDE68A] hover:border-[#F59E0B]'
+                              : 'border-[#22C55E]/40 bg-[#0D2118] text-[#86EFAC] hover:border-[#22C55E]'
+                          }`}
                         >
-                          {bridge.enabled ? 'Enabled' : 'Disabled'}
+                          {bridge.enabled ? (
+                            <>
+                              <PowerOff className="h-3 w-3" />
+                              <span>{isToggling ? 'Stopping...' : 'Disable'}</span>
+                            </>
+                          ) : (
+                            <>
+                              <Power className="h-3 w-3" />
+                              <span>{isToggling ? 'Starting...' : 'Enable'}</span>
+                            </>
+                          )}
                         </button>
                         {confirmDeleteId === bridge.id ? (
                           <>
@@ -795,6 +877,36 @@ export function AnalogBridgeView({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={togglingId === effectiveDraft.id}
+                  onClick={() => void handleToggleEnabled(effectiveDraft)}
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-2 text-xs font-medium disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer ${
+                    effectiveDraft.enabled
+                      ? 'border-[#F59E0B]/40 bg-[#231A0B] text-[#FDE68A] hover:border-[#F59E0B]'
+                      : 'border-[#22C55E]/40 bg-[#0D2118] text-[#86EFAC] hover:border-[#22C55E]'
+                  }`}
+                >
+                  {effectiveDraft.enabled ? (
+                    <>
+                      <PowerOff className="h-3.5 w-3.5" />
+                      <span>
+                        {togglingId === effectiveDraft.id
+                          ? 'Stopping...'
+                          : 'Disable Instance'}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Power className="h-3.5 w-3.5" />
+                      <span>
+                        {togglingId === effectiveDraft.id
+                          ? 'Starting...'
+                          : 'Enable Instance'}
+                      </span>
+                    </>
+                  )}
+                </button>
                 {confirmDeleteId === effectiveDraft.id ? (
                   <>
                     <button
@@ -838,6 +950,16 @@ export function AnalogBridgeView({
                 </button>
               </div>
             </div>
+
+            {!effectiveDraft.enabled && (
+              <div className="rounded-md border border-[#F59E0B]/40 bg-[#231A0B] px-3.5 py-2.5 text-xs text-[#FDE68A]">
+                <span className="font-mono font-semibold">
+                  Analog_Bridge-{getBridgeInstanceSlug(effectiveDraft)}
+                </span>{' '}
+                is currently disabled and its managed systemd services are stopped. Click{' '}
+                <strong>Enable Instance</strong> to start it again.
+              </div>
+            )}
 
             {/* Local vs Remote AllStarLink Target Selector */}
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">

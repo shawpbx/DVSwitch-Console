@@ -1000,11 +1000,11 @@ function syncAnalogBridgeServices() {
       unit,
       label: `MMDVM_Bridge (${getBridgeInstanceSlug(bridge)})`,
       description: `${bridge.mode} dedicated instance (${mmdvmFile} · DVSWITCH_INI=${dvsFile})`,
-      status: prev ? prev.status : bridge.enabled ? 'running' : 'stopped',
-      pid: prev ? prev.pid : bridge.enabled ? 1380 + idx * 17 : null,
-      memoryMb: prev ? prev.memoryMb : bridge.enabled ? Number((16.2 + idx * 0.9).toFixed(1)) : 0,
-      cpuPct: prev ? prev.cpuPct : bridge.enabled ? Number((0.9 + idx * 0.1).toFixed(1)) : 0,
-      uptimeSec: prev ? prev.uptimeSec : bridge.enabled ? 184310 : 0,
+      status: !bridge.enabled ? 'stopped' : prev ? prev.status : 'running',
+      pid: !bridge.enabled ? null : prev ? prev.pid : 1380 + idx * 17,
+      memoryMb: !bridge.enabled ? 0 : prev ? prev.memoryMb : Number((16.2 + idx * 0.9).toFixed(1)),
+      cpuPct: !bridge.enabled ? 0 : prev ? prev.cpuPct : Number((0.9 + idx * 0.1).toFixed(1)),
+      uptimeSec: !bridge.enabled ? 0 : prev ? prev.uptimeSec : 184310,
       ports: [`TLV ${bridge.tlvTxPort}/${bridge.tlvRxPort}`, modeNetworkPort],
       configPath: `/opt/MMDVM_Bridge/${mmdvmFile}`,
     };
@@ -1023,11 +1023,11 @@ function syncAnalogBridgeServices() {
         unit,
         label: `YSFGateway (${slug})`,
         description: `YSF Reflector Gateway (${ysfFile} · Startup=${startupTarget})`,
-        status: prev ? prev.status : bridge.enabled ? 'running' : 'stopped',
-        pid: prev ? prev.pid : bridge.enabled ? 1620 + idx * 17 : null,
-        memoryMb: prev ? prev.memoryMb : bridge.enabled ? Number((9.4 + idx * 0.6).toFixed(1)) : 0,
-        cpuPct: prev ? prev.cpuPct : bridge.enabled ? Number((0.4 + idx * 0.1).toFixed(1)) : 0,
-        uptimeSec: prev ? prev.uptimeSec : bridge.enabled ? 184290 : 0,
+        status: !bridge.enabled ? 'stopped' : prev ? prev.status : 'running',
+        pid: !bridge.enabled ? null : prev ? prev.pid : 1620 + idx * 17,
+        memoryMb: !bridge.enabled ? 0 : prev ? prev.memoryMb : Number((9.4 + idx * 0.6).toFixed(1)),
+        cpuPct: !bridge.enabled ? 0 : prev ? prev.cpuPct : Number((0.4 + idx * 0.1).toFixed(1)),
+        uptimeSec: !bridge.enabled ? 0 : prev ? prev.uptimeSec : 184290,
         ports: [`UDP ${ysfPorts.networkPort}`, `Local ${ysfPorts.localPort}/${ysfPorts.rptPort}`, `Cmd ${ysfPorts.remotePort}`],
         configPath: `/opt/YSFGateway/${ysfFile}`,
       };
@@ -1044,11 +1044,11 @@ function syncAnalogBridgeServices() {
       unit,
       label: `Analog_Bridge (${getBridgeInstanceSlug(bridge)})`,
       description: `${bridge.mode} ↔ ${targetTag} (${fileName})`,
-      status: prev ? prev.status : bridge.enabled ? 'running' : 'stopped',
-      pid: prev ? prev.pid : bridge.enabled ? 1480 + idx * 17 : null,
-      memoryMb: prev ? prev.memoryMb : bridge.enabled ? Number((13.4 + idx * 0.8).toFixed(1)) : 0,
-      cpuPct: prev ? prev.cpuPct : bridge.enabled ? Number((0.7 + idx * 0.1).toFixed(1)) : 0,
-      uptimeSec: prev ? prev.uptimeSec : bridge.enabled ? 184300 : 0,
+      status: !bridge.enabled ? 'stopped' : prev ? prev.status : 'running',
+      pid: !bridge.enabled ? null : prev ? prev.pid : 1480 + idx * 17,
+      memoryMb: !bridge.enabled ? 0 : prev ? prev.memoryMb : Number((13.4 + idx * 0.8).toFixed(1)),
+      cpuPct: !bridge.enabled ? 0 : prev ? prev.cpuPct : Number((0.7 + idx * 0.1).toFixed(1)),
+      uptimeSec: !bridge.enabled ? 0 : prev ? prev.uptimeSec : 184300,
       ports: [`TLV ${bridge.tlvRxPort}/${bridge.tlvTxPort}`, `USRP ${bridge.usrpRxPort}/${bridge.usrpTxPort}`],
       configPath: `/opt/Analog_Bridge/${fileName}`,
     };
@@ -1136,6 +1136,96 @@ function syncAnalogBridgeServices() {
 }
 
 syncAnalogBridgeServices();
+
+function getBridgeManagedUnits(bridge: BridgeConfig): string[] {
+  const units = [getAnalogBridgeUnitName(bridge), getMmdvmBridgeUnitName(bridge)];
+  if (bridge.mode === 'YSF') {
+    units.push(getYsfGatewayUnitName(bridge));
+  }
+  return units;
+}
+
+async function stopBridgeInstanceServices(bridge: BridgeConfig): Promise<string[]> {
+  const units = getBridgeManagedUnits(bridge);
+  const stopped: string[] = [];
+  const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
+
+  runtimeStreams.delete(bridge.id);
+  liveTapTelemetry.delete(bridge.id);
+
+  for (const unit of units) {
+    if (isLive) {
+      await stopAndRemoveSingleUnit(unit, true);
+    }
+    const svc = state.services.find((s) => s.unit === unit);
+    if (svc) {
+      svc.status = 'stopped';
+      svc.pid = null;
+      svc.memoryMb = 0;
+      svc.cpuPct = 0;
+      svc.uptimeSec = 0;
+    }
+    stopped.push(unit);
+  }
+
+  return stopped;
+}
+
+async function startBridgeInstanceServices(bridge: BridgeConfig): Promise<string[]> {
+  const units = getBridgeManagedUnits(bridge);
+  const started: string[] = [];
+  const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
+
+  if (isLive) {
+    try {
+      await execFileAsync('systemctl', ['daemon-reload']);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  for (const unit of units) {
+    if (isLive) {
+      try {
+        await execFileAsync('systemctl', ['enable', '--now', unit]);
+        await execFileAsync('systemctl', ['restart', unit]);
+        started.push(unit);
+      } catch (err) {
+        appendLog(unit, 'WARN', `Failed to start ${unit}: ${(err as Error).message}`);
+      }
+    } else {
+      const svc = state.services.find((s) => s.unit === unit);
+      if (svc) {
+        svc.status = 'running';
+        svc.pid = svc.pid ?? 2200 + Math.floor(Math.random() * 700);
+        svc.memoryMb = svc.memoryMb || Number((11 + Math.random() * 10).toFixed(1));
+        svc.cpuPct = Number((0.5 + Math.random() * 0.9).toFixed(1));
+        svc.uptimeSec = 1;
+      }
+      started.push(unit);
+    }
+  }
+
+  return started;
+}
+
+async function stopAllDisabledInstances(): Promise<{
+  stoppedInstances: string[];
+  stoppedServices: string[];
+}> {
+  const disabledBridges = state.bridges.filter((b) => !b.enabled);
+  const stoppedInstances: string[] = [];
+  const stoppedServices: string[] = [];
+
+  for (const bridge of disabledBridges) {
+    const units = await stopBridgeInstanceServices(bridge);
+    stoppedInstances.push(getBridgeInstanceSlug(bridge));
+    stoppedServices.push(...units);
+  }
+
+  syncAnalogBridgeServices();
+  return { stoppedInstances, stoppedServices };
+}
 
 function getYsfGatewayRemotePort(): number {
   const candidates = ['/opt/YSFGateway/YSFGateway.ini', '/etc/ysfgateway'];
@@ -1723,6 +1813,9 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
       ...(includeLocalAsl ? ['asterisk.service'] : []),
     ];
 
+    // Always stop and disable all disabled Analog_Bridge instances
+    await stopAllDisabledInstances();
+
     if (isLive) {
       try {
         await execFileAsync('systemctl', ['daemon-reload']);
@@ -2217,8 +2310,9 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
-  // Initial live systemd probe (on Debian 13 host)
+  // Initial live systemd probe (on Debian 13 host) + ensure all disabled instances are stopped
   await refreshLiveSystemdStatus();
+  await stopAllDisabledInstances();
 
   // Periodically refresh real systemctl state (Debian 13) or increment simulated uptimes
   setInterval(() => {
@@ -3399,6 +3493,25 @@ async function startServer() {
       }
     }
 
+    // Stop all services when an instance is disabled; start them when re-enabled
+    if (!updated.enabled) {
+      const stoppedUnits = await stopBridgeInstanceServices(updated);
+      appendLog(
+        getAnalogBridgeUnitName(updated),
+        'WARN',
+        `Disabled Analog_Bridge-${newSlug} and stopped services: ${stoppedUnits.join(', ')}`
+      );
+    } else if (!existing.enabled && updated.enabled) {
+      const startedUnits = await startBridgeInstanceServices(updated);
+      appendLog(
+        getAnalogBridgeUnitName(updated),
+        'INFO',
+        `Enabled Analog_Bridge-${newSlug} and started services: ${startedUnits.join(', ')}`
+      );
+    }
+
+    syncAnalogBridgeServices();
+
     appendLog(
       getAnalogBridgeUnitName(updated),
       'INFO',
@@ -3406,6 +3519,19 @@ async function startServer() {
     );
     persistState();
     res.json(updated);
+  });
+
+  app.post('/api/bridges/stop-disabled', async (_req, res) => {
+    const result = await stopAllDisabledInstances();
+    if (result.stoppedInstances.length > 0) {
+      appendLog(
+        'mmdvm_bridge.service',
+        'WARN',
+        `Stopped ${result.stoppedInstances.length} disabled instance(s): ${result.stoppedInstances.join(', ')} (${result.stoppedServices.join(', ')})`
+      );
+    }
+    persistState();
+    res.json(result);
   });
 
   app.delete('/api/bridges/:id', async (req, res) => {
