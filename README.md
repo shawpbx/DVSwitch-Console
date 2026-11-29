@@ -1,6 +1,6 @@
 # DVSwitch Debian 13 Console
 
-A web-based configuration console, audio stream monitor, and automated **Debian 13 (Trixie)** installer for **DVSwitch** digital voice bridges (`MMDVM_Bridge`, multi-instance `Analog_Bridge`, `md380-emu`, `YSFGateway`, `P25Gateway`, `NXDNGateway`, `Analog_Reflector`) with optional local **AllStarLink 3 (ASL3)** service installation and **Remote AllStarLink** USRP support.
+A web-based configuration console, live USRP audio stream monitor, and automated **Debian 13 (Trixie)** installer for **DVSwitch** digital voice bridges (`MMDVM_Bridge`, multi-instance `Analog_Bridge`, `md380-emu`, `YSFGateway`, `P25Gateway`, `NXDNGateway`, `Analog_Reflector`, optional `P25Reflector` and `YSFReflector`) with optional local **AllStarLink 3 (ASL3)** service installation and **Remote AllStarLink** USRP support.
 
 Default WebGUI port: **`8081`**
 
@@ -8,13 +8,13 @@ Default WebGUI port: **`8081`**
 
 ## Features
 
-- **Debian 13 (Trixie) Automated Installer**: Generates and runs a Trixie-safe installer using modern DEB822 `/etc/apt/keyrings/` signed repositories, `armhf` / `qemu-user-static` multiarch support for `md380-emu`, and UFW firewall rules.
-- **Local AllStarLink 3 (ASL3) & Remote AllStarLink Support**: Optionally installs the official `asl3` (`asterisk.service`) and `allmon3` packages locally while allowing each `Analog_Bridge` instance to target either Local ASL3 (`127.0.0.1`) or any Remote AllStarLink server.
-- **Multi-Instance `Analog_Bridge.ini`**: Run independent `Analog_Bridge_<slug>.ini` profiles via systemd template units (`analog_bridge@<slug>.service`) to bridge multiple digital modes (DMR, YSF, P25, NXDN, D-STAR) to different AllStarLink nodes with automatic UDP port collision detection.
-- **Zero-Reinstall Config Deployment**: Save and reload `MMDVM_Bridge.ini`, `DVSwitch.ini`, all `Analog_Bridge_*.ini` profiles, and `/etc/asterisk/rpt.d/dvswitch-usrp.conf` without reinstalling packages.
-- **Live Host Directory Sync**: Fetches and searches upstream `DMR_Hosts.txt` (BrandMeister masters), `YSFHosts.txt`, `P25Hosts.txt`, and `NXDNHosts.txt` directly from Pi-Star/radioid sources.
-- **Real-Time Audio Stream Monitor**: Dual RX/TX VU meters, live PCM oscilloscope, gain/AGC controls, quick talkgroup tuning, Web Audio monitoring, and Last Heard log.
-- **Systemd Service & Journal Control**: Start, stop, restart, and inspect logs for all DVSwitch and AllStarLink services.
+- **Operator Login & Multi-User CLI Management**: Password-protected WebGUI with salted `scrypt` password storage (`dvswitch-users.json`), in-memory Bearer sessions, mandatory first-run **Station ID** onboarding, and a command-line utility (`npm run users`) to reset admin credentials, add users, change passwords, or delete accounts.
+- **Station Identity & Auto-Lookup**: Configure Callsign, DMR ID, NXDN ID, Repeater Suffix, YSF Suffix, and Grid Square—with automatic RadioID.net DMR/NXDN lookup by callsign and Zip/Postal Code lookup for Maidenhead Grid Square & coordinates.
+- **Multi-Instance `Analog_Bridge` & Per-Mode Services**: Run independent `Analog_Bridge-<slug>.ini`, `mmdvm_bridge-<slug>.ini`, and `YSFGateway-<slug>.ini` profiles via systemd template units (`analog_bridge@<slug>.service`, `mmdvm_bridge@<slug>.service`, `ysfgateway@<slug>.service`) with auto-generated non-colliding USRP/TLV ports, Local ASL3 node selection, and **Disable / Enable** controls that immediately stop disabled instances.
+- **Per-Instance Live Audio Monitor & Last Heard**: Dedicated Audio Monitor tab per `Analog_Bridge` instance featuring real-time PCM oscilloscope, Web Audio monitoring, RX/TX gain & AGC staging, and **Last Heard Activity** parsed live from `/var/log/mmdvm/MMDVM_Bridge*.log` (enriched with `DMRIds.dat`).
+- **Local AllStarLink 3 (ASL3) & EchoLink Configuration**: Manage multiple Local ASL3 nodes and EchoLink settings under **Advanced Settings → ASL Configuration** while targeting either Local ASL3 (`127.0.0.1`) or any Remote AllStarLink server per bridge.
+- **Systems Installer (Debian 13 Trixie)**: Generates and runs a Trixie-safe installer with DEB822 `/usr/share/keyrings/` repositories, `armhf` / `qemu-user-static` multiarch support for `md380-emu`, optional **DVSwitch `P25Reflector`** (`p25reflector`), optional **`YSFReflector`** compiled from `g4klx/YSFClients`, optional Local ASL3 + Allmon3, and UFW firewall rules.
+- **Services, Logs & One-Click Host File Sync**: Start, stop, and restart systemd services, inspect journals, and click **Update All Host Files** to download and sync `DMR_Hosts.txt`, `YSFHosts.txt`, `P25Hosts.txt`, and `NXDNHosts.txt` directly into `/var/lib/mmdvm/`.
 
 ---
 
@@ -22,7 +22,7 @@ Default WebGUI port: **`8081`**
 
 - **OS**: Debian 13 (Trixie) — `amd64`, `arm64`, or `armhf`
 - **Debian Installer Components**: Select **SSH server** and **standard system utilities** during Debian 13 installation
-- **Privileges**: `root` or `sudo` access (required for APT installation, writing `/opt/*` and `/etc/asterisk/rpt.d/*`, and managing `systemd` units)
+- **Privileges**: `root` or `sudo` access (required for APT installation, writing `/opt/*`, `/etc/asterisk/rpt.d/*`, `/var/lib/mmdvm/*`, and managing `systemd` units)
 - **Runtime**: Node.js 20+, npm, and Python 3
 
 ---
@@ -131,7 +131,7 @@ sudo systemctl status dvswitch-webgui.service
 sudo ufw allow 8081/tcp comment "DVSwitch WebGUI Console"
 ```
 
-### 6. Open the WebGUI
+### 6. First-Run Setup in the WebGUI
 
 Navigate to:
 
@@ -139,17 +139,65 @@ Navigate to:
 http://<YOUR_DEBIAN13_IP>:8081
 ```
 
+1. **Create Admin Account**: On first visit (unless `DVSWITCH_ADMIN_PASSWORD` is configured in `.env` or systemd), create your console administrator username and password.
+2. **Station ID Setup**: Complete your station Callsign, DMR ID, NXDN ID, YSF Suffix, and Grid Square (use the built-in callsign and Zip Code lookup buttons to auto-fill).
+
 ---
 
-## Installing DVSwitch & AllStarLink 3 from the Console
+## Resetting Admin Password & Managing Users (Command Line)
 
-Once the WebGUI is running on port `8081`:
+All user credential commands run directly from `/opt/dvswitch-webgui` and take effect immediately on the running WebGUI server (no service restart required). Updating a password or deleting a user immediately revokes any active login sessions for that account.
 
-1. Open **Bridge Config** to enter your station callsign, DMR ID, and digital voice bridge parameters (use the host picker to select BrandMeister DMR masters or YSF/P25/NXDN reflectors).
-2. Open **Analog_Bridge.ini** to configure one or more `Analog_Bridge` instances and choose **Local AllStarLink 3 Service (`127.0.0.1`)** or **Remote AllStarLink Server** per node.
-3. Open **Debian 13 Installer**:
+### Reset the Admin Password
+
+```bash
+cd /opt/dvswitch-webgui
+sudo npm run users -- reset-admin
+```
+
+You will be prompted (with hidden input) to enter and confirm a new admin password (minimum 8 characters).
+
+To clear stored admin credentials and return to the WebGUI first-run **Create Console Admin Account** screen:
+
+```bash
+cd /opt/dvswitch-webgui
+sudo npm run users -- reset-admin --clear
+```
+
+> **Note on `DVSWITCH_ADMIN_PASSWORD`:** If you configured `DVSWITCH_ADMIN_PASSWORD` in `/opt/dvswitch-webgui/.env` or inside `/etc/systemd/system/dvswitch-webgui.service`, that environment variable takes precedence for the admin username (`admin` or `DVSWITCH_ADMIN_USER`). Update or remove it there and run `sudo systemctl daemon-reload && sudo systemctl restart dvswitch-webgui.service`.
+
+### Add, Update, List, or Delete Console Users
+
+```bash
+cd /opt/dvswitch-webgui
+
+# List all console users
+sudo npm run users -- list
+
+# Add a new operator user (or pass --role admin)
+sudo npm run users -- add <username>
+sudo npm run users -- add <username> --role admin
+
+# Change an existing user's password
+sudo npm run users -- passwd <username>
+
+# Delete a user
+sudo npm run users -- delete <username>
+```
+
+*(Non-interactive option: pipe a password via `--password-stdin`, e.g. `printf 'NewStrongPass123\n' | sudo npm run users -- passwd <username> --password-stdin`.)*
+
+---
+
+## Installing DVSwitch, Reflectors & AllStarLink 3 from the Console
+
+The console sidebar is organized into two primary workspaces (**Audio Monitor** and **Analog_Bridge**) plus **Advanced Settings** in the lower-left panel (**Station ID → ASL Configuration → Analog_Reflector → Services & Logs → Configuration Files → Systems Installer**):
+
+1. Open **Analog_Bridge** to configure one or more `Analog_Bridge-<slug>` instances, select each mode and target reflector/talkgroup, choose **Local AllStarLink 3 (`127.0.0.1`)** or **Remote AllStarLink Server**, and enable/disable individual instances.
+2. Open **Advanced Settings → Systems Installer**:
    - Confirm your target architecture (`amd64`, `arm64`, or `armhf`).
-   - Select the DVSwitch components you want installed.
+   - Select the DVSwitch components you want installed (`MMDVM_Bridge`, `Analog_Bridge`, `md380-emu`, `YSFGateway`, `P25Gateway`, `NXDNGateway`, `Analog_Reflector`).
+   - Optionally check **P25Reflector (DVSwitch)** to install the DVSwitch `p25reflector` package (`/opt/P25Reflector`, UDP `41000`), and/or **YSFReflector (g4klx/YSFClients)** to compile and install `YSFReflector` from `https://github.com/g4klx/YSFClients` (`/etc/YSFReflector/YSFReflector.ini`, `ysfreflector.service`, UDP `42000`).
    - Under **AllStarLink 3 (Local Service)**, keep **Install Local AllStarLink 3 (`asterisk.service`)** checked to install ASL3 locally (plus optional **Allmon3** and your IAX2 UDP port), or uncheck it if you only connect to remote AllStarLink servers.
    - Click **Install DVSwitch Now** to run the installation directly from the WebUI, or click **Download .sh** and run manually:
 
@@ -158,16 +206,14 @@ chmod +x install-dvswitch-debian13.sh
 sudo ./install-dvswitch-debian13.sh
 ```
 
-4. If you installed **Local AllStarLink 3**, run `sudo asl-menu` once to complete your AllStarLink node registration and IAX credentials. Your DVSwitch USRP node stanzas are automatically managed in `/etc/asterisk/rpt.d/dvswitch-usrp.conf`.
+3. If you installed **Local AllStarLink 3**, configure your node(s) in **Advanced Settings → ASL Configuration** (or run `sudo asl-menu`). Your DVSwitch USRP node stanzas are automatically managed in `/etc/asterisk/rpt.d/`.
 
 ---
 
-## Applying Configuration Changes Without Reinstalling
+## Applying Configuration Changes & Host Updates Without Reinstalling
 
-After initial installation, you never need to re-run the installer when changing talkgroups, audio gains, host servers, or adding new `Analog_Bridge` instances:
-
-- Click **Save & Reload Configs** in the top bar (or **Save & Reload Without Reinstalling** in the `Analog_Bridge.ini` / Installer tabs).
-- The console writes updated files to `/opt/MMDVM_Bridge/`, `/opt/Analog_Bridge/`, and `/etc/asterisk/rpt.d/dvswitch-usrp.conf`, then reloads `mmdvm_bridge.service`, all active `analog_bridge@<slug>.service` instances, and `asterisk.service`.
+- **Save & Reload Configs**: Click **Save & Reload Configs** in the top bar whenever you change talkgroups, audio gains, station identity, or add/disable `Analog_Bridge` instances. The console writes updated files to `/opt/MMDVM_Bridge/`, `/opt/Analog_Bridge/`, `/opt/YSFGateway/`, and `/etc/asterisk/rpt.d/`, stops any disabled instances, and reloads enabled services without reinstalling packages.
+- **Update All Host Files**: Open **Advanced Settings → Services & Logs** and click **Update All Host Files** to fetch the latest `DMR_Hosts.txt`, `YSFHosts.txt`, `P25Hosts.txt`, and `NXDNHosts.txt` and sync them to `/var/lib/mmdvm/`.
 
 ---
 
@@ -175,10 +221,13 @@ After initial installation, you never need to re-run the installer when changing
 
 | Service | Protocol / Port | Notes |
 | --- | --- | --- |
-| DVSwitch Console WebGUI | `TCP 8081` | Configurable via `PORT` env var or Installer tab |
-| AllStarLink 3 IAX2 (Local ASL3) | `UDP 4569` | Configurable in Installer tab |
+| DVSwitch Console WebGUI | `TCP 8081` | Configurable via `PORT` env var or Systems Installer |
+| AllStarLink 3 IAX2 (Local ASL3) | `UDP 4569` | Configurable in ASL Configuration / Systems Installer |
 | BrandMeister / DMR Master | `UDP 62031 / 62032` | Master / local DMR network sockets |
 | YSF / P25 / NXDN Gateways | `UDP 42000 / 42020 / 42021` | Digital mode reflector gateways |
+| P25Reflector (Optional) | `UDP 41000` | DVSwitch `p25reflector.service` (`/opt/P25Reflector`) |
+| YSFReflector (Optional) | `UDP 42000` | G4KLX `ysfreflector.service` (`/etc/YSFReflector`) |
+| Analog_Reflector (Optional) | `TCP 8082 / UDP 52999` | Only needed for DVSwitch Mobile / WebRTC browser clients |
 | Remote AllStarLink USRP | `UDP 32001+ / 34001+` | Only needed externally for Remote ASL bridges; Local ASL3 uses `127.0.0.1` |
 | `md380-emu` Vocoder | `UDP 2470` | Localhost only (`127.0.0.1`) |
 
@@ -207,13 +256,27 @@ sudo journalctl -u dvswitch-webgui.service -n 50 --no-pager
 Check DVSwitch and AllStarLink service status:
 
 ```bash
-sudo systemctl status mmdvm_bridge.service asterisk.service 'analog_bridge@*.service'
+sudo systemctl status asterisk.service 'mmdvm_bridge@*.service' 'analog_bridge@*.service' 'ysfgateway@*.service'
+```
+
+If **`analog_reflector.service`** shows **Fault** and you are **not** using DVSwitch Mobile or the WebRTC client (permanent AllStarLink bridges do not require `Analog_Reflector`), stop and disable it:
+
+```bash
+sudo systemctl stop analog_reflector
+sudo systemctl disable analog_reflector
+sudo systemctl reset-failed analog_reflector
 ```
 
 Verify listening UDP bridge sockets:
 
 ```bash
 sudo ss -ulnp
+```
+
+Check live MMDVM_Bridge voice logs (parsed automatically by **Audio Monitor → Last Heard Activity**):
+
+```bash
+ls -lt /var/log/mmdvm/MMDVM_Bridge*.log
 ```
 
 ---

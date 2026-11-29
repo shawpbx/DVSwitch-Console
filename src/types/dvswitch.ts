@@ -149,6 +149,8 @@ export interface InstallerOptions {
   installYsfGateway: boolean;
   installP25Gateway: boolean;
   installNxdnGateway: boolean;
+  installP25Reflector?: boolean;
+  installYsfReflector?: boolean;
   installAnalogReflector: boolean;
   installLocalAllStarLink: boolean;
   installAllmon3: boolean;

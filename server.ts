@@ -108,6 +108,8 @@ const ALLOWED_SYSTEMD_UNITS = new Set([
   'ysfgateway.service',
   'p25gateway.service',
   'nxdngateway.service',
+  'p25reflector.service',
+  'ysfreflector.service',
   'analog_reflector.service',
   'asterisk.service',
   'allmon3.service',
@@ -635,6 +637,8 @@ function createInitialState(): {
       installYsfGateway: true,
       installP25Gateway: true,
       installNxdnGateway: false,
+      installP25Reflector: false,
+      installYsfReflector: false,
       installAnalogReflector: true,
       installLocalAllStarLink: true,
       installAllmon3: false,
@@ -1024,7 +1028,9 @@ function syncAnalogBridgeServices() {
       !s.unit.startsWith('mmdvm_bridge@') &&
       !s.unit.startsWith('ysfgateway@') &&
       s.unit !== 'asterisk.service' &&
-      s.unit !== 'allmon3.service'
+      s.unit !== 'allmon3.service' &&
+      s.unit !== 'p25reflector.service' &&
+      s.unit !== 'ysfreflector.service'
   );
 
   const mmdvmInstanceUnits: ServiceUnit[] = state.bridges.map((bridge, idx) => {
@@ -1169,7 +1175,45 @@ function syncAnalogBridgeServices() {
     ];
   }
 
-  // Place per-mode MMDVM_Bridge instances, Analog_Bridge instances, YSFGateway instances, AllStarLink, then legacy services
+  const reflectorUnits: ServiceUnit[] = [];
+  if (
+    state.installer.installP25Reflector ||
+    fs.existsSync('/opt/P25Reflector/P25Reflector.ini')
+  ) {
+    const prevP25Ref = existingByUnit.get('p25reflector.service');
+    reflectorUnits.push({
+      unit: 'p25reflector.service',
+      label: 'P25Reflector',
+      description: 'DVSwitch APCO P25 Reflector Server',
+      status: prevP25Ref ? prevP25Ref.status : 'stopped',
+      pid: prevP25Ref ? prevP25Ref.pid : null,
+      memoryMb: prevP25Ref ? prevP25Ref.memoryMb : 0,
+      cpuPct: prevP25Ref ? prevP25Ref.cpuPct : 0,
+      uptimeSec: prevP25Ref ? prevP25Ref.uptimeSec : 0,
+      ports: ['UDP 41000'],
+      configPath: '/opt/P25Reflector/P25Reflector.ini',
+    });
+  }
+  if (
+    state.installer.installYsfReflector ||
+    fs.existsSync('/etc/YSFReflector/YSFReflector.ini')
+  ) {
+    const prevYsfRef = existingByUnit.get('ysfreflector.service');
+    reflectorUnits.push({
+      unit: 'ysfreflector.service',
+      label: 'YSFReflector',
+      description: 'C4FM YSFReflector Server (g4klx/YSFClients)',
+      status: prevYsfRef ? prevYsfRef.status : 'stopped',
+      pid: prevYsfRef ? prevYsfRef.pid : null,
+      memoryMb: prevYsfRef ? prevYsfRef.memoryMb : 0,
+      cpuPct: prevYsfRef ? prevYsfRef.cpuPct : 0,
+      uptimeSec: prevYsfRef ? prevYsfRef.uptimeSec : 0,
+      ports: ['UDP 42000'],
+      configPath: '/etc/YSFReflector/YSFReflector.ini',
+    });
+  }
+
+  // Place per-mode MMDVM_Bridge instances, Analog_Bridge instances, YSFGateway instances, AllStarLink, Reflectors, then legacy services
   const mmdvm = nonManaged.find((s) => s.unit === 'mmdvm_bridge.service');
   const rest = nonManaged.filter((s) => s.unit !== 'mmdvm_bridge.service');
   state.services = [
@@ -1177,6 +1221,7 @@ function syncAnalogBridgeServices() {
     ...instanceUnits,
     ...ysfGatewayInstanceUnits,
     ...aslUnits,
+    ...reflectorUnits,
     ...(mmdvm ? [mmdvm] : []),
     ...rest,
   ];
@@ -4010,7 +4055,7 @@ async function startServer() {
       {
         step: `Step 4/7: Staging DVSwitch${installAsl3 ? ' & AllStarLink 3' : ''} packages`,
         lines: [
-          `==> Step 4/7: Packages queued: mmdvm-bridge, analog-bridge${state.installer.installMd380Emu ? ', md380-emu' : ''}${state.installer.installYsfGateway ? ', ysfgateway' : ''}${state.installer.installP25Gateway ? ', p25gateway' : ''}${state.installer.installNxdnGateway ? ', nxdngateway' : ''}${installAsl3 ? `, asl3${installAllmon ? ', allmon3' : ''}` : ''}`,
+          `==> Step 4/7: Packages queued: mmdvm-bridge, analog-bridge${state.installer.installMd380Emu ? ', md380-emu' : ''}${state.installer.installYsfGateway ? ', ysfgateway' : ''}${state.installer.installP25Gateway ? ', p25gateway' : ''}${state.installer.installNxdnGateway ? ', nxdngateway' : ''}${state.installer.installP25Reflector ? ', p25reflector' : ''}${state.installer.installYsfReflector ? ', YSFReflector (g4klx/YSFClients source build)' : ''}${installAsl3 ? `, asl3${installAllmon ? ', allmon3' : ''}` : ''}`,
         ],
       },
       {

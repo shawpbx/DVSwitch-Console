@@ -265,6 +265,18 @@ export function InstallerView({
       pkg: 'nxdngateway',
     },
     {
+      key: 'installP25Reflector',
+      label: 'P25Reflector (DVSwitch)',
+      description: 'Host your own APCO P25 reflector server (/opt/P25Reflector, UDP 41000)',
+      pkg: 'p25reflector',
+    },
+    {
+      key: 'installYsfReflector',
+      label: 'YSFReflector (g4klx/YSFClients)',
+      description: 'Compile & install C4FM YSFReflector from github.com/g4klx/YSFClients (/etc/YSFReflector, UDP 42000)',
+      pkg: 'YSFClients',
+    },
+    {
       key: 'installAnalogReflector',
       label: 'Analog_Reflector',
       description: 'Multi-user WebRTC and DVSwitch Mobile audio hub',

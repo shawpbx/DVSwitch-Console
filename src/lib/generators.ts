@@ -1479,6 +1479,8 @@ export function generateDebian13InstallerScript(
 
   const installAsl3 = Boolean(options.installLocalAllStarLink);
   const installAllmon = installAsl3 && Boolean(options.installAllmon3);
+  const installP25Reflector = Boolean(options.installP25Reflector);
+  const installYsfReflector = Boolean(options.installYsfReflector);
   const aslIaxPort = options.aslIaxPort || 4569;
 
   const selectedPackages: string[] = [];
@@ -1488,6 +1490,7 @@ export function generateDebian13InstallerScript(
   if (options.installYsfGateway) selectedPackages.push('ysfgateway');
   if (options.installP25Gateway) selectedPackages.push('p25gateway');
   if (options.installNxdnGateway) selectedPackages.push('nxdngateway');
+  if (installP25Reflector) selectedPackages.push('p25reflector');
   if (options.installAnalogReflector) selectedPackages.push('analog-reflector');
 
   const enabledUnits: string[] = [];
@@ -1515,6 +1518,8 @@ export function generateDebian13InstallerScript(
   if (options.installYsfGateway) enabledUnits.push('ysfgateway.service');
   if (options.installP25Gateway) enabledUnits.push('p25gateway.service');
   if (options.installNxdnGateway) enabledUnits.push('nxdngateway.service');
+  if (installP25Reflector) enabledUnits.push('p25reflector.service');
+  if (installYsfReflector) enabledUnits.push('ysfreflector.service');
   if (options.installAnalogReflector) enabledUnits.push('analog_reflector.service');
 
   const multiAnalogBlocks = enabledBridges
@@ -1553,6 +1558,8 @@ export function generateDebian13InstallerScript(
     if (b.mode === 'NXDN') udpPorts.add(42021);
   }
   if (options.installMd380Emu) udpPorts.add(2470);
+  if (installP25Reflector) udpPorts.add(41000);
+  if (installYsfReflector) udpPorts.add(42000);
   const sortedUdpPorts = Array.from(udpPorts).sort((a, b) => a - b);
 
   const needsArmhfCompat =
@@ -1591,7 +1598,7 @@ echo "==> Step 1/7: Installing Debian 13 prerequisites..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y --no-install-recommends \\
-  ca-certificates curl gnupg lsb-release jq procps iproute2 ufw
+  ca-certificates curl gnupg lsb-release jq procps iproute2 ufw${installYsfReflector ? ' git build-essential' : ''}
 
 ${
   needsArmhfCompat
@@ -1664,6 +1671,52 @@ ${
     ? `
 echo "    Installing local AllStarLink 3 service (asl3${installAllmon ? ' + allmon3' : ''})..."
 apt-get install -y asl3${installAllmon ? ' allmon3' : ''}
+`
+    : ''
+}${
+  installYsfReflector
+    ? `
+echo "    Building & installing YSFReflector from https://github.com/g4klx/YSFClients..."
+getent group mmdvm >/dev/null || groupadd --system mmdvm
+id -u mmdvm >/dev/null 2>&1 || useradd --system -g mmdvm -s /sbin/nologin -M mmdvm
+
+install -d -m 0755 /usr/local/src /usr/local/bin /etc/YSFReflector /var/log/YSFReflector
+if [[ -d /usr/local/src/YSFClients/.git ]]; then
+  git -C /usr/local/src/YSFClients pull --ff-only
+else
+  rm -rf /usr/local/src/YSFClients
+  git clone --depth 1 https://github.com/g4klx/YSFClients.git /usr/local/src/YSFClients
+fi
+make -C /usr/local/src/YSFClients/YSFReflector clean all
+install -m 0755 /usr/local/src/YSFClients/YSFReflector/YSFReflector /usr/local/bin/YSFReflector
+if [[ ! -f /etc/YSFReflector/YSFReflector.ini ]]; then
+  install -m 0644 /usr/local/src/YSFClients/YSFReflector/YSFReflector.ini /etc/YSFReflector/YSFReflector.ini
+  sed -i 's/^Daemon=.*/Daemon=0/' /etc/YSFReflector/YSFReflector.ini
+  sed -i 's|^FilePath=.*|FilePath=/var/log/YSFReflector|' /etc/YSFReflector/YSFReflector.ini
+  sed -i 's/^FileRoot=.*/FileRoot=YSFReflector/' /etc/YSFReflector/YSFReflector.ini
+  sed -i "s/^Name=.*/Name=${station.callsign.replace(/[^A-Z0-9_-]/gi, '').slice(0, 16) || 'YSFReflector'}/" /etc/YSFReflector/YSFReflector.ini
+fi
+chown -R mmdvm:mmdvm /var/log/YSFReflector
+
+cat > /etc/systemd/system/ysfreflector.service << 'EOF'
+[Unit]
+Description=YSFReflector C4FM Reflector Service (g4klx/YSFClients)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mmdvm
+Group=mmdvm
+WorkingDirectory=/usr/local/bin
+ExecStart=/usr/local/bin/YSFReflector /etc/YSFReflector/YSFReflector.ini
+ExecStop=/bin/kill -s QUIT $MAINPID
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
 `
     : ''
 }
