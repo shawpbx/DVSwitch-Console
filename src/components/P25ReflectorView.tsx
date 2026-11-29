@@ -19,7 +19,11 @@ import type {
   P25ReflectorClientsResponse,
   P25ReflectorConfig,
 } from '../types/dvswitch';
-import { generateP25ReflectorIni } from '../lib/generators';
+import {
+  generateP25ReflectorIni,
+  generatePrivateP25HostsLine,
+  getLocalP25HostNumber,
+} from '../lib/generators';
 import { authFetch } from '../lib/auth';
 
 const CONNECTED_NODES_REFRESH_SEC = 120;
@@ -104,6 +108,8 @@ export function P25ReflectorView({
   );
 
   const previewIni = useMemo(() => generateP25ReflectorIni(draft), [draft]);
+  const previewHostLine = useMemo(() => generatePrivateP25HostsLine(draft), [draft]);
+  const effectiveLocalHostNum = useMemo(() => getLocalP25HostNumber(draft), [draft]);
 
   const updateDraft = (patch: Partial<P25ReflectorConfig>) => {
     setSavedFeedback(false);
@@ -391,11 +397,32 @@ export function P25ReflectorView({
                 </div>
               </div>
               <span className="font-mono text-xs text-[#38BDF8] tabular-nums">
-                UDP {draft.port || 41000}
+                {effectiveLocalHostNum} · 127.0.0.1:{draft.port || 41000}
               </span>
             </div>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs text-[#94A3B8]">
+                  Local Host Number (P25 TG / Reflector ID)
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={draft.localHostNumber ?? ''}
+                  onChange={(e) =>
+                    updateDraft({
+                      localHostNumber: e.target.value.replace(/[^0-9]/g, '').slice(0, 8),
+                    })
+                  }
+                  placeholder="10100"
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                />
+                <p className="mt-1 font-mono text-[11px] text-[#38BDF8]">
+                  Local P25Reflector {effectiveLocalHostNum} 127.0.0.1 {draft.port || 41000}
+                </p>
+              </div>
+
               <div>
                 <label className="block text-xs text-[#94A3B8]">Reflector UDP Port (Port)</label>
                 <input
@@ -412,27 +439,26 @@ export function P25ReflectorView({
                   Standard DVSwitch P25Reflector port is UDP 41000.
                 </p>
               </div>
-
-              <div className="flex flex-col justify-between gap-2">
-                <label className="flex items-start gap-2.5 rounded-md border border-[#1E2734] bg-[#0B0F14] p-3 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={draft.enableAtBoot}
-                    onChange={(e) => updateDraft({ enableAtBoot: e.target.checked })}
-                    className="mt-0.5 h-3.5 w-3.5 accent-[#38BDF8]"
-                  />
-                  <div>
-                    <div className="flex items-center gap-1.5 text-xs font-medium text-[#EEF2F6]">
-                      <Power className="h-3 w-3 text-[#22C55E]" />
-                      <span>Start p25reflector.service at Boot</span>
-                    </div>
-                    <div className="text-[11px] text-[#94A3B8]">
-                      Enables and starts the service on Debian 13 boot
-                    </div>
-                  </div>
-                </label>
-              </div>
             </div>
+
+            <label className="flex items-start gap-2.5 rounded-md border border-[#1E2734] bg-[#0B0F14] p-3 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.enableAtBoot}
+                onChange={(e) => updateDraft({ enableAtBoot: e.target.checked })}
+                className="mt-0.5 h-3.5 w-3.5 accent-[#38BDF8]"
+              />
+              <div>
+                <div className="flex items-center gap-1.5 text-xs font-medium text-[#EEF2F6]">
+                  <Power className="h-3 w-3 text-[#22C55E]" />
+                  <span>Start p25reflector.service at Boot</span>
+                </div>
+                <div className="text-[11px] text-[#94A3B8]">
+                  Enables and starts the service on Debian 13 boot and syncs{' '}
+                  <span className="font-mono">/var/lib/mmdvm/private_P25Hosts.txt</span>
+                </div>
+              </div>
+            </label>
 
             <div className="grid grid-cols-1 gap-3 border-t border-[#1E2734] pt-4 sm:grid-cols-2">
               <label className="flex items-start gap-2.5 rounded-md border border-[#1E2734] bg-[#0B0F14] p-3 cursor-pointer">
@@ -591,6 +617,14 @@ export function P25ReflectorView({
           <pre className="overflow-auto bg-[#0D1219] p-4 font-mono text-[11.5px] leading-relaxed text-[#CBD5E1]">
             <code>{previewIni}</code>
           </pre>
+          <div className="border-t border-[#222B38] px-4 py-3">
+            <div className="font-mono text-[11px] text-[#94A3B8]">
+              /var/lib/mmdvm/private_P25Hosts.txt
+            </div>
+            <pre className="mt-1.5 overflow-auto rounded border border-[#1E2734] bg-[#0B0F14] px-3 py-2 font-mono text-[11.5px] text-[#38BDF8]">
+              <code>{`# DVSwitch WebGUI Local P25Reflector\n${previewHostLine}`}</code>
+            </pre>
+          </div>
         </section>
       </div>
     </div>

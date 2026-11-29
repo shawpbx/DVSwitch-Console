@@ -241,6 +241,7 @@ export interface LogEntry {
 export interface HostEnvironment {
   mode: 'live-debian' | 'workbench';
   hostname: string;
+  localIp: string;
   osRelease: string;
   architecture: string;
   dvswitchInstalled: boolean;
@@ -362,6 +363,7 @@ export interface AnalogReflectorConfig {
 export interface P25ReflectorConfig {
   enableAtBoot: boolean;
   daemon: boolean;
+  localHostNumber: string;
   port: number;
   idLookupName: string;
   idLookupTime: number;
@@ -404,11 +406,37 @@ export interface YsfReflectorConfig {
   blockListTime: number;
 }
 
+export interface Allmon3NodeEntry {
+  id: string;
+  nodeNumber: string;
+  host: string;
+  port: number;
+  user: string;
+  pass: string;
+  pollInterval: number;
+  retryInterval: number;
+  multinodes: string;
+  voters: string;
+  overrideLabel: string;
+}
+
+export interface Allmon3Config {
+  enableAtBoot: boolean;
+  webProtocol: 'http' | 'https';
+  webHost: string;
+  webPort: number;
+  webPath: string;
+  headerTitle: string;
+  footerText: string;
+  nodes: Allmon3NodeEntry[];
+}
+
 export interface ConsoleSnapshot {
   host: HostEnvironment;
   station: StationIdentity;
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
+  allmon3: Allmon3Config;
   analogReflector: AnalogReflectorConfig;
   p25Reflector: P25ReflectorConfig;
   ysfReflector: YsfReflectorConfig;

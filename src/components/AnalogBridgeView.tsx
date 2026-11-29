@@ -21,6 +21,7 @@ import type {
   BridgeConfig,
   DeployConfigResult,
   DigitalMode,
+  P25ReflectorConfig,
   StationIdentity,
   VocoderEngine,
 } from '../types/dvswitch';
@@ -31,6 +32,7 @@ import {
   getAnalogBridgeUnitName,
   getAslNodeFileName,
   getBridgeInstanceSlug,
+  getLocalP25HostNumber,
   getYsfGatewayFileName,
   getYsfGatewayUnitName,
   getYsfStartupReflector,
@@ -71,6 +73,7 @@ interface AnalogBridgeViewProps {
   station: StationIdentity;
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
+  p25Reflector?: P25ReflectorConfig;
   selectedBridgeId: string;
   localAslEnabled?: boolean;
   onSelectBridge: (id: string) => void;
@@ -120,6 +123,7 @@ export function AnalogBridgeView({
   station,
   bridges,
   allstar,
+  p25Reflector,
   selectedBridgeId,
   localAslEnabled = true,
   onSelectBridge,
@@ -205,23 +209,25 @@ export function AnalogBridgeView({
     }
     const list = reflectorsByMode[activeMode]?.entries ?? [];
     if (activeMode === 'P25') {
-      const hasLocal = list.some((r) => r.id === '127.0.0.1');
-      if (!hasLocal) {
-        return [
-          {
-            id: '127.0.0.1',
-            name: 'Local P25Reflector',
-            description: '127.0.0.1:41000',
-            startupValue: '127.0.0.1',
-            address: '127.0.0.1',
-            port: 41000,
-          },
-          ...list,
-        ];
-      }
+      const localHostNum = getLocalP25HostNumber(p25Reflector);
+      const localPort = p25Reflector?.port || 41000;
+      const localEntry: ReflectorOption = {
+        id: localHostNum,
+        name: `Local P25Reflector ${localHostNum} 127.0.0.1 ${localPort}`,
+        description: `${localHostNum} 127.0.0.1 ${localPort}`,
+        startupValue: localHostNum,
+        address: '127.0.0.1',
+        port: localPort,
+      };
+      return [
+        localEntry,
+        ...list.filter(
+          (r) => r.id !== localHostNum && r.id !== '127.0.0.1' && r.address !== '127.0.0.1'
+        ),
+      ];
     }
     return list;
-  }, [activeMode, reflectorsByMode]);
+  }, [activeMode, reflectorsByMode, p25Reflector]);
 
   const filteredReflectors = useMemo<ReflectorOption[]>(() => {
     const q = reflectorFilter.trim().toLowerCase();
@@ -1209,7 +1215,9 @@ export function AnalogBridgeView({
                         )}
                         {filteredReflectors.map((r) => (
                           <option key={`${r.id}-${r.name}`} value={r.id}>
-                            {effectiveDraft.mode === 'YSF'
+                            {effectiveDraft.mode === 'P25' && r.address === '127.0.0.1'
+                              ? r.name
+                              : effectiveDraft.mode === 'YSF'
                               ? `${r.id} — ${r.name}${r.description && r.description !== r.name ? ` (${r.description})` : ''}`
                               : `${r.id} — ${r.name}${r.description ? ` (${r.description})` : ''}`}
                           </option>
@@ -1258,7 +1266,7 @@ export function AnalogBridgeView({
                         });
                       }
                     }}
-                    placeholder={effectiveDraft.mode === 'YSF' ? 'e.g. 95100 or US-AmericaLink' : 'e.g. 127.0.0.1 or 10200'}
+                    placeholder={effectiveDraft.mode === 'YSF' ? 'e.g. 95100 or US-AmericaLink' : 'e.g. 10100 or 10200'}
                     className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
                   />
                 </div>

@@ -9,6 +9,8 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import type {
+  Allmon3Config,
+  Allmon3NodeEntry,
   AllStarConfig,
   AllStarNodeConfig,
   AnalogReflectorAbBridge,
@@ -35,6 +37,8 @@ import type {
   ZipLookupResult,
 } from './src/types/dvswitch.ts';
 import {
+  generateAllmon3Ini,
+  generateAllmon3WebIni,
   generateAllRemoteAslRptConf,
   generateAnalogBridgeIni,
   generateAnalogBridgeTemplateUnit,
@@ -51,6 +55,7 @@ import {
   generateMmdvmBridgeInstanceIni,
   generateMmdvmBridgeTemplateUnit,
   generateP25ReflectorIni,
+  generatePrivateP25HostsLine,
   generateRemoteAslRptConfSnippet,
   generateSingleAslNodeRptConf,
   generateWebGuiServiceUnit,
@@ -64,6 +69,7 @@ import {
   getAslNodeFileName,
   getBridgeInstanceSlug,
   getDvswitchInstanceFileName,
+  getLocalP25HostNumber,
   getMmdvmBridgeFileName,
   getMmdvmBridgeUnitName,
   getYsfCallsignParts,
@@ -71,6 +77,8 @@ import {
   getYsfGatewayUnitName,
   getYsfInstancePorts,
   isLocalAslBridge,
+  parseAllmon3Ini,
+  parseAllmon3WebIni,
   parseAnalogReflectorJson,
   parseP25ReflectorIni,
   parseYsfReflectorIni,
@@ -243,6 +251,30 @@ async function stopAndRemoveBridgeArtifacts(
   return { stoppedServices, removedFiles };
 }
 
+function detectLocalHostIp(): string {
+  try {
+    const ifaces = os.networkInterfaces();
+    const candidates: string[] = [];
+    for (const entries of Object.values(ifaces)) {
+      if (!entries) continue;
+      for (const info of entries) {
+        if (info.family === 'IPv4' && !info.internal && info.address) {
+          candidates.push(info.address);
+        }
+      }
+    }
+    const lanIp = candidates.find(
+      (ip) =>
+        ip.startsWith('192.168.') ||
+        ip.startsWith('10.') ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(ip)
+    );
+    return lanIp ?? candidates[0] ?? '127.0.0.1';
+  } catch {
+    return '127.0.0.1';
+  }
+}
+
 function detectHostEnvironment(): HostEnvironment {
   let osRelease = `${os.type()} ${os.release()}`;
   try {
@@ -273,6 +305,7 @@ function detectHostEnvironment(): HostEnvironment {
   return {
     mode: dvswitchInstalled && liveModeRequested ? 'live-debian' : 'workbench',
     hostname: os.hostname(),
+    localIp: detectLocalHostIp(),
     osRelease,
     architecture: os.arch() === 'x64' ? 'amd64' : os.arch(),
     dvswitchInstalled,
@@ -418,6 +451,7 @@ function createInitialState(): {
   station: StationIdentity;
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
+  allmon3: Allmon3Config;
   analogReflector: AnalogReflectorConfig;
   p25Reflector: P25ReflectorConfig;
   ysfReflector: YsfReflectorConfig;
@@ -641,9 +675,34 @@ function createInitialState(): {
         { id: 'ar-ab-5', name: 'YSF', address: '127.0.0.1', rxPort: '55100', txPort: '55103', rights: 1 },
       ],
     },
+    allmon3: {
+      enableAtBoot: true,
+      webProtocol: 'http',
+      webHost: '',
+      webPort: 80,
+      webPath: '/allmon3/',
+      headerTitle: 'AllStarLink 3 — Allmon3 Dashboard',
+      footerText: 'Managed by DVSwitch Console',
+      nodes: [
+        {
+          id: 'allmon-node-1',
+          nodeNumber: '1999',
+          host: '127.0.0.1',
+          port: 5038,
+          user: 'admin',
+          pass: 'llcgi',
+          pollInterval: 1,
+          retryInterval: 15,
+          multinodes: '',
+          voters: '',
+          overrideLabel: 'Local ASL3 Node',
+        },
+      ],
+    } as Allmon3Config,
     p25Reflector: {
       enableAtBoot: true,
       daemon: false,
+      localHostNumber: '10100',
       port: 41000,
       idLookupName: '/var/lib/mmdvm/DMRIds.dat',
       idLookupTime: 24,
@@ -930,6 +989,11 @@ function loadState() {
         let mergedP25Reflector: P25ReflectorConfig = {
           ...defaults.p25Reflector,
           ...(parsed.p25Reflector ?? {}),
+          localHostNumber:
+            typeof parsed.p25Reflector?.localHostNumber === 'string' &&
+            parsed.p25Reflector.localHostNumber.replace(/[^0-9]/g, '')
+              ? parsed.p25Reflector.localHostNumber.replace(/[^0-9]/g, '').slice(0, 8)
+              : defaults.p25Reflector.localHostNumber,
         };
         if (!parsed.p25Reflector && fs.existsSync('/opt/P25Reflector/P25Reflector.ini')) {
           try {
@@ -949,6 +1013,27 @@ function loadState() {
             const diskIni = fs.readFileSync('/etc/YSFReflector/YSFReflector.ini', 'utf8');
             const imported = parseYsfReflectorIni(diskIni, mergedYsfReflector);
             if (imported) mergedYsfReflector = imported;
+          } catch {
+            // Non-fatal fallback
+          }
+        }
+        let mergedAllmon3: Allmon3Config = {
+          ...defaults.allmon3,
+          ...(parsed.allmon3 ?? {}),
+          nodes:
+            Array.isArray(parsed.allmon3?.nodes) && parsed.allmon3.nodes.length > 0
+              ? parsed.allmon3.nodes
+              : defaults.allmon3.nodes,
+        };
+        if (!parsed.allmon3 && fs.existsSync('/etc/allmon3/allmon3.ini')) {
+          try {
+            const diskIni = fs.readFileSync('/etc/allmon3/allmon3.ini', 'utf8');
+            const imported = parseAllmon3Ini(diskIni, mergedAllmon3);
+            if (imported) mergedAllmon3 = imported;
+            if (fs.existsSync('/etc/allmon3/web.ini')) {
+              const webIni = fs.readFileSync('/etc/allmon3/web.ini', 'utf8');
+              mergedAllmon3 = parseAllmon3WebIni(webIni, mergedAllmon3);
+            }
           } catch {
             // Non-fatal fallback
           }
@@ -991,6 +1076,7 @@ function loadState() {
           station: mergedStation,
           bridges,
           allstar: mergedAllstar,
+          allmon3: mergedAllmon3,
           analogReflector: mergedAnalogReflector,
           p25Reflector: mergedP25Reflector,
           ysfReflector: mergedYsfReflector,
@@ -1027,6 +1113,19 @@ function loadState() {
       const diskIni = fs.readFileSync('/etc/YSFReflector/YSFReflector.ini', 'utf8');
       const imported = parseYsfReflectorIni(diskIni, defaults.ysfReflector);
       if (imported) defaults.ysfReflector = imported;
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+  if (fs.existsSync('/etc/allmon3/allmon3.ini')) {
+    try {
+      const diskIni = fs.readFileSync('/etc/allmon3/allmon3.ini', 'utf8');
+      const imported = parseAllmon3Ini(diskIni, defaults.allmon3);
+      if (imported) defaults.allmon3 = imported;
+      if (fs.existsSync('/etc/allmon3/web.ini')) {
+        const webIni = fs.readFileSync('/etc/allmon3/web.ini', 'utf8');
+        defaults.allmon3 = parseAllmon3WebIni(webIni, defaults.allmon3);
+      }
     } catch {
       // Non-fatal fallback
     }
@@ -1290,7 +1389,7 @@ function syncAnalogBridgeServices() {
     reflectorUnits.push({
       unit: 'ysfreflector.service',
       label: 'YSFReflector',
-      description: 'C4FM YSFReflector Server (g4klx/YSFClients)',
+      description: 'C4FM YSFReflector Server (nostar/DVReflectors)',
       status: prevYsfRef ? prevYsfRef.status : 'stopped',
       pid: prevYsfRef ? prevYsfRef.pid : null,
       memoryMb: prevYsfRef ? prevYsfRef.memoryMb : 0,
@@ -1864,6 +1963,40 @@ async function deployP25ReflectorConfiguration(applyService: boolean): Promise<D
     fs.writeFileSync(targetFile, generateP25ReflectorIni(state.p25Reflector), 'utf8');
     writtenFiles.push(targetFile);
 
+    // Sync local host number entry (<localHostNumber> 127.0.0.1 <port>) to private_P25Hosts.txt
+    const privateHostsPath = isLive
+      ? '/var/lib/mmdvm/private_P25Hosts.txt'
+      : path.join(targetDir, 'private_P25Hosts.txt');
+    const managedMarker = '# DVSwitch WebGUI Local P25Reflector';
+    const hostLine = generatePrivateP25HostsLine(state.p25Reflector);
+    try {
+      fs.mkdirSync(path.dirname(privateHostsPath), { recursive: true });
+      let existingLines: string[] = [];
+      if (fs.existsSync(privateHostsPath)) {
+        existingLines = fs.readFileSync(privateHostsPath, 'utf8').split(/\r?\n/);
+      }
+      const filtered: string[] = [];
+      for (let i = 0; i < existingLines.length; i += 1) {
+        if (existingLines[i].trim() === managedMarker) {
+          // Skip marker and the immediately following managed host line
+          if (i + 1 < existingLines.length && /\b127\.0\.0\.1\b/.test(existingLines[i + 1])) {
+            i += 1;
+          }
+          continue;
+        }
+        filtered.push(existingLines[i]);
+      }
+      while (filtered.length > 0 && filtered[filtered.length - 1].trim() === '') {
+        filtered.pop();
+      }
+      filtered.push(managedMarker);
+      filtered.push(hostLine);
+      fs.writeFileSync(privateHostsPath, `${filtered.join('\n')}\n`, 'utf8');
+      writtenFiles.push(privateHostsPath);
+    } catch (hostErr) {
+      warnings.push(`private_P25Hosts.txt write error: ${(hostErr as Error).message}`);
+    }
+
     if (isLive && state.p25Reflector.port) {
       try {
         await execFileAsync('ufw', [
@@ -2016,6 +2149,89 @@ async function deployYsfReflectorConfiguration(applyService: boolean): Promise<D
     'ysfreflector.service',
     warnings.length > 0 ? 'WARN' : 'INFO',
     `Wrote YSFReflector.ini (${state.ysfReflector.name}, UDP ${state.ysfReflector.port}, boot ${state.ysfReflector.enableAtBoot ? 'enabled' : 'disabled'})`
+  );
+  persistState();
+
+  return {
+    deployedAt: new Date().toISOString(),
+    mode: isLive ? 'live-debian' : 'workbench',
+    targetDir,
+    writtenFiles,
+    restartedServices,
+    warnings,
+  };
+}
+
+async function deployAllmon3Configuration(applyService: boolean): Promise<DeployConfigResult> {
+  const writtenFiles: string[] = [];
+  const restartedServices: string[] = [];
+  const warnings: string[] = [];
+  const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
+  const targetDir = isLive ? '/etc/allmon3' : path.join(DEPLOYED_CONFIG_DIR, 'allmon3');
+  const allmonIniPath = path.join(targetDir, 'allmon3.ini');
+  const webIniPath = path.join(targetDir, 'web.ini');
+
+  try {
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.writeFileSync(allmonIniPath, generateAllmon3Ini(state.allmon3), { encoding: 'utf8', mode: 0o640 });
+    writtenFiles.push(allmonIniPath);
+    fs.writeFileSync(webIniPath, generateAllmon3WebIni(state.allmon3), { encoding: 'utf8', mode: 0o644 });
+    writtenFiles.push(webIniPath);
+
+    if (isLive && state.allmon3.webPort) {
+      try {
+        await execFileAsync('ufw', [
+          'allow',
+          `${state.allmon3.webPort}/tcp`,
+          'comment',
+          'Allmon3 Web Dashboard',
+        ]);
+      } catch {
+        // UFW may not be installed
+      }
+    }
+  } catch (err) {
+    warnings.push(`Allmon3 config write error: ${(err as Error).message}`);
+  }
+
+  if (applyService) {
+    if (isLive) {
+      if (state.allmon3.enableAtBoot) {
+        try {
+          await execFileAsync('systemctl', ['enable', '--now', 'allmon3.service']);
+          await execFileAsync('systemctl', ['restart', 'allmon3.service']);
+          restartedServices.push('allmon3.service');
+          await refreshLiveSystemdStatus();
+        } catch (err) {
+          warnings.push(`Failed to start allmon3.service: ${(err as Error).message}`);
+        }
+      } else {
+        try {
+          await execFileAsync('systemctl', ['disable', '--now', 'allmon3.service']);
+        } catch {
+          // Ignore if not installed
+        }
+        try {
+          await execFileAsync('systemctl', ['reset-failed', 'allmon3.service']);
+        } catch {
+          // Ignore
+        }
+        await refreshLiveSystemdStatus();
+      }
+    } else {
+      const svc = state.services.find((s) => s.unit === 'allmon3.service');
+      if (svc) {
+        svc.status = state.allmon3.enableAtBoot ? 'running' : 'stopped';
+        svc.uptimeSec = state.allmon3.enableAtBoot ? 1 : 0;
+        if (state.allmon3.enableAtBoot) restartedServices.push('allmon3.service');
+      }
+    }
+  }
+
+  appendLog(
+    'allmon3.service',
+    warnings.length > 0 ? 'WARN' : 'INFO',
+    `Wrote allmon3.ini & web.ini (${state.allmon3.nodes.length} node(s), boot ${state.allmon3.enableAtBoot ? 'enabled' : 'disabled'})`
   );
   persistState();
 
@@ -3060,6 +3276,7 @@ async function startServer() {
       },
       bridges: state.bridges,
       allstar: state.allstar,
+      allmon3: state.allmon3,
       analogReflector: state.analogReflector,
       p25Reflector: state.p25Reflector,
       ysfReflector: state.ysfReflector,
@@ -3515,9 +3732,15 @@ async function startServer() {
       return allowedPrefixes.some((p) => norm === p || norm.startsWith(`${p}/`)) ? norm : fb;
     };
 
+    const cleanLocalHostNumber =
+      typeof body.localHostNumber === 'string'
+        ? body.localHostNumber.replace(/[^0-9]/g, '').slice(0, 8) || cur.localHostNumber || '10100'
+        : cur.localHostNumber || '10100';
+
     state.p25Reflector = {
       enableAtBoot: typeof body.enableAtBoot === 'boolean' ? body.enableAtBoot : cur.enableAtBoot,
       daemon: typeof body.daemon === 'boolean' ? body.daemon : cur.daemon,
+      localHostNumber: cleanLocalHostNumber,
       port: clampInt(body.port, cur.port, 1, 65535),
       idLookupName: cleanSafePath(body.idLookupName, cur.idLookupName, ['/var/lib/mmdvm', '/opt/P25Reflector', '/etc']),
       idLookupTime: clampInt(body.idLookupTime, cur.idLookupTime, 1, 168),
@@ -3529,7 +3752,11 @@ async function startServer() {
     };
 
     syncAnalogBridgeServices();
-    appendLog('p25reflector.service', 'INFO', `Saved P25Reflector configuration (UDP ${state.p25Reflector.port})`);
+    appendLog(
+      'p25reflector.service',
+      'INFO',
+      `Saved P25Reflector configuration (Host ${state.p25Reflector.localHostNumber} · 127.0.0.1:${state.p25Reflector.port})`
+    );
     persistState();
     res.json(state.p25Reflector);
   });
@@ -3647,6 +3874,105 @@ async function startServer() {
       persistState();
       appendLog('ysfreflector.service', 'INFO', `Imported ${hostFile} into console configuration`);
       res.json(state.ysfReflector);
+    } catch (err) {
+      res.status(500).json({ error: `Failed to read ${hostFile}: ${(err as Error).message}` });
+    }
+  });
+
+  // Allmon3 Configuration Endpoints
+  app.put('/api/allmon3', (req, res) => {
+    const body = req.body as Partial<Allmon3Config>;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Invalid Allmon3 configuration payload' });
+      return;
+    }
+    const cur = state.allmon3;
+    const clampInt = (val: unknown, fb: number, min: number, max: number) => {
+      const n = Number(val);
+      return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : fb;
+    };
+    const clampNum = (val: unknown, fb: number, min: number, max: number) => {
+      const n = Number(val);
+      return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fb;
+    };
+    const cleanStr = (val: unknown, fb: string, maxLen: number) =>
+      typeof val === 'string'
+        ? val.replace(/[\r\n]+/g, ' ').trim().slice(0, maxLen)
+        : fb;
+
+    const cleanWebHost =
+      typeof body.webHost === 'string'
+        ? body.webHost.replace(/[^a-zA-Z0-9.-]/g, '').slice(0, 128)
+        : cur.webHost;
+
+    const rawPath =
+      typeof body.webPath === 'string'
+        ? body.webPath.replace(/[\r\n\s]+/g, '').replace(/\.\./g, '').slice(0, 128)
+        : cur.webPath;
+    const cleanWebPath = rawPath ? (rawPath.startsWith('/') ? rawPath : `/${rawPath}`) : '/allmon3/';
+
+    let sanitizedNodes: Allmon3NodeEntry[] = cur.nodes;
+    if (Array.isArray(body.nodes)) {
+      sanitizedNodes = body.nodes.slice(0, 32).map((n, index) => ({
+        id: cleanStr(n?.id, `allmon-node-${index + 1}`, 48) || `allmon-node-${index + 1}`,
+        nodeNumber: cleanStr(n?.nodeNumber, '', 12).replace(/[^0-9]/g, ''),
+        host: cleanStr(n?.host, '127.0.0.1', 128).replace(/[^a-zA-Z0-9.-]/g, '') || '127.0.0.1',
+        port: clampInt(n?.port, 5038, 1, 65535),
+        user: cleanStr(n?.user, 'admin', 64) || 'admin',
+        pass: cleanStr(n?.pass, 'llcgi', 128) || 'llcgi',
+        pollInterval: clampNum(n?.pollInterval, 1, 0.25, 60),
+        retryInterval: clampInt(n?.retryInterval, 15, 1, 300),
+        multinodes: cleanStr(n?.multinodes, '', 128).replace(/[^0-9,\s]/g, ''),
+        voters: cleanStr(n?.voters, '', 128).replace(/[^0-9,\s]/g, ''),
+        overrideLabel: cleanStr(n?.overrideLabel, '', 120),
+      }));
+    }
+
+    state.allmon3 = {
+      enableAtBoot: typeof body.enableAtBoot === 'boolean' ? body.enableAtBoot : cur.enableAtBoot,
+      webProtocol: body.webProtocol === 'https' ? 'https' : 'http',
+      webHost: cleanWebHost,
+      webPort: clampInt(body.webPort, cur.webPort, 1, 65535),
+      webPath: cleanWebPath,
+      headerTitle: cleanStr(body.headerTitle, cur.headerTitle, 120) || 'AllStarLink 3 — Allmon3 Dashboard',
+      footerText: cleanStr(body.footerText, cur.footerText, 160),
+      nodes: sanitizedNodes,
+    };
+
+    syncAnalogBridgeServices();
+    appendLog('allmon3.service', 'INFO', `Saved Allmon3 configuration (${state.allmon3.nodes.length} node(s))`);
+    persistState();
+    res.json(state.allmon3);
+  });
+
+  app.post('/api/allmon3/deploy', async (req, res) => {
+    const applyService = req.body?.restartService !== false;
+    const result = await deployAllmon3Configuration(applyService);
+    res.json(result);
+  });
+
+  app.post('/api/allmon3/import', (_req, res) => {
+    const hostFile = '/etc/allmon3/allmon3.ini';
+    if (!fs.existsSync(hostFile)) {
+      res.status(404).json({ error: `${hostFile} was not found on this host.` });
+      return;
+    }
+    try {
+      const raw = fs.readFileSync(hostFile, 'utf8');
+      let parsed = parseAllmon3Ini(raw, state.allmon3);
+      if (!parsed) {
+        res.status(400).json({ error: `${hostFile} could not be parsed.` });
+        return;
+      }
+      if (fs.existsSync('/etc/allmon3/web.ini')) {
+        const webRaw = fs.readFileSync('/etc/allmon3/web.ini', 'utf8');
+        parsed = parseAllmon3WebIni(webRaw, parsed);
+      }
+      state.allmon3 = parsed;
+      syncAnalogBridgeServices();
+      persistState();
+      appendLog('allmon3.service', 'INFO', `Imported ${hostFile} into console configuration`);
+      res.json(state.allmon3);
     } catch (err) {
       res.status(500).json({ error: `Failed to read ${hostFile}: ${(err as Error).message}` });
     }
@@ -4410,7 +4736,7 @@ async function startServer() {
     { key: 'p25gateway', optionKey: 'installP25Gateway', label: 'P25Gateway', pkg: 'p25gateway', unit: 'p25gateway.service', kind: 'apt' },
     { key: 'nxdngateway', optionKey: 'installNxdnGateway', label: 'NXDNGateway', pkg: 'nxdngateway', unit: 'nxdngateway.service', kind: 'apt' },
     { key: 'p25reflector', optionKey: 'installP25Reflector', label: 'P25Reflector (DVSwitch)', pkg: 'p25reflector', unit: 'p25reflector.service', kind: 'apt' },
-    { key: 'ysfreflector', optionKey: 'installYsfReflector', label: 'YSFReflector (g4klx/YSFClients)', pkg: 'YSFClients', unit: 'ysfreflector.service', kind: 'source' },
+    { key: 'ysfreflector', optionKey: 'installYsfReflector', label: 'YSFReflector (nostar/DVReflectors)', pkg: 'DVReflectors', unit: 'ysfreflector.service', kind: 'source' },
     { key: 'analog-reflector', optionKey: 'installAnalogReflector', label: 'Analog_Reflector', pkg: 'analog-reflector', unit: 'analog_reflector.service', kind: 'apt' },
     { key: 'asl3', optionKey: 'installLocalAllStarLink', label: 'AllStarLink 3 (Asterisk)', pkg: 'asl3', unit: 'asterisk.service', kind: 'apt' },
     { key: 'allmon3', optionKey: 'installAllmon3', label: 'Allmon3 Dashboard', pkg: 'allmon3', unit: 'allmon3.service', kind: 'apt' },
@@ -4476,7 +4802,7 @@ async function startServer() {
 
       if (comp.kind === 'source') {
         const binExists = fs.existsSync('/usr/local/bin/YSFReflector');
-        const srcDir = '/usr/local/src/YSFClients';
+        const srcDir = '/usr/local/src/DVReflectors';
         let installedVersion: string | null = binExists ? 'installed' : null;
         let candidateVersion: string | null = null;
         let updateAvailable = false;
@@ -4492,14 +4818,21 @@ async function startServer() {
             if (refreshIndex) {
               await execFileAsync('git', ['-C', srcDir, 'fetch', '--quiet', 'origin'], { timeout: 25_000 });
             }
-            const { stdout: remoteSha } = await execFileAsync(
-              'git',
-              ['-C', srcDir, 'rev-parse', '--short', 'origin/master'],
-              { timeout: 8000 }
-            );
-            if (remoteSha.trim()) {
-              candidateVersion = remoteSha.trim();
-              updateAvailable = Boolean(binExists && installedVersion && candidateVersion !== installedVersion);
+            for (const ref of ['origin/HEAD', 'origin/main', 'origin/master']) {
+              try {
+                const { stdout: remoteSha } = await execFileAsync(
+                  'git',
+                  ['-C', srcDir, 'rev-parse', '--short', ref],
+                  { timeout: 8000 }
+                );
+                if (remoteSha.trim()) {
+                  candidateVersion = remoteSha.trim();
+                  updateAvailable = Boolean(binExists && installedVersion && candidateVersion !== installedVersion);
+                  break;
+                }
+              } catch {
+                // Try next remote ref
+              }
             }
           } catch {
             // Non-fatal git inspection failure
@@ -4635,7 +4968,8 @@ async function startServer() {
     }
 
     if (comp.kind === 'source') {
-      const srcDir = '/usr/local/src/YSFClients';
+      const srcDir = '/usr/local/src/DVReflectors';
+      const repoUrl = 'https://github.com/nostar/DVReflectors.git';
       if (action === 'remove') {
         pushLog(`Stopping and disabling ${comp.unit}...`);
         await runLoggedCommand('systemctl', ['disable', '--now', comp.unit], pushLog);
@@ -4654,26 +4988,39 @@ async function startServer() {
         return 0;
       }
 
-      // Install or upgrade YSFReflector from g4klx/YSFClients
+      // Install or upgrade YSFReflector from nostar/DVReflectors (maintained G4KLX reflector source)
       let code = await runLoggedCommand('apt-get', ['install', '-y', 'git', 'build-essential'], pushLog);
       if (code !== 0) return code;
       fs.mkdirSync('/usr/local/src', { recursive: true });
       if (fs.existsSync(path.join(srcDir, '.git'))) {
         code = await runLoggedCommand('git', ['-C', srcDir, 'pull', '--ff-only'], pushLog);
       } else {
-        code = await runLoggedCommand(
-          'git',
-          ['clone', '--depth', '1', 'https://github.com/g4klx/YSFClients.git', srcDir],
-          pushLog
-        );
+        if (fs.existsSync(srcDir)) {
+          fs.rmSync(srcDir, { recursive: true, force: true });
+        }
+        code = await runLoggedCommand('git', ['clone', '--depth', '1', repoUrl, srcDir], pushLog);
       }
       if (code !== 0) return code;
 
+      const buildDir = fs.existsSync(path.join(srcDir, 'YSFReflector', 'Makefile'))
+        ? path.join(srcDir, 'YSFReflector')
+        : srcDir;
+      if (!fs.existsSync(path.join(buildDir, 'Makefile'))) {
+        pushLog(`[ERROR] Makefile not found in ${buildDir}`);
+        return 2;
+      }
+
       const jobs = String(Math.max(1, os.cpus().length));
-      code = await runLoggedCommand('make', ['-C', path.join(srcDir, 'YSFReflector'), `-j${jobs}`], pushLog);
+      await runLoggedCommand('make', ['-C', buildDir, 'clean'], pushLog);
+      code = await runLoggedCommand('make', ['-C', buildDir, `-j${jobs}`], pushLog);
       if (code !== 0) return code;
 
-      fs.copyFileSync(path.join(srcDir, 'YSFReflector', 'YSFReflector'), '/usr/local/bin/YSFReflector');
+      const builtBinary = path.join(buildDir, 'YSFReflector');
+      if (!fs.existsSync(builtBinary)) {
+        pushLog(`[ERROR] Compiled binary ${builtBinary} was not produced`);
+        return 2;
+      }
+      fs.copyFileSync(builtBinary, '/usr/local/bin/YSFReflector');
       fs.chmodSync('/usr/local/bin/YSFReflector', 0o755);
       fs.mkdirSync('/etc/YSFReflector', { recursive: true });
       const safeYsfLogDir =
@@ -4694,7 +5041,7 @@ async function startServer() {
         fs.writeFileSync(safeBlockFile, '', 'utf8');
       }
       const unitBody = `[Unit]
-Description=YSFReflector (g4klx/YSFClients)
+Description=YSFReflector (nostar/DVReflectors)
 After=network-online.target
 Wants=network-online.target
 
@@ -4756,6 +5103,8 @@ WantedBy=multi-user.target
       await deployP25ReflectorConfiguration(true);
     } else if (comp.key === 'analog-reflector') {
       await deployAnalogReflectorConfiguration(true);
+    } else if (comp.key === 'allmon3') {
+      await deployAllmon3Configuration(true);
     } else if (action === 'install') {
       await runLoggedCommand('systemctl', ['enable', '--now', comp.unit], pushLog);
     } else if (action === 'upgrade') {
@@ -5041,7 +5390,7 @@ WantedBy=multi-user.target
       {
         step: `Step 4/7: Staging DVSwitch${installAsl3 ? ' & AllStarLink 3' : ''} packages`,
         lines: [
-          `==> Step 4/7: Packages queued: mmdvm-bridge, analog-bridge${state.installer.installMd380Emu ? ', md380-emu' : ''}${state.installer.installYsfGateway ? ', ysfgateway' : ''}${state.installer.installP25Gateway ? ', p25gateway' : ''}${state.installer.installNxdnGateway ? ', nxdngateway' : ''}${state.installer.installP25Reflector ? ', p25reflector' : ''}${state.installer.installYsfReflector ? ', YSFReflector (g4klx/YSFClients source build)' : ''}${installAsl3 ? `, asl3${installAllmon ? ', allmon3' : ''}` : ''}`,
+          `==> Step 4/7: Packages queued: mmdvm-bridge, analog-bridge${state.installer.installMd380Emu ? ', md380-emu' : ''}${state.installer.installYsfGateway ? ', ysfgateway' : ''}${state.installer.installP25Gateway ? ', p25gateway' : ''}${state.installer.installNxdnGateway ? ', nxdngateway' : ''}${state.installer.installP25Reflector ? ', p25reflector' : ''}${state.installer.installYsfReflector ? ', YSFReflector (nostar/DVReflectors source build)' : ''}${installAsl3 ? `, asl3${installAllmon ? ', allmon3' : ''}` : ''}`,
         ],
       },
       {
@@ -5318,18 +5667,22 @@ WantedBy=multi-user.target
         `Downloaded ${dir.fileName} (${dir.count} entries from ${dir.source})`
       );
     }
+    const localP25HostNum = getLocalP25HostNumber(state.p25Reflector);
+    const localP25Port = state.p25Reflector?.port || 41000;
     const entries =
       mode === 'P25'
         ? [
             {
-              id: '127.0.0.1',
-              name: 'Local P25Reflector',
-              description: `127.0.0.1:${state.p25Reflector?.port || 41000}`,
+              id: localP25HostNum,
+              name: `Local P25Reflector ${localP25HostNum} 127.0.0.1 ${localP25Port}`,
+              description: `${localP25HostNum} 127.0.0.1 ${localP25Port}`,
               address: '127.0.0.1',
-              port: state.p25Reflector?.port || 41000,
+              port: localP25Port,
               mode: 'P25' as const,
             },
-            ...dir.entries.filter((e) => e.id !== '127.0.0.1'),
+            ...dir.entries.filter(
+              (e) => e.id !== localP25HostNum && e.id !== '127.0.0.1'
+            ),
           ]
         : dir.entries;
 

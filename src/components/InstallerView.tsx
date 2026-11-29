@@ -119,9 +119,9 @@ const DVSWITCH_COMPONENTS: ComponentRowDef[] = [
   {
     componentKey: 'ysfreflector',
     optionKey: 'installYsfReflector',
-    label: 'YSFReflector (g4klx/YSFClients)',
-    description: 'Compile & install C4FM YSFReflector from github.com/g4klx/YSFClients (/etc/YSFReflector, UDP 42000)',
-    pkg: 'YSFClients',
+    label: 'YSFReflector (nostar/DVReflectors)',
+    description: 'Compile & install C4FM YSFReflector from github.com/nostar/DVReflectors (/etc/YSFReflector, UDP 42000)',
+    pkg: 'DVReflectors',
   },
   {
     componentKey: 'analog-reflector',

@@ -128,7 +128,7 @@ export function YsfReflectorView({
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-md border border-[#222B38] bg-[#11161D] px-5 py-4">
         <div>
           <h2 className="text-sm font-semibold text-[#EEF2F6]">
-            YSFReflector Configuration (g4klx/YSFClients)
+            YSFReflector Configuration (nostar/DVReflectors)
           </h2>
           <p className="mt-0.5 text-xs text-[#94A3B8]">
             Manage <span className="font-mono text-[#CBD5E1]">/etc/YSFReflector/YSFReflector.ini</span>, room Name &amp; Description, UDP port, Block List, and{' '}
