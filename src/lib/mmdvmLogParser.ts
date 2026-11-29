@@ -1,0 +1,639 @@
+import fs from 'fs';
+import path from 'path';
+import type { BridgeConfig, DigitalMode, HeardEntry, StationIdentity } from '../types/dvswitch';
+import { getBridgeInstanceSlug } from './generators';
+
+export interface LiveLogActiveStream {
+  bridgeId: string;
+  mode: DigitalMode;
+  direction: 'rx' | 'tx';
+  callsign: string;
+  dmrId: string;
+  operator: string;
+  talkgroup: string;
+  slot: 1 | 2;
+  startedAtMs: number;
+}
+
+export interface MmdvmLogParseResult {
+  logDir: string;
+  filesScanned: string[];
+  heard: HeardEntry[];
+  activeStreams: Map<string, LiveLogActiveStream>;
+}
+
+interface ActiveSession {
+  mode: DigitalMode;
+  slot: 1 | 2;
+  direction: 'rx' | 'tx';
+  rawSource: string;
+  rawTarget: string;
+  startedAtMs: number;
+}
+
+interface ParsedFileCache {
+  mtimeMs: number;
+  size: number;
+  rawText: string;
+}
+
+interface RadioIdRecord {
+  id: string;
+  callsign: string;
+  operator: string;
+}
+
+interface RadioIdDirectoryCache {
+  filePath: string;
+  mtimeMs: number;
+  byId: Map<string, RadioIdRecord>;
+  byCallsign: Map<string, RadioIdRecord>;
+}
+
+const MAX_TAIL_BYTES = 256 * 1024;
+const ACTIVE_SESSION_MAX_AGE_MS = 180_000;
+const MAX_FILES_PER_GROUP = 2;
+
+const fileReadCache = new Map<string, ParsedFileCache>();
+let dmrIdDirCache: RadioIdDirectoryCache | null = null;
+let lastDmrIdCheckMs = 0;
+
+const DMR_ID_PATHS = [
+  '/var/lib/mmdvm/DMRIds.dat',
+  '/var/lib/dvswitch/DMRIds.dat',
+  '/opt/MMDVM_Bridge/DMRIds.dat',
+];
+
+function loadDmrIdsDirectory(): RadioIdDirectoryCache | null {
+  const now = Date.now();
+  // Re-check file stat at most once every 60 seconds
+  if (dmrIdDirCache && now - lastDmrIdCheckMs < 60_000) {
+    return dmrIdDirCache;
+  }
+  lastDmrIdCheckMs = now;
+
+  for (const candidate of DMR_ID_PATHS) {
+    try {
+      const stat = fs.statSync(candidate);
+      if (!stat.isFile()) continue;
+      if (
+        dmrIdDirCache &&
+        dmrIdDirCache.filePath === candidate &&
+        dmrIdDirCache.mtimeMs === stat.mtimeMs
+      ) {
+        return dmrIdDirCache;
+      }
+
+      const content = fs.readFileSync(candidate, 'utf8');
+      const byId = new Map<string, RadioIdRecord>();
+      const byCallsign = new Map<string, RadioIdRecord>();
+
+      for (const line of content.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        // Format: <DMR_ID><tab|space><CALLSIGN>[<tab|space><NAME>]
+        const parts = trimmed.split(/[\t,;]+|\s{2,}/);
+        let id = '';
+        let callsign = '';
+        let operator = '';
+        if (parts.length >= 2) {
+          id = parts[0].trim();
+          callsign = parts[1].trim().toUpperCase();
+          operator = parts.slice(2).join(' ').trim();
+        } else {
+          const ws = trimmed.split(/\s+/);
+          if (ws.length < 2) continue;
+          id = ws[0].trim();
+          callsign = ws[1].trim().toUpperCase();
+          operator = ws.slice(2).join(' ').trim();
+        }
+        if (!id || !callsign) continue;
+        const rec: RadioIdRecord = { id, callsign, operator };
+        byId.set(id, rec);
+        if (!byCallsign.has(callsign)) {
+          byCallsign.set(callsign, rec);
+        }
+      }
+
+      dmrIdDirCache = {
+        filePath: candidate,
+        mtimeMs: stat.mtimeMs,
+        byId,
+        byCallsign,
+      };
+      return dmrIdDirCache;
+    } catch {
+      // Ignore missing or unreadable DMRIds.dat candidate
+    }
+  }
+  return dmrIdDirCache;
+}
+
+function readTailText(filePath: string): string {
+  const stat = fs.statSync(filePath);
+  const cached = fileReadCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.rawText;
+  }
+
+  let rawText = '';
+  if (stat.size <= MAX_TAIL_BYTES) {
+    rawText = fs.readFileSync(filePath, 'utf8');
+  } else {
+    const startOffset = stat.size - MAX_TAIL_BYTES;
+    const buffer = Buffer.alloc(MAX_TAIL_BYTES);
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const bytesRead = fs.readSync(fd, buffer, 0, MAX_TAIL_BYTES, startOffset);
+      rawText = buffer.subarray(0, bytesRead).toString('utf8');
+      const firstNewline = rawText.indexOf('\n');
+      if (firstNewline !== -1) {
+        rawText = rawText.slice(firstNewline + 1);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  fileReadCache.set(filePath, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    rawText,
+  });
+
+  // Prevent unbounded cache growth over weeks of rotated logs
+  if (fileReadCache.size > 64) {
+    const oldestKey = fileReadCache.keys().next().value;
+    if (oldestKey) fileReadCache.delete(oldestKey);
+  }
+
+  return rawText;
+}
+
+function parseMmdvmTimestampMs(datePart: string, timePart: string, msPart?: string): number {
+  const ms = (msPart ?? '000').padEnd(3, '0').slice(0, 3);
+  const parsed = Date.parse(`${datePart}T${timePart}.${ms}Z`);
+  return Number.isFinite(parsed) ? parsed : Date.now();
+}
+
+function normalizeSource(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\s+\/\s*/g, '/')
+    .replace(/\s+/g, ' ');
+}
+
+function extractBaseCallsign(source: string): string {
+  return source
+    .trim()
+    .toUpperCase()
+    .split(/[\/\-\s]/)[0]
+    .replace(/[^A-Z0-9]/g, '');
+}
+
+function resolveStationDetails(
+  rawSource: string,
+  station: StationIdentity,
+  dir: RadioIdDirectoryCache | null
+): { callsign: string; dmrId: string; operator: string } {
+  const cleaned = normalizeSource(rawSource);
+  const isNumericId = /^\d{4,10}$/.test(cleaned);
+  const localCallsign = station.callsign.trim().toUpperCase();
+  const localDmrId = station.dmrId.trim();
+
+  if (isNumericId) {
+    if (localDmrId && cleaned === localDmrId) {
+      return {
+        callsign: localCallsign || cleaned,
+        dmrId: cleaned,
+        operator: 'Local Station',
+      };
+    }
+    const found = dir?.byId.get(cleaned);
+    if (found) {
+      return {
+        callsign: found.callsign,
+        dmrId: found.id,
+        operator: found.operator,
+      };
+    }
+    return { callsign: cleaned, dmrId: cleaned, operator: '' };
+  }
+
+  const baseCall = extractBaseCallsign(cleaned);
+  const displayCall = cleaned.toUpperCase();
+
+  if (localCallsign && baseCall === localCallsign) {
+    return {
+      callsign: displayCall,
+      dmrId: localDmrId || '—',
+      operator: 'Local Station',
+    };
+  }
+
+  const found = dir?.byCallsign.get(baseCall) ?? dir?.byCallsign.get(displayCall);
+  if (found) {
+    return {
+      callsign: displayCall,
+      dmrId: found.id,
+      operator: found.operator,
+    };
+  }
+
+  return {
+    callsign: displayCall || 'UNKNOWN',
+    dmrId: '—',
+    operator: '',
+  };
+}
+
+function formatTargetLabel(
+  mode: DigitalMode,
+  rawTarget: string,
+  bridge?: BridgeConfig
+): string {
+  const cleaned = rawTarget.trim().replace(/\s+/g, ' ');
+  if (mode === 'YSF') {
+    if (!cleaned || cleaned.toUpperCase() === 'ALL') {
+      return bridge?.talkgroupLabel || bridge?.talkgroup || 'YSF ALL';
+    }
+    return cleaned;
+  }
+  if ((mode === 'DMR' || mode === 'P25' || mode === 'NXDN') && /^\d+$/.test(cleaned)) {
+    return `TG ${cleaned}`;
+  }
+  if (!cleaned) {
+    return bridge?.talkgroupLabel || bridge?.talkgroup || mode;
+  }
+  return cleaned;
+}
+
+function resolveBridgeForEvent(
+  slugFromFile: string | null,
+  mode: DigitalMode,
+  bridges: BridgeConfig[]
+): BridgeConfig | undefined {
+  if (slugFromFile) {
+    const targetSlug = slugFromFile.toLowerCase();
+    const bySlug = bridges.find(
+      (b) => getBridgeInstanceSlug(b).toLowerCase() === targetSlug
+    );
+    if (bySlug) return bySlug;
+  }
+  return (
+    bridges.find((b) => b.enabled && b.mode === mode) ??
+    bridges.find((b) => b.mode === mode) ??
+    bridges[0]
+  );
+}
+
+// Match lines like: M: 2026-11-29 19:42:15.123 <message>
+const LOG_LINE_RE =
+  /^[MIWED]:\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?\s+(.*)$/;
+
+// DMR patterns
+const DMR_START_RE =
+  /^DMR Slot ([12]), received (network|RF) (?:voice header|late entry) from ([^\s,]+) to (TG\s+\d+|[^\s,]+)/i;
+const DMR_END_RE =
+  /^DMR Slot ([12]), (?:received (network|RF) end of voice transmission|(network) watchdog has expired|(RF) voice transmission lost)(?: from ([^\s,]+) to (TG\s+\d+|[^\s,]+))?,\s*([\d.]+)\s*seconds?(?:,\s*([\d.]+)%\s*packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i;
+
+// YSF patterns
+const YSF_START_RE =
+  /^YSF, received (network|RF) (?:data|header|late entry) from (.+?)\s+to\s+(.+?)(?:\s+at\s+(.+))?$/i;
+const YSF_END_RE =
+  /^YSF, (?:received (network|RF) end of transmission|(network) watchdog has expired|(RF) transmission lost)(?: from (.+?)\s+to\s+(.+?))?,\s*([\d.]+)\s*seconds?(?:,\s*([\d.]+)%\s*packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i;
+
+// P25 patterns
+const P25_START_RE =
+  /^P25, received (network|RF) (?:transmission|voice header|late entry) from ([^\s,]+) to (TG\s+\d+|[^\s,]+)/i;
+const P25_END_RE =
+  /^P25, (?:received )?(?:(network|RF) end of transmission|(network) watchdog has expired|(RF) transmission lost)(?: from ([^\s,]+) to (TG\s+\d+|[^\s,]+))?,\s*([\d.]+)\s*seconds?(?:,\s*([\d.]+)%\s*packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i;
+
+// D-Star patterns
+const DSTAR_START_RE =
+  /^D-Star, received (network|RF) (?:header|late entry) from (.+?)\s+to\s+([^\s,]+)(?:\s+via\s+(.+))?$/i;
+const DSTAR_END_RE =
+  /^D-Star, (?:received )?(?:(network|RF) end of transmission|(network) watchdog has expired|(RF) transmission lost)(?: from (.+?)\s+to\s+([^\s,]+))?,\s*([\d.]+)\s*seconds?(?:,\s*([\d.]+)%\s*packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i;
+
+// NXDN patterns
+const NXDN_START_RE =
+  /^NXDN, received (network|RF) (?:transmission|voice header|late entry) from ([^\s,]+) to (TG\s+\d+|[^\s,]+)/i;
+const NXDN_END_RE =
+  /^NXDN, (?:received )?(?:(network|RF) end of transmission|(network) watchdog has expired|(RF) transmission lost)(?: from ([^\s,]+) to (TG\s+\d+|[^\s,]+))?,\s*([\d.]+)\s*seconds?(?:,\s*([\d.]+)%\s*packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i;
+
+// File name patterns in /var/log/mmdvm/
+const DEFAULT_LOG_FILE_RE = /^MMDVM_Bridge-(\d{4}-\d{2}-\d{2})\.log$/i;
+const INSTANCE_LOG_FILE_RE = /^MMDVM_Bridge[_-](.+)-(\d{4}-\d{2}-\d{2})\.log$/i;
+
+export function parseMmdvmLogDirectory(
+  logDir: string,
+  bridges: BridgeConfig[],
+  station: StationIdentity
+): MmdvmLogParseResult {
+  const result: MmdvmLogParseResult = {
+    logDir,
+    filesScanned: [],
+    heard: [],
+    activeStreams: new Map(),
+  };
+
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(logDir);
+  } catch {
+    return result;
+  }
+
+  // Group daily logs by instance slug (or __default__ for MMDVM_Bridge-YYYY-MM-DD.log)
+  const grouped = new Map<string, { slug: string | null; fileName: string; dateStr: string }[]>();
+
+  for (const fileName of entries) {
+    let slug: string | null = null;
+    let dateStr: string | null = null;
+
+    const defaultMatch = DEFAULT_LOG_FILE_RE.exec(fileName);
+    if (defaultMatch) {
+      slug = null;
+      dateStr = defaultMatch[1];
+    } else {
+      const instMatch = INSTANCE_LOG_FILE_RE.exec(fileName);
+      if (instMatch) {
+        slug = instMatch[1];
+        dateStr = instMatch[2];
+      }
+    }
+
+    if (!dateStr) continue;
+    const key = slug ? slug.toLowerCase() : '__default__';
+    const list = grouped.get(key) ?? [];
+    list.push({ slug, fileName, dateStr });
+    grouped.set(key, list);
+  }
+
+  if (grouped.size === 0) {
+    return result;
+  }
+
+  const dmrDir = loadDmrIdsDirectory();
+  const allHeard: HeardEntry[] = [];
+  const seenIds = new Set<string>();
+  const nowMs = Date.now();
+
+  for (const [groupKey, files] of grouped.entries()) {
+    // Keep the most recent N daily log files, then scan oldest -> newest
+    const recentFiles = files
+      .sort((a, b) => b.dateStr.localeCompare(a.dateStr))
+      .slice(0, MAX_FILES_PER_GROUP)
+      .reverse();
+
+    const activeSessions = new Map<string, ActiveSession>();
+    const groupSlug = recentFiles[0]?.slug ?? null;
+
+    const recordCompletedQso = (
+      tsMs: number,
+      mode: DigitalMode,
+      slot: 1 | 2,
+      explicitSource: string | undefined,
+      explicitTarget: string | undefined,
+      durationSec: number,
+      lossPct: number,
+      berPct: number
+    ) => {
+      const sessionKey = `${mode}:${slot}`;
+      const prev = activeSessions.get(sessionKey);
+      activeSessions.delete(sessionKey);
+
+      const rawSource = explicitSource?.trim() || prev?.rawSource || '';
+      if (!rawSource) return;
+
+      const bridge = resolveBridgeForEvent(groupSlug, mode, bridges);
+      const explicitTargetClean = explicitTarget?.trim() ?? '';
+      const rawTarget =
+        mode === 'YSF' &&
+        (!explicitTargetClean || explicitTargetClean.toUpperCase() === 'ALL') &&
+        prev?.rawTarget
+          ? prev.rawTarget
+          : explicitTargetClean || prev?.rawTarget || '';
+      const talkgroup = formatTargetLabel(mode, rawTarget, bridge);
+      const resolved = resolveStationDetails(rawSource, station, dmrDir);
+
+      const bridgeId = bridge?.id ?? `mmdvm-${groupKey}`;
+      const bridgeName = bridge?.name ?? (groupSlug ? `Analog_Bridge-${groupSlug}` : `MMDVM_Bridge (${mode})`);
+      const id = `mmdvm-${groupKey}-${tsMs}-${mode}-${resolved.callsign}-${talkgroup}`;
+      if (seenIds.has(id)) return;
+      seenIds.add(id);
+
+      allHeard.push({
+        id,
+        timestamp: new Date(tsMs).toISOString(),
+        bridgeId,
+        bridgeName,
+        mode,
+        callsign: resolved.callsign,
+        dmrId: resolved.dmrId,
+        operator: resolved.operator,
+        talkgroup,
+        durationSec: Number.isFinite(durationSec) ? Number(durationSec.toFixed(1)) : 0,
+        lossPct: Number.isFinite(lossPct) ? Number(lossPct.toFixed(1)) : 0,
+        berPct: Number.isFinite(berPct) ? Number(berPct.toFixed(1)) : 0,
+      });
+    };
+
+    for (const fileInfo of recentFiles) {
+      const fullPath = path.join(logDir, fileInfo.fileName);
+      let rawText: string;
+      try {
+        rawText = readTailText(fullPath);
+      } catch {
+        continue;
+      }
+      result.filesScanned.push(fullPath);
+
+      const lines = rawText.split(/\r?\n/);
+      for (const line of lines) {
+        if (!line) continue;
+        const headerMatch = LOG_LINE_RE.exec(line);
+        if (!headerMatch) continue;
+        const tsMs = parseMmdvmTimestampMs(headerMatch[1], headerMatch[2], headerMatch[3]);
+        const msg = headerMatch[4];
+
+        // 1. DMR
+        let m = DMR_START_RE.exec(msg);
+        if (m) {
+          const slot = m[1] === '1' ? 1 : 2;
+          activeSessions.set(`DMR:${slot}`, {
+            mode: 'DMR',
+            slot,
+            direction: m[2].toLowerCase() === 'rf' ? 'tx' : 'rx',
+            rawSource: m[3],
+            rawTarget: m[4],
+            startedAtMs: tsMs,
+          });
+          continue;
+        }
+        m = DMR_END_RE.exec(msg);
+        if (m) {
+          const slot = m[1] === '1' ? 1 : 2;
+          recordCompletedQso(
+            tsMs,
+            'DMR',
+            slot,
+            m[5],
+            m[6],
+            parseFloat(m[7] ?? '0'),
+            parseFloat(m[8] ?? '0'),
+            parseFloat(m[9] ?? '0')
+          );
+          continue;
+        }
+
+        // 2. YSF
+        m = YSF_START_RE.exec(msg);
+        if (m) {
+          const dest = m[3].trim();
+          const atField = m[4]?.trim();
+          const chosenTarget =
+            dest.toUpperCase() === 'ALL' && atField && atField.toUpperCase() !== m[2].trim().toUpperCase()
+              ? atField
+              : dest;
+          activeSessions.set('YSF:1', {
+            mode: 'YSF',
+            slot: 1,
+            direction: m[1].toLowerCase() === 'rf' ? 'tx' : 'rx',
+            rawSource: m[2],
+            rawTarget: chosenTarget,
+            startedAtMs: tsMs,
+          });
+          continue;
+        }
+        m = YSF_END_RE.exec(msg);
+        if (m) {
+          recordCompletedQso(
+            tsMs,
+            'YSF',
+            1,
+            m[4],
+            m[5],
+            parseFloat(m[6] ?? '0'),
+            parseFloat(m[7] ?? '0'),
+            parseFloat(m[8] ?? '0')
+          );
+          continue;
+        }
+
+        // 3. P25
+        m = P25_START_RE.exec(msg);
+        if (m) {
+          activeSessions.set('P25:1', {
+            mode: 'P25',
+            slot: 1,
+            direction: m[1].toLowerCase() === 'rf' ? 'tx' : 'rx',
+            rawSource: m[2],
+            rawTarget: m[3],
+            startedAtMs: tsMs,
+          });
+          continue;
+        }
+        m = P25_END_RE.exec(msg);
+        if (m) {
+          recordCompletedQso(
+            tsMs,
+            'P25',
+            1,
+            m[4],
+            m[5],
+            parseFloat(m[6] ?? '0'),
+            parseFloat(m[7] ?? '0'),
+            parseFloat(m[8] ?? '0')
+          );
+          continue;
+        }
+
+        // 4. D-Star
+        m = DSTAR_START_RE.exec(msg);
+        if (m) {
+          activeSessions.set('DSTAR:1', {
+            mode: 'DSTAR',
+            slot: 1,
+            direction: m[1].toLowerCase() === 'rf' ? 'tx' : 'rx',
+            rawSource: m[2],
+            rawTarget: m[4]?.trim() || m[3].trim(),
+            startedAtMs: tsMs,
+          });
+          continue;
+        }
+        m = DSTAR_END_RE.exec(msg);
+        if (m) {
+          recordCompletedQso(
+            tsMs,
+            'DSTAR',
+            1,
+            m[4],
+            m[5],
+            parseFloat(m[6] ?? '0'),
+            parseFloat(m[7] ?? '0'),
+            parseFloat(m[8] ?? '0')
+          );
+          continue;
+        }
+
+        // 5. NXDN
+        m = NXDN_START_RE.exec(msg);
+        if (m) {
+          activeSessions.set('NXDN:1', {
+            mode: 'NXDN',
+            slot: 1,
+            direction: m[1].toLowerCase() === 'rf' ? 'tx' : 'rx',
+            rawSource: m[2],
+            rawTarget: m[3],
+            startedAtMs: tsMs,
+          });
+          continue;
+        }
+        m = NXDN_END_RE.exec(msg);
+        if (m) {
+          recordCompletedQso(
+            tsMs,
+            'NXDN',
+            1,
+            m[4],
+            m[5],
+            parseFloat(m[6] ?? '0'),
+            parseFloat(m[7] ?? '0'),
+            parseFloat(m[8] ?? '0')
+          );
+          continue;
+        }
+      }
+    }
+
+    // Any still-open session within the last 180s represents an active live QSO
+    for (const session of activeSessions.values()) {
+      if (nowMs - session.startedAtMs > ACTIVE_SESSION_MAX_AGE_MS || session.startedAtMs > nowMs + 60_000) {
+        continue;
+      }
+      const bridge = resolveBridgeForEvent(groupSlug, session.mode, bridges);
+      if (!bridge || !bridge.enabled) continue;
+      const resolved = resolveStationDetails(session.rawSource, station, dmrDir);
+      const existing = result.activeStreams.get(bridge.id);
+      if (!existing || session.startedAtMs > existing.startedAtMs) {
+        result.activeStreams.set(bridge.id, {
+          bridgeId: bridge.id,
+          mode: session.mode,
+          direction: session.direction,
+          callsign: resolved.callsign,
+          dmrId: resolved.dmrId,
+          operator: resolved.operator,
+          talkgroup: formatTargetLabel(session.mode, session.rawTarget, bridge),
+          slot: session.slot,
+          startedAtMs: session.startedAtMs,
+        });
+      }
+    }
+  }
+
+  allHeard.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+  result.heard = allHeard.slice(0, 100);
+
+  return result;
+}

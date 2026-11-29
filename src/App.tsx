@@ -476,32 +476,6 @@ export default function App() {
     );
   };
 
-  const handleTuneBridge = async (
-    id: string,
-    talkgroup: string,
-    talkgroupLabel?: string
-  ) => {
-    const res = await authFetch(`/api/bridges/${encodeURIComponent(id)}/tune`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ talkgroup, talkgroupLabel }),
-    });
-    if (!res.ok) {
-      showNotice('Unable to tune talkgroup');
-      return;
-    }
-    const updated = (await res.json()) as BridgeConfig;
-    setSnapshot((prev) =>
-      prev
-        ? {
-            ...prev,
-            bridges: prev.bridges.map((b) => (b.id === id ? updated : b)),
-          }
-        : prev
-    );
-    showNotice(`Tuned ${updated.name} to ${updated.talkgroupLabel}`);
-  };
-
   const handleUpdateInstaller = async (patch: Partial<InstallerOptions>) => {
     const res = await authFetch('/api/installer/options', {
       method: 'PUT',
@@ -1113,7 +1087,9 @@ export default function App() {
               <Menu className="h-5 w-5" />
             </button>
             <div className="flex items-center gap-2 text-sm truncate">
-              <span className="text-[#94A3B8] whitespace-nowrap">Debian 13</span>
+              <span className="font-mono font-semibold text-[#94A3B8] whitespace-nowrap">
+                {snapshot?.station.callsign || 'Station'}
+              </span>
               <span className="text-[#475569]">/</span>
               {activeTab === 'advanced' ? (
                 <>
@@ -1182,7 +1158,6 @@ export default function App() {
                     onSelectBridge={setSelectedBridgeId}
                     onChangeViewMode={setMonitorViewMode}
                     onUpdateBridge={handleUpdateBridge}
-                    onTuneBridge={handleTuneBridge}
                   />
                 )}
 

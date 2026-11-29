@@ -26,36 +26,7 @@ interface AudioMonitorViewProps {
   onSelectBridge: (id: string) => void;
   onChangeViewMode: (mode: 'all' | 'single') => void;
   onUpdateBridge: (id: string, patch: Partial<BridgeConfig>) => Promise<void>;
-  onTuneBridge: (id: string, talkgroup: string, talkgroupLabel?: string) => Promise<void>;
 }
-
-const PRESET_TALKGROUPS: Record<string, { tg: string; label: string }[]> = {
-  DMR: [
-    { tg: '3100', label: 'USA Nationwide' },
-    { tg: '91', label: 'Worldwide' },
-    { tg: '31665', label: 'TGIF Main' },
-    { tg: '9990', label: 'Parrot Echo Test' },
-  ],
-  YSF: [
-    { tg: '21080', label: 'US-AmericaLink' },
-    { tg: '89604', label: 'US-AlabamaLink' },
-    { tg: '46624', label: 'EU-CQ-UK' },
-  ],
-  P25: [
-    { tg: '10200', label: 'P25 Worldwide' },
-    { tg: '10201', label: 'North America' },
-    { tg: '10', label: 'Parrot Test' },
-  ],
-  DSTAR: [
-    { tg: 'REF001C', label: 'REF001C' },
-    { tg: 'REF030C', label: 'REF030C' },
-    { tg: 'XRF002A', label: 'XRF002A' },
-  ],
-  NXDN: [
-    { tg: '65000', label: 'NXDN Worldwide' },
-    { tg: '10', label: 'NXDN Parrot' },
-  ],
-};
 
 function formatTime(iso: string): string {
   try {
@@ -76,7 +47,6 @@ interface BridgeAudioMonitorPanelProps {
   compact?: boolean;
   onFocus?: () => void;
   onUpdateBridge: (id: string, patch: Partial<BridgeConfig>) => Promise<void>;
-  onTuneBridge: (id: string, talkgroup: string, talkgroupLabel?: string) => Promise<void>;
 }
 
 function BridgeAudioMonitorPanel({
@@ -85,10 +55,8 @@ function BridgeAudioMonitorPanel({
   compact = false,
   onFocus,
   onUpdateBridge,
-  onTuneBridge,
 }: BridgeAudioMonitorPanelProps) {
   const slug = getBridgeInstanceSlug(bridge);
-  const [tuneInput, setTuneInput] = useState(bridge.talkgroup);
   const [monitorAudioOn, setMonitorAudioOn] = useState(false);
   const [monitorVolume, setMonitorVolume] = useState(1.0);
   const [monitorStatus, setMonitorStatus] = useState<
@@ -99,10 +67,9 @@ function BridgeAudioMonitorPanel({
   const [localTxGain, setLocalTxGain] = useState(bridge.txAudioGain);
 
   useEffect(() => {
-    setTuneInput(bridge.talkgroup);
     setLocalRxGain(bridge.rxAudioGain);
     setLocalTxGain(bridge.txAudioGain);
-  }, [bridge.id, bridge.talkgroup, bridge.rxAudioGain, bridge.txAudioGain]);
+  }, [bridge.id, bridge.rxAudioGain, bridge.txAudioGain]);
 
   // Live 8kHz Int16LE PCM USRP audio stream player (Web Audio API) per Analog_Bridge
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -314,14 +281,7 @@ function BridgeAudioMonitorPanel({
       ? 'text-[#38BDF8]'
       : 'text-[#94A3B8]';
 
-  const presets = PRESET_TALKGROUPS[bridge.mode] ?? PRESET_TALKGROUPS.DMR;
   const localAsl = isLocalAslBridge(bridge);
-
-  const handleTuneSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!tuneInput.trim()) return;
-    await onTuneBridge(bridge.id, tuneInput.trim());
-  };
 
   if (compact) {
     return (
@@ -452,7 +412,7 @@ function BridgeAudioMonitorPanel({
           </div>
         </div>
 
-        {/* Inline Gain & Quick Tune */}
+        {/* Inline Audio Gain Controls */}
         <div className="grid grid-cols-1 gap-3 border-t border-[#1E2734] pt-3 sm:grid-cols-2">
           <div>
             <div className="flex justify-between font-mono text-[11px] tabular-nums">
@@ -633,7 +593,7 @@ function BridgeAudioMonitorPanel({
           </div>
         </div>
 
-        {/* Active Stream & Talkgroup Control Column */}
+        {/* Active Stream & Audio Gain Column */}
         <div className="lg:col-span-4 rounded-md border border-[#222B38] bg-[#11161D] p-5 flex flex-col justify-between gap-5">
           <div>
             <div className="text-xs font-medium text-[#94A3B8]">Active Transmission</div>
@@ -659,45 +619,6 @@ function BridgeAudioMonitorPanel({
                 </div>
               </div>
             )}
-          </div>
-
-          {/* Talkgroup / Reflector Tune Control */}
-          <div className="border-t border-[#1E2734] pt-4">
-            <label htmlFor={`tg-tune-${bridge.id}`} className="block text-xs font-medium text-[#94A3B8]">
-              Tune Talkgroup / Reflector
-            </label>
-            <form onSubmit={handleTuneSubmit} className="mt-2 flex gap-2">
-              <input
-                id={`tg-tune-${bridge.id}`}
-                type="text"
-                value={tuneInput}
-                onChange={(e) => setTuneInput(e.target.value)}
-                placeholder="e.g. 3100"
-                className="min-w-0 flex-1 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-              />
-              <button
-                type="submit"
-                className="rounded-md border border-[#222B38] bg-[#181F29] px-3.5 py-2 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Tune
-              </button>
-            </form>
-            <div className="mt-2.5 flex flex-wrap gap-1.5">
-              {presets.map((preset) => (
-                <button
-                  key={preset.tg}
-                  type="button"
-                  onClick={() => onTuneBridge(bridge.id, preset.tg, preset.label)}
-                  className={`rounded border px-2 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
-                    bridge.talkgroup === preset.tg
-                      ? 'border-[#38BDF8] bg-[#0C2438] text-[#EEF2F6]'
-                      : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8] hover:text-[#EEF2F6]'
-                  }`}
-                >
-                  {preset.tg} · {preset.label}
-                </button>
-              ))}
-            </div>
           </div>
 
           {/* Calibrated Audio Gain Staging */}
@@ -843,7 +764,6 @@ export function AudioMonitorView({
   onSelectBridge,
   onChangeViewMode,
   onUpdateBridge,
-  onTuneBridge,
 }: AudioMonitorViewProps) {
   const activeBridge = bridges.find((b) => b.id === selectedBridgeId) ?? bridges[0];
   const [searchQuery, setSearchQuery] = useState('');
@@ -949,7 +869,6 @@ export function AudioMonitorView({
                 onChangeViewMode('single');
               }}
               onUpdateBridge={onUpdateBridge}
-              onTuneBridge={onTuneBridge}
             />
           ))}
         </section>
@@ -959,7 +878,6 @@ export function AudioMonitorView({
           bridge={activeBridge}
           telemetry={streams.find((s) => s.bridgeId === activeBridge.id)}
           onUpdateBridge={onUpdateBridge}
-          onTuneBridge={onTuneBridge}
         />
       )}
 
@@ -971,10 +889,10 @@ export function AudioMonitorView({
               Last Heard Activity
               {viewMode === 'single' ? ` · Analog_Bridge-${getBridgeInstanceSlug(activeBridge)}` : ''}
             </h3>
-            <p className="text-xs text-[#94A3B8]">
+            <p className="text-xs text-[#94A3B8] font-mono">
               {viewMode === 'single'
-                ? `Recent voice frames decoded on Analog_Bridge-${getBridgeInstanceSlug(activeBridge)}`
-                : 'Recent voice frames decoded across all Analog_Bridge monitors'}
+                ? `/var/log/mmdvm/MMDVM_Bridge_${getBridgeInstanceSlug(activeBridge)}-*.log`
+                : '/var/log/mmdvm/MMDVM_Bridge*.log'}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1027,7 +945,7 @@ export function AudioMonitorView({
               {filteredHeard.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="px-5 py-8 text-center text-[#64748B]">
-                    No transmissions match the current filter.
+                    No voice transmissions found in /var/log/mmdvm/ matching the current filter.
                   </td>
                 </tr>
               ) : (
@@ -1038,12 +956,14 @@ export function AudioMonitorView({
                     </td>
                     <td className="px-4 py-2.5 font-mono font-semibold text-[#EEF2F6] whitespace-nowrap">
                       {item.callsign}
-                      <span className="ml-2 font-sans font-normal text-[#94A3B8]">
-                        {item.operator}
-                      </span>
+                      {item.operator && (
+                        <span className="ml-2 font-sans font-normal text-[#94A3B8]">
+                          {item.operator}
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-2.5 font-mono text-[#CBD5E1] tabular-nums">
-                      {item.dmrId}
+                      {item.dmrId || '—'}
                     </td>
                     <td className="px-4 py-2.5 font-mono text-[#38BDF8]">{item.mode}</td>
                     <td className="px-4 py-2.5 text-[#CBD5E1] whitespace-nowrap">

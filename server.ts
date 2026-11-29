@@ -75,12 +75,17 @@ import {
   getHostDirectory,
   type HostDirectoryMode,
 } from './src/lib/hostFiles.ts';
+import {
+  parseMmdvmLogDirectory,
+  type LiveLogActiveStream,
+} from './src/lib/mmdvmLogParser.ts';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const STATE_FILE = path.join(__dirname, 'dvswitch-console-state.json');
 const DEPLOYED_CONFIG_DIR = path.join(__dirname, 'deployed-configs');
+const MMDVM_LOG_DIR = (process.env.DVSWITCH_MMDVM_LOG_DIR ?? '/var/log/mmdvm').trim() || '/var/log/mmdvm';
 const DEFAULT_PORT = process.env.NODE_ENV === 'production' ? 8081 : 3000;
 const PORT = Number(process.env.PORT ?? DEFAULT_PORT);
 
@@ -933,6 +938,37 @@ function loadState() {
 
 const hostEnv = detectHostEnvironment();
 const state = loadState();
+if (hostEnv.mode === 'live-debian') {
+  // On live Debian 13 hosts, Last Heard is populated strictly from /var/log/mmdvm/ logs
+  state.heard = [];
+}
+
+let liveLogActiveStreams = new Map<string, LiveLogActiveStream>();
+
+function shouldUseLiveMmdvmLogs(): boolean {
+  return (
+    hostEnv.mode === 'live-debian' ||
+    Boolean(process.env.DVSWITCH_MMDVM_LOG_DIR) ||
+    fs.existsSync(MMDVM_LOG_DIR)
+  );
+}
+
+function refreshLiveMmdvmLastHeard(): void {
+  if (!shouldUseLiveMmdvmLogs()) return;
+  try {
+    const parsed = parseMmdvmLogDirectory(MMDVM_LOG_DIR, state.bridges, state.station);
+    if (
+      hostEnv.mode === 'live-debian' ||
+      Boolean(process.env.DVSWITCH_MMDVM_LOG_DIR) ||
+      parsed.filesScanned.length > 0
+    ) {
+      state.heard = parsed.heard;
+      liveLogActiveStreams = parsed.activeStreams;
+    }
+  } catch {
+    // Non-fatal if /var/log/mmdvm is temporarily unreadable
+  }
+}
 
 function persistState() {
   try {
@@ -2087,11 +2123,17 @@ function codecLabelForBridge(bridge: BridgeConfig): string {
 
 function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
   const now = Date.now();
-  const mmdvmRunning = state.services.find((s) => s.unit === 'mmdvm_bridge.service')?.status === 'running';
+  const defaultMmdvmRunning = state.services.find((s) => s.unit === 'mmdvm_bridge.service')?.status === 'running';
   const vocoderRunning = state.services.find((s) => s.unit === 'md380-emu.service')?.status === 'running';
 
   return state.bridges.map((bridge) => {
     const rt = ensureRuntimeStream(bridge.id);
+    const mmdvmInstanceUnit = getMmdvmBridgeUnitName(bridge);
+    const mmdvmSvc =
+      state.services.find((s) => s.unit === mmdvmInstanceUnit) ??
+      state.services.find((s) => s.unit === 'mmdvm_bridge.service');
+    const mmdvmRunning = mmdvmSvc ? mmdvmSvc.status === 'running' : defaultMmdvmRunning;
+
     const instanceUnit = getAnalogBridgeUnitName(bridge);
     const analogSvc =
       state.services.find((s) => s.unit === instanceUnit) ??
@@ -2154,9 +2196,14 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
 
     const liveTap = liveTapTelemetry.get(bridge.id);
     const hasFreshLiveTap = Boolean(liveTap && now - liveTap.updatedAt < 850);
+    const liveLogActive = bridge.enabled ? liveLogActiveStreams.get(bridge.id) : undefined;
 
     rt.phase += 0.42;
-    const effectiveState = hasFreshLiveTap ? 'rx' : rt.state;
+    const effectiveState = liveLogActive
+      ? liveLogActive.direction
+      : hasFreshLiveTap
+      ? 'rx'
+      : rt.state;
     const isActive = effectiveState !== 'idle';
     const isTx = effectiveState === 'tx';
 
@@ -2231,12 +2278,20 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
       berPct: isActive ? Number((0.18 + Math.random() * 0.42).toFixed(2)) : 0,
       bitrateKbps: isActive ? (bridge.mode === 'P25' ? 7.2 : 3.6) : 0,
       sampleRateHz: 8000,
-      activeCallsign: rt.activeCallsign,
-      activeDmrId: rt.activeDmrId,
-      activeOperator: rt.activeOperator,
-      activeTalkgroup: bridge.mode === 'DMR' || bridge.mode === 'P25' ? `TG ${bridge.talkgroup}` : bridge.talkgroupLabel,
-      activeSlot: bridge.timeslot,
-      streamDurationSec: rt.startedAt ? Number(((now - rt.startedAt) / 1000).toFixed(1)) : 0,
+      activeCallsign: liveLogActive ? liveLogActive.callsign : rt.activeCallsign,
+      activeDmrId: liveLogActive ? liveLogActive.dmrId : rt.activeDmrId,
+      activeOperator: liveLogActive ? liveLogActive.operator : rt.activeOperator,
+      activeTalkgroup: liveLogActive
+        ? liveLogActive.talkgroup
+        : bridge.mode === 'DMR' || bridge.mode === 'P25'
+        ? `TG ${bridge.talkgroup}`
+        : bridge.talkgroupLabel,
+      activeSlot: liveLogActive ? liveLogActive.slot : bridge.timeslot,
+      streamDurationSec: liveLogActive
+        ? Number(Math.max(0, (now - liveLogActive.startedAtMs) / 1000).toFixed(1))
+        : rt.startedAt
+        ? Number(((now - rt.startedAt) / 1000).toFixed(1))
+        : 0,
       codecPipeline: codecLabelForBridge(bridge),
       waveform,
       updatedAt: now,
@@ -2310,9 +2365,10 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
-  // Initial live systemd probe (on Debian 13 host) + ensure all disabled instances are stopped
+  // Initial live systemd probe (on Debian 13 host) + ensure all disabled instances are stopped + parse live /var/log/mmdvm/ logs
   await refreshLiveSystemdStatus();
   await stopAllDisabledInstances();
+  refreshLiveMmdvmLastHeard();
 
   // Periodically refresh real systemctl state (Debian 13) or increment simulated uptimes
   setInterval(() => {
@@ -2326,6 +2382,11 @@ async function startServer() {
       }
     }
   }, 5000);
+
+  // Poll /var/log/mmdvm/ every 2 seconds (mtime+size cached) for live Last Heard Activity & Active Transmissions
+  setInterval(() => {
+    refreshLiveMmdvmLastHeard();
+  }, 2000);
 
   // Prevent stale browser/proxy caching of API responses
   app.use('/api', (_req, res, next) => {
@@ -4244,7 +4305,7 @@ async function startServer() {
     const push = () => {
       const payload = {
         streams: buildTelemetrySnapshot(),
-        heard: state.heard.slice(0, 15),
+        heard: state.heard.slice(0, 50),
         logs: state.logs.slice(0, 40),
         services: state.services,
       };
