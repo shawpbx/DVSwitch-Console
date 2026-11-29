@@ -27,6 +27,7 @@ import type {
   InstallerPackageStatus,
   InstallerRunState,
   LogEntry,
+  P25ReflectorClientsResponse,
   P25ReflectorConfig,
   ServiceUnit,
   StationIdentity,
@@ -86,6 +87,7 @@ import {
   parseMmdvmLogDirectory,
   type LiveLogActiveStream,
 } from './src/lib/mmdvmLogParser.ts';
+import { parseP25ReflectorConnectedNodes } from './src/lib/p25ReflectorParser.ts';
 import {
   addUser,
   findUserByUsername,
@@ -3561,6 +3563,20 @@ async function startServer() {
     }
   });
 
+  app.get('/api/p25-reflector/clients', (_req, res) => {
+    const parsed = parseP25ReflectorConnectedNodes(
+      state.p25Reflector.filePath,
+      state.p25Reflector.fileRoot
+    );
+    const payload: P25ReflectorClientsResponse = {
+      checkedAt: new Date().toISOString(),
+      logFile: parsed.logFile,
+      mode: hostEnv.mode,
+      clients: parsed.clients,
+    };
+    res.json(payload);
+  });
+
   // YSFReflector Configuration Endpoints
   app.put('/api/ysf-reflector', (req, res) => {
     const body = req.body as Partial<YsfReflectorConfig>;
@@ -5302,13 +5318,28 @@ WantedBy=multi-user.target
         `Downloaded ${dir.fileName} (${dir.count} entries from ${dir.source})`
       );
     }
+    const entries =
+      mode === 'P25'
+        ? [
+            {
+              id: '127.0.0.1',
+              name: 'Local P25Reflector',
+              description: `127.0.0.1:${state.p25Reflector?.port || 41000}`,
+              address: '127.0.0.1',
+              port: state.p25Reflector?.port || 41000,
+              mode: 'P25' as const,
+            },
+            ...dir.entries.filter((e) => e.id !== '127.0.0.1'),
+          ]
+        : dir.entries;
+
     res.json({
       mode: dir.mode,
       fileName: dir.fileName,
       source: dir.source,
       updatedAt: dir.updatedAt,
-      count: dir.count,
-      entries: dir.entries,
+      count: entries.length,
+      entries,
     });
   });
 

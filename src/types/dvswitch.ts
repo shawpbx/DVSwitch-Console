@@ -372,6 +372,23 @@ export interface P25ReflectorConfig {
   debug: boolean;
 }
 
+export interface P25ReflectorClient {
+  callsign: string;
+  address: string;
+  port: number | null;
+  connectedSince: string | null;
+  lastSeen: string | null;
+  timer: string | null;
+  status: 'connected' | 'active';
+}
+
+export interface P25ReflectorClientsResponse {
+  checkedAt: string;
+  logFile: string | null;
+  mode: 'live-debian' | 'workbench';
+  clients: P25ReflectorClient[];
+}
+
 export interface YsfReflectorConfig {
   enableAtBoot: boolean;
   daemon: boolean;

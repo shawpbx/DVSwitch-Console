@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -10,13 +10,19 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Users,
 } from 'lucide-react';
 import type {
   DeployConfigResult,
   HostEnvironment,
+  P25ReflectorClient,
+  P25ReflectorClientsResponse,
   P25ReflectorConfig,
 } from '../types/dvswitch';
 import { generateP25ReflectorIni } from '../lib/generators';
+import { authFetch } from '../lib/auth';
+
+const CONNECTED_NODES_REFRESH_SEC = 120;
 
 interface P25ReflectorViewProps {
   host: HostEnvironment;
@@ -51,6 +57,42 @@ export function P25ReflectorView({
   const [savedFeedback, setSavedFeedback] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [deployResult, setDeployResult] = useState<DeployConfigResult | null>(null);
+  const [connectedNodes, setConnectedNodes] = useState<P25ReflectorClient[]>([]);
+  const [nodesCheckedAt, setNodesCheckedAt] = useState<string | null>(null);
+  const [nodesLogFile, setNodesLogFile] = useState<string | null>(null);
+  const [loadingNodes, setLoadingNodes] = useState(false);
+  const [secondsUntilRefresh, setSecondsUntilRefresh] = useState(CONNECTED_NODES_REFRESH_SEC);
+
+  const fetchConnectedNodes = useCallback(async () => {
+    setLoadingNodes(true);
+    try {
+      const res = await authFetch('/api/p25-reflector/clients', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as P25ReflectorClientsResponse;
+      setConnectedNodes(data.clients ?? []);
+      setNodesCheckedAt(data.checkedAt);
+      setNodesLogFile(data.logFile);
+      setSecondsUntilRefresh(CONNECTED_NODES_REFRESH_SEC);
+    } catch {
+      // Keep last known node list on transient error
+    } finally {
+      setLoadingNodes(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchConnectedNodes();
+    const pollInterval = window.setInterval(() => {
+      void fetchConnectedNodes();
+    }, CONNECTED_NODES_REFRESH_SEC * 1000);
+    const tickInterval = window.setInterval(() => {
+      setSecondsUntilRefresh((prev) => (prev > 1 ? prev - 1 : CONNECTED_NODES_REFRESH_SEC));
+    }, 1000);
+    return () => {
+      window.clearInterval(pollInterval);
+      window.clearInterval(tickInterval);
+    };
+  }, [fetchConnectedNodes]);
 
   useEffect(() => {
     setDraft(config);
@@ -97,6 +139,7 @@ export function P25ReflectorView({
       }
       const res = await onDeployConfig(true);
       if (res) setDeployResult(res);
+      void fetchConnectedNodes();
     } finally {
       setDeploying(false);
     }
@@ -229,6 +272,106 @@ export function P25ReflectorView({
           <div>{errorMessage}</div>
         </div>
       )}
+
+      {/* Connected Nodes Panel (Auto-refreshes every 2 minutes) */}
+      <section className="rounded-md border border-[#222B38] bg-[#11161D]">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
+          <div className="flex items-center gap-2.5">
+            <Users className="h-4 w-4 text-[#38BDF8]" />
+            <div>
+              <h3 className="text-sm font-semibold text-[#EEF2F6]">
+                Connected Nodes ({connectedNodes.length})
+              </h3>
+              <p className="text-xs text-[#94A3B8]">
+                {nodesLogFile
+                  ? `Parsed from ${nodesLogFile} · auto-updates every 2 minutes`
+                  : `Monitoring ${draft.filePath || '/var/log/mmdvm'}/${draft.fileRoot || 'P25Reflector'}-*.log · auto-updates every 2 minutes`}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="font-mono text-[11px] text-[#94A3B8] tabular-nums">
+              {nodesCheckedAt ? `Updated ${new Date(nodesCheckedAt).toLocaleTimeString()}` : 'Not checked yet'}
+              {' · '}
+              Next in {Math.floor(secondsUntilRefresh / 60)}:
+              {String(secondsUntilRefresh % 60).padStart(2, '0')}
+            </span>
+            <button
+              type="button"
+              disabled={loadingNodes}
+              onClick={() => void fetchConnectedNodes()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingNodes ? 'animate-spin text-[#38BDF8]' : ''}`} />
+              <span>{loadingNodes ? 'Refreshing...' : 'Refresh Now'}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-xs">
+            <thead>
+              <tr className="border-b border-[#1E2734] text-[#94A3B8]">
+                <th className="px-5 py-2.5 font-medium">Callsign / Node</th>
+                <th className="px-4 py-2.5 font-medium">IP Address</th>
+                <th className="px-4 py-2.5 font-medium">Connected Since</th>
+                <th className="px-4 py-2.5 font-medium">Last Activity</th>
+                <th className="px-4 py-2.5 font-medium">Keepalive</th>
+                <th className="px-5 py-2.5 font-medium text-right">Status</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#1A222E]">
+              {connectedNodes.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-5 py-6 text-center text-xs text-[#64748B]">
+                    {nodesLogFile
+                      ? 'No repeaters or nodes are currently linked to P25Reflector.'
+                      : 'No P25Reflector log file found yet. Start p25reflector.service to monitor linked nodes.'}
+                  </td>
+                </tr>
+              ) : (
+                connectedNodes.map((node) => (
+                  <tr key={`${node.callsign}-${node.address}`} className="hover:bg-[#141B25]">
+                    <td className="px-5 py-2.5 font-mono font-semibold text-[#38BDF8]">
+                      {node.callsign}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-[#CBD5E1] tabular-nums">
+                      {node.address}
+                      {node.port ? `:${node.port}` : ''}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-[#94A3B8] tabular-nums">
+                      {node.connectedSince
+                        ? new Date(node.connectedSince).toLocaleTimeString()
+                        : '—'}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-[#94A3B8] tabular-nums">
+                      {node.lastSeen ? new Date(node.lastSeen).toLocaleTimeString() : '—'}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-[#94A3B8] tabular-nums">
+                      {node.timer ?? '—'}
+                    </td>
+                    <td className="px-5 py-2.5 text-right font-mono">
+                      <span
+                        className={`inline-flex items-center gap-1.5 ${
+                          node.status === 'active' ? 'text-[#F59E0B]' : 'text-[#22C55E]'
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            node.status === 'active' ? 'bg-[#F59E0B]' : 'bg-[#22C55E]'
+                          }`}
+                        />
+                        {node.status === 'active' ? 'Transmitting' : 'Linked'}
+                      </span>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
         {/* Left: Configuration Form */}

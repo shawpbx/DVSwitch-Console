@@ -43,6 +43,8 @@ interface ReflectorOption {
   name: string;
   description: string;
   startupValue: string;
+  address?: string;
+  port?: number;
 }
 
 const STATIC_MODE_REFLECTORS: Partial<Record<DigitalMode, ReflectorOption[]>> = {
@@ -168,13 +170,15 @@ export function AnalogBridgeView({
       if (!res.ok) return;
       const data = (await res.json()) as {
         source: string;
-        entries: { id: string; name: string; description: string }[];
+        entries: { id: string; name: string; description: string; address?: string; port?: number }[];
       };
       const mapped: ReflectorOption[] = data.entries.map((e) => ({
         id: e.id,
         name: e.name,
         description: e.description,
         startupValue: mode === 'YSF' ? e.name || e.id : e.id,
+        address: e.address,
+        port: e.port,
       }));
       setReflectorsByMode((prev) => ({
         ...prev,
@@ -199,7 +203,24 @@ export function AnalogBridgeView({
     if (activeMode === 'DMR' || activeMode === 'DSTAR') {
       return STATIC_MODE_REFLECTORS[activeMode] ?? [];
     }
-    return reflectorsByMode[activeMode]?.entries ?? [];
+    const list = reflectorsByMode[activeMode]?.entries ?? [];
+    if (activeMode === 'P25') {
+      const hasLocal = list.some((r) => r.id === '127.0.0.1');
+      if (!hasLocal) {
+        return [
+          {
+            id: '127.0.0.1',
+            name: 'Local P25Reflector',
+            description: '127.0.0.1:41000',
+            startupValue: '127.0.0.1',
+            address: '127.0.0.1',
+            port: 41000,
+          },
+          ...list,
+        ];
+      }
+    }
+    return list;
   }, [activeMode, reflectorsByMode]);
 
   const filteredReflectors = useMemo<ReflectorOption[]>(() => {
@@ -210,10 +231,20 @@ export function AnalogBridgeView({
         (r) =>
           r.id.toLowerCase().includes(q) ||
           r.name.toLowerCase().includes(q) ||
-          r.description.toLowerCase().includes(q)
+          r.description.toLowerCase().includes(q) ||
+          (r.address ?? '').toLowerCase().includes(q)
       )
       .slice(0, 400);
   }, [modeReflectorList, reflectorFilter]);
+
+  const applySelectedReflector = (picked: ReflectorOption) => {
+    if (!effectiveDraft) return;
+    setDraft({
+      ...effectiveDraft,
+      talkgroup: picked.id,
+      talkgroupLabel: picked.name,
+    });
+  };
 
   const handleConfirmDelete = async (bridgeId: string) => {
     setDeletingId(bridgeId);
@@ -1116,78 +1147,78 @@ export function AnalogBridgeView({
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 items-end">
-                {modeReflectorList.length > 15 && (
-                  <div className="sm:col-span-3">
-                    <label
-                      htmlFor="reflector-filter-input"
-                      className="block text-[11px] text-[#94A3B8]"
-                    >
-                      Filter {effectiveDraft.mode} List
-                    </label>
-                    <input
-                      id="reflector-filter-input"
-                      type="text"
-                      value={reflectorFilter}
-                      onChange={(e) => setReflectorFilter(e.target.value)}
-                      placeholder="ID or name..."
-                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
-                    />
-                  </div>
-                )}
-                <div className={modeReflectorList.length > 15 ? 'sm:col-span-6' : 'sm:col-span-8'}>
+                <div className="sm:col-span-3">
+                  <label
+                    htmlFor="reflector-filter-input"
+                    className="block text-[11px] text-[#94A3B8]"
+                  >
+                    Search {effectiveDraft.mode} Reflector
+                  </label>
+                  <input
+                    id="reflector-filter-input"
+                    type="text"
+                    value={reflectorFilter}
+                    onChange={(e) => setReflectorFilter(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        if (filteredReflectors.length > 0) {
+                          applySelectedReflector(filteredReflectors[0]);
+                        }
+                      }
+                    }}
+                    placeholder="ID, name, or IP..."
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+                <div className="sm:col-span-6">
                   <label
                     htmlFor="mode-reflector-select"
                     className="block text-[11px] text-[#94A3B8]"
                   >
                     {effectiveDraft.mode} Reflector List
                   </label>
-                  <select
-                    id="mode-reflector-select"
-                    value={
-                      modeReflectorList.some(
-                        (r) =>
-                          r.id === effectiveDraft.talkgroup ||
-                          r.name === effectiveDraft.talkgroupLabel
-                      )
-                        ? modeReflectorList.find(
-                            (r) =>
-                              r.id === effectiveDraft.talkgroup ||
-                              r.name === effectiveDraft.talkgroupLabel
-                          )?.id ?? ''
-                        : '__custom__'
-                    }
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      if (val === '__custom__') return;
-                      const picked = modeReflectorList.find((r) => r.id === val);
-                      if (!picked) return;
-                      setDraft({
-                        ...effectiveDraft,
-                        talkgroup: picked.id,
-                        talkgroupLabel: picked.name,
-                      });
-                    }}
-                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                  >
-                    {!modeReflectorList.some(
+                  {(() => {
+                    const matchedInFiltered = filteredReflectors.find(
                       (r) =>
                         r.id === effectiveDraft.talkgroup ||
-                        r.name === effectiveDraft.talkgroupLabel
-                    ) && (
-                      <option value="__custom__">
-                        Custom: {effectiveDraft.talkgroupLabel || effectiveDraft.talkgroup || 'None'}
-                      </option>
-                    )}
-                    {filteredReflectors.map((r) => (
-                      <option key={`${r.id}-${r.name}`} value={r.id}>
-                        {effectiveDraft.mode === 'YSF'
-                          ? `${r.id} — ${r.name}${r.description && r.description !== r.name ? ` (${r.description})` : ''}`
-                          : `${r.id} — ${r.name}${r.description ? ` (${r.description})` : ''}`}
-                      </option>
-                    ))}
-                  </select>
+                        (effectiveDraft.mode === 'YSF' && r.name === effectiveDraft.talkgroupLabel)
+                    );
+                    const selectValue = matchedInFiltered ? matchedInFiltered.id : '__select__';
+                    return (
+                      <select
+                        id="mode-reflector-select"
+                        value={selectValue}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === '__select__') return;
+                          const picked =
+                            filteredReflectors.find((r) => r.id === val) ??
+                            modeReflectorList.find((r) => r.id === val);
+                          if (!picked) return;
+                          applySelectedReflector(picked);
+                        }}
+                        className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      >
+                        {!matchedInFiltered && (
+                          <option value="__select__">
+                            {reflectorFilter.trim()
+                              ? `Select from ${filteredReflectors.length} match(es)...`
+                              : `Custom: ${effectiveDraft.talkgroupLabel || effectiveDraft.talkgroup || 'None'}`}
+                          </option>
+                        )}
+                        {filteredReflectors.map((r) => (
+                          <option key={`${r.id}-${r.name}`} value={r.id}>
+                            {effectiveDraft.mode === 'YSF'
+                              ? `${r.id} — ${r.name}${r.description && r.description !== r.name ? ` (${r.description})` : ''}`
+                              : `${r.id} — ${r.name}${r.description ? ` (${r.description})` : ''}`}
+                          </option>
+                        ))}
+                      </select>
+                    );
+                  })()}
                 </div>
-                <div className={modeReflectorList.length > 15 ? 'sm:col-span-3' : 'sm:col-span-4'}>
+                <div className="sm:col-span-3">
                   <label
                     htmlFor="custom-reflector-input"
                     className="block text-[11px] text-[#94A3B8]"
@@ -1227,11 +1258,73 @@ export function AnalogBridgeView({
                         });
                       }
                     }}
-                    placeholder={effectiveDraft.mode === 'YSF' ? 'e.g. 95100 or US-AmericaLink' : 'e.g. 10200'}
+                    placeholder={effectiveDraft.mode === 'YSF' ? 'e.g. 95100 or US-AmericaLink' : 'e.g. 127.0.0.1 or 10200'}
                     className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
                   />
                 </div>
               </div>
+
+              {reflectorFilter.trim().length > 0 && (
+                <div className="rounded-md border border-[#222B38] bg-[#0B0F14]">
+                  <div className="flex items-center justify-between border-b border-[#1E2734] px-3 py-1.5 text-[11px]">
+                    <span className="font-mono text-[#94A3B8]">
+                      Search results ({filteredReflectors.length}) — click to set Target TG / Reflector
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setReflectorFilter('')}
+                      className="font-mono text-[#64748B] hover:text-[#EEF2F6] cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                  {filteredReflectors.length === 0 ? (
+                    <div className="px-3 py-2.5 text-xs text-[#64748B]">
+                      No {effectiveDraft.mode} reflectors match &ldquo;{reflectorFilter.trim()}&rdquo;.
+                    </div>
+                  ) : (
+                    <div className="max-h-40 divide-y divide-[#1A222E] overflow-y-auto">
+                      {filteredReflectors.slice(0, 20).map((r) => {
+                        const isPicked =
+                          r.id === effectiveDraft.talkgroup ||
+                          (effectiveDraft.mode === 'YSF' && r.name === effectiveDraft.talkgroupLabel);
+                        return (
+                          <button
+                            key={`search-${r.id}-${r.name}`}
+                            type="button"
+                            onClick={() => {
+                              applySelectedReflector(r);
+                              setReflectorFilter('');
+                            }}
+                            className={`flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
+                              isPicked
+                                ? 'bg-[#0C2438]/70 text-[#EEF2F6]'
+                                : 'text-[#CBD5E1] hover:bg-[#141B25]'
+                            }`}
+                          >
+                            <div className="min-w-0 flex items-center gap-2 font-mono">
+                              <span className="font-semibold text-[#38BDF8] shrink-0">{r.id}</span>
+                              <span className="truncate text-[#EEF2F6]">{r.name}</span>
+                              {r.description && r.description !== r.name && (
+                                <span className="truncate text-[11px] text-[#64748B]">
+                                  {r.description}
+                                </span>
+                              )}
+                            </div>
+                            <span
+                              className={`font-mono text-[11px] shrink-0 ${
+                                isPicked ? 'text-[#22C55E]' : 'text-[#38BDF8]'
+                              }`}
+                            >
+                              {isPicked ? 'Selected' : 'Use'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {effectiveDraft.mode === 'YSF' && (
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E2734] pt-2.5 font-mono text-[11px]">
