@@ -17,6 +17,7 @@ import type {
   BridgeConfig,
   DeployConfigResult,
   DigitalMode,
+  StationIdentity,
   VocoderEngine,
 } from '../types/dvswitch';
 import {
@@ -30,6 +31,7 @@ import {
 } from '../lib/generators';
 
 interface AnalogBridgeViewProps {
+  station: StationIdentity;
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
   selectedBridgeId: string;
@@ -77,6 +79,7 @@ function findNextFreePortPair(usedPorts: Set<number>, startBase: number, step: n
 }
 
 export function AnalogBridgeView({
+  station,
   bridges,
   allstar,
   selectedBridgeId,
@@ -1044,6 +1047,52 @@ export function AnalogBridgeView({
                   }
                   className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
                 />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <div>
+                <label className="block text-xs text-[#94A3B8]">
+                  gatewayDmrId (Blank = Station ID)
+                </label>
+                <input
+                  type="text"
+                  value={effectiveDraft.dmrIdOverride ?? ''}
+                  placeholder={`Default: ${station.dmrId}`}
+                  onChange={(e) =>
+                    setDraft({
+                      ...effectiveDraft,
+                      dmrIdOverride: e.target.value.replace(/\D/g, '').slice(0, 9) || undefined,
+                    })
+                  }
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[#94A3B8]">
+                  Node Suffix (Blank = Station ID)
+                </label>
+                <input
+                  type="text"
+                  maxLength={2}
+                  value={effectiveDraft.repeaterSuffixOverride ?? ''}
+                  placeholder={`Default: ${station.repeaterSuffix}`}
+                  onChange={(e) =>
+                    setDraft({
+                      ...effectiveDraft,
+                      repeaterSuffixOverride:
+                        e.target.value.replace(/\D/g, '').slice(0, 2) || undefined,
+                    })
+                  }
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[#94A3B8]">Effective repeaterID</label>
+                <div className="mt-1.5 rounded-md border border-[#1E2734] bg-[#0D1219] px-3 py-2 font-mono text-xs text-[#38BDF8] tabular-nums">
+                  {effectiveDraft.dmrIdOverride || station.dmrId}
+                  {(effectiveDraft.repeaterSuffixOverride || station.repeaterSuffix || '01').padStart(2, '0')}
+                </div>
               </div>
             </div>
 

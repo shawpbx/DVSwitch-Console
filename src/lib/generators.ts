@@ -119,11 +119,38 @@ export function isLocalAslBridge(bridge: BridgeConfig): boolean {
   return host === '' || host === '127.0.0.1' || host === 'localhost' || host === '::1';
 }
 
+export function resolveBridgeStation(
+  station: StationIdentity,
+  bridge?: BridgeConfig
+): {
+  callsign: string;
+  dmrId: string;
+  repeaterSuffix: string;
+  repeaterId: string;
+  gridSquare: string;
+  location: string;
+} {
+  const callsign = (bridge?.callsignOverride?.trim() || station.callsign || 'N0CALL').toUpperCase();
+  const dmrId =
+    bridge?.dmrIdOverride?.replace(/\D/g, '') ||
+    station.dmrId?.replace(/\D/g, '') ||
+    '1234567';
+  const rawSuffix =
+    bridge?.repeaterSuffixOverride?.replace(/\D/g, '') ||
+    station.repeaterSuffix?.replace(/\D/g, '') ||
+    '01';
+  const repeaterSuffix = rawSuffix.padStart(2, '0').slice(0, 2);
+  const repeaterId = `${dmrId}${repeaterSuffix}`;
+  const gridSquare = bridge?.gridSquareOverride?.trim() || station.gridSquare || '';
+  const location = bridge?.locationOverride?.trim() || station.location || '';
+  return { callsign, dmrId, repeaterSuffix, repeaterId, gridSquare, location };
+}
+
 export function generateAnalogBridgeIni(
   station: StationIdentity,
   bridge: BridgeConfig
 ): string {
-  const repeaterId = `${station.dmrId}${station.repeaterSuffix.padStart(2, '0')}`;
+  const resolved = resolveBridgeStation(station, bridge);
   const useEmulator = bridge.vocoderEngine === 'md380-emu';
   const useSerial = bridge.vocoderEngine === 'ambe3000-usb';
   const ambeAudioGain = dbToAnalogGain(bridge.rxAudioGain);
@@ -171,8 +198,8 @@ txPort = ${bridge.tlvTxPort}
 rxPort = ${bridge.tlvRxPort}
 ambeMode = ${bridge.ambeMode}
 minTxTimeMS = ${bridge.minTxTimeMs}
-gatewayDmrId = ${station.dmrId}
-repeaterID = ${repeaterId}
+gatewayDmrId = ${resolved.dmrId}
+repeaterID = ${resolved.repeaterId}
 txTg = ${bridge.talkgroup}
 txTs = ${bridge.timeslot}
 colorCode = ${bridge.colorCode}
@@ -351,7 +378,12 @@ export function getYsfCallsignParts(
     .toUpperCase()
     .replace(/[^A-Z0-9]/g, '')
     .slice(0, 3);
-  const rawBase = (bridge?.ysfCallsign?.trim() || station.callsign || 'N0CALL')
+  const rawBase = (
+    bridge?.ysfCallsign?.trim() ||
+    bridge?.callsignOverride?.trim() ||
+    station.callsign ||
+    'N0CALL'
+  )
     .trim()
     .toUpperCase()
     .replace(/[^A-Z0-9]/g, '');
@@ -472,7 +504,7 @@ export function generateMmdvmBridgeInstanceIni(
   const fileName = getMmdvmBridgeFileName(bridge);
   const dvswitchFile = getDvswitchInstanceFileName(bridge);
   const unitName = getMmdvmBridgeUnitName(bridge);
-  const repeaterId = `${station.dmrId}${station.repeaterSuffix.padStart(2, '0')}`;
+  const resolved = resolveBridgeStation(station, bridge);
 
   const isDmr = bridge.mode === 'DMR';
   const isYsf = bridge.mode === 'YSF';
@@ -483,7 +515,7 @@ export function generateMmdvmBridgeInstanceIni(
   const instanceCallsign =
     isYsf && (bridge.ysfCallsign?.trim() || bridge.ysfCallsignSuffix?.trim())
       ? getYsfCallsignParts(station, bridge).full
-      : station.callsign;
+      : resolved.callsign;
 
   return `; ${fileName} — Dedicated Per-Mode MMDVM_Bridge Instance for Debian 13 (Trixie)
 ; Bridge Profile : ${bridge.name} (${bridge.mode} <-> ${bridge.endpointType})
@@ -494,7 +526,7 @@ export function generateMmdvmBridgeInstanceIni(
 
 [General]
 Callsign=${instanceCallsign}
-Id=${repeaterId}
+Id=${resolved.repeaterId}
 Timeout=180
 Duplex=0
 
@@ -505,9 +537,9 @@ Power=1
 Latitude=${station.latitude}
 Longitude=${station.longitude}
 Height=15
-Location=${station.location}
-Description=DVSwitch ${bridge.mode} Bridge Instance (${slug})
-URL=https://www.qrz.com/db/${station.callsign}
+Location=${resolved.location}
+Description=DVSwitch ${bridge.mode} Bridge Instance (${slug}${resolved.gridSquare ? ` · ${resolved.gridSquare}` : ''})
+URL=https://www.qrz.com/db/${resolved.callsign}
 
 [Log]
 DisplayLevel=1
@@ -582,11 +614,11 @@ export function generateDvswitchInstanceIni(
   station: StationIdentity,
   bridge: BridgeConfig
 ): string {
-  const slug = getBridgeInstanceSlug(bridge);
   const fileName = getDvswitchInstanceFileName(bridge);
   const mmdvmFile = getMmdvmBridgeFileName(bridge);
   const abFile = getAnalogBridgeFileName(bridge);
-  const fallbackId = station.dmrId?.replace(/\D/g, '') || '1234567';
+  const resolved = resolveBridgeStation(station, bridge);
+  const fallbackId = resolved.dmrId;
 
   const sectionPorts = (mode: BridgeConfig['mode'], defaultRx: number, defaultTx: number) => {
     if (bridge.mode === mode) {

@@ -2306,7 +2306,8 @@ async function startServer() {
       return;
     }
 
-    state.station = {
+    const prev = { ...state.station };
+    const next: StationIdentity = {
       ...state.station,
       callsign: typeof body.callsign === 'string' ? body.callsign.trim().toUpperCase().slice(0, 12) : state.station.callsign,
       dmrId: typeof body.dmrId === 'string' ? body.dmrId.replace(/\D/g, '').slice(0, 9) : state.station.dmrId,
@@ -2327,6 +2328,52 @@ async function startServer() {
           ? body.txFrequency
           : state.station.txFrequency,
     };
+
+    state.station = next;
+
+    // Cascade Station ID defaults to any module fields that still hold previous defaults or placeholders
+    if (next.callsign && next.callsign !== prev.callsign) {
+      const oldIdRecs = new Set(['', `|i${prev.callsign}/R`, `|i${prev.callsign}`]);
+      const nextIdRec = `|i${next.callsign}/R`;
+      if (Array.isArray(state.allstar.nodes)) {
+        state.allstar.nodes = state.allstar.nodes.map((node) =>
+          oldIdRecs.has((node.idRecording ?? '').trim())
+            ? { ...node, idRecording: nextIdRec }
+            : node
+        );
+      }
+      if (oldIdRecs.has((state.allstar.idRecording ?? '').trim())) {
+        state.allstar.idRecording = nextIdRec;
+      }
+
+      const oldEchoCalls = new Set(['', `${prev.callsign}-L`, prev.callsign]);
+      if (oldEchoCalls.has((state.allstar.echolink.callsign ?? '').trim().toUpperCase())) {
+        state.allstar.echolink.callsign = `${next.callsign}-L`;
+      }
+      const oldSysops = new Set(['', `${prev.callsign} Sysop`, prev.callsign]);
+      if (oldSysops.has((state.allstar.echolink.sysopName ?? '').trim())) {
+        state.allstar.echolink.sysopName = `${next.callsign} Sysop`;
+      }
+
+      const oldArNames = new Set(['', 'DVSwitch', prev.callsign]);
+      if (oldArNames.has((state.analogReflector.nodeName ?? '').trim())) {
+        state.analogReflector.nodeName = next.callsign;
+      }
+    }
+
+    if (next.location && next.location !== prev.location) {
+      const oldQths = new Set(['', prev.location]);
+      if (oldQths.has((state.allstar.echolink.qth ?? '').trim())) {
+        state.allstar.echolink.qth = next.location;
+      }
+    }
+
+    if (next.dmrId && next.dmrId !== prev.dmrId) {
+      const oldArIds = new Set(['', '1234567', prev.dmrId]);
+      if (oldArIds.has((state.analogReflector.dmrID ?? '').trim())) {
+        state.analogReflector.dmrID = next.dmrId;
+      }
+    }
 
     appendLog('mmdvm_bridge.service', 'INFO', `Updated station identity: ${state.station.callsign} (DMR ${state.station.dmrId}${state.station.repeaterSuffix})`);
     persistState();
@@ -2367,6 +2414,26 @@ async function startServer() {
       ysfCallsignSuffix:
         typeof input.ysfCallsignSuffix === 'string'
           ? input.ysfCallsignSuffix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3) || undefined
+          : undefined,
+      callsignOverride:
+        typeof input.callsignOverride === 'string'
+          ? input.callsignOverride.trim().toUpperCase().slice(0, 12) || undefined
+          : undefined,
+      dmrIdOverride:
+        typeof input.dmrIdOverride === 'string'
+          ? input.dmrIdOverride.replace(/\D/g, '').slice(0, 9) || undefined
+          : undefined,
+      repeaterSuffixOverride:
+        typeof input.repeaterSuffixOverride === 'string'
+          ? input.repeaterSuffixOverride.replace(/\D/g, '').slice(0, 2) || undefined
+          : undefined,
+      gridSquareOverride:
+        typeof input.gridSquareOverride === 'string'
+          ? input.gridSquareOverride.trim().slice(0, 10) || undefined
+          : undefined,
+      locationOverride:
+        typeof input.locationOverride === 'string'
+          ? input.locationOverride.trim().slice(0, 64) || undefined
           : undefined,
       timeslot: (input.mode ?? 'DMR') === 'DMR' ? 2 : input.timeslot === 1 ? 1 : 2,
       colorCode: (input.mode ?? 'DMR') === 'DMR' ? 1 : Number(input.colorCode ?? 1),
@@ -2495,6 +2562,26 @@ async function startServer() {
         patch.ysfCallsignSuffix !== undefined
           ? patch.ysfCallsignSuffix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3) || undefined
           : existing.ysfCallsignSuffix,
+      callsignOverride:
+        patch.callsignOverride !== undefined
+          ? patch.callsignOverride.trim().toUpperCase().slice(0, 12) || undefined
+          : existing.callsignOverride,
+      dmrIdOverride:
+        patch.dmrIdOverride !== undefined
+          ? patch.dmrIdOverride.replace(/\D/g, '').slice(0, 9) || undefined
+          : existing.dmrIdOverride,
+      repeaterSuffixOverride:
+        patch.repeaterSuffixOverride !== undefined
+          ? patch.repeaterSuffixOverride.replace(/\D/g, '').slice(0, 2) || undefined
+          : existing.repeaterSuffixOverride,
+      gridSquareOverride:
+        patch.gridSquareOverride !== undefined
+          ? patch.gridSquareOverride.trim().slice(0, 10) || undefined
+          : existing.gridSquareOverride,
+      locationOverride:
+        patch.locationOverride !== undefined
+          ? patch.locationOverride.trim().slice(0, 64) || undefined
+          : existing.locationOverride,
       txAudioGain: Math.max(-12, Math.min(12, Number(patch.txAudioGain ?? existing.txAudioGain))),
       rxAudioGain: Math.max(-12, Math.min(12, Number(patch.rxAudioGain ?? existing.rxAudioGain))),
       ...((patch.mode ?? existing.mode) === 'DMR' ? { timeslot: 2 as const, colorCode: 1 } : {}),

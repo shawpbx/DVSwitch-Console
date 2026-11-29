@@ -26,7 +26,6 @@ import {
 interface BridgeConfigViewProps {
   station: StationIdentity;
   bridges: BridgeConfig[];
-  onSaveStation: (station: StationIdentity) => Promise<void>;
   onAddBridge: (bridge: Partial<BridgeConfig>) => Promise<void>;
   onUpdateBridge: (id: string, patch: Partial<BridgeConfig>) => Promise<void>;
   onDeleteBridge: (id: string) => Promise<void>;
@@ -62,14 +61,11 @@ function isDirectoryMode(mode: DigitalMode): mode is DirectoryMode {
 export function BridgeConfigView({
   station,
   bridges,
-  onSaveStation,
   onAddBridge,
   onUpdateBridge,
   onDeleteBridge,
 }: BridgeConfigViewProps) {
-  const [stationDraft, setStationDraft] = useState<StationIdentity>(station);
   const [selectedId, setSelectedId] = useState<string>(bridges[0]?.id ?? '');
-  const [savingStation, setSavingStation] = useState(false);
   const [savingBridge, setSavingBridge] = useState(false);
   const [savedFeedback, setSavedFeedback] = useState(false);
 
@@ -83,10 +79,6 @@ export function BridgeConfigView({
 
   const selectedBridge = bridges.find((b) => b.id === selectedId) ?? bridges[0];
   const [bridgeDraft, setBridgeDraft] = useState<BridgeConfig | null>(selectedBridge ?? null);
-
-  useEffect(() => {
-    setStationDraft(station);
-  }, [station]);
 
   const handleSelectBridge = (bridge: BridgeConfig) => {
     setSelectedId(bridge.id);
@@ -183,16 +175,6 @@ export function BridgeConfigView({
     return detectPortConflicts(simulatedList);
   }, [bridges, effectiveDraft]);
 
-  const handleStationSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSavingStation(true);
-    try {
-      await onSaveStation(stationDraft);
-    } finally {
-      setSavingStation(false);
-    }
-  };
-
   const handleBridgeSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!effectiveDraft) return;
@@ -249,78 +231,6 @@ export function BridgeConfigView({
 
   return (
     <div className="space-y-6">
-      {/* Station Identity Strip */}
-      <form
-        onSubmit={handleStationSubmit}
-        className="rounded-md border border-[#222B38] bg-[#11161D] p-5"
-      >
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-sm font-semibold text-[#EEF2F6]">Station Identity</h2>
-            <p className="text-xs text-[#94A3B8]">
-              Shared callsign, CCS7 DMR ID, and RF metadata written into MMDVM_Bridge.ini and Analog_Bridge.ini
-            </p>
-          </div>
-          <button
-            type="submit"
-            disabled={savingStation}
-            className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Save className="h-3.5 w-3.5" />
-            <span>{savingStation ? 'Saving...' : 'Save Station'}</span>
-          </button>
-        </div>
-
-        <div className="grid grid-cols-2 gap-4 md:grid-cols-6">
-          <div>
-            <label className="block text-xs text-[#94A3B8]">Callsign</label>
-            <input
-              type="text"
-              value={stationDraft.callsign}
-              onChange={(e) => setStationDraft({ ...stationDraft, callsign: e.target.value.toUpperCase() })}
-              className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-[#94A3B8]">DMR / CCS7 ID</label>
-            <input
-              type="text"
-              value={stationDraft.dmrId}
-              onChange={(e) => setStationDraft({ ...stationDraft, dmrId: e.target.value.replace(/\D/g, '') })}
-              className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-[#94A3B8]">Node Suffix</label>
-            <input
-              type="text"
-              maxLength={2}
-              value={stationDraft.repeaterSuffix}
-              onChange={(e) => setStationDraft({ ...stationDraft, repeaterSuffix: e.target.value.replace(/\D/g, '') })}
-              className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-[#94A3B8]">Grid Square</label>
-            <input
-              type="text"
-              value={stationDraft.gridSquare}
-              onChange={(e) => setStationDraft({ ...stationDraft, gridSquare: e.target.value })}
-              className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-            />
-          </div>
-          <div className="col-span-2">
-            <label className="block text-xs text-[#94A3B8]">Location</label>
-            <input
-              type="text"
-              value={stationDraft.location}
-              onChange={(e) => setStationDraft({ ...stationDraft, location: e.target.value })}
-              className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-            />
-          </div>
-        </div>
-      </form>
-
       {/* Host Files Sync & Direct Download Bar */}
       <section className="rounded-md border border-[#222B38] bg-[#11161D] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -540,7 +450,7 @@ export function BridgeConfigView({
               </div>
 
               {effectiveDraft.mode === 'YSF' && (() => {
-                const ysfPreview = getYsfCallsignParts(stationDraft, effectiveDraft);
+                const ysfPreview = getYsfCallsignParts(station, effectiveDraft);
                 const suffixLen = (effectiveDraft.ysfCallsignSuffix ?? '').length;
                 return (
                   <div className="rounded-md border border-[#1E2734] bg-[#0B0F14]/70 p-3.5 space-y-2.5">
@@ -567,7 +477,7 @@ export function BridgeConfigView({
                           type="text"
                           maxLength={suffixLen > 0 ? 7 : 10}
                           value={effectiveDraft.ysfCallsign ?? ''}
-                          placeholder={stationDraft.callsign}
+                          placeholder={effectiveDraft.callsignOverride || station.callsign}
                           onChange={(e) => {
                             const cleaned = e.target.value
                               .toUpperCase()
@@ -607,6 +517,105 @@ export function BridgeConfigView({
                   </div>
                 );
               })()}
+
+              {/* Per-Bridge Station ID Overrides (defaults inherited from Station ID tab) */}
+              <details
+                open={Boolean(
+                  effectiveDraft.callsignOverride ||
+                    effectiveDraft.dmrIdOverride ||
+                    effectiveDraft.repeaterSuffixOverride ||
+                    effectiveDraft.gridSquareOverride ||
+                    effectiveDraft.locationOverride
+                )}
+                className="rounded-md border border-[#1E2734] bg-[#0B0F14]/70 px-3.5 py-2.5"
+              >
+                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-[#CBD5E1]">
+                  <span>Station ID Overrides (Optional)</span>
+                  <span className="font-mono text-[11px] text-[#64748B]">
+                    Default: {station.callsign} · {station.dmrId}
+                    {station.repeaterSuffix.padStart(2, '0')} · {station.gridSquare || '—'}
+                  </span>
+                </summary>
+                <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-6 border-t border-[#1A222E] pt-3">
+                  <div>
+                    <label className="block text-[11px] text-[#94A3B8]">Callsign</label>
+                    <input
+                      type="text"
+                      value={effectiveDraft.callsignOverride ?? ''}
+                      placeholder={station.callsign}
+                      onChange={(e) =>
+                        setBridgeDraft({
+                          ...effectiveDraft,
+                          callsignOverride: e.target.value.toUpperCase().slice(0, 12) || undefined,
+                        })
+                      }
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-[#94A3B8]">DMR / CCS7 ID</label>
+                    <input
+                      type="text"
+                      value={effectiveDraft.dmrIdOverride ?? ''}
+                      placeholder={station.dmrId}
+                      onChange={(e) =>
+                        setBridgeDraft({
+                          ...effectiveDraft,
+                          dmrIdOverride: e.target.value.replace(/\D/g, '').slice(0, 9) || undefined,
+                        })
+                      }
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-[#94A3B8]">Node Suffix</label>
+                    <input
+                      type="text"
+                      maxLength={2}
+                      value={effectiveDraft.repeaterSuffixOverride ?? ''}
+                      placeholder={station.repeaterSuffix}
+                      onChange={(e) =>
+                        setBridgeDraft({
+                          ...effectiveDraft,
+                          repeaterSuffixOverride:
+                            e.target.value.replace(/\D/g, '').slice(0, 2) || undefined,
+                        })
+                      }
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-[#94A3B8]">Grid Square</label>
+                    <input
+                      type="text"
+                      value={effectiveDraft.gridSquareOverride ?? ''}
+                      placeholder={station.gridSquare}
+                      onChange={(e) =>
+                        setBridgeDraft({
+                          ...effectiveDraft,
+                          gridSquareOverride: e.target.value.slice(0, 10) || undefined,
+                        })
+                      }
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                  <div className="col-span-2">
+                    <label className="block text-[11px] text-[#94A3B8]">Location</label>
+                    <input
+                      type="text"
+                      value={effectiveDraft.locationOverride ?? ''}
+                      placeholder={station.location}
+                      onChange={(e) =>
+                        setBridgeDraft({
+                          ...effectiveDraft,
+                          locationOverride: e.target.value.slice(0, 64) || undefined,
+                        })
+                      }
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                </div>
+              </details>
 
               {/* Dynamic Host Directory Picker (BrandMeister DMR / YSF / P25 / NXDN) */}
               {activeDirMode && (

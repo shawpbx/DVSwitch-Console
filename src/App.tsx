@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  BadgeCheck,
   FileCode2,
   Menu,
   Network,
@@ -8,6 +9,7 @@ import {
   Radio,
   RefreshCw,
   Server,
+  Settings,
   SlidersHorizontal,
   TerminalSquare,
   X,
@@ -32,20 +34,22 @@ import { AslConfigView } from './components/AslConfigView';
 import { AnalogReflectorView } from './components/AnalogReflectorView';
 import { InstallerView } from './components/InstallerView';
 import { ServicesLogsView } from './components/ServicesLogsView';
+import { StationIdView } from './components/StationIdView';
 import { ConfigFilesView } from './components/ConfigFilesView';
 
-type WorkspaceTab =
-  | 'monitor'
-  | 'bridges'
-  | 'analog-bridge'
-  | 'asl-config'
+type PrimaryTab = 'monitor' | 'bridges' | 'analog-bridge' | 'asl-config';
+
+type AdvancedSubTab =
   | 'analog-reflector'
   | 'installer'
   | 'services'
+  | 'station-id'
   | 'config-files';
 
-const NAV_ITEMS: {
-  id: WorkspaceTab;
+type WorkspaceTab = PrimaryTab | 'advanced';
+
+const PRIMARY_NAV_ITEMS: {
+  id: PrimaryTab;
   label: string;
   breadcrumb: string;
   icon: typeof Activity;
@@ -74,6 +78,14 @@ const NAV_ITEMS: {
     breadcrumb: 'AllStarLink 3 & EchoLink',
     icon: PhoneCall,
   },
+];
+
+const ADVANCED_SUB_TABS: {
+  id: AdvancedSubTab;
+  label: string;
+  breadcrumb: string;
+  icon: typeof Activity;
+}[] = [
   {
     id: 'analog-reflector',
     label: 'Analog_Reflector',
@@ -93,6 +105,12 @@ const NAV_ITEMS: {
     icon: Server,
   },
   {
+    id: 'station-id',
+    label: 'Station ID',
+    breadcrumb: 'Station Identity & Defaults',
+    icon: BadgeCheck,
+  },
+  {
     id: 'config-files',
     label: 'Configuration Files',
     breadcrumb: 'Live Generated Configuration Files',
@@ -102,6 +120,7 @@ const NAV_ITEMS: {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('monitor');
+  const [advancedSubTab, setAdvancedSubTab] = useState<AdvancedSubTab>('analog-reflector');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [snapshot, setSnapshot] = useState<ConsoleSnapshot | null>(null);
   const [streams, setStreams] = useState<AudioStreamTelemetry[]>([]);
@@ -183,6 +202,7 @@ export default function App() {
     }
     const updated = (await res.json()) as StationIdentity;
     setSnapshot((prev) => (prev ? { ...prev, station: updated } : prev));
+    await fetchSnapshot();
     showNotice(`Saved station ${updated.callsign} (DMR ${updated.dmrId})`);
   };
 
@@ -454,7 +474,10 @@ export default function App() {
     }
   };
 
-  const currentNav = NAV_ITEMS.find((item) => item.id === activeTab) ?? NAV_ITEMS[0];
+  const currentPrimaryNav =
+    PRIMARY_NAV_ITEMS.find((item) => item.id === activeTab) ?? PRIMARY_NAV_ITEMS[0];
+  const currentAdvancedSub =
+    ADVANCED_SUB_TABS.find((item) => item.id === advancedSubTab) ?? ADVANCED_SUB_TABS[0];
   const activeStreamCount = streams.filter((s) => s.state !== 'idle').length;
   const runningServices =
     snapshot?.services.filter((s) => s.status === 'running').length ?? 0;
@@ -470,7 +493,7 @@ export default function App() {
         </div>
 
         <nav className="flex-1 px-3 py-4 space-y-1" aria-label="Primary Workspace">
-          {NAV_ITEMS.map((item) => {
+          {PRIMARY_NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = item.id === activeTab;
             return (
@@ -494,6 +517,26 @@ export default function App() {
             );
           })}
         </nav>
+
+        {/* Lower Left Panel: Advanced Settings */}
+        <div className="border-t border-[#222B38] px-3 py-3">
+          <button
+            type="button"
+            onClick={() => setActiveTab('advanced')}
+            className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              activeTab === 'advanced'
+                ? 'bg-[#17202D] text-[#EEF2F6]'
+                : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+            }`}
+          >
+            <Settings
+              className={`h-4 w-4 shrink-0 ${
+                activeTab === 'advanced' ? 'text-[#38BDF8]' : 'text-[#64748B]'
+              }`}
+            />
+            <span>Advanced Settings</span>
+          </button>
+        </div>
 
         {/* Quiet Host & Station Summary */}
         {snapshot && (
@@ -534,7 +577,7 @@ export default function App() {
               </button>
             </div>
             <nav className="flex-1 px-3 py-4 space-y-1">
-              {NAV_ITEMS.map((item) => {
+              {PRIMARY_NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const active = item.id === activeTab;
                 return (
@@ -557,6 +600,27 @@ export default function App() {
                 );
               })}
             </nav>
+            <div className="border-t border-[#222B38] px-3 py-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('advanced');
+                  setMobileNavOpen(false);
+                }}
+                className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium cursor-pointer ${
+                  activeTab === 'advanced'
+                    ? 'bg-[#17202D] text-[#EEF2F6]'
+                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                }`}
+              >
+                <Settings
+                  className={`h-4 w-4 ${
+                    activeTab === 'advanced' ? 'text-[#38BDF8]' : 'text-[#64748B]'
+                  }`}
+                />
+                <span>Advanced Settings</span>
+              </button>
+            </div>
           </aside>
         </div>
       )}
@@ -577,9 +641,19 @@ export default function App() {
             <div className="flex items-center gap-2 text-sm truncate">
               <span className="text-[#94A3B8] whitespace-nowrap">Debian 13</span>
               <span className="text-[#475569]">/</span>
-              <h1 className="font-semibold text-[#EEF2F6] truncate">
-                {currentNav.breadcrumb}
-              </h1>
+              {activeTab === 'advanced' ? (
+                <>
+                  <span className="text-[#94A3B8] whitespace-nowrap">Advanced Settings</span>
+                  <span className="text-[#475569]">/</span>
+                  <h1 className="font-semibold text-[#EEF2F6] truncate">
+                    {currentAdvancedSub.breadcrumb}
+                  </h1>
+                </>
+              ) : (
+                <h1 className="font-semibold text-[#EEF2F6] truncate">
+                  {currentPrimaryNav.breadcrumb}
+                </h1>
+              )}
             </div>
           </div>
 
@@ -640,7 +714,6 @@ export default function App() {
                   <BridgeConfigView
                     station={snapshot.station}
                     bridges={snapshot.bridges}
-                    onSaveStation={handleSaveStation}
                     onAddBridge={handleAddBridge}
                     onUpdateBridge={handleUpdateBridge}
                     onDeleteBridge={handleDeleteBridge}
@@ -649,6 +722,7 @@ export default function App() {
 
                 {activeTab === 'analog-bridge' && (
                   <AnalogBridgeView
+                    station={snapshot.station}
                     bridges={snapshot.bridges}
                     allstar={snapshot.allstar}
                     selectedBridgeId={selectedBridgeId}
@@ -671,50 +745,94 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'analog-reflector' && (
-                  <AnalogReflectorView
-                    host={snapshot.host}
-                    station={snapshot.station}
-                    bridges={snapshot.bridges}
-                    allstar={snapshot.allstar}
-                    webGuiPort={snapshot.installer.webGuiPort}
-                    config={snapshot.analogReflector}
-                    onSaveConfig={handleSaveAnalogReflector}
-                    onDeployConfig={handleDeployAnalogReflector}
-                    onImportFromHost={handleImportAnalogReflector}
-                  />
-                )}
+                {activeTab === 'advanced' && (
+                  <div className="space-y-6">
+                    {/* Advanced Settings Sub-Tab Strip */}
+                    <div
+                      role="tablist"
+                      aria-label="Advanced Settings Sections"
+                      className="flex flex-wrap items-center gap-1 border-b border-[#222B38]"
+                    >
+                      {ADVANCED_SUB_TABS.map((sub) => {
+                        const Icon = sub.icon;
+                        const isActive = sub.id === advancedSubTab;
+                        return (
+                          <button
+                            key={sub.id}
+                            type="button"
+                            role="tab"
+                            aria-selected={isActive}
+                            onClick={() => setAdvancedSubTab(sub.id)}
+                            className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer -mb-px ${
+                              isActive
+                                ? 'border-[#38BDF8] bg-[#11161D] text-[#EEF2F6]'
+                                : 'border-transparent text-[#94A3B8] hover:border-[#334155] hover:text-[#EEF2F6]'
+                            }`}
+                          >
+                            <Icon
+                              className={`h-3.5 w-3.5 shrink-0 ${
+                                isActive ? 'text-[#38BDF8]' : 'text-[#64748B]'
+                              }`}
+                            />
+                            <span>{sub.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
 
-                {activeTab === 'installer' && (
-                  <InstallerView
-                    host={snapshot.host}
-                    station={snapshot.station}
-                    bridges={snapshot.bridges}
-                    options={snapshot.installer}
-                    onUpdateOptions={handleUpdateInstaller}
-                    onDeployConfigs={handleDeployConfigs}
-                  />
-                )}
+                    {advancedSubTab === 'analog-reflector' && (
+                      <AnalogReflectorView
+                        host={snapshot.host}
+                        station={snapshot.station}
+                        bridges={snapshot.bridges}
+                        allstar={snapshot.allstar}
+                        webGuiPort={snapshot.installer.webGuiPort}
+                        config={snapshot.analogReflector}
+                        onSaveConfig={handleSaveAnalogReflector}
+                        onDeployConfig={handleDeployAnalogReflector}
+                        onImportFromHost={handleImportAnalogReflector}
+                      />
+                    )}
 
-                {activeTab === 'services' && (
-                  <ServicesLogsView
-                    host={snapshot.host}
-                    services={snapshot.services}
-                    logs={snapshot.logs}
-                    onServiceAction={handleServiceAction}
-                  />
-                )}
+                    {advancedSubTab === 'installer' && (
+                      <InstallerView
+                        host={snapshot.host}
+                        station={snapshot.station}
+                        bridges={snapshot.bridges}
+                        options={snapshot.installer}
+                        onUpdateOptions={handleUpdateInstaller}
+                        onDeployConfigs={handleDeployConfigs}
+                      />
+                    )}
 
-                {activeTab === 'config-files' && (
-                  <ConfigFilesView
-                    station={snapshot.station}
-                    bridges={snapshot.bridges}
-                    allstar={snapshot.allstar}
-                    analogReflector={snapshot.analogReflector}
-                    installer={snapshot.installer}
-                    selectedBridgeId={selectedBridgeId}
-                    onSelectBridge={setSelectedBridgeId}
-                  />
+                    {advancedSubTab === 'services' && (
+                      <ServicesLogsView
+                        host={snapshot.host}
+                        services={snapshot.services}
+                        logs={snapshot.logs}
+                        onServiceAction={handleServiceAction}
+                      />
+                    )}
+
+                    {advancedSubTab === 'station-id' && (
+                      <StationIdView
+                        station={snapshot.station}
+                        onSaveStation={handleSaveStation}
+                      />
+                    )}
+
+                    {advancedSubTab === 'config-files' && (
+                      <ConfigFilesView
+                        station={snapshot.station}
+                        bridges={snapshot.bridges}
+                        allstar={snapshot.allstar}
+                        analogReflector={snapshot.analogReflector}
+                        installer={snapshot.installer}
+                        selectedBridgeId={selectedBridgeId}
+                        onSelectBridge={setSelectedBridgeId}
+                      />
+                    )}
+                  </div>
                 )}
               </>
             )}

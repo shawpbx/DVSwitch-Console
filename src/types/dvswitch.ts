@@ -43,6 +43,11 @@ export interface BridgeConfig {
   talkgroupLabel: string;
   ysfCallsign?: string;
   ysfCallsignSuffix?: string;
+  callsignOverride?: string;
+  dmrIdOverride?: string;
+  repeaterSuffixOverride?: string;
+  gridSquareOverride?: string;
+  locationOverride?: string;
   timeslot: 1 | 2;
   colorCode: number;
   tlvRxPort: number;
