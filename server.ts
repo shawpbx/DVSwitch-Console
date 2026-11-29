@@ -33,10 +33,13 @@ import {
   generateAslNodeRptConf,
   generateDebian13InstallerScript,
   generateDvswitchIni,
+  generateDvswitchInstanceIni,
   generateEchoLinkConf,
   generateEchoLinkModulesSnippet,
   generateLocalAslRptConf,
   generateMmdvmBridgeIni,
+  generateMmdvmBridgeInstanceIni,
+  generateMmdvmBridgeTemplateUnit,
   generateRemoteAslRptConfSnippet,
   generateSingleAslNodeRptConf,
   generateWebGuiServiceUnit,
@@ -46,6 +49,9 @@ import {
   getAnalogBridgeUnitName,
   getAslNodeFileName,
   getBridgeInstanceSlug,
+  getDvswitchInstanceFileName,
+  getMmdvmBridgeFileName,
+  getMmdvmBridgeUnitName,
   getYsfCallsignParts,
   isLocalAslBridge,
   parseAnalogReflectorJson,
@@ -81,7 +87,7 @@ const ALLOWED_SYSTEMD_UNITS = new Set([
 
 function isAllowedSystemdUnit(unit: string): boolean {
   if (ALLOWED_SYSTEMD_UNITS.has(unit)) return true;
-  return /^analog_bridge@[a-z0-9_-]{1,32}\.service$/.test(unit);
+  return /^(?:analog_bridge|mmdvm_bridge)@[a-z0-9_-]{1,32}\.service$/.test(unit);
 }
 
 function detectHostEnvironment(): HostEnvironment {
@@ -665,9 +671,39 @@ function syncAnalogBridgeServices() {
     (s) =>
       s.unit !== 'analog_bridge.service' &&
       !s.unit.startsWith('analog_bridge@') &&
+      !s.unit.startsWith('mmdvm_bridge@') &&
       s.unit !== 'asterisk.service' &&
       s.unit !== 'allmon3.service'
   );
+
+  const mmdvmInstanceUnits: ServiceUnit[] = state.bridges.map((bridge, idx) => {
+    const unit = getMmdvmBridgeUnitName(bridge);
+    const mmdvmFile = getMmdvmBridgeFileName(bridge);
+    const dvsFile = getDvswitchInstanceFileName(bridge);
+    const prev = existingByUnit.get(unit);
+    const modeNetworkPort =
+      bridge.mode === 'DMR'
+        ? `UDP ${bridge.masterPort || 62031}`
+        : bridge.mode === 'YSF'
+        ? 'UDP 3200/4200'
+        : bridge.mode === 'P25'
+        ? 'UDP 32010/42020'
+        : bridge.mode === 'NXDN'
+        ? 'UDP 32021/42021'
+        : 'UDP 20010/20011';
+    return {
+      unit,
+      label: `MMDVM_Bridge (${getBridgeInstanceSlug(bridge)})`,
+      description: `${bridge.mode} dedicated instance (${mmdvmFile} · DVSWITCH_INI=${dvsFile})`,
+      status: prev ? prev.status : bridge.enabled ? 'running' : 'stopped',
+      pid: prev ? prev.pid : bridge.enabled ? 1380 + idx * 17 : null,
+      memoryMb: prev ? prev.memoryMb : bridge.enabled ? Number((16.2 + idx * 0.9).toFixed(1)) : 0,
+      cpuPct: prev ? prev.cpuPct : bridge.enabled ? Number((0.9 + idx * 0.1).toFixed(1)) : 0,
+      uptimeSec: prev ? prev.uptimeSec : bridge.enabled ? 184310 : 0,
+      ports: [`TLV ${bridge.tlvTxPort}/${bridge.tlvRxPort}`, modeNetworkPort],
+      configPath: `/opt/MMDVM_Bridge/${mmdvmFile}`,
+    };
+  });
 
   const instanceUnits: ServiceUnit[] = state.bridges.map((bridge, idx) => {
     const unit = getAnalogBridgeUnitName(bridge);
@@ -758,10 +794,16 @@ function syncAnalogBridgeServices() {
     ];
   }
 
-  // Place mmdvm_bridge first, then AllStarLink (asterisk.service), then Analog_Bridge instances, then gateways
+  // Place per-mode MMDVM_Bridge instances, then Analog_Bridge instances, then AllStarLink, then gateways
   const mmdvm = nonManaged.find((s) => s.unit === 'mmdvm_bridge.service');
   const rest = nonManaged.filter((s) => s.unit !== 'mmdvm_bridge.service');
-  state.services = [...(mmdvm ? [mmdvm] : []), ...aslUnits, ...instanceUnits, ...rest];
+  state.services = [
+    ...mmdvmInstanceUnits,
+    ...instanceUnits,
+    ...aslUnits,
+    ...(mmdvm ? [mmdvm] : []),
+    ...rest,
+  ];
 }
 
 syncAnalogBridgeServices();
@@ -1194,6 +1236,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
   const mmdvmContent = generateMmdvmBridgeIni(state.station, state.bridges);
   const dvswitchContent = generateDvswitchIni(state.bridges);
   const templateUnitContent = generateAnalogBridgeTemplateUnit();
+  const mmdvmTemplateUnitContent = generateMmdvmBridgeTemplateUnit();
   const managedAslNodeNumbers = getAllStarNodes(state.allstar).map((n) => n.nodeNumber);
   const localAslContent = generateLocalAslRptConf(
     state.station,
@@ -1213,6 +1256,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
       writeFileSafe('/opt/MMDVM_Bridge/MMDVM_Bridge.ini', mmdvmContent);
       writeFileSafe('/opt/MMDVM_Bridge/DVSwitch.ini', dvswitchContent);
       writeFileSafe('/etc/systemd/system/analog_bridge@.service', templateUnitContent);
+      writeFileSafe('/etc/systemd/system/mmdvm_bridge@.service', mmdvmTemplateUnitContent);
       if (primaryBridge) {
         writeFileSafe(
           '/opt/Analog_Bridge/Analog_Bridge.ini',
@@ -1220,10 +1264,20 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         );
       }
       for (const bridge of state.bridges) {
-        const fileName = getAnalogBridgeFileName(bridge);
+        const abFile = getAnalogBridgeFileName(bridge);
+        const mmdvmFile = getMmdvmBridgeFileName(bridge);
+        const dvsFile = getDvswitchInstanceFileName(bridge);
         writeFileSafe(
-          `/opt/Analog_Bridge/${fileName}`,
+          `/opt/Analog_Bridge/${abFile}`,
           generateAnalogBridgeIni(state.station, bridge)
+        );
+        writeFileSafe(
+          `/opt/MMDVM_Bridge/${mmdvmFile}`,
+          generateMmdvmBridgeInstanceIni(state.station, bridge)
+        );
+        writeFileSafe(
+          `/opt/MMDVM_Bridge/${dvsFile}`,
+          generateDvswitchInstanceIni(state.station, bridge)
         );
       }
       const enabledYsfForIni = enabledBridges.find((b) => b.mode === 'YSF');
@@ -1272,6 +1326,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         generateYsfGatewayIni(state.station, state.bridges)
       );
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'analog_bridge@.service'), templateUnitContent);
+      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'mmdvm_bridge@.service'), mmdvmTemplateUnitContent);
       writeFileSafe(
         path.join(DEPLOYED_CONFIG_DIR, 'rpt-all-nodes.conf'),
         generateAllRemoteAslRptConf(state.station, state.bridges)
@@ -1280,10 +1335,20 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'dvswitch-usrp.conf'), localAslContent);
       }
       for (const bridge of state.bridges) {
-        const fileName = getAnalogBridgeFileName(bridge);
+        const abFile = getAnalogBridgeFileName(bridge);
+        const mmdvmFile = getMmdvmBridgeFileName(bridge);
+        const dvsFile = getDvswitchInstanceFileName(bridge);
         writeFileSafe(
-          path.join(DEPLOYED_CONFIG_DIR, fileName),
+          path.join(DEPLOYED_CONFIG_DIR, abFile),
           generateAnalogBridgeIni(state.station, bridge)
+        );
+        writeFileSafe(
+          path.join(DEPLOYED_CONFIG_DIR, mmdvmFile),
+          generateMmdvmBridgeInstanceIni(state.station, bridge)
+        );
+        writeFileSafe(
+          path.join(DEPLOYED_CONFIG_DIR, dvsFile),
+          generateDvswitchInstanceIni(state.station, bridge)
         );
       }
     }
@@ -1296,7 +1361,9 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
   if (restartServices) {
     const hasYsfGatewayConfigUpdate = writtenFiles.includes('/opt/YSFGateway/YSFGateway.ini');
     const unitsToRestart = [
-      'mmdvm_bridge.service',
+      ...(enabledBridges.length > 0
+        ? enabledBridges.map((b) => getMmdvmBridgeUnitName(b))
+        : ['mmdvm_bridge.service']),
       ...enabledBridges.map((b) => getAnalogBridgeUnitName(b)),
       ...(hasYsfGatewayConfigUpdate ? ['ysfgateway.service'] : []),
       ...(includeLocalAsl ? ['asterisk.service'] : []),
@@ -1307,6 +1374,19 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         await execFileAsync('systemctl', ['daemon-reload']);
       } catch (err) {
         warnings.push(`systemctl daemon-reload warning: ${(err as Error).message}`);
+      }
+      if (enabledBridges.length > 0) {
+        // Stop legacy single-instance mmdvm_bridge.service / analog_bridge.service so they do not conflict on UDP ports
+        try {
+          await execFileAsync('systemctl', ['disable', '--now', 'mmdvm_bridge.service']);
+        } catch {
+          // Already stopped/disabled
+        }
+        try {
+          await execFileAsync('systemctl', ['disable', '--now', 'analog_bridge.service']);
+        } catch {
+          // Already stopped/disabled
+        }
       }
       for (const unit of unitsToRestart) {
         try {
@@ -2288,8 +2368,8 @@ async function startServer() {
         typeof input.ysfCallsignSuffix === 'string'
           ? input.ysfCallsignSuffix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3) || undefined
           : undefined,
-      timeslot: input.timeslot === 1 ? 1 : 2,
-      colorCode: Number(input.colorCode ?? 1),
+      timeslot: (input.mode ?? 'DMR') === 'DMR' ? 2 : input.timeslot === 1 ? 1 : 2,
+      colorCode: (input.mode ?? 'DMR') === 'DMR' ? 1 : Number(input.colorCode ?? 1),
       tlvRxPort: Number(input.tlvRxPort ?? 36100),
       tlvTxPort: Number(input.tlvTxPort ?? 36103),
       usrpRxPort: Number(input.usrpRxPort ?? 34031),
@@ -2316,10 +2396,62 @@ async function startServer() {
 
     state.bridges.push(newBridge);
     syncAnalogBridgeServices();
+
+    if (hostEnv.mode === 'live-debian' && hostEnv.configWritable) {
+      try {
+        const abFile = getAnalogBridgeFileName(newBridge);
+        const mmdvmFile = getMmdvmBridgeFileName(newBridge);
+        const dvsFile = getDvswitchInstanceFileName(newBridge);
+        fs.mkdirSync('/opt/Analog_Bridge', { recursive: true });
+        fs.mkdirSync('/opt/MMDVM_Bridge', { recursive: true });
+        fs.writeFileSync(
+          `/opt/Analog_Bridge/${abFile}`,
+          generateAnalogBridgeIni(state.station, newBridge),
+          'utf8'
+        );
+        fs.writeFileSync(
+          `/opt/MMDVM_Bridge/${mmdvmFile}`,
+          generateMmdvmBridgeInstanceIni(state.station, newBridge),
+          'utf8'
+        );
+        fs.writeFileSync(
+          `/opt/MMDVM_Bridge/${dvsFile}`,
+          generateDvswitchInstanceIni(state.station, newBridge),
+          'utf8'
+        );
+        fs.writeFileSync(
+          '/etc/systemd/system/mmdvm_bridge@.service',
+          generateMmdvmBridgeTemplateUnit(),
+          'utf8'
+        );
+        fs.writeFileSync(
+          '/etc/systemd/system/analog_bridge@.service',
+          generateAnalogBridgeTemplateUnit(),
+          'utf8'
+        );
+        fs.writeFileSync(
+          '/opt/MMDVM_Bridge/MMDVM_Bridge.ini',
+          generateMmdvmBridgeIni(state.station, state.bridges),
+          'utf8'
+        );
+        fs.writeFileSync(
+          '/opt/MMDVM_Bridge/DVSwitch.ini',
+          generateDvswitchIni(state.bridges),
+          'utf8'
+        );
+      } catch (err) {
+        appendLog(
+          getMmdvmBridgeUnitName(newBridge),
+          'WARN',
+          `Could not write new instance INI files: ${(err as Error).message}`
+        );
+      }
+    }
+
     appendLog(
       getAnalogBridgeUnitName(newBridge),
       'INFO',
-      `Added Analog_Bridge instance "${getAnalogBridgeFileName(newBridge)}" (${newBridge.mode} -> ${targetMode === 'local' ? 'Local ASL3' : `Remote ${newBridge.usrpHost}`}:${newBridge.usrpTxPort})`
+      `Added bridge "${newBridge.name}" (${getMmdvmBridgeFileName(newBridge)}, ${getDvswitchInstanceFileName(newBridge)}, ${getAnalogBridgeFileName(newBridge)})`
     );
     persistState();
     res.status(201).json(newBridge);
@@ -2365,20 +2497,45 @@ async function startServer() {
           : existing.ysfCallsignSuffix,
       txAudioGain: Math.max(-12, Math.min(12, Number(patch.txAudioGain ?? existing.txAudioGain))),
       rxAudioGain: Math.max(-12, Math.min(12, Number(patch.rxAudioGain ?? existing.rxAudioGain))),
+      ...((patch.mode ?? existing.mode) === 'DMR' ? { timeslot: 2 as const, colorCode: 1 } : {}),
     };
 
     state.bridges[idx] = updated;
     syncAnalogBridgeServices();
 
-    // If running in live Debian mode with writable /opt configs, sync the instance INI immediately
+    // If running in live Debian mode with writable /opt configs, sync the instance INIs immediately
     if (hostEnv.mode === 'live-debian' && hostEnv.configWritable) {
       try {
         const instanceFile = getAnalogBridgeFileName(updated);
+        const mmdvmInstanceFile = getMmdvmBridgeFileName(updated);
+        const dvsInstanceFile = getDvswitchInstanceFileName(updated);
         const content = generateAnalogBridgeIni(state.station, updated);
+        fs.mkdirSync('/opt/Analog_Bridge', { recursive: true });
+        fs.mkdirSync('/opt/MMDVM_Bridge', { recursive: true });
         fs.writeFileSync(`/opt/Analog_Bridge/${instanceFile}`, content, 'utf8');
         if (idx === 0) {
           fs.writeFileSync('/opt/Analog_Bridge/Analog_Bridge.ini', content, 'utf8');
         }
+        fs.writeFileSync(
+          `/opt/MMDVM_Bridge/${mmdvmInstanceFile}`,
+          generateMmdvmBridgeInstanceIni(state.station, updated),
+          'utf8'
+        );
+        fs.writeFileSync(
+          `/opt/MMDVM_Bridge/${dvsInstanceFile}`,
+          generateDvswitchInstanceIni(state.station, updated),
+          'utf8'
+        );
+        fs.writeFileSync(
+          '/etc/systemd/system/mmdvm_bridge@.service',
+          generateMmdvmBridgeTemplateUnit(),
+          'utf8'
+        );
+        fs.writeFileSync(
+          '/etc/systemd/system/analog_bridge@.service',
+          generateAnalogBridgeTemplateUnit(),
+          'utf8'
+        );
         fs.writeFileSync('/opt/MMDVM_Bridge/MMDVM_Bridge.ini', generateMmdvmBridgeIni(state.station, state.bridges), 'utf8');
         fs.writeFileSync('/opt/MMDVM_Bridge/DVSwitch.ini', generateDvswitchIni(state.bridges), 'utf8');
         if (updated.mode === 'YSF' && fs.existsSync('/opt/YSFGateway/YSFGateway.ini')) {
@@ -2402,7 +2559,11 @@ async function startServer() {
       }
     }
 
-    appendLog(getAnalogBridgeUnitName(updated), 'INFO', `Saved "${getAnalogBridgeFileName(updated)}" (${resolvedTargetMode === 'local' ? 'Local ASL3' : `Remote ${updated.usrpHost}`} USRP ${updated.usrpTxPort}/${updated.usrpRxPort}, TX ${updated.txAudioGain >= 0 ? '+' : ''}${updated.txAudioGain}dB, RX ${updated.rxAudioGain >= 0 ? '+' : ''}${updated.rxAudioGain}dB)`);
+    appendLog(
+      getAnalogBridgeUnitName(updated),
+      'INFO',
+      `Saved ${getMmdvmBridgeFileName(updated)}, ${getDvswitchInstanceFileName(updated)}, and ${getAnalogBridgeFileName(updated)} (${resolvedTargetMode === 'local' ? 'Local ASL3' : `Remote ${updated.usrpHost}`} USRP ${updated.usrpTxPort}/${updated.usrpRxPort})`
+    );
     persistState();
     res.json(updated);
   });
@@ -2771,9 +2932,9 @@ async function startServer() {
           '==> Step 5/7: Writing configuration bundle to ./deployed-configs/',
           ...enabledBridges.map(
             (b) =>
-              `    Wrote ${getAnalogBridgeFileName(b)} -> ${isLocalAslBridge(b) ? 'Local ASL3' : `Remote ${b.usrpHost}`} Node ${b.aslNodeNumber ?? '1999'} (${b.usrpTxPort}/${b.usrpRxPort})`
+              `    Wrote ${getMmdvmBridgeFileName(b)}, ${getDvswitchInstanceFileName(b)}, and ${getAnalogBridgeFileName(b)} -> ${isLocalAslBridge(b) ? 'Local ASL3' : `Remote ${b.usrpHost}`} Node ${b.aslNodeNumber ?? '1999'} (${b.usrpTxPort}/${b.usrpRxPort})`
           ),
-          `    Wrote MMDVM_Bridge.ini, DVSwitch.ini, analog_bridge@.service${installAsl3 ? ', and dvswitch-usrp.conf' : ''}`,
+          `    Wrote MMDVM_Bridge.ini, DVSwitch.ini, mmdvm_bridge@.service, analog_bridge@.service${installAsl3 ? ', and dvswitch-usrp.conf' : ''}`,
         ],
       },
       {
@@ -2788,8 +2949,8 @@ async function startServer() {
           '==> Step 7/7: Enabled units:',
           ...(installAsl3 ? ['    asterisk.service : active'] : []),
           ...(installAllmon ? ['    allmon3.service : active'] : []),
+          ...enabledBridges.map((b) => `    ${getMmdvmBridgeUnitName(b)} : active`),
           ...enabledBridges.map((b) => `    ${getAnalogBridgeUnitName(b)} : active`),
-          '    mmdvm_bridge.service : active',
           '==============================================================================',
           ' Dry-Run Complete — All configs & install-dvswitch-debian13.sh staged in ./deployed-configs/',
           '==============================================================================',
@@ -2854,6 +3015,34 @@ async function startServer() {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.setHeader('Content-Disposition', 'attachment; filename="analog_bridge@.service"');
         res.send(generateAnalogBridgeTemplateUnit());
+        return;
+      }
+      case 'mmdvm_bridge@.service': {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="mmdvm_bridge@.service"');
+        res.send(generateMmdvmBridgeTemplateUnit());
+        return;
+      }
+      case 'mmdvm_bridge-instance.ini': {
+        if (!targetBridge) {
+          res.status(404).send('; No bridge configured\n');
+          return;
+        }
+        const fileName = getMmdvmBridgeFileName(targetBridge);
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+        res.send(generateMmdvmBridgeInstanceIni(state.station, targetBridge));
+        return;
+      }
+      case 'dvswitch-instance.ini': {
+        if (!targetBridge) {
+          res.status(404).send('; No bridge configured\n');
+          return;
+        }
+        const fileName = getDvswitchInstanceFileName(targetBridge);
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+        res.send(generateDvswitchInstanceIni(state.station, targetBridge));
         return;
       }
       case 'MMDVM_Bridge.ini': {

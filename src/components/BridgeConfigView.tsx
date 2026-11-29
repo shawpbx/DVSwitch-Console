@@ -17,6 +17,9 @@ import type {
 } from '../types/dvswitch';
 import {
   detectPortConflicts,
+  getAnalogBridgeFileName,
+  getDvswitchInstanceFileName,
+  getMmdvmBridgeFileName,
   getYsfCallsignParts,
 } from '../lib/generators';
 
@@ -195,7 +198,11 @@ export function BridgeConfigView({
     if (!effectiveDraft) return;
     setSavingBridge(true);
     try {
-      await onUpdateBridge(effectiveDraft.id, effectiveDraft);
+      const payload: BridgeConfig =
+        effectiveDraft.mode === 'DMR'
+          ? { ...effectiveDraft, timeslot: 2, colorCode: 1 }
+          : effectiveDraft;
+      await onUpdateBridge(payload.id, payload);
       setSavedFeedback(true);
       window.setTimeout(() => setSavedFeedback(false), 2400);
     } finally {
@@ -477,27 +484,39 @@ export function BridgeConfigView({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                <div className="sm:col-span-2">
-                  <label className="block text-xs text-[#94A3B8]">Bridge Profile Name</label>
-                  <input
-                    type="text"
-                    value={effectiveDraft.name}
-                    onChange={(e) => setBridgeDraft({ ...effectiveDraft, name: e.target.value })}
-                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                  />
+              <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] px-3.5 py-2.5">
+                <div className="text-[11px] font-medium text-[#94A3B8]">
+                  Per-Mode Instance Files Written on Apply
                 </div>
+                <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-[#38BDF8]">
+                  <span>/opt/MMDVM_Bridge/{getMmdvmBridgeFileName(effectiveDraft)}</span>
+                  <span>/opt/MMDVM_Bridge/{getDvswitchInstanceFileName(effectiveDraft)}</span>
+                  <span>/opt/Analog_Bridge/{getAnalogBridgeFileName(effectiveDraft)}</span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                 <div>
                   <label className="block text-xs text-[#94A3B8]">Digital Mode</label>
                   <select
                     value={effectiveDraft.mode}
                     onChange={(e) => {
                       const mode = e.target.value as DigitalMode;
+                      const prevPrefix = `${effectiveDraft.mode.toLowerCase()}_`;
+                      const currSlug = effectiveDraft.instanceSlug?.trim() || '';
+                      const nextSlug =
+                        currSlug && currSlug.toLowerCase().startsWith(prevPrefix)
+                          ? `${mode.toLowerCase()}_${currSlug.slice(prevPrefix.length)}`
+                          : currSlug.toLowerCase() === effectiveDraft.mode.toLowerCase()
+                          ? mode.toLowerCase()
+                          : effectiveDraft.instanceSlug;
                       setHostSearch('');
                       setBridgeDraft({
                         ...effectiveDraft,
                         mode,
+                        instanceSlug: nextSlug,
                         ambeMode: mode === 'YSF' ? 'YSFN' : mode,
+                        ...(mode === 'DMR' ? { timeslot: 2, colorCode: 1 } : {}),
                       });
                     }}
                     className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
@@ -508,6 +527,15 @@ export function BridgeConfigView({
                     <option value="DSTAR">D-STAR</option>
                     <option value="NXDN">NXDN</option>
                   </select>
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs text-[#94A3B8]">Bridge Profile Name</label>
+                  <input
+                    type="text"
+                    value={effectiveDraft.name}
+                    onChange={(e) => setBridgeDraft({ ...effectiveDraft, name: e.target.value })}
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
                 </div>
               </div>
 
@@ -687,86 +715,67 @@ export function BridgeConfigView({
                 </div>
               )}
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                <div className="sm:col-span-2">
-                  <label className="block text-xs text-[#94A3B8]">Master / Gateway Host</label>
-                  <input
-                    type="text"
-                    value={effectiveDraft.masterAddress}
-                    onChange={(e) => setBridgeDraft({ ...effectiveDraft, masterAddress: e.target.value })}
-                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-[#94A3B8]">Master UDP Port</label>
-                  <input
-                    type="number"
-                    value={effectiveDraft.masterPort}
-                    onChange={(e) => setBridgeDraft({ ...effectiveDraft, masterPort: Number(e.target.value) })}
-                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                  />
-                </div>
-              </div>
-
               {effectiveDraft.mode === 'DMR' && (
-                <div>
-                  <label className="block text-xs text-[#94A3B8]">
-                    BrandMeister / DMR Hotspot Security Password
-                  </label>
-                  <input
-                    type="text"
-                    value={effectiveDraft.masterPassword}
-                    onChange={(e) =>
-                      setBridgeDraft({ ...effectiveDraft, masterPassword: e.target.value })
-                    }
-                    placeholder="BrandMeister SelfCare Hotspot Security password"
-                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                  />
-                </div>
-              )}
+                <>
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs text-[#94A3B8]">Master / Gateway Host</label>
+                      <input
+                        type="text"
+                        value={effectiveDraft.masterAddress}
+                        onChange={(e) =>
+                          setBridgeDraft({ ...effectiveDraft, masterAddress: e.target.value })
+                        }
+                        className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-[#94A3B8]">Master UDP Port</label>
+                      <input
+                        type="number"
+                        value={effectiveDraft.masterPort}
+                        onChange={(e) =>
+                          setBridgeDraft({ ...effectiveDraft, masterPort: Number(e.target.value) })
+                        }
+                        className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                      />
+                    </div>
+                  </div>
 
-              <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-                <div>
-                  <label className="block text-xs text-[#94A3B8]">Default TG / Room</label>
-                  <input
-                    type="text"
-                    value={effectiveDraft.talkgroup}
-                    onChange={(e) => setBridgeDraft({ ...effectiveDraft, talkgroup: e.target.value })}
-                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-[#94A3B8]">Label</label>
-                  <input
-                    type="text"
-                    value={effectiveDraft.talkgroupLabel}
-                    onChange={(e) => setBridgeDraft({ ...effectiveDraft, talkgroupLabel: e.target.value })}
-                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-[#94A3B8]">Timeslot</label>
-                  <select
-                    value={effectiveDraft.timeslot}
-                    onChange={(e) => setBridgeDraft({ ...effectiveDraft, timeslot: Number(e.target.value) as 1 | 2 })}
-                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                  >
-                    <option value={1}>Slot 1</option>
-                    <option value={2}>Slot 2</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs text-[#94A3B8]">Color Code</label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={15}
-                    value={effectiveDraft.colorCode}
-                    onChange={(e) => setBridgeDraft({ ...effectiveDraft, colorCode: Number(e.target.value) })}
-                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                  />
-                </div>
-              </div>
+                  <div>
+                    <label className="block text-xs text-[#94A3B8]">
+                      BrandMeister / DMR Hotspot Security Password
+                    </label>
+                    <input
+                      type="text"
+                      value={effectiveDraft.masterPassword}
+                      onChange={(e) =>
+                        setBridgeDraft({ ...effectiveDraft, masterPassword: e.target.value })
+                      }
+                      placeholder="BrandMeister SelfCare Hotspot Security password"
+                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 items-end">
+                    <div>
+                      <label className="block text-xs text-[#94A3B8]">Default TG / Room</label>
+                      <input
+                        type="text"
+                        value={effectiveDraft.talkgroup}
+                        onChange={(e) =>
+                          setBridgeDraft({ ...effectiveDraft, talkgroup: e.target.value })
+                        }
+                        className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      />
+                    </div>
+                    <div className="sm:col-span-2 rounded-md border border-[#1E2734] bg-[#0B0F14]/70 px-3 py-2 font-mono text-xs text-[#94A3B8] tabular-nums">
+                      Fixed DMR Parameters: <span className="text-[#EEF2F6]">Timeslot 2</span> ·{' '}
+                      <span className="text-[#EEF2F6]">Color Code 1</span>
+                    </div>
+                  </div>
+                </>
+              )}
 
               {/* UDP Port Matrix */}
               <div className="border-t border-[#1E2734] pt-4">

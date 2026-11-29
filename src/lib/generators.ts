@@ -63,10 +63,41 @@ export function getAnalogBridgeUnitName(bridge: BridgeConfig): string {
   return `analog_bridge@${getBridgeInstanceSlug(bridge)}.service`;
 }
 
+export function getMmdvmBridgeFileName(bridge: BridgeConfig): string {
+  return `mmdvm_bridge-${getBridgeInstanceSlug(bridge)}.ini`;
+}
+
+export function getDvswitchInstanceFileName(bridge: BridgeConfig): string {
+  return `${getBridgeInstanceSlug(bridge)}.ini`;
+}
+
+export function getMmdvmBridgeUnitName(bridge: BridgeConfig): string {
+  return `mmdvm_bridge@${getBridgeInstanceSlug(bridge)}.service`;
+}
+
+export function generateMmdvmBridgeTemplateUnit(): string {
+  return `[Unit]
+Description=DVSwitch MMDVM_Bridge Multi-Instance (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/MMDVM_Bridge
+Environment=DVSWITCH_INI=/opt/MMDVM_Bridge/%i.ini
+ExecStart=/opt/MMDVM_Bridge/MMDVM_Bridge /opt/MMDVM_Bridge/mmdvm_bridge-%i.ini
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+`;
+}
+
 export function generateAnalogBridgeTemplateUnit(): string {
   return `[Unit]
 Description=DVSwitch Analog_Bridge Multi-Instance (%i)
-After=network-online.target mmdvm_bridge.service md380-emu.service
+After=network-online.target mmdvm_bridge.service mmdvm_bridge@%i.service md380-emu.service
 Wants=network-online.target
 
 [Service]
@@ -430,6 +461,197 @@ GatewayAddress=127.0.0.1
 GatewayPort=42021
 LocalPort=32021
 Debug=0
+`;
+}
+
+export function generateMmdvmBridgeInstanceIni(
+  station: StationIdentity,
+  bridge: BridgeConfig
+): string {
+  const slug = getBridgeInstanceSlug(bridge);
+  const fileName = getMmdvmBridgeFileName(bridge);
+  const dvswitchFile = getDvswitchInstanceFileName(bridge);
+  const unitName = getMmdvmBridgeUnitName(bridge);
+  const repeaterId = `${station.dmrId}${station.repeaterSuffix.padStart(2, '0')}`;
+
+  const isDmr = bridge.mode === 'DMR';
+  const isYsf = bridge.mode === 'YSF';
+  const isDstar = bridge.mode === 'DSTAR';
+  const isP25 = bridge.mode === 'P25';
+  const isNxdn = bridge.mode === 'NXDN';
+
+  const instanceCallsign =
+    isYsf && (bridge.ysfCallsign?.trim() || bridge.ysfCallsignSuffix?.trim())
+      ? getYsfCallsignParts(station, bridge).full
+      : station.callsign;
+
+  return `; ${fileName} — Dedicated Per-Mode MMDVM_Bridge Instance for Debian 13 (Trixie)
+; Bridge Profile : ${bridge.name} (${bridge.mode} <-> ${bridge.endpointType})
+; Target Path    : /opt/MMDVM_Bridge/${fileName}
+; Paired DVSwitch: /opt/MMDVM_Bridge/${dvswitchFile} (DVSWITCH_INI)
+; Paired Analog  : /opt/Analog_Bridge/${getAnalogBridgeFileName(bridge)}
+; Systemd Unit   : ${unitName}
+
+[General]
+Callsign=${instanceCallsign}
+Id=${repeaterId}
+Timeout=180
+Duplex=0
+
+[Info]
+RXFrequency=${station.rxFrequency}
+TXFrequency=${station.txFrequency}
+Power=1
+Latitude=${station.latitude}
+Longitude=${station.longitude}
+Height=15
+Location=${station.location}
+Description=DVSwitch ${bridge.mode} Bridge Instance (${slug})
+URL=https://www.qrz.com/db/${station.callsign}
+
+[Log]
+DisplayLevel=1
+FileLevel=1
+FilePath=/var/log/mmdvm
+FileRoot=MMDVM_Bridge_${slug}
+
+[DMR]
+Enable=${isDmr ? 1 : 0}
+ColorCode=1
+EmbeddedLCOnly=1
+DumpTAData=0
+
+[DMR Network]
+Enable=${isDmr ? 1 : 0}
+Address=${isDmr ? bridge.masterAddress : '3102.master.brandmeister.network'}
+Port=${isDmr ? bridge.masterPort : 62031}
+Jitter=${bridge.jitterBufferMs || 360}
+Local=62032
+Password=${isDmr ? bridge.masterPassword : 'passw0rd'}
+Slot1=0
+Slot2=1
+Debug=0
+
+[System Fusion]
+Enable=${isYsf ? 1 : 0}
+
+[System Fusion Network]
+Enable=${isYsf ? 1 : 0}
+LocalAddress=127.0.0.1
+LocalPort=3200
+GatewayAddress=127.0.0.1
+GatewayPort=4200
+Debug=0
+
+[D-Star]
+Enable=${isDstar ? 1 : 0}
+Module=C
+
+[D-Star Network]
+Enable=${isDstar ? 1 : 0}
+GatewayAddress=127.0.0.1
+GatewayPort=20010
+LocalPort=20011
+Debug=0
+
+[P25]
+Enable=${isP25 ? 1 : 0}
+NAC=293
+
+[P25 Network]
+Enable=${isP25 ? 1 : 0}
+GatewayAddress=127.0.0.1
+GatewayPort=42020
+LocalPort=32010
+Debug=0
+
+[NXDN]
+Enable=${isNxdn ? 1 : 0}
+RAN=1
+
+[NXDN Network]
+Enable=${isNxdn ? 1 : 0}
+GatewayAddress=127.0.0.1
+GatewayPort=42021
+LocalPort=32021
+Debug=0
+`;
+}
+
+export function generateDvswitchInstanceIni(
+  station: StationIdentity,
+  bridge: BridgeConfig
+): string {
+  const slug = getBridgeInstanceSlug(bridge);
+  const fileName = getDvswitchInstanceFileName(bridge);
+  const mmdvmFile = getMmdvmBridgeFileName(bridge);
+  const abFile = getAnalogBridgeFileName(bridge);
+  const fallbackId = station.dmrId?.replace(/\D/g, '') || '1234567';
+
+  const sectionPorts = (mode: BridgeConfig['mode'], defaultRx: number, defaultTx: number) => {
+    if (bridge.mode === mode) {
+      return {
+        tx: bridge.tlvRxPort,
+        rx: bridge.tlvTxPort,
+        tg: bridge.talkgroup?.trim() || '9',
+      };
+    }
+    return { tx: defaultTx, rx: defaultRx, tg: '9' };
+  };
+
+  const dmr = sectionPorts('DMR', 31103, 31100);
+  const dstar = sectionPorts('DSTAR', 32103, 32100);
+  const ysf = sectionPorts('YSF', 35103, 35100);
+  const p25 = sectionPorts('P25', 34103, 34100);
+  const nxdn = sectionPorts('NXDN', 33103, 33100);
+
+  return `; ${fileName} — Per-Instance DVSwitch TLV Map (DVSWITCH_INI)
+; Bridge Profile : ${bridge.name} (${bridge.mode})
+; Target Path    : /opt/MMDVM_Bridge/${fileName}
+; Used By        : /opt/MMDVM_Bridge/${mmdvmFile} (${getMmdvmBridgeUnitName(bridge)})
+; Crossed To     : /opt/Analog_Bridge/${abFile} (AB rxPort=${bridge.tlvRxPort}, txPort=${bridge.tlvTxPort})
+; Active Section : [${bridge.mode}] (txPort=${bridge.tlvRxPort} -> AB rxPort, rxPort=${bridge.tlvTxPort} <- AB txPort)
+
+[DMR]
+address = 127.0.0.1
+txPort = ${dmr.tx}
+rxPort = ${dmr.rx}
+slot = 2
+exportTG = ${dmr.tg}
+hangTimerInFrames = 0
+talkerAlias = %callsign %location
+
+[DSTAR]
+address = 127.0.0.1
+txPort = ${dstar.tx}
+rxPort = ${dstar.rx}
+fallbackID = ${fallbackId}
+exportTG = ${dstar.tg}
+slot = 2
+
+[YSF]
+address = 127.0.0.1
+txPort = ${ysf.tx}
+rxPort = ${ysf.rx}
+fallbackID = ${fallbackId}
+exportTG = ${ysf.tg}
+slot = 2
+
+[P25]
+address = 127.0.0.1
+txPort = ${p25.tx}
+rxPort = ${p25.rx}
+fallbackID = ${fallbackId}
+exportTG = ${p25.tg}
+slot = 2
+
+[NXDN]
+address = 127.0.0.1
+txPort = ${nxdn.tx}
+rxPort = ${nxdn.rx}
+fallbackID = ${fallbackId}
+exportTG = ${nxdn.tg}
+slot = 2
 `;
 }
 
@@ -1080,6 +1302,7 @@ export function generateDebian13InstallerScript(
     ? generateAnalogBridgeIni(station, primaryBridge)
     : '; No bridges configured';
   const analogBridgeTemplateUnit = generateAnalogBridgeTemplateUnit();
+  const mmdvmBridgeTemplateUnit = generateMmdvmBridgeTemplateUnit();
   const mmdvmBridgeIni = generateMmdvmBridgeIni(station, bridges);
   const dvswitchIni = generateDvswitchIni(bridges);
   const localAslRptConf = generateLocalAslRptConf(station, bridges);
@@ -1100,7 +1323,15 @@ export function generateDebian13InstallerScript(
 
   const enabledUnits: string[] = [];
   if (options.installMd380Emu) enabledUnits.push('md380-emu.service');
-  if (options.installMmdvmBridge) enabledUnits.push('mmdvm_bridge.service');
+  if (options.installMmdvmBridge) {
+    if (enabledBridges.length > 0) {
+      for (const b of enabledBridges) {
+        enabledUnits.push(getMmdvmBridgeUnitName(b));
+      }
+    } else {
+      enabledUnits.push('mmdvm_bridge.service');
+    }
+  }
   if (installAsl3) enabledUnits.push('asterisk.service');
   if (installAllmon) enabledUnits.push('allmon3.service');
   if (options.installAnalogBridge) {
@@ -1122,6 +1353,16 @@ export function generateDebian13InstallerScript(
       const fileName = getAnalogBridgeFileName(bridge);
       const content = generateAnalogBridgeIni(station, bridge).trimEnd();
       return `cat > /opt/Analog_Bridge/${fileName} << 'EOF'\n${content}\nEOF`;
+    })
+    .join('\n\n');
+
+  const multiMmdvmBlocks = enabledBridges
+    .map((bridge) => {
+      const mmdvmFile = getMmdvmBridgeFileName(bridge);
+      const dvsFile = getDvswitchInstanceFileName(bridge);
+      const mmdvmContent = generateMmdvmBridgeInstanceIni(station, bridge).trimEnd();
+      const dvsContent = generateDvswitchInstanceIni(station, bridge).trimEnd();
+      return `cat > /opt/MMDVM_Bridge/${mmdvmFile} << 'EOF'\n${mmdvmContent}\nEOF\n\ncat > /opt/MMDVM_Bridge/${dvsFile} << 'EOF'\n${dvsContent}\nEOF`;
     })
     .join('\n\n');
 
@@ -1282,9 +1523,14 @@ cat > /etc/systemd/system/analog_bridge@.service << 'EOF'
 ${analogBridgeTemplateUnit.trimEnd()}
 EOF
 
-# Disable legacy single-instance analog_bridge.service when using multi-instance template units
+cat > /etc/systemd/system/mmdvm_bridge@.service << 'EOF'
+${mmdvmBridgeTemplateUnit.trimEnd()}
+EOF
+
+# Disable legacy single-instance services when using multi-instance template units
 if [[ "${enabledBridges.length}" -gt 0 ]]; then
   systemctl disable --now analog_bridge.service 2>/dev/null || true
+  systemctl disable --now mmdvm_bridge.service 2>/dev/null || true
 fi
 
 cat > /opt/MMDVM_Bridge/MMDVM_Bridge.ini << 'EOF'
@@ -1294,6 +1540,9 @@ EOF
 cat > /opt/MMDVM_Bridge/DVSwitch.ini << 'EOF'
 ${dvswitchIni.trimEnd()}
 EOF
+
+# Dedicated per-mode MMDVM_Bridge (mmdvm_bridge-<slug>.ini + <slug>.ini) profiles
+${multiMmdvmBlocks}
 ${
   installAsl3
     ? `

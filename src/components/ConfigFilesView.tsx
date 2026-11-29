@@ -22,10 +22,13 @@ import {
   generateAnalogReflectorJson,
   generateAslHttpRegistrationsConf,
   generateDvswitchIni,
+  generateDvswitchInstanceIni,
   generateEchoLinkConf,
   generateEchoLinkModulesSnippet,
   generateLocalAslRptConf,
   generateMmdvmBridgeIni,
+  generateMmdvmBridgeInstanceIni,
+  generateMmdvmBridgeTemplateUnit,
   generateRemoteAslRptConfSnippet,
   generateSingleAslNodeRptConf,
   generateWebGuiServiceUnit,
@@ -34,6 +37,8 @@ import {
   getAnalogBridgeFileName,
   getAslNodeFileName,
   getBridgeInstanceSlug,
+  getDvswitchInstanceFileName,
+  getMmdvmBridgeFileName,
 } from '../lib/generators';
 
 interface ConfigFilesViewProps {
@@ -91,10 +96,42 @@ export function ConfigFilesView({
 
   const files = useMemo<ConfigFileMeta[]>(() => {
     const abFileName = selectedBridge ? getAnalogBridgeFileName(selectedBridge) : 'Analog_Bridge.ini';
+    const mmdvmInstanceFileName = selectedBridge
+      ? getMmdvmBridgeFileName(selectedBridge)
+      : 'mmdvm_bridge-node.ini';
+    const dvsInstanceFileName = selectedBridge
+      ? getDvswitchInstanceFileName(selectedBridge)
+      : 'node.ini';
     const bridgeSlug = selectedBridge ? getBridgeInstanceSlug(selectedBridge) : 'node';
     const bridgeQuery = selectedBridge ? `?bridgeId=${encodeURIComponent(selectedBridge.id)}` : '';
 
     return [
+      {
+        id: 'mmdvm-bridge-instance-ini',
+        category: 'dvswitch',
+        label: mmdvmInstanceFileName,
+        fileName: mmdvmInstanceFileName,
+        targetPath: `/opt/MMDVM_Bridge/${mmdvmInstanceFileName}`,
+        description: 'Dedicated single-mode MMDVM_Bridge INI for this bridge instance',
+        perBridge: true,
+        downloadHref: `/api/config/mmdvm_bridge-instance.ini${bridgeQuery}`,
+        content: selectedBridge
+          ? generateMmdvmBridgeInstanceIni(station, selectedBridge)
+          : '; No bridge profile configured\n',
+      },
+      {
+        id: 'dvswitch-instance-ini',
+        category: 'dvswitch',
+        label: dvsInstanceFileName,
+        fileName: dvsInstanceFileName,
+        targetPath: `/opt/MMDVM_Bridge/${dvsInstanceFileName}`,
+        description: 'Per-instance DVSwitch TLV port map (loaded via DVSWITCH_INI env var)',
+        perBridge: true,
+        downloadHref: `/api/config/dvswitch-instance.ini${bridgeQuery}`,
+        content: selectedBridge
+          ? generateDvswitchInstanceIni(station, selectedBridge)
+          : '; No bridge profile configured\n',
+      },
       {
         id: 'analog-bridge-ini',
         category: 'dvswitch',
@@ -114,7 +151,7 @@ export function ConfigFilesView({
         label: 'MMDVM_Bridge.ini',
         fileName: 'MMDVM_Bridge.ini',
         targetPath: '/opt/MMDVM_Bridge/MMDVM_Bridge.ini',
-        description: 'Station identity, DMR / YSF / P25 / NXDN / D-STAR network endpoints',
+        description: 'Combined legacy MMDVM_Bridge INI across all enabled modes',
         downloadHref: '/api/config/MMDVM_Bridge.ini',
         content: generateMmdvmBridgeIni(station, bridges),
       },
@@ -124,7 +161,7 @@ export function ConfigFilesView({
         label: 'DVSwitch.ini',
         fileName: 'DVSwitch.ini',
         targetPath: '/opt/MMDVM_Bridge/DVSwitch.ini',
-        description: 'MMDVM_Bridge to Analog_Bridge TLV port mapping table',
+        description: 'Combined legacy DVSwitch TLV port mapping table',
         downloadHref: '/api/config/DVSwitch.ini',
         content: generateDvswitchIni(bridges),
       },
@@ -228,6 +265,16 @@ export function ConfigFilesView({
         description: 'Combined remote AllStarLink USRP stanzas for every configured bridge',
         downloadHref: '/api/config/rpt-all.conf',
         content: generateAllRemoteAslRptConf(station, bridges),
+      },
+      {
+        id: 'mmdvm-bridge-unit',
+        category: 'systemd',
+        label: 'mmdvm_bridge@.service',
+        fileName: 'mmdvm_bridge@.service',
+        targetPath: '/etc/systemd/system/mmdvm_bridge@.service',
+        description: 'Systemd template unit launching mmdvm_bridge-%i.ini with DVSWITCH_INI=%i.ini',
+        downloadHref: '/api/config/mmdvm_bridge@.service',
+        content: generateMmdvmBridgeTemplateUnit(),
       },
       {
         id: 'analog-bridge-unit',
