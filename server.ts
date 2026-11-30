@@ -112,10 +112,12 @@ import {
   parseManagerAdminSecret,
   parseP25ReflectorIni,
   parseYsfReflectorIni,
+  patchAsteriskModulesConf,
   patchAsteriskModulesConfForEchoLink,
   patchIaxBindPort,
   patchManagerAdminSecret,
   patchYsfGatewayIniCallsign,
+  removeLocalNodesFromRptConf,
   removeNodesFromRptConf,
   SA818_CTCSS_TONES,
   SA818_DCS_CODES,
@@ -2326,12 +2328,17 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
 
       // Remove legacy combined file and stale per-node dvswitch-asl-*.conf files no longer in config
       const expectedFileNames = new Set(perNodeFiles.map((f) => f.fileName));
+      const removedStaleNodeNumbers: string[] = [];
       try {
         for (const existing of fs.readdirSync(rptDir)) {
+          const staleMatch = existing.match(/^dvswitch-asl-(\d+)\.conf$/);
           if (
             existing === 'dvswitch-asl-node.conf' ||
-            (/^dvswitch-asl-\d+\.conf$/.test(existing) && !expectedFileNames.has(existing))
+            (staleMatch && !expectedFileNames.has(existing))
           ) {
+            if (staleMatch) {
+              removedStaleNodeNumbers.push(staleMatch[1]);
+            }
             fs.unlinkSync(path.join(rptDir, existing));
           }
         }
@@ -2352,7 +2359,7 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
         );
       }
 
-      // Remove default [1999] and any managed node stanzas from /etc/asterisk/rpt.conf + ensure #tryinclude rpt.d/*.conf
+      // Remove default [1999] and any managed/deleted node stanzas from /etc/asterisk/rpt.conf + ensure #tryinclude rpt.d/*.conf
       if (fs.existsSync('/etc/asterisk/rpt.conf')) {
         const currentRpt = fs.readFileSync('/etc/asterisk/rpt.conf', 'utf8');
         const backupPath = '/etc/asterisk/rpt.conf.dvswitch.bak';
@@ -2360,7 +2367,7 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
           fs.writeFileSync(backupPath, currentRpt, 'utf8');
         }
         const nodesToStrip = Array.from(
-          new Set(['1999', ...perNodeFiles.map((f) => f.nodeNumber)])
+          new Set(['1999', ...perNodeFiles.map((f) => f.nodeNumber), ...removedStaleNodeNumbers])
         );
         const cleanedRpt = removeNodesFromRptConf(currentRpt, nodesToStrip);
         const allLocalNodeNums = Array.from(
@@ -2372,7 +2379,17 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
               .filter(Boolean),
           ])
         );
-        const updatedRpt = upsertRptConfLocalNodes(cleanedRpt, allLocalNodeNums);
+        const nodesToRemoveFromLocalMap = Array.from(
+          new Set([
+            ...removedStaleNodeNumbers,
+            ...(allLocalNodeNums.includes('1999') ? [] : ['1999']),
+          ])
+        );
+        const updatedRpt = upsertRptConfLocalNodes(
+          cleanedRpt,
+          allLocalNodeNums,
+          nodesToRemoveFromLocalMap
+        );
         if (updatedRpt !== currentRpt) {
           writeFileSafe('/etc/asterisk/rpt.conf', updatedRpt);
         }
@@ -2443,10 +2460,18 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
 
       if (fs.existsSync('/etc/asterisk/modules.conf')) {
         const currentModules = fs.readFileSync('/etc/asterisk/modules.conf', 'utf8');
-        const patchedModules = patchAsteriskModulesConfForEchoLink(
-          currentModules,
-          state.allstar.echolink.enabled
-        );
+        const hasUsrpNode =
+          aslNodes.some((n) => n.rxChannel === 'usrp') ||
+          state.bridges.some((b) => b.enabled && isLocalAslBridge(b));
+        const hasUsbRadioNode = aslNodes.some((n) => n.rxChannel === 'usbradio');
+        const hasDahdiNode = aslNodes.some((n) => n.rxChannel === 'dahdi-pseudo');
+        const patchedModules = patchAsteriskModulesConf(currentModules, {
+          echoLink: state.allstar.echolink.enabled,
+          usrp: hasUsrpNode,
+          simpleusb: hasSimpleUsbNode,
+          usbradio: hasUsbRadioNode,
+          dahdi: hasDahdiNode,
+        });
         if (patchedModules !== currentModules) {
           writeFileSafe('/etc/asterisk/modules.conf', patchedModules);
         }
@@ -3069,37 +3094,108 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         warnings.push(`YSFGateway.ini callsign update warning: ${(ysfErr as Error).message}`);
       }
     }
-    if (includeLocalAsl) {
+    if (includeLocalAsl || fs.existsSync('/etc/asterisk/rpt.d')) {
       try {
-        writeFileSafe('/etc/asterisk/rpt.d/dvswitch-usrp.conf', localAslContent);
+        const rptDir = '/etc/asterisk/rpt.d';
+        fs.mkdirSync(rptDir, { recursive: true });
+        const aslNodes = getAllStarNodes(state.allstar);
+        const perNodeFiles = aslNodes.map((n, index) => {
+          const nodeNum = n.nodeNumber.trim() || String(1999 + index);
+          return {
+            nodeNumber: nodeNum,
+            fileName: getAslNodeFileName(nodeNum),
+            content: generateSingleAslNodeRptConf(
+              state.station,
+              state.allstar,
+              n,
+              state.bridges,
+              index
+            ),
+          };
+        });
+        const expectedNodeFiles = new Set(perNodeFiles.map((f) => f.fileName));
+        const removedStaleNodeNumbers: string[] = [];
+        try {
+          for (const existing of fs.readdirSync(rptDir)) {
+            const staleMatch = existing.match(/^dvswitch-asl-(\d+)\.conf$/);
+            if (
+              existing === 'dvswitch-asl-node.conf' ||
+              (staleMatch && !expectedNodeFiles.has(existing))
+            ) {
+              if (staleMatch) {
+                removedStaleNodeNumbers.push(staleMatch[1]);
+              }
+              fs.unlinkSync(path.join(rptDir, existing));
+            }
+          }
+        } catch {
+          // Non-fatal cleanup
+        }
+        for (const f of perNodeFiles) {
+          writeFileSafe(path.join(rptDir, f.fileName), f.content);
+        }
+
+        writeFileSafe(path.join(rptDir, 'dvswitch-usrp.conf'), localAslContent);
+
         if (fs.existsSync('/etc/asterisk/rpt.conf')) {
           const currentRpt = fs.readFileSync('/etc/asterisk/rpt.conf', 'utf8');
           const backupPath = '/etc/asterisk/rpt.conf.dvswitch.bak';
           if (!fs.existsSync(backupPath)) {
             fs.writeFileSync(backupPath, currentRpt, 'utf8');
           }
-          const localNodesToStrip = [
-            '1999',
-            ...enabledBridges
-              .filter((b) => isLocalAslBridge(b))
-              .map((b) => b.aslNodeNumber?.trim() || '')
-              .filter(Boolean),
-          ];
-          const cleanedRpt = removeNodesFromRptConf(currentRpt, localNodesToStrip);
-          const allLocalNodeNums = Array.from(
+          const localNodesToStrip = Array.from(
             new Set([
-              ...getAllStarNodes(state.allstar)
-                .map((n) => n.nodeNumber.trim())
-                .filter(Boolean),
+              '1999',
+              ...perNodeFiles.map((f) => f.nodeNumber),
+              ...removedStaleNodeNumbers,
               ...enabledBridges
                 .filter((b) => isLocalAslBridge(b))
                 .map((b) => b.aslNodeNumber?.trim() || '')
                 .filter(Boolean),
             ])
           );
-          const updatedRpt = upsertRptConfLocalNodes(cleanedRpt, allLocalNodeNums);
+          const cleanedRpt = removeNodesFromRptConf(currentRpt, localNodesToStrip);
+          const allLocalNodeNums = Array.from(
+            new Set([
+              ...perNodeFiles.map((f) => f.nodeNumber),
+              ...enabledBridges
+                .filter((b) => isLocalAslBridge(b))
+                .map((b) => b.aslNodeNumber?.trim() || '')
+                .filter(Boolean),
+            ])
+          );
+          const nodesToRemoveFromLocalMap = Array.from(
+            new Set([
+              ...removedStaleNodeNumbers,
+              ...(allLocalNodeNums.includes('1999') ? [] : ['1999']),
+            ])
+          );
+          const updatedRpt = upsertRptConfLocalNodes(
+            cleanedRpt,
+            allLocalNodeNums,
+            nodesToRemoveFromLocalMap
+          );
           if (updatedRpt !== currentRpt) {
             writeFileSafe('/etc/asterisk/rpt.conf', updatedRpt);
+          }
+        }
+
+        if (fs.existsSync('/etc/asterisk/modules.conf')) {
+          const currentModules = fs.readFileSync('/etc/asterisk/modules.conf', 'utf8');
+          const hasUsrpNode =
+            aslNodes.some((n) => n.rxChannel === 'usrp') ||
+            enabledBridges.some((b) => isLocalAslBridge(b));
+          const hasSimpleUsbNode = aslNodes.some((n) => isSimpleUsbChannel(n.rxChannel));
+          const hasUsbRadioNode = aslNodes.some((n) => n.rxChannel === 'usbradio');
+          const hasDahdiNode = aslNodes.some((n) => n.rxChannel === 'dahdi-pseudo');
+          const patchedModules = patchAsteriskModulesConf(currentModules, {
+            usrp: hasUsrpNode,
+            simpleusb: hasSimpleUsbNode,
+            usbradio: hasUsbRadioNode,
+            dahdi: hasDahdiNode,
+          });
+          if (patchedModules !== currentModules) {
+            writeFileSafe('/etc/asterisk/modules.conf', patchedModules);
           }
         }
       } catch (aslErr) {
@@ -3182,7 +3278,9 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
       ...enabledBridges.map((b) => getAnalogBridgeUnitName(b)),
       ...enabledYsfBridges.map((b) => getYsfGatewayUnitName(b)),
       ...enabledP25Bridges.map((b) => getP25GatewayUnitName(b)),
-      ...(includeLocalAsl ? ['asterisk.service'] : []),
+      ...(includeLocalAsl || (isLive && fs.existsSync('/etc/asterisk/rpt.d'))
+        ? ['asterisk.service']
+        : []),
     ];
 
     // Always stop and disable all disabled Analog_Bridge instances
@@ -3234,11 +3332,8 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
       for (const unit of unitsToRestart) {
         try {
           if (unit === 'asterisk.service') {
-            try {
-              await execFileAsync('asterisk', ['-rx', 'rpt reload']);
-            } catch {
-              await execFileAsync('systemctl', ['reload-or-restart', 'asterisk.service']);
-            }
+            // Restart asterisk.service so app_rpt registers newly added/removed nodes and loads chan_usrp.so
+            await execFileAsync('systemctl', ['restart', 'asterisk.service']);
             restartedServices.push(unit);
           } else {
             await execFileAsync('systemctl', ['enable', '--now', unit]);
@@ -4684,12 +4779,54 @@ async function startServer() {
       });
     }
 
+    // Immediately clean up deleted ASL node files & [nodes] entries in /etc/asterisk/rpt.conf on live Debian
+    const nextNodeNumSet = new Set(
+      sanitizedNodes.map((n) => n.nodeNumber.trim()).filter(Boolean)
+    );
+    const activeLocalBridgeNodeSet = new Set(
+      state.bridges
+        .filter((b) => b.enabled && isLocalAslBridge(b))
+        .map((b) => b.aslNodeNumber?.trim() || '')
+        .filter(Boolean)
+    );
+    const removedNodeNumbers = Array.from(
+      new Set(
+        existingNodes
+          .map((n) => n.nodeNumber.trim())
+          .filter((num) => Boolean(num) && !nextNodeNumSet.has(num) && !activeLocalBridgeNodeSet.has(num))
+      )
+    );
+    if (removedNodeNumbers.length > 0 && hostEnv.mode === 'live-debian' && hostEnv.configWritable) {
+      try {
+        for (const removedNum of removedNodeNumbers) {
+          const dropInPath = path.join('/etc/asterisk/rpt.d', getAslNodeFileName(removedNum));
+          if (fs.existsSync(dropInPath)) {
+            fs.unlinkSync(dropInPath);
+          }
+        }
+        if (fs.existsSync('/etc/asterisk/rpt.conf')) {
+          const currentRpt = fs.readFileSync('/etc/asterisk/rpt.conf', 'utf8');
+          const withoutStanzas = removeNodesFromRptConf(currentRpt, removedNodeNumbers);
+          const withoutLocalMap = removeLocalNodesFromRptConf(withoutStanzas, removedNodeNumbers);
+          if (withoutLocalMap !== currentRpt) {
+            fs.writeFileSync('/etc/asterisk/rpt.conf', withoutLocalMap, 'utf8');
+          }
+        }
+      } catch (cleanupErr) {
+        appendLog(
+          'asterisk.service',
+          'WARN',
+          `Deleted ASL node cleanup warning for ${removedNodeNumbers.join(', ')}: ${(cleanupErr as Error).message}`
+        );
+      }
+    }
+
     state.installer.aslIaxPort = validIaxPort;
     syncAnalogBridgeServices();
     appendLog(
       'asterisk.service',
       'INFO',
-      `Saved ASL3 configuration (${sanitizedNodes.length} node(s): ${sanitizedNodes.map((n) => n.nodeNumber).join(', ')}, IAX2 UDP ${state.allstar.iaxPort}, AMI [admin] secret updated, EchoLink ${state.allstar.echolink.enabled ? state.allstar.echolink.callsign : 'disabled'})`
+      `Saved ASL3 configuration (${sanitizedNodes.length} node(s): ${sanitizedNodes.map((n) => n.nodeNumber).join(', ')}${removedNodeNumbers.length > 0 ? `; removed ${removedNodeNumbers.join(', ')} from rpt.conf` : ''}, IAX2 UDP ${state.allstar.iaxPort}, AMI [admin] secret updated, EchoLink ${state.allstar.echolink.enabled ? state.allstar.echolink.callsign : 'disabled'})`
     );
     persistState();
     res.json(state.allstar);
@@ -6720,12 +6857,26 @@ async function startServer() {
           'utf8'
         );
         if (state.installer.installLocalAllStarLink && fs.existsSync('/etc/asterisk/rpt.d')) {
-          const managedAslNums = getAllStarNodes(state.allstar).map((n) => n.nodeNumber);
+          const managedAslNums = getAllStarNodes(state.allstar).map((n) => n.nodeNumber.trim());
           fs.writeFileSync(
             '/etc/asterisk/rpt.d/dvswitch-usrp.conf',
             generateLocalAslRptConf(state.station, state.bridges, managedAslNums),
             'utf8'
           );
+          const removedNode = isLocalAslBridge(removed) ? removed.aslNodeNumber?.trim() || '' : '';
+          const stillUsedElsewhere =
+            !removedNode ||
+            managedAslNums.includes(removedNode) ||
+            state.bridges.some(
+              (b) => b.enabled && isLocalAslBridge(b) && (b.aslNodeNumber?.trim() || '') === removedNode
+            );
+          if (removedNode && !stillUsedElsewhere && fs.existsSync('/etc/asterisk/rpt.conf')) {
+            const currentRpt = fs.readFileSync('/etc/asterisk/rpt.conf', 'utf8');
+            const updatedRpt = removeLocalNodesFromRptConf(currentRpt, [removedNode]);
+            if (updatedRpt !== currentRpt) {
+              fs.writeFileSync('/etc/asterisk/rpt.conf', updatedRpt, 'utf8');
+            }
+          }
         }
       } catch (err) {
         appendLog('mmdvm_bridge.service', 'WARN', `Shared config cleanup warning: ${(err as Error).message}`);
