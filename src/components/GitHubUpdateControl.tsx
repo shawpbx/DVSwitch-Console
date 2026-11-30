@@ -58,16 +58,19 @@ export interface GitHubApplyResult {
 export function useGitHubUpdate(autoCheckTrigger?: number) {
   const [checking, setChecking] = useState(false);
   const [applying, setApplying] = useState(false);
+  const [reloadingAfterRestart, setReloadingAfterRestart] = useState(false);
   const [status, setStatus] = useState<GitHubUpdateStatus | null>(null);
   const [applyResult, setApplyResult] = useState<GitHubApplyResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [errorOutput, setErrorOutput] = useState<string | null>(null);
 
   const checkForUpdates = useCallback(async () => {
     setChecking(true);
     setError(null);
+    setErrorOutput(null);
     setApplyResult(null);
     try {
-      const res = await authFetch('/api/system/github-update');
+      const res = await authFetch('/api/system/github-update', { cache: 'no-store' });
       const payload = (await res.json().catch(() => ({}))) as Partial<GitHubUpdateStatus> & {
         error?: string;
       };
@@ -90,19 +93,25 @@ export function useGitHubUpdate(autoCheckTrigger?: number) {
   const applyUpdate = useCallback(async () => {
     setApplying(true);
     setError(null);
+    setErrorOutput(null);
     try {
       const res = await authFetch('/api/system/github-update/apply', {
         method: 'POST',
       });
       const payload = (await res.json().catch(() => ({}))) as Partial<GitHubApplyResult> & {
         error?: string;
+        output?: string;
       };
       if (!res.ok || !payload.ok) {
         setError(payload.error ?? `GitHub update failed (HTTP ${res.status}).`);
+        setErrorOutput(payload.output?.trim() || null);
         return;
       }
-      setApplyResult(payload as GitHubApplyResult);
-      if (!payload.restartedService) {
+      const result = payload as GitHubApplyResult;
+      setApplyResult(result);
+      if (result.restartedService) {
+        setReloadingAfterRestart(true);
+      } else {
         await checkForUpdates();
       }
     } catch (err) {
@@ -116,10 +125,43 @@ export function useGitHubUpdate(autoCheckTrigger?: number) {
     }
   }, [checkForUpdates]);
 
+  // Poll until dvswitch-webgui.service finishes restarting, then reload cleanly
+  useEffect(() => {
+    if (!reloadingAfterRestart) return;
+    let cancelled = false;
+    let attempts = 0;
+
+    const poll = async () => {
+      attempts += 1;
+      try {
+        const res = await fetch('/api/auth/status', { cache: 'no-store' });
+        if (res.ok && !cancelled) {
+          window.location.reload();
+          return;
+        }
+      } catch {
+        // Service is still restarting
+      }
+      if (!cancelled && attempts < 24) {
+        window.setTimeout(() => void poll(), 2500);
+      } else if (!cancelled) {
+        setReloadingAfterRestart(false);
+      }
+    };
+
+    const initialTimer = window.setTimeout(() => void poll(), 3500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initialTimer);
+    };
+  }, [reloadingAfterRestart]);
+
   const dismiss = useCallback(() => {
     setStatus(null);
     setApplyResult(null);
     setError(null);
+    setErrorOutput(null);
+    setReloadingAfterRestart(false);
   }, []);
 
   useEffect(() => {
@@ -131,9 +173,11 @@ export function useGitHubUpdate(autoCheckTrigger?: number) {
   return {
     checking,
     applying,
+    reloadingAfterRestart,
     status,
     applyResult,
     error,
+    errorOutput,
     checkForUpdates,
     applyUpdate,
     dismiss,
@@ -142,39 +186,64 @@ export function useGitHubUpdate(autoCheckTrigger?: number) {
 
 interface GitHubUpdateButtonProps {
   checking: boolean;
+  applying?: boolean;
   updateAvailable?: boolean;
+  canApply?: boolean;
   behindBy?: number;
   onClick: () => void;
+  onApply?: () => void;
   disabled?: boolean;
 }
 
 export function GitHubUpdateButton({
   checking,
+  applying = false,
   updateAvailable,
+  canApply = false,
   behindBy,
   onClick,
+  onApply,
   disabled,
 }: GitHubUpdateButtonProps) {
+  const willApply = Boolean(updateAvailable && canApply && onApply);
+  const handlePress = () => {
+    if (willApply && onApply) {
+      onApply();
+      return;
+    }
+    onClick();
+  };
+
   return (
     <button
       type="button"
-      disabled={checking || disabled}
-      onClick={onClick}
-      title="Check https://github.com/shawpbx/DVSwitch-Console for console updates"
+      disabled={checking || applying || disabled}
+      onClick={handlePress}
+      title={
+        willApply
+          ? 'Pull latest commit from https://github.com/shawpbx/DVSwitch-Console, rebuild, and restart console'
+          : 'Check https://github.com/shawpbx/DVSwitch-Console for console updates'
+      }
       className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
         updateAvailable
           ? 'border-[#F59E0B]/60 bg-[#231A0B] text-[#FDE68A] hover:border-[#F59E0B]'
           : 'border-[#222B38] bg-[#181F29] text-[#EEF2F6] hover:border-[#38BDF8]'
       }`}
     >
-      {checking ? (
+      {checking || applying ? (
         <RefreshCw className="h-3.5 w-3.5 text-[#38BDF8] animate-spin" />
+      ) : willApply ? (
+        <ArrowUpCircle className="h-3.5 w-3.5 text-[#FCD34D]" />
       ) : (
         <GitBranch className="h-3.5 w-3.5 text-[#38BDF8]" />
       )}
       <span>
-        {checking
+        {applying
+          ? 'Updating & Building...'
+          : checking
           ? 'Checking GitHub...'
+          : willApply
+          ? `Install GitHub Update${behindBy && behindBy > 0 ? ` (${behindBy})` : ''}`
           : updateAvailable
           ? `GitHub Update${behindBy && behindBy > 0 ? ` (${behindBy})` : ' Available'}`
           : 'Check GitHub Updates'}
@@ -187,8 +256,12 @@ interface GitHubUpdateBannerProps {
   status: GitHubUpdateStatus | null;
   applyResult: GitHubApplyResult | null;
   error: string | null;
+  errorOutput?: string | null;
   applying: boolean;
+  checking?: boolean;
+  reloadingAfterRestart?: boolean;
   onApply: () => void;
+  onRecheck?: () => void;
   onDismiss: () => void;
   borderBottomOnly?: boolean;
 }
@@ -211,8 +284,12 @@ export function GitHubUpdateBanner({
   status,
   applyResult,
   error,
+  errorOutput,
   applying,
+  checking = false,
+  reloadingAfterRestart = false,
   onApply,
+  onRecheck,
   onDismiss,
   borderBottomOnly = false,
 }: GitHubUpdateBannerProps) {
@@ -239,48 +316,73 @@ export function GitHubUpdateBanner({
       {error && (
         <div
           role="alert"
-          className={`flex items-center justify-between gap-3 bg-[#261114] text-xs text-[#FCA5A5] ${
+          className={`space-y-2 bg-[#261114] text-xs text-[#FCA5A5] ${
             borderBottomOnly
-              ? 'border-b border-[#DC2626]/40 px-5 py-2.5'
+              ? 'border-b border-[#DC2626]/40 px-5 py-3'
               : 'rounded-md border border-[#DC2626]/40 px-4 py-3'
           }`}
         >
-          <span>{error}</span>
-          <button
-            type="button"
-            onClick={onDismiss}
-            aria-label="Dismiss GitHub error"
-            className="text-[#FCA5A5] hover:text-white cursor-pointer"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
+          <div className="flex items-start justify-between gap-3">
+            <span className="font-medium break-words">{error}</span>
+            <button
+              type="button"
+              onClick={onDismiss}
+              aria-label="Dismiss GitHub error"
+              className="text-[#FCA5A5] hover:text-white cursor-pointer shrink-0"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          {errorOutput && (
+            <pre className="max-h-48 overflow-auto rounded border border-[#DC2626]/30 bg-[#0B0F14] p-2.5 font-mono text-[11px] leading-relaxed text-[#FECACA] whitespace-pre-wrap break-all">
+              {errorOutput}
+            </pre>
+          )}
         </div>
       )}
 
       {applyResult && (
         <div
-          className={`flex items-start justify-between gap-3 bg-[#0D2118] text-xs text-[#BBF7D0] ${
+          className={`space-y-2 bg-[#0D2118] text-xs text-[#BBF7D0] ${
             borderBottomOnly
               ? 'border-b border-[#16A34A]/40 px-5 py-3'
               : 'rounded-md border border-[#16A34A]/40 px-4 py-3'
           }`}
         >
-          <div className="space-y-1">
-            <div className="font-semibold text-[#DCFCE7]">{applyResult.message}</div>
-            {applyResult.restartedService && (
-              <div className="font-mono text-[11px] text-[#86EFAC]">
-                Reload this browser tab in a few seconds after dvswitch-webgui.service finishes restarting.
-              </div>
-            )}
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1">
+              <div className="font-semibold text-[#DCFCE7]">{applyResult.message}</div>
+              {applyResult.restartedService && (
+                <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-[#86EFAC]">
+                  <span>
+                    {reloadingAfterRestart
+                      ? 'Waiting for dvswitch-webgui.service to finish restarting — page will reload automatically...'
+                      : 'Restart triggered. Reload this browser tab if it does not refresh automatically.'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => window.location.reload()}
+                    className="rounded border border-[#16A34A]/60 bg-[#0B1C14] px-2 py-0.5 text-[10px] text-[#DCFCE7] hover:border-[#22C55E] cursor-pointer"
+                  >
+                    Reload Now
+                  </button>
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={onDismiss}
+              aria-label="Dismiss update status"
+              className="text-[#86EFAC] hover:text-white cursor-pointer shrink-0"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={onDismiss}
-            aria-label="Dismiss update status"
-            className="text-[#86EFAC] hover:text-white cursor-pointer"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
+          {applyResult.output && (
+            <pre className="max-h-40 overflow-auto rounded border border-[#16A34A]/30 bg-[#0B0F14] p-2.5 font-mono text-[11px] leading-relaxed text-[#BBF7D0] whitespace-pre-wrap break-all">
+              {applyResult.output}
+            </pre>
+          )}
         </div>
       )}
 
@@ -323,10 +425,12 @@ export function GitHubUpdateBanner({
                 <span>
                   Local:{' '}
                   <span className="text-[#EEF2F6]">
-                    {status.localShortCommit ?? 'Not a git checkout'}
+                    {status.localShortCommit ?? 'Not initialized (will sync on pull)'}
                   </span>
                   {status.localDirty && (
-                    <span className="ml-1.5 text-[#F59E0B]">(uncommitted changes)</span>
+                    <span className="ml-1.5 text-[#F59E0B]">
+                      (local tracked edits will be stashed before pull)
+                    </span>
                   )}
                 </span>
                 <span>
@@ -357,6 +461,18 @@ export function GitHubUpdateBanner({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              {onRecheck && (
+                <button
+                  type="button"
+                  disabled={checking || applying}
+                  onClick={onRecheck}
+                  title="Re-check GitHub repository"
+                  className="inline-flex items-center gap-1 rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                >
+                  <RefreshCw className={`h-3 w-3 ${checking ? 'animate-spin text-[#38BDF8]' : ''}`} />
+                  <span>Re-check</span>
+                </button>
+              )}
               {status.updateAvailable && status.canApplyInWebUi && (
                 <button
                   type="button"

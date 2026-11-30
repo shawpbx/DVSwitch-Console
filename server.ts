@@ -34,6 +34,7 @@ import type {
   P25ReflectorConfig,
   Sa818CommandResult,
   Sa818Config,
+  Sa818RadioConfig,
   Sa818SerialPort,
   ServiceUnit,
   StationIdentity,
@@ -217,6 +218,7 @@ async function stopAndRemoveBridgeArtifacts(
     return { stoppedServices, removedFiles };
   }
 
+  refreshHostEnv();
   const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
   const units = options?.ysfOnly
     ? [`ysfgateway@${slug}.service`]
@@ -278,9 +280,10 @@ async function stopAndRemoveBridgeArtifacts(
     : options?.p25Only
     ? [`P25Gateway-${slug}.ini`]
     : options?.md380Only
-    ? [`md380-emu-${slug}.env`]
+    ? [`md380-emu-${slug}`, `md380-emu-${slug}.env`]
     : [
         `Analog_Bridge_${slug}.ini`,
+        `md380-emu-${slug}`,
         `md380-emu-${slug}.env`,
         `mmdvm_bridge-${slug}.ini`,
         `${slug}.ini`,
@@ -332,22 +335,42 @@ function detectHostEnvironment(): HostEnvironment {
   }
 
   const dvswitchInstalled =
+    fs.existsSync('/opt/Analog_Bridge') ||
+    fs.existsSync('/opt/MMDVM_Bridge') ||
     fs.existsSync('/opt/Analog_Bridge/Analog_Bridge.ini') ||
     fs.existsSync('/opt/MMDVM_Bridge/MMDVM_Bridge.ini');
 
-  const liveModeRequested = process.env.DVSWITCH_LIVE_MODE === 'true';
+  const isRootLinux =
+    process.platform === 'linux' &&
+    typeof process.getuid === 'function' &&
+    process.getuid() === 0;
+
+  const liveModeRequested =
+    process.env.DVSWITCH_LIVE_MODE === 'true' ||
+    (isRootLinux && dvswitchInstalled);
+
+  const isLiveMode = liveModeRequested && (dvswitchInstalled || isRootLinux);
   let configWritable = false;
-  if (dvswitchInstalled && liveModeRequested) {
-    try {
-      fs.accessSync('/opt/Analog_Bridge', fs.constants.W_OK);
+  if (isLiveMode) {
+    const writableCandidates = ['/opt/Analog_Bridge', '/opt/MMDVM_Bridge', '/opt'];
+    for (const candidate of writableCandidates) {
+      try {
+        if (fs.existsSync(candidate)) {
+          fs.accessSync(candidate, fs.constants.W_OK);
+          configWritable = true;
+          break;
+        }
+      } catch {
+        // Try next candidate
+      }
+    }
+    if (!configWritable && isRootLinux) {
       configWritable = true;
-    } catch {
-      configWritable = false;
     }
   }
 
   return {
-    mode: dvswitchInstalled && liveModeRequested ? 'live-debian' : 'workbench',
+    mode: isLiveMode ? 'live-debian' : 'workbench',
     hostname: os.hostname(),
     localIp: detectLocalHostIp(),
     osRelease,
@@ -497,6 +520,7 @@ function createInitialState(): {
   allstar: AllStarConfig;
   allmon3: Allmon3Config;
   sa818: Sa818Config;
+  sa818Radios: Sa818RadioConfig[];
   analogReflector: AnalogReflectorConfig;
   p25Reflector: P25ReflectorConfig;
   ysfReflector: YsfReflectorConfig;
@@ -773,6 +797,16 @@ function createInitialState(): {
       blockListTime: 5,
     } as YsfReflectorConfig,
     sa818: { ...DEFAULT_SA818_CONFIG },
+    sa818Radios: [
+      {
+        ...DEFAULT_SA818_CONFIG,
+        id: 'sa818-1',
+        label: 'SHARI SA818 Radio 1',
+        aslNodeNumber: '',
+        firmwareVersion: null,
+        lastProgrammedAt: null,
+      },
+    ],
     installer: {
       architecture: 'amd64',
       installMmdvmBridge: true,
@@ -1135,6 +1169,43 @@ function loadState() {
           ...defaults.sa818,
           ...(parsed.sa818 && typeof parsed.sa818 === 'object' ? parsed.sa818 : {}),
         };
+        const rawSa818Radios = (parsed as { sa818Radios?: unknown }).sa818Radios;
+        const allAslNodes = getAllStarNodes(mergedAllstar);
+        const defaultSimpleUsbNode =
+          allAslNodes.find((n) => n.rxChannel === 'simpleusb')?.nodeNumber ?? '';
+        const mergedSa818Radios: Sa818RadioConfig[] =
+          Array.isArray(rawSa818Radios)
+            ? rawSa818Radios
+                .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+                .map((r, idx) => ({
+                  ...DEFAULT_SA818_CONFIG,
+                  ...(r as Partial<Sa818Config>),
+                  id:
+                    typeof r.id === 'string' && /^[a-zA-Z0-9_-]{2,40}$/.test(r.id.trim())
+                      ? r.id.trim()
+                      : `sa818-${idx + 1}`,
+                  label:
+                    typeof r.label === 'string' && r.label.trim()
+                      ? r.label.trim().slice(0, 48)
+                      : `SA818 Radio ${idx + 1}`,
+                  aslNodeNumber:
+                    typeof r.aslNodeNumber === 'string'
+                      ? r.aslNodeNumber.replace(/[^0-9]/g, '').slice(0, 7)
+                      : '',
+                  firmwareVersion: typeof r.firmwareVersion === 'string' ? r.firmwareVersion : null,
+                  lastProgrammedAt:
+                    typeof r.lastProgrammedAt === 'string' ? r.lastProgrammedAt : null,
+                }))
+            : [
+                {
+                  ...mergedSa818,
+                  id: 'sa818-1',
+                  label: 'SHARI SA818 Radio 1',
+                  aslNodeNumber: defaultSimpleUsbNode,
+                  firmwareVersion: null,
+                  lastProgrammedAt: null,
+                },
+              ];
         return {
           ...defaults,
           ...parsed,
@@ -1144,6 +1215,7 @@ function loadState() {
           allstar: mergedAllstar,
           allmon3: mergedAllmon3,
           sa818: mergedSa818,
+          sa818Radios: mergedSa818Radios,
           analogReflector: mergedAnalogReflector,
           p25Reflector: mergedP25Reflector,
           ysfReflector: mergedYsfReflector,
@@ -1201,6 +1273,10 @@ function loadState() {
 }
 
 const hostEnv = detectHostEnvironment();
+function refreshHostEnv(): HostEnvironment {
+  Object.assign(hostEnv, detectHostEnvironment());
+  return hostEnv;
+}
 const state = loadState();
 // Migrate any legacy single-admin record from state.json into dedicated dvswitch-users.json
 loadUsersFile(USERS_FILE, state.auth);
@@ -1540,16 +1616,266 @@ function getBridgeManagedUnits(bridge: BridgeConfig): string[] {
   if (bridge.vocoderEngine === 'md380-emu') {
     units.push(getMd380EmuUnitName(bridge));
   }
-  units.push(getAnalogBridgeUnitName(bridge), getMmdvmBridgeUnitName(bridge));
   if (bridge.mode === 'YSF') {
     units.push(getYsfGatewayUnitName(bridge));
   } else if (bridge.mode === 'P25') {
     units.push(getP25GatewayUnitName(bridge));
   }
+  units.push(getMmdvmBridgeUnitName(bridge), getAnalogBridgeUnitName(bridge));
   return units;
 }
 
+function safeWriteFileInDir(
+  baseDir: string,
+  fileName: string,
+  content: string,
+  writtenFiles: string[],
+  warnings: string[]
+): boolean {
+  if (!fileName || fileName.includes('/') || fileName.includes('\\') || fileName.includes('..')) {
+    warnings.push(`Skipped invalid config filename: ${fileName}`);
+    return false;
+  }
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, fileName);
+  if (!resolvedTarget.startsWith(resolvedBase + path.sep)) {
+    warnings.push(`Blocked unsafe config path: ${fileName}`);
+    return false;
+  }
+  try {
+    fs.mkdirSync(resolvedBase, { recursive: true });
+    fs.writeFileSync(resolvedTarget, content, 'utf8');
+    writtenFiles.push(resolvedTarget);
+    return true;
+  } catch (err) {
+    warnings.push(`Could not write ${resolvedTarget}: ${(err as Error).message}`);
+    return false;
+  }
+}
+
+function provisionBridgeInstanceFiles(
+  bridge: BridgeConfig,
+  options?: { writePrimaryAnalogIni?: boolean; writeSharedConfigs?: boolean }
+): { isLive: boolean; writtenFiles: string[]; warnings: string[] } {
+  refreshHostEnv();
+  const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
+  const writtenFiles: string[] = [];
+  const warnings: string[] = [];
+  const slug = getBridgeInstanceSlug(bridge);
+
+  if (!isSafeSlug(slug)) {
+    warnings.push(`Invalid bridge instance slug "${slug}" — skipped writing instance files`);
+    return { isLive, writtenFiles, warnings };
+  }
+
+  const abFile = getAnalogBridgeFileName(bridge);
+  const mmdvmFile = getMmdvmBridgeFileName(bridge);
+  const dvsFile = getDvswitchInstanceFileName(bridge);
+  const abContent = generateAnalogBridgeIni(state.station, bridge);
+  const mmdvmContent = generateMmdvmBridgeInstanceIni(state.station, bridge, state.bridges);
+  const dvsContent = generateDvswitchInstanceIni(state.station, bridge);
+  const md380EnvFile = getMd380EmuEnvFileName(bridge);
+  const md380EnvContent = generateMd380EmuEnvFile(bridge);
+  const writeShared = options?.writeSharedConfigs !== false;
+
+  if (isLive) {
+    safeWriteFileInDir('/opt/Analog_Bridge', abFile, abContent, writtenFiles, warnings);
+    if (options?.writePrimaryAnalogIni) {
+      safeWriteFileInDir('/opt/Analog_Bridge', 'Analog_Bridge.ini', abContent, writtenFiles, warnings);
+    }
+    safeWriteFileInDir('/opt/MMDVM_Bridge', mmdvmFile, mmdvmContent, writtenFiles, warnings);
+    safeWriteFileInDir('/opt/MMDVM_Bridge', dvsFile, dvsContent, writtenFiles, warnings);
+    safeWriteFileInDir(
+      '/etc/systemd/system',
+      'analog_bridge@.service',
+      generateAnalogBridgeTemplateUnit(),
+      writtenFiles,
+      warnings
+    );
+    safeWriteFileInDir(
+      '/etc/systemd/system',
+      'mmdvm_bridge@.service',
+      generateMmdvmBridgeTemplateUnit(),
+      writtenFiles,
+      warnings
+    );
+
+    if (bridge.vocoderEngine === 'md380-emu') {
+      safeWriteFileInDir('/etc/default', md380EnvFile, md380EnvContent, writtenFiles, warnings);
+      safeWriteFileInDir(
+        '/etc/systemd/system',
+        'md380-emu@.service',
+        generateMd380EmuTemplateUnit(resolveMd380EmuBinaryPath()),
+        writtenFiles,
+        warnings
+      );
+    }
+
+    if (bridge.mode === 'YSF') {
+      safeWriteFileInDir(
+        '/opt/YSFGateway',
+        getYsfGatewayFileName(bridge),
+        generateYsfGatewayInstanceIni(state.station, bridge, state.bridges),
+        writtenFiles,
+        warnings
+      );
+      safeWriteFileInDir(
+        '/etc/systemd/system',
+        'ysfgateway@.service',
+        generateYsfGatewayTemplateUnit(),
+        writtenFiles,
+        warnings
+      );
+      if (writeShared && fs.existsSync('/opt/YSFGateway/YSFGateway.ini')) {
+        try {
+          const { base, suffix } = getYsfCallsignParts(state.station, bridge);
+          const currentYsfIni = fs.readFileSync('/opt/YSFGateway/YSFGateway.ini', 'utf8');
+          const patchedYsfIni = patchYsfGatewayIniCallsign(currentYsfIni, base, suffix);
+          if (patchedYsfIni !== currentYsfIni) {
+            safeWriteFileInDir('/opt/YSFGateway', 'YSFGateway.ini', patchedYsfIni, writtenFiles, warnings);
+          }
+        } catch (err) {
+          warnings.push(`YSFGateway.ini callsign update warning: ${(err as Error).message}`);
+        }
+      }
+    }
+
+    if (bridge.mode === 'P25') {
+      safeWriteFileInDir(
+        '/opt/P25Gateway',
+        getP25GatewayFileName(bridge),
+        generateP25GatewayInstanceIni(state.station, bridge, state.bridges),
+        writtenFiles,
+        warnings
+      );
+      safeWriteFileInDir(
+        '/etc/systemd/system',
+        'p25gateway@.service',
+        generateP25GatewayTemplateUnit(),
+        writtenFiles,
+        warnings
+      );
+    }
+
+    if (writeShared) {
+      safeWriteFileInDir(
+        '/opt/MMDVM_Bridge',
+        'MMDVM_Bridge.ini',
+        generateMmdvmBridgeIni(state.station, state.bridges),
+        writtenFiles,
+        warnings
+      );
+      safeWriteFileInDir(
+        '/opt/MMDVM_Bridge',
+        'DVSwitch.ini',
+        generateDvswitchIni(state.bridges),
+        writtenFiles,
+        warnings
+      );
+      if (state.installer.installLocalAllStarLink && fs.existsSync('/etc/asterisk/rpt.d')) {
+        const managedAslNums = getAllStarNodes(state.allstar).map((n) => n.nodeNumber);
+        safeWriteFileInDir(
+          '/etc/asterisk/rpt.d',
+          'dvswitch-usrp.conf',
+          generateLocalAslRptConf(state.station, state.bridges, managedAslNums),
+          writtenFiles,
+          warnings
+        );
+      }
+    }
+  } else {
+    safeWriteFileInDir(DEPLOYED_CONFIG_DIR, abFile, abContent, writtenFiles, warnings);
+    safeWriteFileInDir(DEPLOYED_CONFIG_DIR, mmdvmFile, mmdvmContent, writtenFiles, warnings);
+    safeWriteFileInDir(DEPLOYED_CONFIG_DIR, dvsFile, dvsContent, writtenFiles, warnings);
+    safeWriteFileInDir(
+      DEPLOYED_CONFIG_DIR,
+      'analog_bridge@.service',
+      generateAnalogBridgeTemplateUnit(),
+      writtenFiles,
+      warnings
+    );
+    safeWriteFileInDir(
+      DEPLOYED_CONFIG_DIR,
+      'mmdvm_bridge@.service',
+      generateMmdvmBridgeTemplateUnit(),
+      writtenFiles,
+      warnings
+    );
+    if (bridge.vocoderEngine === 'md380-emu') {
+      safeWriteFileInDir(DEPLOYED_CONFIG_DIR, md380EnvFile, md380EnvContent, writtenFiles, warnings);
+      safeWriteFileInDir(
+        DEPLOYED_CONFIG_DIR,
+        'md380-emu@.service',
+        generateMd380EmuTemplateUnit(resolveMd380EmuBinaryPath()),
+        writtenFiles,
+        warnings
+      );
+    }
+    if (bridge.mode === 'YSF') {
+      safeWriteFileInDir(
+        DEPLOYED_CONFIG_DIR,
+        getYsfGatewayFileName(bridge),
+        generateYsfGatewayInstanceIni(state.station, bridge, state.bridges),
+        writtenFiles,
+        warnings
+      );
+      safeWriteFileInDir(
+        DEPLOYED_CONFIG_DIR,
+        'ysfgateway@.service',
+        generateYsfGatewayTemplateUnit(),
+        writtenFiles,
+        warnings
+      );
+    }
+    if (bridge.mode === 'P25') {
+      safeWriteFileInDir(
+        DEPLOYED_CONFIG_DIR,
+        getP25GatewayFileName(bridge),
+        generateP25GatewayInstanceIni(state.station, bridge, state.bridges),
+        writtenFiles,
+        warnings
+      );
+      safeWriteFileInDir(
+        DEPLOYED_CONFIG_DIR,
+        'p25gateway@.service',
+        generateP25GatewayTemplateUnit(),
+        writtenFiles,
+        warnings
+      );
+    }
+    if (writeShared) {
+      safeWriteFileInDir(
+        DEPLOYED_CONFIG_DIR,
+        'MMDVM_Bridge.ini',
+        generateMmdvmBridgeIni(state.station, state.bridges),
+        writtenFiles,
+        warnings
+      );
+      safeWriteFileInDir(
+        DEPLOYED_CONFIG_DIR,
+        'DVSwitch.ini',
+        generateDvswitchIni(state.bridges),
+        writtenFiles,
+        warnings
+      );
+      if (state.installer.installLocalAllStarLink) {
+        const managedAslNums = getAllStarNodes(state.allstar).map((n) => n.nodeNumber);
+        safeWriteFileInDir(
+          DEPLOYED_CONFIG_DIR,
+          'dvswitch-usrp.conf',
+          generateLocalAslRptConf(state.station, state.bridges, managedAslNums),
+          writtenFiles,
+          warnings
+        );
+      }
+    }
+  }
+
+  return { isLive, writtenFiles, warnings };
+}
+
 async function stopBridgeInstanceServices(bridge: BridgeConfig): Promise<string[]> {
+  refreshHostEnv();
   const units = getBridgeManagedUnits(bridge);
   const stopped: string[] = [];
   const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
@@ -1576,6 +1902,7 @@ async function stopBridgeInstanceServices(bridge: BridgeConfig): Promise<string[
 }
 
 async function startBridgeInstanceServices(bridge: BridgeConfig): Promise<string[]> {
+  refreshHostEnv();
   const units = getBridgeManagedUnits(bridge);
   const started: string[] = [];
   const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
@@ -1585,6 +1912,22 @@ async function startBridgeInstanceServices(bridge: BridgeConfig): Promise<string
       await execFileAsync('systemctl', ['daemon-reload']);
     } catch {
       // Non-fatal
+    }
+    const legacyUnitsToDisable = ['mmdvm_bridge.service', 'analog_bridge.service'];
+    if (bridge.vocoderEngine === 'md380-emu' && bridge.vocoderPort === 2470) {
+      legacyUnitsToDisable.push('md380-emu.service');
+    }
+    if (bridge.mode === 'YSF') {
+      legacyUnitsToDisable.push('ysfgateway.service');
+    } else if (bridge.mode === 'P25') {
+      legacyUnitsToDisable.push('p25gateway.service');
+    }
+    for (const legacyUnit of legacyUnitsToDisable) {
+      try {
+        await execFileAsync('systemctl', ['disable', '--now', legacyUnit]);
+      } catch {
+        // Legacy unit already stopped or absent
+      }
     }
   }
 
@@ -1608,6 +1951,10 @@ async function startBridgeInstanceServices(bridge: BridgeConfig): Promise<string
       }
       started.push(unit);
     }
+  }
+
+  if (isLive) {
+    await refreshLiveSystemdStatus();
   }
 
   return started;
@@ -2448,6 +2795,7 @@ async function deployAllmon3Configuration(applyService: boolean): Promise<Deploy
 }
 
 async function deployAllConfigurations(restartServices: boolean): Promise<DeployConfigResult> {
+  refreshHostEnv();
   const writtenFiles: string[] = [];
   const restartedServices: string[] = [];
   const warnings: string[] = [];
@@ -2472,171 +2820,171 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
   const includeLocalAsl = Boolean(state.installer.installLocalAllStarLink);
 
   const writeFileSafe = (filePath: string, content: string) => {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, content, 'utf8');
-    writtenFiles.push(filePath);
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, content, 'utf8');
+      writtenFiles.push(filePath);
+    } catch (err) {
+      warnings.push(`Could not write ${filePath}: ${(err as Error).message}`);
+    }
   };
 
-  try {
-    if (isLive) {
-      writeFileSafe('/opt/MMDVM_Bridge/MMDVM_Bridge.ini', mmdvmContent);
-      writeFileSafe('/opt/MMDVM_Bridge/DVSwitch.ini', dvswitchContent);
-      writeFileSafe('/etc/systemd/system/analog_bridge@.service', templateUnitContent);
-      writeFileSafe('/etc/systemd/system/mmdvm_bridge@.service', mmdvmTemplateUnitContent);
-      if (state.bridges.some((b) => b.vocoderEngine === 'md380-emu')) {
-        writeFileSafe('/etc/systemd/system/md380-emu@.service', md380TemplateUnitContent);
-      }
-      if (state.bridges.some((b) => b.mode === 'YSF')) {
-        writeFileSafe('/etc/systemd/system/ysfgateway@.service', ysfTemplateUnitContent);
-      }
-      if (state.bridges.some((b) => b.mode === 'P25')) {
-        writeFileSafe('/etc/systemd/system/p25gateway@.service', p25TemplateUnitContent);
-      }
-      if (primaryBridge) {
-        writeFileSafe(
-          '/opt/Analog_Bridge/Analog_Bridge.ini',
-          generateAnalogBridgeIni(state.station, primaryBridge)
-        );
-      }
-      for (const bridge of state.bridges) {
-        const abFile = getAnalogBridgeFileName(bridge);
-        const mmdvmFile = getMmdvmBridgeFileName(bridge);
-        const dvsFile = getDvswitchInstanceFileName(bridge);
-        writeFileSafe(
-          `/opt/Analog_Bridge/${abFile}`,
-          generateAnalogBridgeIni(state.station, bridge)
-        );
-        if (bridge.vocoderEngine === 'md380-emu') {
-          const md380EnvFile = getMd380EmuEnvFileName(bridge);
-          writeFileSafe(
-            `/etc/default/${md380EnvFile}`,
-            generateMd380EmuEnvFile(bridge)
-          );
-        }
-        writeFileSafe(
-          `/opt/MMDVM_Bridge/${mmdvmFile}`,
-          generateMmdvmBridgeInstanceIni(state.station, bridge, state.bridges)
-        );
-        writeFileSafe(
-          `/opt/MMDVM_Bridge/${dvsFile}`,
-          generateDvswitchInstanceIni(state.station, bridge)
-        );
-        if (bridge.mode === 'YSF') {
-          const ysfFile = getYsfGatewayFileName(bridge);
-          writeFileSafe(
-            `/opt/YSFGateway/${ysfFile}`,
-            generateYsfGatewayInstanceIni(state.station, bridge, state.bridges)
-          );
-        }
-        if (bridge.mode === 'P25') {
-          const p25File = getP25GatewayFileName(bridge);
-          writeFileSafe(
-            `/opt/P25Gateway/${p25File}`,
-            generateP25GatewayInstanceIni(state.station, bridge, state.bridges)
-          );
-        }
-      }
-      const enabledYsfForIni = enabledBridges.find((b) => b.mode === 'YSF');
-      if (enabledYsfForIni && fs.existsSync('/opt/YSFGateway/YSFGateway.ini')) {
-        try {
-          const { base, suffix } = getYsfCallsignParts(state.station, enabledYsfForIni);
-          const currentYsfIni = fs.readFileSync('/opt/YSFGateway/YSFGateway.ini', 'utf8');
-          const patchedYsfIni = patchYsfGatewayIniCallsign(currentYsfIni, base, suffix);
-          if (patchedYsfIni !== currentYsfIni) {
-            writeFileSafe('/opt/YSFGateway/YSFGateway.ini', patchedYsfIni);
-          }
-        } catch (ysfErr) {
-          warnings.push(`YSFGateway.ini callsign update warning: ${(ysfErr as Error).message}`);
-        }
-      }
-      if (includeLocalAsl) {
-        try {
-          writeFileSafe('/etc/asterisk/rpt.d/dvswitch-usrp.conf', localAslContent);
-          if (fs.existsSync('/etc/asterisk/rpt.conf')) {
-            const currentRpt = fs.readFileSync('/etc/asterisk/rpt.conf', 'utf8');
-            const backupPath = '/etc/asterisk/rpt.conf.dvswitch.bak';
-            if (!fs.existsSync(backupPath)) {
-              fs.writeFileSync(backupPath, currentRpt, 'utf8');
-            }
-            const localNodesToStrip = [
-              '1999',
-              ...enabledBridges
-                .filter((b) => isLocalAslBridge(b))
-                .map((b) => b.aslNodeNumber?.trim() || '')
-                .filter(Boolean),
-            ];
-            const cleanedRpt = removeNodesFromRptConf(currentRpt, localNodesToStrip);
-            if (cleanedRpt !== currentRpt) {
-              writeFileSafe('/etc/asterisk/rpt.conf', cleanedRpt);
-            }
-          }
-        } catch (aslErr) {
-          warnings.push(`Local ASL3 config write warning: ${(aslErr as Error).message}`);
-        }
-      }
-    } else {
-      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'MMDVM_Bridge.ini'), mmdvmContent);
-      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'DVSwitch.ini'), dvswitchContent);
+  if (isLive) {
+    writeFileSafe('/opt/MMDVM_Bridge/MMDVM_Bridge.ini', mmdvmContent);
+    writeFileSafe('/opt/MMDVM_Bridge/DVSwitch.ini', dvswitchContent);
+    writeFileSafe('/etc/systemd/system/analog_bridge@.service', templateUnitContent);
+    writeFileSafe('/etc/systemd/system/mmdvm_bridge@.service', mmdvmTemplateUnitContent);
+    if (state.bridges.some((b) => b.vocoderEngine === 'md380-emu')) {
+      writeFileSafe('/etc/systemd/system/md380-emu@.service', md380TemplateUnitContent);
+    }
+    if (state.bridges.some((b) => b.mode === 'YSF')) {
+      writeFileSafe('/etc/systemd/system/ysfgateway@.service', ysfTemplateUnitContent);
+    }
+    if (state.bridges.some((b) => b.mode === 'P25')) {
+      writeFileSafe('/etc/systemd/system/p25gateway@.service', p25TemplateUnitContent);
+    }
+    if (primaryBridge) {
       writeFileSafe(
-        path.join(DEPLOYED_CONFIG_DIR, 'YSFGateway.ini'),
-        generateYsfGatewayIni(state.station, state.bridges)
+        '/opt/Analog_Bridge/Analog_Bridge.ini',
+        generateAnalogBridgeIni(state.station, primaryBridge)
+      );
+    }
+    for (const bridge of state.bridges) {
+      const abFile = getAnalogBridgeFileName(bridge);
+      const mmdvmFile = getMmdvmBridgeFileName(bridge);
+      const dvsFile = getDvswitchInstanceFileName(bridge);
+      writeFileSafe(
+        `/opt/Analog_Bridge/${abFile}`,
+        generateAnalogBridgeIni(state.station, bridge)
+      );
+      if (bridge.vocoderEngine === 'md380-emu') {
+        const md380EnvFile = getMd380EmuEnvFileName(bridge);
+        writeFileSafe(
+          `/etc/default/${md380EnvFile}`,
+          generateMd380EmuEnvFile(bridge)
+        );
+      }
+      writeFileSafe(
+        `/opt/MMDVM_Bridge/${mmdvmFile}`,
+        generateMmdvmBridgeInstanceIni(state.station, bridge, state.bridges)
       );
       writeFileSafe(
-        path.join(DEPLOYED_CONFIG_DIR, 'P25Gateway.ini'),
-        generateP25GatewayIni(state.station, state.bridges)
+        `/opt/MMDVM_Bridge/${dvsFile}`,
+        generateDvswitchInstanceIni(state.station, bridge)
       );
-      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'analog_bridge@.service'), templateUnitContent);
-      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'md380-emu@.service'), md380TemplateUnitContent);
-      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'mmdvm_bridge@.service'), mmdvmTemplateUnitContent);
-      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'ysfgateway@.service'), ysfTemplateUnitContent);
-      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'p25gateway@.service'), p25TemplateUnitContent);
-      writeFileSafe(
-        path.join(DEPLOYED_CONFIG_DIR, 'rpt-all-nodes.conf'),
-        generateAllRemoteAslRptConf(state.station, state.bridges)
-      );
-      if (includeLocalAsl) {
-        writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'dvswitch-usrp.conf'), localAslContent);
+      if (bridge.mode === 'YSF') {
+        const ysfFile = getYsfGatewayFileName(bridge);
+        writeFileSafe(
+          `/opt/YSFGateway/${ysfFile}`,
+          generateYsfGatewayInstanceIni(state.station, bridge, state.bridges)
+        );
       }
-      for (const bridge of state.bridges) {
-        const abFile = getAnalogBridgeFileName(bridge);
-        const mmdvmFile = getMmdvmBridgeFileName(bridge);
-        const dvsFile = getDvswitchInstanceFileName(bridge);
+      if (bridge.mode === 'P25') {
+        const p25File = getP25GatewayFileName(bridge);
         writeFileSafe(
-          path.join(DEPLOYED_CONFIG_DIR, abFile),
-          generateAnalogBridgeIni(state.station, bridge)
+          `/opt/P25Gateway/${p25File}`,
+          generateP25GatewayInstanceIni(state.station, bridge, state.bridges)
         );
-        if (bridge.vocoderEngine === 'md380-emu') {
-          writeFileSafe(
-            path.join(DEPLOYED_CONFIG_DIR, `${getMd380EmuEnvFileName(bridge)}.env`),
-            generateMd380EmuEnvFile(bridge)
-          );
-        }
-        writeFileSafe(
-          path.join(DEPLOYED_CONFIG_DIR, mmdvmFile),
-          generateMmdvmBridgeInstanceIni(state.station, bridge, state.bridges)
-        );
-        writeFileSafe(
-          path.join(DEPLOYED_CONFIG_DIR, dvsFile),
-          generateDvswitchInstanceIni(state.station, bridge)
-        );
-        if (bridge.mode === 'YSF') {
-          const ysfFile = getYsfGatewayFileName(bridge);
-          writeFileSafe(
-            path.join(DEPLOYED_CONFIG_DIR, ysfFile),
-            generateYsfGatewayInstanceIni(state.station, bridge, state.bridges)
-          );
-        }
-        if (bridge.mode === 'P25') {
-          const p25File = getP25GatewayFileName(bridge);
-          writeFileSafe(
-            path.join(DEPLOYED_CONFIG_DIR, p25File),
-            generateP25GatewayInstanceIni(state.station, bridge, state.bridges)
-          );
-        }
       }
     }
-  } catch (err) {
-    warnings.push(`Config write error: ${(err as Error).message}`);
+    const enabledYsfForIni = enabledBridges.find((b) => b.mode === 'YSF');
+    if (enabledYsfForIni && fs.existsSync('/opt/YSFGateway/YSFGateway.ini')) {
+      try {
+        const { base, suffix } = getYsfCallsignParts(state.station, enabledYsfForIni);
+        const currentYsfIni = fs.readFileSync('/opt/YSFGateway/YSFGateway.ini', 'utf8');
+        const patchedYsfIni = patchYsfGatewayIniCallsign(currentYsfIni, base, suffix);
+        if (patchedYsfIni !== currentYsfIni) {
+          writeFileSafe('/opt/YSFGateway/YSFGateway.ini', patchedYsfIni);
+        }
+      } catch (ysfErr) {
+        warnings.push(`YSFGateway.ini callsign update warning: ${(ysfErr as Error).message}`);
+      }
+    }
+    if (includeLocalAsl) {
+      try {
+        writeFileSafe('/etc/asterisk/rpt.d/dvswitch-usrp.conf', localAslContent);
+        if (fs.existsSync('/etc/asterisk/rpt.conf')) {
+          const currentRpt = fs.readFileSync('/etc/asterisk/rpt.conf', 'utf8');
+          const backupPath = '/etc/asterisk/rpt.conf.dvswitch.bak';
+          if (!fs.existsSync(backupPath)) {
+            fs.writeFileSync(backupPath, currentRpt, 'utf8');
+          }
+          const localNodesToStrip = [
+            '1999',
+            ...enabledBridges
+              .filter((b) => isLocalAslBridge(b))
+              .map((b) => b.aslNodeNumber?.trim() || '')
+              .filter(Boolean),
+          ];
+          const cleanedRpt = removeNodesFromRptConf(currentRpt, localNodesToStrip);
+          if (cleanedRpt !== currentRpt) {
+            writeFileSafe('/etc/asterisk/rpt.conf', cleanedRpt);
+          }
+        }
+      } catch (aslErr) {
+        warnings.push(`Local ASL3 config write warning: ${(aslErr as Error).message}`);
+      }
+    }
+  } else {
+    writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'MMDVM_Bridge.ini'), mmdvmContent);
+    writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'DVSwitch.ini'), dvswitchContent);
+    writeFileSafe(
+      path.join(DEPLOYED_CONFIG_DIR, 'YSFGateway.ini'),
+      generateYsfGatewayIni(state.station, state.bridges)
+    );
+    writeFileSafe(
+      path.join(DEPLOYED_CONFIG_DIR, 'P25Gateway.ini'),
+      generateP25GatewayIni(state.station, state.bridges)
+    );
+    writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'analog_bridge@.service'), templateUnitContent);
+    writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'md380-emu@.service'), md380TemplateUnitContent);
+    writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'mmdvm_bridge@.service'), mmdvmTemplateUnitContent);
+    writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'ysfgateway@.service'), ysfTemplateUnitContent);
+    writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'p25gateway@.service'), p25TemplateUnitContent);
+    writeFileSafe(
+      path.join(DEPLOYED_CONFIG_DIR, 'rpt-all-nodes.conf'),
+      generateAllRemoteAslRptConf(state.station, state.bridges)
+    );
+    if (includeLocalAsl) {
+      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'dvswitch-usrp.conf'), localAslContent);
+    }
+    for (const bridge of state.bridges) {
+      const abFile = getAnalogBridgeFileName(bridge);
+      const mmdvmFile = getMmdvmBridgeFileName(bridge);
+      const dvsFile = getDvswitchInstanceFileName(bridge);
+      writeFileSafe(
+        path.join(DEPLOYED_CONFIG_DIR, abFile),
+        generateAnalogBridgeIni(state.station, bridge)
+      );
+      if (bridge.vocoderEngine === 'md380-emu') {
+        writeFileSafe(
+          path.join(DEPLOYED_CONFIG_DIR, getMd380EmuEnvFileName(bridge)),
+          generateMd380EmuEnvFile(bridge)
+        );
+      }
+      writeFileSafe(
+        path.join(DEPLOYED_CONFIG_DIR, mmdvmFile),
+        generateMmdvmBridgeInstanceIni(state.station, bridge, state.bridges)
+      );
+      writeFileSafe(
+        path.join(DEPLOYED_CONFIG_DIR, dvsFile),
+        generateDvswitchInstanceIni(state.station, bridge)
+      );
+      if (bridge.mode === 'YSF') {
+        const ysfFile = getYsfGatewayFileName(bridge);
+        writeFileSafe(
+          path.join(DEPLOYED_CONFIG_DIR, ysfFile),
+          generateYsfGatewayInstanceIni(state.station, bridge, state.bridges)
+        );
+      }
+      if (bridge.mode === 'P25') {
+        const p25File = getP25GatewayFileName(bridge);
+        writeFileSafe(
+          path.join(DEPLOYED_CONFIG_DIR, p25File),
+          generateP25GatewayInstanceIni(state.station, bridge, state.bridges)
+        );
+      }
+    }
   }
 
   syncAnalogBridgeServices();
@@ -3547,6 +3895,7 @@ async function startServer() {
       allstar: state.allstar,
       allmon3: state.allmon3,
       sa818: state.sa818,
+      sa818Radios: state.sa818Radios,
       analogReflector: state.analogReflector,
       p25Reflector: state.p25Reflector,
       ysfReflector: state.ysfReflector,
@@ -4791,6 +5140,164 @@ async function startServer() {
     });
   });
 
+  const stripSa818BaseConfig = (cfg: Sa818Config): Sa818Config => ({
+    port: cfg.port,
+    speed: cfg.speed,
+    band: cfg.band,
+    bandwidth: cfg.bandwidth,
+    rxFrequency: cfg.rxFrequency,
+    offset: cfg.offset,
+    squelch: cfg.squelch,
+    toneMode: cfg.toneMode,
+    rxCtcss: cfg.rxCtcss,
+    txCtcss: cfg.txCtcss,
+    rxDcsCode: cfg.rxDcsCode,
+    rxDcsPolarity: cfg.rxDcsPolarity,
+    txDcsCode: cfg.txDcsCode,
+    txDcsPolarity: cfg.txDcsPolarity,
+    tail: cfg.tail,
+    volume: cfg.volume,
+    filterEmphasis: cfg.filterEmphasis,
+    filterHighpass: cfg.filterHighpass,
+    filterLowpass: cfg.filterLowpass,
+  });
+
+  const validateSa818RadioMeta = (
+    input: Partial<Sa818RadioConfig>,
+    fallback: { label: string; aslNodeNumber: string }
+  ): { ok: true; label: string; aslNodeNumber: string } | { ok: false; error: string } => {
+    const rawLabel = typeof input.label === 'string' ? input.label : fallback.label;
+    const label = rawLabel.replace(/[^\x20-\x7E]/g, '').trim().slice(0, 48);
+    if (!label) {
+      return { ok: false, error: 'Radio label is required (1–48 characters).' };
+    }
+    const rawNode =
+      typeof input.aslNodeNumber === 'string'
+        ? input.aslNodeNumber.trim()
+        : fallback.aslNodeNumber;
+    if (rawNode && !/^\d{1,7}$/.test(rawNode)) {
+      return {
+        ok: false,
+        error: 'Associated ASL Node must be numeric (1–7 digits) or left blank.',
+      };
+    }
+    return { ok: true, label, aslNodeNumber: rawNode };
+  };
+
+  app.get('/api/sa818/radios', (_req, res) => {
+    res.json({ radios: state.sa818Radios });
+  });
+
+  app.post('/api/sa818/radios', (req, res) => {
+    const body = req.body as Partial<Sa818RadioConfig>;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Invalid SA818 radio payload.' });
+      return;
+    }
+    const validated = validateSa818Config(body, DEFAULT_SA818_CONFIG);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const meta = validateSa818RadioMeta(body, {
+      label: `SA818 Radio ${state.sa818Radios.length + 1}`,
+      aslNodeNumber: '',
+    });
+    if (!meta.ok) {
+      res.status(400).json({ error: meta.error });
+      return;
+    }
+
+    const newRadio: Sa818RadioConfig = {
+      ...validated.config,
+      id: `sa818-${crypto.randomBytes(4).toString('hex')}`,
+      label: meta.label,
+      aslNodeNumber: meta.aslNodeNumber,
+      firmwareVersion: null,
+      lastProgrammedAt: null,
+    };
+    state.sa818Radios = [...state.sa818Radios, newRadio];
+    if (state.sa818Radios.length === 1) {
+      state.sa818 = stripSa818BaseConfig(newRadio);
+    }
+    persistState();
+    appendLog(
+      'asterisk.service',
+      'INFO',
+      `Added SA818 radio "${newRadio.label}" (${newRadio.port}, RX ${newRadio.rxFrequency} MHz${
+        newRadio.aslNodeNumber ? `, ASL Node ${newRadio.aslNodeNumber}` : ''
+      })`
+    );
+    res.status(201).json({ radio: newRadio, radios: state.sa818Radios });
+  });
+
+  app.put('/api/sa818/radios/:id', (req, res) => {
+    const id = String(req.params.id ?? '').trim();
+    const idx = state.sa818Radios.findIndex((r) => r.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'SA818 radio not found.' });
+      return;
+    }
+    const body = req.body as Partial<Sa818RadioConfig>;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Invalid SA818 radio payload.' });
+      return;
+    }
+    const existing = state.sa818Radios[idx];
+    const validated = validateSa818Config(body, existing);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const meta = validateSa818RadioMeta(body, existing);
+    if (!meta.ok) {
+      res.status(400).json({ error: meta.error });
+      return;
+    }
+
+    const updated: Sa818RadioConfig = {
+      ...validated.config,
+      id: existing.id,
+      label: meta.label,
+      aslNodeNumber: meta.aslNodeNumber,
+      firmwareVersion: existing.firmwareVersion ?? null,
+      lastProgrammedAt: existing.lastProgrammedAt ?? null,
+    };
+    state.sa818Radios = state.sa818Radios.map((r, i) => (i === idx ? updated : r));
+    if (idx === 0) {
+      state.sa818 = stripSa818BaseConfig(updated);
+    }
+    persistState();
+    appendLog(
+      'asterisk.service',
+      'INFO',
+      `Updated SA818 radio "${updated.label}" (${updated.port}, RX ${updated.rxFrequency} MHz${
+        updated.aslNodeNumber ? `, ASL Node ${updated.aslNodeNumber}` : ''
+      })`
+    );
+    res.json({ radio: updated, radios: state.sa818Radios });
+  });
+
+  app.delete('/api/sa818/radios/:id', (req, res) => {
+    const id = String(req.params.id ?? '').trim();
+    const existing = state.sa818Radios.find((r) => r.id === id);
+    if (!existing) {
+      res.status(404).json({ error: 'SA818 radio not found.' });
+      return;
+    }
+    state.sa818Radios = state.sa818Radios.filter((r) => r.id !== id);
+    state.sa818 = state.sa818Radios[0]
+      ? stripSa818BaseConfig(state.sa818Radios[0])
+      : { ...DEFAULT_SA818_CONFIG };
+    persistState();
+    appendLog(
+      'asterisk.service',
+      'INFO',
+      `Deleted SA818 radio "${existing.label}" (${existing.port})`
+    );
+    res.json({ ok: true, radios: state.sa818Radios });
+  });
+
   app.put('/api/sa818', (req, res) => {
     const body = req.body as Partial<Sa818Config>;
     if (!body || typeof body !== 'object') {
@@ -4803,6 +5310,23 @@ async function startServer() {
       return;
     }
     state.sa818 = validated.config;
+    if (state.sa818Radios.length > 0) {
+      state.sa818Radios[0] = {
+        ...state.sa818Radios[0],
+        ...validated.config,
+      };
+    } else {
+      state.sa818Radios = [
+        {
+          ...validated.config,
+          id: 'sa818-1',
+          label: 'SHARI SA818 Radio 1',
+          aslNodeNumber: '',
+          firmwareVersion: null,
+          lastProgrammedAt: null,
+        },
+      ];
+    }
     persistState();
     appendLog(
       'asterisk.service',
@@ -4813,6 +5337,7 @@ async function startServer() {
   });
 
   app.post('/api/sa818/version', async (req, res) => {
+    const radioId = typeof req.body?.radioId === 'string' ? req.body.radioId.trim() : '';
     const port = typeof req.body?.port === 'string' ? req.body.port.trim() : state.sa818.port;
     const speed = Number(req.body?.speed ?? state.sa818.speed);
     if (!SA818_DEVICE_REGEX.test(port)) {
@@ -4829,13 +5354,14 @@ async function startServer() {
     const cmdDisplay = `sa818 ${args.join(' ')}`;
 
     if (!sa818Bin) {
-      const result: Sa818CommandResult = {
+      const result: Sa818CommandResult & { radios: Sa818RadioConfig[] } = {
         ok: false,
         executedAt: new Date().toISOString(),
         mode: hostEnv.mode,
         commands: [cmdDisplay],
         output: [`$ ${cmdDisplay}`],
         version: null,
+        radios: state.sa818Radios,
         error:
           hostEnv.mode === 'live-debian'
             ? 'sa818 CLI binary not found. Install the sa818 / asl3 package on Debian 13.'
@@ -4856,13 +5382,21 @@ async function startServer() {
         lines.find((l) => !l.startsWith('$ ') && /sa818|version|v\d/i.test(l)) ??
         lines.find((l) => !l.startsWith('$ ')) ??
         null;
-      const result: Sa818CommandResult = {
+      if (radioId && versionLine) {
+        const idx = state.sa818Radios.findIndex((r) => r.id === radioId);
+        if (idx !== -1) {
+          state.sa818Radios[idx] = { ...state.sa818Radios[idx], firmwareVersion: versionLine };
+          persistState();
+        }
+      }
+      const result: Sa818CommandResult & { radios: Sa818RadioConfig[] } = {
         ok: true,
         executedAt: new Date().toISOString(),
         mode: hostEnv.mode,
         commands: [cmdDisplay],
         output: lines,
         version: versionLine,
+        radios: state.sa818Radios,
       };
       res.json(result);
     } catch (err) {
@@ -4871,13 +5405,14 @@ async function startServer() {
       if (errOut) {
         lines.push(...errOut.split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
       }
-      const result: Sa818CommandResult = {
+      const result: Sa818CommandResult & { radios: Sa818RadioConfig[] } = {
         ok: false,
         executedAt: new Date().toISOString(),
         mode: hostEnv.mode,
         commands: [cmdDisplay],
         output: lines,
         version: null,
+        radios: state.sa818Radios,
         error: (err as Error).message,
       };
       res.status(500).json(result);
@@ -4885,25 +5420,64 @@ async function startServer() {
   });
 
   app.post('/api/sa818/program', async (req, res) => {
-    const body = req.body as Partial<Sa818Config>;
+    const body = req.body as Partial<Sa818RadioConfig> & { radioId?: string };
     if (!body || typeof body !== 'object') {
       res.status(400).json({ error: 'Invalid SA818 configuration payload.' });
       return;
     }
-    const validated = validateSa818Config(body, state.sa818);
+    const targetId =
+      typeof body.id === 'string' && body.id.trim()
+        ? body.id.trim()
+        : typeof body.radioId === 'string' && body.radioId.trim()
+        ? body.radioId.trim()
+        : '';
+    const matchedIdx = targetId ? state.sa818Radios.findIndex((r) => r.id === targetId) : -1;
+    const fallbackConfig = matchedIdx !== -1 ? state.sa818Radios[matchedIdx] : state.sa818;
+
+    const validated = validateSa818Config(body, fallbackConfig);
     if (!validated.ok) {
       res.status(400).json({ error: validated.error });
       return;
     }
 
-    state.sa818 = validated.config;
+    let updatedRadio: Sa818RadioConfig | undefined;
+    if (matchedIdx !== -1) {
+      const existing = state.sa818Radios[matchedIdx];
+      const meta = validateSa818RadioMeta(body, existing);
+      if (!meta.ok) {
+        res.status(400).json({ error: meta.error });
+        return;
+      }
+      updatedRadio = {
+        ...validated.config,
+        id: existing.id,
+        label: meta.label,
+        aslNodeNumber: meta.aslNodeNumber,
+        firmwareVersion: existing.firmwareVersion ?? null,
+        lastProgrammedAt: existing.lastProgrammedAt ?? null,
+      };
+      state.sa818Radios[matchedIdx] = updatedRadio;
+      if (matchedIdx === 0) {
+        state.sa818 = validated.config;
+      }
+    } else {
+      state.sa818 = validated.config;
+      if (state.sa818Radios.length > 0 && !targetId) {
+        state.sa818Radios[0] = { ...state.sa818Radios[0], ...validated.config };
+        updatedRadio = state.sa818Radios[0];
+      }
+    }
     persistState();
 
-    const plan = buildSa818CliArgs(state.sa818);
+    const plan = buildSa818CliArgs(validated.config);
     const sa818Bin = findSa818Binary();
 
     if (!sa818Bin) {
-      const result: Sa818CommandResult & { config: Sa818Config } = {
+      const result: Sa818CommandResult & {
+        config: Sa818Config;
+        radio?: Sa818RadioConfig;
+        radios: Sa818RadioConfig[];
+      } = {
         ok: false,
         executedAt: new Date().toISOString(),
         mode: hostEnv.mode,
@@ -4913,7 +5487,9 @@ async function startServer() {
           hostEnv.mode === 'live-debian'
             ? 'sa818 CLI binary not found. Install sa818 (or asl3) on Debian 13, then click Program SA818 Radio again.'
             : 'Workbench preview: settings were saved. Run on your live Debian 13 host with an attached SA818/SHARI module to write to hardware.',
-        config: state.sa818,
+        config: validated.config,
+        radio: updatedRadio,
+        radios: state.sa818Radios,
       };
       res.status(hostEnv.mode === 'live-debian' ? 500 : 200).json(result);
       return;
@@ -4944,34 +5520,53 @@ async function startServer() {
         appendLog(
           'asterisk.service',
           'ERROR',
-          `SA818 ${step.label} programming failed on ${state.sa818.port}: ${(err as Error).message}`
+          `SA818 ${step.label} programming failed on ${validated.config.port}: ${(err as Error).message}`
         );
-        const result: Sa818CommandResult & { config: Sa818Config } = {
+        const result: Sa818CommandResult & {
+          config: Sa818Config;
+          radio?: Sa818RadioConfig;
+          radios: Sa818RadioConfig[];
+        } = {
           ok: false,
           executedAt: new Date().toISOString(),
           mode: hostEnv.mode,
           commands: plan.previewCommands,
           output: outputLines,
           error: `SA818 ${step.label} step failed: ${(err as Error).message}`,
-          config: state.sa818,
+          config: validated.config,
+          radio: updatedRadio,
+          radios: state.sa818Radios,
         };
         res.status(500).json(result);
         return;
       }
     }
 
+    const programmedAt = new Date().toISOString();
+    if (matchedIdx !== -1 && updatedRadio) {
+      updatedRadio = { ...updatedRadio, lastProgrammedAt: programmedAt };
+      state.sa818Radios[matchedIdx] = updatedRadio;
+      persistState();
+    }
+
     appendLog(
       'asterisk.service',
       'INFO',
-      `Programmed SA818 on ${state.sa818.port}: RX ${state.sa818.rxFrequency} MHz, offset ${state.sa818.offset} MHz, vol ${state.sa818.volume}`
+      `Programmed SA818${updatedRadio ? ` "${updatedRadio.label}"` : ''} on ${validated.config.port}: RX ${validated.config.rxFrequency} MHz, offset ${validated.config.offset} MHz, vol ${validated.config.volume}`
     );
-    const result: Sa818CommandResult & { config: Sa818Config } = {
+    const result: Sa818CommandResult & {
+      config: Sa818Config;
+      radio?: Sa818RadioConfig;
+      radios: Sa818RadioConfig[];
+    } = {
       ok: true,
-      executedAt: new Date().toISOString(),
+      executedAt: programmedAt,
       mode: hostEnv.mode,
       commands: plan.previewCommands,
       output: outputLines,
-      config: state.sa818,
+      config: validated.config,
+      radio: updatedRadio,
+      radios: state.sa818Radios,
     };
     res.json(result);
   });
@@ -5185,12 +5780,29 @@ async function startServer() {
         ? requestedVocoderPort
         : 2460;
 
+    const rawRequestedSlug =
+      typeof input.instanceSlug === 'string' && input.instanceSlug.trim()
+        ? input.instanceSlug
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9_-]+/g, '_')
+            .replace(/^_+|_+$/g, '')
+            .slice(0, 32)
+        : `${mode.toLowerCase()}_${resolvedAslNodeNumber || 'node'}`
+            .toLowerCase()
+            .replace(/[^a-z0-9_-]+/g, '_')
+            .slice(0, 32);
+    const existingSlugs = new Set(state.bridges.map((b) => getBridgeInstanceSlug(b)));
+    let uniqueSlug = rawRequestedSlug || mode.toLowerCase();
+    let slugSuffix = 2;
+    while (existingSlugs.has(uniqueSlug)) {
+      uniqueSlug = `${(rawRequestedSlug || mode.toLowerCase()).slice(0, 28)}_${slugSuffix}`;
+      slugSuffix += 1;
+    }
+
     const newBridge: BridgeConfig = {
       id,
-      instanceSlug:
-        typeof input.instanceSlug === 'string' && input.instanceSlug.trim()
-          ? input.instanceSlug.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_').slice(0, 32)
-          : undefined,
+      instanceSlug: uniqueSlug,
       name: typeof input.name === 'string' && input.name.trim() ? input.name.trim().slice(0, 64) : 'New Digital Bridge',
       enabled: input.enabled ?? true,
       mode,
@@ -5258,125 +5870,40 @@ async function startServer() {
     state.bridges.push(newBridge);
     syncAnalogBridgeServices();
 
-    if (hostEnv.mode === 'live-debian' && hostEnv.configWritable) {
-      try {
-        const abFile = getAnalogBridgeFileName(newBridge);
-        const mmdvmFile = getMmdvmBridgeFileName(newBridge);
-        const dvsFile = getDvswitchInstanceFileName(newBridge);
-        fs.mkdirSync('/opt/Analog_Bridge', { recursive: true });
-        fs.mkdirSync('/opt/MMDVM_Bridge', { recursive: true });
-        fs.writeFileSync(
-          `/opt/Analog_Bridge/${abFile}`,
-          generateAnalogBridgeIni(state.station, newBridge),
-          'utf8'
-        );
-        fs.writeFileSync(
-          `/opt/MMDVM_Bridge/${mmdvmFile}`,
-          generateMmdvmBridgeInstanceIni(state.station, newBridge, state.bridges),
-          'utf8'
-        );
-        fs.writeFileSync(
-          `/opt/MMDVM_Bridge/${dvsFile}`,
-          generateDvswitchInstanceIni(state.station, newBridge),
-          'utf8'
-        );
-        fs.writeFileSync(
-          '/etc/systemd/system/mmdvm_bridge@.service',
-          generateMmdvmBridgeTemplateUnit(),
-          'utf8'
-        );
-        fs.writeFileSync(
-          '/etc/systemd/system/analog_bridge@.service',
-          generateAnalogBridgeTemplateUnit(),
-          'utf8'
-        );
-        if (newBridge.vocoderEngine === 'md380-emu') {
-          fs.mkdirSync('/etc/default', { recursive: true });
-          const md380EnvFile = getMd380EmuEnvFileName(newBridge);
-          fs.writeFileSync(
-            `/etc/default/${md380EnvFile}`,
-            generateMd380EmuEnvFile(newBridge),
-            'utf8'
-          );
-          fs.writeFileSync(
-            '/etc/systemd/system/md380-emu@.service',
-            generateMd380EmuTemplateUnit(resolveMd380EmuBinaryPath()),
-            'utf8'
-          );
+    const provision = provisionBridgeInstanceFiles(newBridge, {
+      writePrimaryAnalogIni: state.bridges.length === 1,
+      writeSharedConfigs: true,
+    });
+
+    for (const warn of provision.warnings) {
+      appendLog(getMmdvmBridgeUnitName(newBridge), 'WARN', warn);
+    }
+
+    let startedUnits: string[] = [];
+    if (newBridge.enabled) {
+      startedUnits = await startBridgeInstanceServices(newBridge);
+      if (provision.isLive && state.installer.installLocalAllStarLink && isLocalAslBridge(newBridge)) {
+        try {
+          await execFileAsync('asterisk', ['-rx', 'rpt reload']);
+        } catch {
+          // Non-fatal if Asterisk is not currently running
         }
-        if (newBridge.mode === 'YSF') {
-          fs.mkdirSync('/opt/YSFGateway', { recursive: true });
-          const ysfFile = getYsfGatewayFileName(newBridge);
-          fs.writeFileSync(
-            `/opt/YSFGateway/${ysfFile}`,
-            generateYsfGatewayInstanceIni(state.station, newBridge, state.bridges),
-            'utf8'
-          );
-          fs.writeFileSync(
-            '/etc/systemd/system/ysfgateway@.service',
-            generateYsfGatewayTemplateUnit(),
-            'utf8'
-          );
-        }
-        if (newBridge.mode === 'P25') {
-          fs.mkdirSync('/opt/P25Gateway', { recursive: true });
-          const p25File = getP25GatewayFileName(newBridge);
-          fs.writeFileSync(
-            `/opt/P25Gateway/${p25File}`,
-            generateP25GatewayInstanceIni(state.station, newBridge, state.bridges),
-            'utf8'
-          );
-          fs.writeFileSync(
-            '/etc/systemd/system/p25gateway@.service',
-            generateP25GatewayTemplateUnit(),
-            'utf8'
-          );
-        }
-        fs.writeFileSync(
-          '/opt/MMDVM_Bridge/MMDVM_Bridge.ini',
-          generateMmdvmBridgeIni(state.station, state.bridges),
-          'utf8'
-        );
-        fs.writeFileSync(
-          '/opt/MMDVM_Bridge/DVSwitch.ini',
-          generateDvswitchIni(state.bridges),
-          'utf8'
-        );
-        if (newBridge.vocoderEngine === 'md380-emu' && newBridge.enabled) {
-          try {
-            await execFileAsync('systemctl', ['daemon-reload']);
-            if (newBridge.vocoderPort === 2470) {
-              try {
-                await execFileAsync('systemctl', ['disable', '--now', 'md380-emu.service']);
-              } catch {
-                // Legacy service already stopped/absent
-              }
-            }
-            const md380Unit = getMd380EmuUnitName(newBridge);
-            await execFileAsync('systemctl', ['enable', '--now', md380Unit]);
-          } catch (svcErr) {
-            appendLog(
-              getMd380EmuUnitName(newBridge),
-              'WARN',
-              `Could not start per-instance md380-emu: ${(svcErr as Error).message}`
-            );
-          }
-        }
-      } catch (err) {
-        appendLog(
-          getMmdvmBridgeUnitName(newBridge),
-          'WARN',
-          `Could not write new instance INI files: ${(err as Error).message}`
-        );
+      }
+      if (provision.isLive && newBridge.mode === 'YSF' && newBridge.talkgroup?.trim()) {
+        setTimeout(() => {
+          void tuneLiveBridgeTarget(newBridge, newBridge.talkgroup.trim());
+        }, 700);
       }
     }
 
+    syncAnalogBridgeServices();
+
     appendLog(
       getAnalogBridgeUnitName(newBridge),
-      'INFO',
-      `Added bridge "${newBridge.name}" (${getMmdvmBridgeFileName(newBridge)}, ${getDvswitchInstanceFileName(newBridge)}, ${getAnalogBridgeFileName(newBridge)}${
+      provision.warnings.length > 0 ? 'WARN' : 'INFO',
+      `Added bridge "${newBridge.name}" — wrote ${provision.writtenFiles.length} file(s): ${getMmdvmBridgeFileName(newBridge)}, ${getDvswitchInstanceFileName(newBridge)}, ${getAnalogBridgeFileName(newBridge)}${
         newBridge.vocoderEngine === 'md380-emu'
-          ? `, ${getMd380EmuUnitName(newBridge)} on UDP ${newBridge.vocoderPort}`
+          ? `, ${getMd380EmuEnvFileName(newBridge)} (UDP ${newBridge.vocoderPort})`
           : ''
       }${
         newBridge.mode === 'YSF'
@@ -5384,9 +5911,13 @@ async function startServer() {
           : newBridge.mode === 'P25'
           ? `, ${getP25GatewayFileName(newBridge)}`
           : ''
-      })`
+      }${startedUnits.length > 0 ? ` · started ${startedUnits.join(', ')}` : ''}`
     );
     persistState();
+    res.setHeader('X-DVSwitch-Written-Files', String(provision.writtenFiles.length));
+    if (provision.warnings.length > 0) {
+      res.setHeader('X-DVSwitch-Warnings', provision.warnings.join(' | ').slice(0, 512));
+    }
     res.status(201).json(newBridge);
   });
 
@@ -5479,130 +6010,30 @@ async function startServer() {
       }
     }
 
-    // If running in live Debian mode with writable /opt configs, sync the instance INIs immediately
-    if (hostEnv.mode === 'live-debian' && hostEnv.configWritable) {
-      try {
-        const instanceFile = getAnalogBridgeFileName(updated);
-        const mmdvmInstanceFile = getMmdvmBridgeFileName(updated);
-        const dvsInstanceFile = getDvswitchInstanceFileName(updated);
-        const content = generateAnalogBridgeIni(state.station, updated);
-        fs.mkdirSync('/opt/Analog_Bridge', { recursive: true });
-        fs.mkdirSync('/opt/MMDVM_Bridge', { recursive: true });
-        fs.writeFileSync(`/opt/Analog_Bridge/${instanceFile}`, content, 'utf8');
-        if (idx === 0) {
-          fs.writeFileSync('/opt/Analog_Bridge/Analog_Bridge.ini', content, 'utf8');
-        }
-        fs.writeFileSync(
-          `/opt/MMDVM_Bridge/${mmdvmInstanceFile}`,
-          generateMmdvmBridgeInstanceIni(state.station, updated, state.bridges),
-          'utf8'
-        );
-        fs.writeFileSync(
-          `/opt/MMDVM_Bridge/${dvsInstanceFile}`,
-          generateDvswitchInstanceIni(state.station, updated),
-          'utf8'
-        );
-        fs.writeFileSync(
-          '/etc/systemd/system/mmdvm_bridge@.service',
-          generateMmdvmBridgeTemplateUnit(),
-          'utf8'
-        );
-        fs.writeFileSync(
-          '/etc/systemd/system/analog_bridge@.service',
-          generateAnalogBridgeTemplateUnit(),
-          'utf8'
-        );
-        if (updated.vocoderEngine === 'md380-emu') {
-          fs.mkdirSync('/etc/default', { recursive: true });
-          const md380EnvFile = getMd380EmuEnvFileName(updated);
-          fs.writeFileSync(
-            `/etc/default/${md380EnvFile}`,
-            generateMd380EmuEnvFile(updated),
-            'utf8'
-          );
-          fs.writeFileSync(
-            '/etc/systemd/system/md380-emu@.service',
-            generateMd380EmuTemplateUnit(resolveMd380EmuBinaryPath()),
-            'utf8'
-          );
-          const md380Changed =
-            oldSlug !== newSlug ||
-            existing.vocoderEngine !== 'md380-emu' ||
-            existing.vocoderPort !== updated.vocoderPort;
-          if (updated.enabled && md380Changed) {
-            try {
-              await execFileAsync('systemctl', ['daemon-reload']);
-              if (updated.vocoderPort === 2470) {
-                try {
-                  await execFileAsync('systemctl', ['disable', '--now', 'md380-emu.service']);
-                } catch {
-                  // Legacy service already stopped/absent
-                }
-              }
-              const md380Unit = getMd380EmuUnitName(updated);
-              await execFileAsync('systemctl', ['enable', '--now', md380Unit]);
-              await execFileAsync('systemctl', ['restart', md380Unit]);
-            } catch (svcErr) {
-              appendLog(
-                getMd380EmuUnitName(updated),
-                'WARN',
-                `Could not restart per-instance md380-emu: ${(svcErr as Error).message}`
-              );
-            }
-          }
-        }
-        if (updated.mode === 'YSF') {
-          fs.mkdirSync('/opt/YSFGateway', { recursive: true });
-          const ysfInstanceFile = getYsfGatewayFileName(updated);
-          fs.writeFileSync(
-            `/opt/YSFGateway/${ysfInstanceFile}`,
-            generateYsfGatewayInstanceIni(state.station, updated, state.bridges),
-            'utf8'
-          );
-          fs.writeFileSync(
-            '/etc/systemd/system/ysfgateway@.service',
-            generateYsfGatewayTemplateUnit(),
-            'utf8'
-          );
-        }
-        if (updated.mode === 'P25') {
-          fs.mkdirSync('/opt/P25Gateway', { recursive: true });
-          const p25InstanceFile = getP25GatewayFileName(updated);
-          fs.writeFileSync(
-            `/opt/P25Gateway/${p25InstanceFile}`,
-            generateP25GatewayInstanceIni(state.station, updated, state.bridges),
-            'utf8'
-          );
-          fs.writeFileSync(
-            '/etc/systemd/system/p25gateway@.service',
-            generateP25GatewayTemplateUnit(),
-            'utf8'
-          );
-        }
-        fs.writeFileSync('/opt/MMDVM_Bridge/MMDVM_Bridge.ini', generateMmdvmBridgeIni(state.station, state.bridges), 'utf8');
-        fs.writeFileSync('/opt/MMDVM_Bridge/DVSwitch.ini', generateDvswitchIni(state.bridges), 'utf8');
-        if (updated.mode === 'YSF' && fs.existsSync('/opt/YSFGateway/YSFGateway.ini')) {
-          const { base, suffix } = getYsfCallsignParts(state.station, updated);
-          const currentYsfIni = fs.readFileSync('/opt/YSFGateway/YSFGateway.ini', 'utf8');
-          const patchedYsfIni = patchYsfGatewayIniCallsign(currentYsfIni, base, suffix);
-          if (patchedYsfIni !== currentYsfIni) {
-            fs.writeFileSync('/opt/YSFGateway/YSFGateway.ini', patchedYsfIni, 'utf8');
-          }
-        }
-        if (state.installer.installLocalAllStarLink && fs.existsSync('/etc/asterisk/rpt.d')) {
-          const managedAslNums = getAllStarNodes(state.allstar).map((n) => n.nodeNumber);
-          fs.writeFileSync(
-            '/etc/asterisk/rpt.d/dvswitch-usrp.conf',
-            generateLocalAslRptConf(state.station, state.bridges, managedAslNums),
-            'utf8'
-          );
-        }
-      } catch (err) {
-        appendLog(getAnalogBridgeUnitName(updated), 'WARN', `Could not write live INI files: ${(err as Error).message}`);
-      }
+    // Write all per-instance and shared configs (live Debian or workbench staging)
+    const provision = provisionBridgeInstanceFiles(updated, {
+      writePrimaryAnalogIni: idx === 0,
+      writeSharedConfigs: true,
+    });
+    for (const warn of provision.warnings) {
+      appendLog(getAnalogBridgeUnitName(updated), 'WARN', warn);
     }
 
-    // Stop all services when an instance is disabled; start them when re-enabled
+    // Stop all services when an instance is disabled; start/reload them when enabled or reconfigured
+    const serviceConfigChanged =
+      !existing.enabled ||
+      oldSlug !== newSlug ||
+      existing.mode !== updated.mode ||
+      existing.vocoderEngine !== updated.vocoderEngine ||
+      existing.vocoderPort !== updated.vocoderPort ||
+      existing.tlvRxPort !== updated.tlvRxPort ||
+      existing.tlvTxPort !== updated.tlvTxPort ||
+      existing.usrpRxPort !== updated.usrpRxPort ||
+      existing.usrpTxPort !== updated.usrpTxPort ||
+      existing.talkgroup !== updated.talkgroup ||
+      existing.masterAddress !== updated.masterAddress ||
+      existing.masterPort !== updated.masterPort;
+
     if (!updated.enabled) {
       const stoppedUnits = await stopBridgeInstanceServices(updated);
       appendLog(
@@ -5610,12 +6041,12 @@ async function startServer() {
         'WARN',
         `Disabled Analog_Bridge-${newSlug} and stopped services: ${stoppedUnits.join(', ')}`
       );
-    } else if (!existing.enabled && updated.enabled) {
+    } else if (serviceConfigChanged) {
       const startedUnits = await startBridgeInstanceServices(updated);
       appendLog(
         getAnalogBridgeUnitName(updated),
         'INFO',
-        `Enabled Analog_Bridge-${newSlug} and started services: ${startedUnits.join(', ')}`
+        `${!existing.enabled ? 'Enabled' : 'Reloaded'} Analog_Bridge-${newSlug} services: ${startedUnits.join(', ')}`
       );
     }
 
@@ -5623,8 +6054,10 @@ async function startServer() {
 
     appendLog(
       getAnalogBridgeUnitName(updated),
-      'INFO',
+      provision.warnings.length > 0 ? 'WARN' : 'INFO',
       `Saved ${getMmdvmBridgeFileName(updated)}, ${getDvswitchInstanceFileName(updated)}, ${getAnalogBridgeFileName(updated)}${
+        updated.vocoderEngine === 'md380-emu' ? `, ${getMd380EmuEnvFileName(updated)}` : ''
+      }${
         updated.mode === 'YSF'
           ? `, and ${getYsfGatewayFileName(updated)}`
           : updated.mode === 'P25'
@@ -5633,6 +6066,10 @@ async function startServer() {
       } (${resolvedTargetMode === 'local' ? 'Local ASL3' : `Remote ${updated.usrpHost}`} USRP ${updated.usrpTxPort}/${updated.usrpRxPort})`
     );
     persistState();
+    res.setHeader('X-DVSwitch-Written-Files', String(provision.writtenFiles.length));
+    if (provision.warnings.length > 0) {
+      res.setHeader('X-DVSwitch-Warnings', provision.warnings.join(' | ').slice(0, 512));
+    }
     res.json(updated);
   });
 
@@ -6333,6 +6770,7 @@ WantedBy=multi-user.target
       }
     }
 
+    refreshHostEnv();
     syncAnalogBridgeServices();
     await refreshLiveSystemdStatus();
     persistState();
@@ -6961,6 +7399,51 @@ WantedBy=multi-user.target
     !branch.startsWith('/') &&
     !branch.endsWith('/');
 
+  const gitArgs = (...args: string[]): string[] => [
+    '-c',
+    `safe.directory=${__dirname}`,
+    '-C',
+    __dirname,
+    ...args,
+  ];
+
+  const getUpdaterExecEnv = (forBuild = false): NodeJS.ProcessEnv => {
+    const basePath =
+      process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+    const pathParts = basePath.split(':').filter(Boolean);
+    for (const dir of ['/usr/local/bin', '/usr/bin', '/bin']) {
+      if (!pathParts.includes(dir)) pathParts.unshift(dir);
+    }
+    return {
+      ...process.env,
+      PATH: pathParts.join(':'),
+      GIT_TERMINAL_PROMPT: '0',
+      ...(forBuild ? { NODE_ENV: 'development', npm_config_production: 'false' } : {}),
+    };
+  };
+
+  const isInstallDirWritable = (): boolean => {
+    try {
+      fs.accessSync(__dirname, fs.constants.W_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const isIgnoredDirtyPath = (filePath: string): boolean => {
+    const normalized = filePath.replace(/^"+|"+$/g, '').trim();
+    return (
+      normalized === 'package-lock.json' ||
+      normalized === 'bun.lock' ||
+      normalized === 'dvswitch-console-state.json' ||
+      normalized === 'dvswitch-users.json' ||
+      normalized.startsWith('dist/') ||
+      normalized.startsWith('deployed-configs/') ||
+      normalized.startsWith('host-cache/')
+    );
+  };
+
   const fetchGitHubJson = async (apiPath: string): Promise<unknown> => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10_000);
@@ -6990,28 +7473,50 @@ WantedBy=multi-user.target
 
   const getLocalGitInfo = async () => {
     const info = {
+      gitAvailable: false,
       isGitRepo: false,
       branch: null as string | null,
       commit: null as string | null,
       commitDate: null as string | null,
       commitMessage: null as string | null,
       dirty: false,
+      dirtyFiles: [] as string[],
     };
+    const env = getUpdaterExecEnv(false);
+    try {
+      await execFileAsync('git', ['--version'], { timeout: 4000, env });
+      info.gitAvailable = true;
+    } catch {
+      return info;
+    }
+
     try {
       const { stdout: inside } = await execFileAsync(
         'git',
-        ['-C', __dirname, 'rev-parse', '--is-inside-work-tree'],
-        { timeout: 5000 }
+        gitArgs('rev-parse', '--is-inside-work-tree'),
+        { timeout: 5000, env }
       );
       if (inside.trim() !== 'true') return info;
       info.isGitRepo = true;
 
       const [headRes, branchRes, logRes, statusRes] = await Promise.all([
-        execFileAsync('git', ['-C', __dirname, 'rev-parse', 'HEAD'], { timeout: 5000 }),
-        execFileAsync('git', ['-C', __dirname, 'rev-parse', '--abbrev-ref', 'HEAD'], { timeout: 5000 }),
-        execFileAsync('git', ['-C', __dirname, 'log', '-1', '--format=%cI%n%s'], { timeout: 5000 }),
-        execFileAsync('git', ['-C', __dirname, 'status', '--porcelain'], { timeout: 5000 }),
+        execFileAsync('git', gitArgs('rev-parse', 'HEAD'), { timeout: 5000, env }).catch(() => ({
+          stdout: '',
+        })),
+        execFileAsync('git', gitArgs('rev-parse', '--abbrev-ref', 'HEAD'), {
+          timeout: 5000,
+          env,
+        }).catch(() => ({ stdout: '' })),
+        execFileAsync('git', gitArgs('log', '-1', '--format=%cI%n%s'), {
+          timeout: 5000,
+          env,
+        }).catch(() => ({ stdout: '' })),
+        execFileAsync('git', gitArgs('status', '--porcelain', '--untracked-files=no'), {
+          timeout: 5000,
+          env,
+        }).catch(() => ({ stdout: '' })),
       ]);
+
       const sha = headRes.stdout.trim();
       if (/^[a-f0-9]{40}$/i.test(sha)) {
         info.commit = sha;
@@ -7023,153 +7528,224 @@ WantedBy=multi-user.target
       const logLines = logRes.stdout.trim().split('\n');
       info.commitDate = logLines[0]?.trim() || null;
       info.commitMessage = logLines.slice(1).join(' ').trim() || null;
-      info.dirty = statusRes.stdout.trim().length > 0;
+
+      const modifiedTracked = statusRes.stdout
+        .split(/\r?\n/)
+        .map((line) => line.slice(3).trim())
+        .filter((filePath) => filePath.length > 0 && !isIgnoredDirtyPath(filePath));
+      info.dirtyFiles = modifiedTracked;
+      info.dirty = modifiedTracked.length > 0;
     } catch {
-      // Not a git checkout or git binary unavailable
+      // Not a git checkout
     }
     return info;
   };
 
+  const fetchRemoteCommitViaGitLsRemote = async (
+    branch: string
+  ): Promise<{ sha: string; branch: string } | null> => {
+    try {
+      const { stdout } = await execFileAsync(
+        'git',
+        ['ls-remote', '--heads', GITHUB_REPO_GIT_URL, branch],
+        { timeout: 15_000, env: getUpdaterExecEnv(false) }
+      );
+      const firstLine = stdout.trim().split(/\r?\n/)[0] ?? '';
+      const sha = firstLine.split(/\s+/)[0]?.trim() ?? '';
+      if (/^[a-f0-9]{40}$/i.test(sha)) {
+        return { sha, branch };
+      }
+      const { stdout: headOut } = await execFileAsync(
+        'git',
+        ['ls-remote', GITHUB_REPO_GIT_URL, 'HEAD'],
+        { timeout: 15_000, env: getUpdaterExecEnv(false) }
+      );
+      const headSha = (headOut.trim().split(/\r?\n/)[0] ?? '').split(/\s+/)[0]?.trim() ?? '';
+      if (/^[a-f0-9]{40}$/i.test(headSha)) {
+        return { sha: headSha, branch: 'main' };
+      }
+    } catch {
+      // Fallback unavailable
+    }
+    return null;
+  };
+
   app.get('/api/system/github-update', async (_req, res) => {
+    refreshHostEnv();
     const checkedAt = new Date().toISOString();
     const local = await getLocalGitInfo();
 
     let defaultBranch = 'main';
     let targetBranch = local.branch || 'main';
+    let remoteCommit: string | null = null;
+    let remoteCommitDate: string | null = null;
+    let remoteCommitMessage: string | null = null;
+    let remoteCommitAuthor: string | null = null;
+    let remoteCommitUrl = GITHUB_REPO_URL;
+    let behindBy = 0;
+    let aheadBy = 0;
+    let compareStatus: 'identical' | 'behind' | 'ahead' | 'diverged' | 'unknown' = 'unknown';
+    let recentCommits: Array<{
+      sha: string;
+      message: string;
+      date: string | null;
+      author: string;
+      url: string;
+    }> = [];
+
     try {
-      const repoData = (await fetchGitHubJson('')) as { default_branch?: unknown };
-      if (typeof repoData?.default_branch === 'string' && isSafeGitBranch(repoData.default_branch)) {
-        defaultBranch = repoData.default_branch;
-      }
-      if (!local.branch) {
-        targetBranch = defaultBranch;
-      }
-
-      let commitsData: Array<{
-        sha?: string;
-        html_url?: string;
-        commit?: {
-          message?: string;
-          committer?: { date?: string; name?: string };
-          author?: { date?: string; name?: string };
-        };
-      }>;
       try {
-        commitsData = (await fetchGitHubJson(
-          `/commits?sha=${encodeURIComponent(targetBranch)}&per_page=10`
-        )) as typeof commitsData;
-      } catch {
-        targetBranch = defaultBranch;
-        commitsData = (await fetchGitHubJson(
-          `/commits?sha=${encodeURIComponent(targetBranch)}&per_page=10`
-        )) as typeof commitsData;
-      }
+        const repoData = (await fetchGitHubJson('')) as { default_branch?: unknown };
+        if (
+          typeof repoData?.default_branch === 'string' &&
+          isSafeGitBranch(repoData.default_branch)
+        ) {
+          defaultBranch = repoData.default_branch;
+        }
+        if (!local.branch) {
+          targetBranch = defaultBranch;
+        }
 
-      const latest = Array.isArray(commitsData) ? commitsData[0] : undefined;
-      const remoteCommit = typeof latest?.sha === 'string' ? latest.sha : null;
-      const remoteCommitDate =
-        latest?.commit?.committer?.date ?? latest?.commit?.author?.date ?? null;
-      const remoteCommitMessage =
-        typeof latest?.commit?.message === 'string'
-          ? latest.commit.message.split('\n')[0].trim()
-          : null;
-      const remoteCommitAuthor =
-        latest?.commit?.author?.name ?? latest?.commit?.committer?.name ?? null;
-      const remoteCommitUrl =
-        typeof latest?.html_url === 'string' && latest.html_url.startsWith(`${GITHUB_REPO_URL}/`)
-          ? latest.html_url
-          : GITHUB_REPO_URL;
+        let commitsData: Array<{
+          sha?: string;
+          html_url?: string;
+          commit?: {
+            message?: string;
+            committer?: { date?: string; name?: string };
+            author?: { date?: string; name?: string };
+          };
+        }>;
+        try {
+          commitsData = (await fetchGitHubJson(
+            `/commits?sha=${encodeURIComponent(targetBranch)}&per_page=10`
+          )) as typeof commitsData;
+        } catch {
+          targetBranch = defaultBranch;
+          commitsData = (await fetchGitHubJson(
+            `/commits?sha=${encodeURIComponent(targetBranch)}&per_page=10`
+          )) as typeof commitsData;
+        }
 
-      let behindBy = 0;
-      let aheadBy = 0;
-      let compareStatus: 'identical' | 'behind' | 'ahead' | 'diverged' | 'unknown' = 'unknown';
-      let recentCommits = (Array.isArray(commitsData) ? commitsData : []).slice(0, 6).map((c) => ({
-        sha: typeof c.sha === 'string' ? c.sha.slice(0, 7) : '',
-        message: typeof c.commit?.message === 'string' ? c.commit.message.split('\n')[0].trim() : '',
-        date: c.commit?.committer?.date ?? c.commit?.author?.date ?? null,
-        author: c.commit?.author?.name ?? c.commit?.committer?.name ?? '',
-        url:
-          typeof c.html_url === 'string' && c.html_url.startsWith(`${GITHUB_REPO_URL}/`)
-            ? c.html_url
-            : GITHUB_REPO_URL,
-      }));
+        const latest = Array.isArray(commitsData) ? commitsData[0] : undefined;
+        remoteCommit = typeof latest?.sha === 'string' ? latest.sha : null;
+        remoteCommitDate =
+          latest?.commit?.committer?.date ?? latest?.commit?.author?.date ?? null;
+        remoteCommitMessage =
+          typeof latest?.commit?.message === 'string'
+            ? latest.commit.message.split('\n')[0].trim()
+            : null;
+        remoteCommitAuthor =
+          latest?.commit?.author?.name ?? latest?.commit?.committer?.name ?? null;
+        remoteCommitUrl =
+          typeof latest?.html_url === 'string' && latest.html_url.startsWith(`${GITHUB_REPO_URL}/`)
+            ? latest.html_url
+            : GITHUB_REPO_URL;
 
-      if (local.commit && remoteCommit) {
-        if (local.commit.toLowerCase() === remoteCommit.toLowerCase()) {
-          compareStatus = 'identical';
-          behindBy = 0;
-          aheadBy = 0;
-        } else {
-          try {
-            const compareData = (await fetchGitHubJson(
-              `/compare/${encodeURIComponent(local.commit)}...${encodeURIComponent(remoteCommit)}`
-            )) as {
-              status?: string;
-              ahead_by?: number;
-              behind_by?: number;
-              commits?: typeof commitsData;
-            };
-            // In compare(local...remote), ahead_by = commits on remote missing locally
-            const remoteAhead = typeof compareData?.ahead_by === 'number' ? compareData.ahead_by : 0;
-            const localAhead = typeof compareData?.behind_by === 'number' ? compareData.behind_by : 0;
-            behindBy = remoteAhead;
-            aheadBy = localAhead;
-            if (remoteAhead > 0 && localAhead === 0) {
-              compareStatus = 'behind';
-            } else if (remoteAhead === 0 && localAhead > 0) {
-              compareStatus = 'ahead';
-            } else if (remoteAhead > 0 && localAhead > 0) {
-              compareStatus = 'diverged';
-            } else {
-              compareStatus = 'identical';
+        recentCommits = (Array.isArray(commitsData) ? commitsData : []).slice(0, 6).map((c) => ({
+          sha: typeof c.sha === 'string' ? c.sha.slice(0, 7) : '',
+          message:
+            typeof c.commit?.message === 'string' ? c.commit.message.split('\n')[0].trim() : '',
+          date: c.commit?.committer?.date ?? c.commit?.author?.date ?? null,
+          author: c.commit?.author?.name ?? c.commit?.committer?.name ?? '',
+          url:
+            typeof c.html_url === 'string' && c.html_url.startsWith(`${GITHUB_REPO_URL}/`)
+              ? c.html_url
+              : GITHUB_REPO_URL,
+        }));
+
+        if (local.commit && remoteCommit) {
+          if (local.commit.toLowerCase() === remoteCommit.toLowerCase()) {
+            compareStatus = 'identical';
+          } else {
+            try {
+              const compareData = (await fetchGitHubJson(
+                `/compare/${encodeURIComponent(local.commit)}...${encodeURIComponent(remoteCommit)}`
+              )) as {
+                status?: string;
+                ahead_by?: number;
+                behind_by?: number;
+                commits?: typeof commitsData;
+              };
+              const remoteAhead =
+                typeof compareData?.ahead_by === 'number' ? compareData.ahead_by : 0;
+              const localAhead =
+                typeof compareData?.behind_by === 'number' ? compareData.behind_by : 0;
+              behindBy = remoteAhead;
+              aheadBy = localAhead;
+              if (remoteAhead > 0 && localAhead === 0) {
+                compareStatus = 'behind';
+              } else if (remoteAhead === 0 && localAhead > 0) {
+                compareStatus = 'ahead';
+              } else if (remoteAhead > 0 && localAhead > 0) {
+                compareStatus = 'diverged';
+              } else {
+                compareStatus = 'identical';
+              }
+              if (Array.isArray(compareData?.commits) && compareData.commits.length > 0) {
+                recentCommits = compareData.commits
+                  .slice(-8)
+                  .reverse()
+                  .map((c) => ({
+                    sha: typeof c.sha === 'string' ? c.sha.slice(0, 7) : '',
+                    message:
+                      typeof c.commit?.message === 'string'
+                        ? c.commit.message.split('\n')[0].trim()
+                        : '',
+                    date: c.commit?.committer?.date ?? c.commit?.author?.date ?? null,
+                    author: c.commit?.author?.name ?? c.commit?.committer?.name ?? '',
+                    url:
+                      typeof c.html_url === 'string' &&
+                      c.html_url.startsWith(`${GITHUB_REPO_URL}/`)
+                        ? c.html_url
+                        : GITHUB_REPO_URL,
+                  }));
+              }
+            } catch {
+              compareStatus = 'unknown';
             }
-            if (Array.isArray(compareData?.commits) && compareData.commits.length > 0) {
-              recentCommits = compareData.commits
-                .slice(-8)
-                .reverse()
-                .map((c) => ({
-                  sha: typeof c.sha === 'string' ? c.sha.slice(0, 7) : '',
-                  message:
-                    typeof c.commit?.message === 'string'
-                      ? c.commit.message.split('\n')[0].trim()
-                      : '',
-                  date: c.commit?.committer?.date ?? c.commit?.author?.date ?? null,
-                  author: c.commit?.author?.name ?? c.commit?.committer?.name ?? '',
-                  url:
-                    typeof c.html_url === 'string' && c.html_url.startsWith(`${GITHUB_REPO_URL}/`)
-                      ? c.html_url
-                      : GITHUB_REPO_URL,
-                }));
-            }
-          } catch {
-            // Local commit may not exist on remote (e.g. local-only or non-git build)
-            compareStatus = 'unknown';
           }
+        }
+      } catch (apiErr) {
+        // Fallback to git ls-remote when GitHub REST API is rate-limited or unreachable
+        const lsRemote = local.gitAvailable
+          ? await fetchRemoteCommitViaGitLsRemote(targetBranch)
+          : null;
+        if (!lsRemote) {
+          throw apiErr;
+        }
+        remoteCommit = lsRemote.sha;
+        targetBranch = lsRemote.branch;
+        remoteCommitUrl = `${GITHUB_REPO_URL}/commit/${remoteCommit}`;
+        remoteCommitMessage = 'Detected via git ls-remote (GitHub API rate limit fallback)';
+        if (local.commit && local.commit.toLowerCase() === remoteCommit.toLowerCase()) {
+          compareStatus = 'identical';
+        } else if (local.commit) {
+          compareStatus = 'behind';
         }
       }
 
       const updateAvailable =
         compareStatus === 'behind' ||
         compareStatus === 'diverged' ||
-        (Boolean(remoteCommit) && (!local.commit || local.commit.toLowerCase() !== remoteCommit!.toLowerCase()) && compareStatus !== 'ahead');
+        (Boolean(remoteCommit) &&
+          (!local.commit || local.commit.toLowerCase() !== remoteCommit!.toLowerCase()) &&
+          compareStatus !== 'ahead');
 
+      const dirWritable = isInstallDirWritable();
+      const isLiveLinux = hostEnv.mode === 'live-debian';
       const canApplyInWebUi =
-        hostEnv.mode === 'live-debian' &&
-        hostEnv.configWritable &&
-        local.isGitRepo &&
-        !local.dirty &&
-        !githubUpdateRunning;
+        isLiveLinux && dirWritable && local.gitAvailable && !githubUpdateRunning;
 
       let applyBlockedReason: string | null = null;
       if (githubUpdateRunning) {
         applyBlockedReason = 'An update is already in progress.';
-      } else if (hostEnv.mode !== 'live-debian' || !hostEnv.configWritable) {
-        applyBlockedReason = 'One-click apply is available on live Debian 13 hosts running as root.';
-      } else if (!local.isGitRepo) {
-        applyBlockedReason = 'This installation directory is not a git clone; update via CLI.';
-      } else if (local.dirty) {
+      } else if (!isLiveLinux) {
         applyBlockedReason =
-          'Local uncommitted changes exist in the installation directory; stash or commit them before pulling.';
+          'One-click apply is available on your live Debian 13 host (dvswitch-webgui.service).';
+      } else if (!dirWritable) {
+        applyBlockedReason = `Installation directory (${__dirname}) is not writable by the console service user.`;
+      } else if (!local.gitAvailable) {
+        applyBlockedReason = 'git is not installed on this host. Run: sudo apt-get install -y git';
       }
 
       appendLog(
@@ -7177,7 +7753,9 @@ WantedBy=multi-user.target
         'INFO',
         `Checked GitHub (${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}@${targetBranch}): ${
           updateAvailable
-            ? `update available (${remoteCommit?.slice(0, 7) ?? 'latest'}${behindBy > 0 ? `, ${behindBy} commit(s) behind` : ''})`
+            ? `update available (${remoteCommit?.slice(0, 7) ?? 'latest'}${
+                behindBy > 0 ? `, ${behindBy} commit(s) behind` : ''
+              })`
             : `up to date (${local.commit?.slice(0, 7) ?? remoteCommit?.slice(0, 7) ?? 'latest'})`
         }`
       );
@@ -7206,7 +7784,7 @@ WantedBy=multi-user.target
         recentCommits,
         canApplyInWebUi,
         applyBlockedReason,
-        manualUpdateCommand: `cd /opt/dvswitch-webgui && git pull --ff-only origin ${targetBranch} && npm install && npm run build && sudo systemctl restart dvswitch-webgui.service`,
+        manualUpdateCommand: `cd ${__dirname} && git -c safe.directory=${__dirname} pull --ff-only origin ${targetBranch} && NODE_ENV=development npm install --include=dev && NODE_ENV=development npm run build && sudo systemctl restart dvswitch-webgui.service`,
       });
     } catch (err) {
       res.status(502).json({
@@ -7220,29 +7798,28 @@ WantedBy=multi-user.target
   });
 
   app.post('/api/system/github-update/apply', async (_req, res) => {
+    refreshHostEnv();
     if (githubUpdateRunning) {
       res.status(409).json({ error: 'A GitHub update is already running.' });
       return;
     }
-    if (hostEnv.mode !== 'live-debian' || !hostEnv.configWritable) {
+    if (hostEnv.mode !== 'live-debian') {
       res.status(400).json({
-        error: 'Live GitHub self-update is only supported on live Debian 13 hosts running as root.',
+        error: 'Live GitHub self-update is only supported on live Debian 13 hosts.',
+      });
+      return;
+    }
+    if (!isInstallDirWritable()) {
+      res.status(400).json({
+        error: `Installation directory (${__dirname}) is not writable by the console service.`,
       });
       return;
     }
 
     const local = await getLocalGitInfo();
-    if (!local.isGitRepo) {
+    if (!local.gitAvailable) {
       res.status(400).json({
-        error:
-          'Installation directory is not a git repository. Clone https://github.com/shawpbx/DVSwitch-Console.git or update manually via SSH.',
-      });
-      return;
-    }
-    if (local.dirty) {
-      res.status(409).json({
-        error:
-          'Local uncommitted modifications detected in the installation directory. Clean or stash them before applying a GitHub update.',
+        error: 'git is not installed on this host. Run: sudo apt-get install -y git',
       });
       return;
     }
@@ -7251,78 +7828,203 @@ WantedBy=multi-user.target
     const previousCommit = local.commit;
     githubUpdateRunning = true;
     const outputLines: string[] = [];
+    const gitEnv = getUpdaterExecEnv(false);
+    const buildEnv = getUpdaterExecEnv(true);
+
+    const runStep = async (
+      cmd: string,
+      args: string[],
+      options: { cwd?: string; timeout: number; env: NodeJS.ProcessEnv; label: string }
+    ) => {
+      outputLines.push(`$ ${options.label}`);
+      try {
+        const resOut = await execFileAsync(cmd, args, {
+          cwd: options.cwd,
+          timeout: options.timeout,
+          env: options.env,
+          maxBuffer: 10 * 1024 * 1024,
+        });
+        if (resOut.stdout?.trim()) outputLines.push(resOut.stdout.trim());
+        if (resOut.stderr?.trim()) outputLines.push(resOut.stderr.trim());
+        return resOut;
+      } catch (err) {
+        const execErr = err as { stdout?: string; stderr?: string; message?: string };
+        if (execErr.stdout?.trim()) outputLines.push(execErr.stdout.trim());
+        if (execErr.stderr?.trim()) outputLines.push(execErr.stderr.trim());
+        throw err;
+      }
+    };
 
     try {
-      const fetchRes = await execFileAsync(
-        'git',
-        ['-C', __dirname, 'fetch', '--prune', GITHUB_REPO_GIT_URL, branch],
-        { timeout: 60_000 }
-      );
-      if (fetchRes.stdout.trim()) outputLines.push(fetchRes.stdout.trim());
-      if (fetchRes.stderr.trim()) outputLines.push(fetchRes.stderr.trim());
+      let targetCommit = '';
+      let packageChanged = true;
 
-      const { stdout: targetHeadOut } = await execFileAsync(
-        'git',
-        ['-C', __dirname, 'rev-parse', 'FETCH_HEAD'],
-        { timeout: 5000 }
-      );
-      const targetCommit = targetHeadOut.trim();
-
-      if (previousCommit && previousCommit.toLowerCase() === targetCommit.toLowerCase()) {
-        res.json({
-          ok: true,
-          updated: false,
-          previousCommit,
-          newCommit: targetCommit,
-          restartedService: false,
-          message: 'Already on the latest GitHub commit.',
-          output: outputLines.join('\n'),
+      if (!local.isGitRepo) {
+        // Bootstrap git tracking in-place while preserving untracked runtime state files
+        await runStep('git', gitArgs('init', '-b', branch), {
+          timeout: 15_000,
+          env: gitEnv,
+          label: `git init -b ${branch}`,
         });
-        return;
-      }
-
-      let packageChanged = false;
-      if (previousCommit) {
-        try {
-          const { stdout: diffNames } = await execFileAsync(
+        await execFileAsync(
+          'git',
+          gitArgs('remote', 'add', 'origin', GITHUB_REPO_GIT_URL),
+          { timeout: 10_000, env: gitEnv }
+        ).catch(async () => {
+          await execFileAsync(
             'git',
-            ['-C', __dirname, 'diff', '--name-only', previousCommit, 'FETCH_HEAD'],
-            { timeout: 5000 }
+            gitArgs('remote', 'set-url', 'origin', GITHUB_REPO_GIT_URL),
+            { timeout: 10_000, env: gitEnv }
           );
-          const changedFiles = diffNames.split('\n').map((s) => s.trim());
-          packageChanged =
-            changedFiles.includes('package.json') || changedFiles.includes('package-lock.json');
-        } catch {
-          packageChanged = true;
+        });
+        await runStep('git', gitArgs('fetch', '--depth', '1', GITHUB_REPO_GIT_URL, branch), {
+          timeout: 60_000,
+          env: gitEnv,
+          label: `git fetch --depth 1 origin ${branch}`,
+        });
+        const { stdout: targetHeadOut } = await execFileAsync(
+          'git',
+          gitArgs('rev-parse', 'FETCH_HEAD'),
+          { timeout: 5000, env: gitEnv }
+        );
+        targetCommit = targetHeadOut.trim();
+        await runStep('git', gitArgs('reset', '--mixed', 'FETCH_HEAD'), {
+          timeout: 30_000,
+          env: gitEnv,
+          label: 'git reset --mixed FETCH_HEAD',
+        });
+        await runStep('git', gitArgs('checkout', '--', '.'), {
+          timeout: 30_000,
+          env: gitEnv,
+          label: 'git checkout -- . (updating tracked source files)',
+        });
+      } else {
+        // Clear any npm lockfile churn before fetching/merging
+        await execFileAsync('git', gitArgs('checkout', '--', 'package-lock.json'), {
+          timeout: 10_000,
+          env: gitEnv,
+        }).catch(() => {});
+
+        if (local.dirty && local.dirtyFiles.length > 0) {
+          await runStep(
+            'git',
+            gitArgs('stash', 'push', '-m', `dvswitch-auto-update-${Date.now()}`),
+            {
+              timeout: 15_000,
+              env: gitEnv,
+              label: `git stash push (${local.dirtyFiles.length} local modified file(s))`,
+            }
+          );
+        }
+
+        await runStep('git', gitArgs('fetch', '--prune', GITHUB_REPO_GIT_URL, branch), {
+          timeout: 60_000,
+          env: gitEnv,
+          label: `git fetch --prune origin ${branch}`,
+        });
+
+        const { stdout: targetHeadOut } = await execFileAsync(
+          'git',
+          gitArgs('rev-parse', 'FETCH_HEAD'),
+          { timeout: 5000, env: gitEnv }
+        );
+        targetCommit = targetHeadOut.trim();
+
+        if (previousCommit && previousCommit.toLowerCase() === targetCommit.toLowerCase()) {
+          res.json({
+            ok: true,
+            updated: false,
+            previousCommit,
+            newCommit: targetCommit,
+            restartedService: false,
+            message: 'Already on the latest GitHub commit.',
+            output: outputLines.join('\n'),
+          });
+          return;
+        }
+
+        packageChanged = !fs.existsSync(path.join(__dirname, 'node_modules', '.bin', 'vite'));
+        if (!packageChanged && previousCommit) {
+          try {
+            const { stdout: diffNames } = await execFileAsync(
+              'git',
+              gitArgs('diff', '--name-only', previousCommit, 'FETCH_HEAD'),
+              { timeout: 5000, env: gitEnv }
+            );
+            const changedFiles = diffNames.split('\n').map((s) => s.trim());
+            packageChanged =
+              changedFiles.includes('package.json') || changedFiles.includes('package-lock.json');
+          } catch {
+            packageChanged = true;
+          }
+        }
+
+        if (!local.branch) {
+          await runStep('git', gitArgs('checkout', '-B', branch, 'FETCH_HEAD'), {
+            timeout: 30_000,
+            env: gitEnv,
+            label: `git checkout -B ${branch} FETCH_HEAD`,
+          });
+        } else {
+          try {
+            await runStep('git', gitArgs('merge', '--ff-only', 'FETCH_HEAD'), {
+              timeout: 30_000,
+              env: gitEnv,
+              label: 'git merge --ff-only FETCH_HEAD',
+            });
+          } catch {
+            // Preserve local branch tip before syncing diverged history cleanly
+            const backupBranch = `backup-before-update-${Date.now()}`;
+            await execFileAsync('git', gitArgs('branch', backupBranch, 'HEAD'), {
+              timeout: 10_000,
+              env: gitEnv,
+            }).catch(() => {});
+            outputLines.push(
+              `Fast-forward merge declined; saved previous HEAD to branch "${backupBranch}" and syncing to GitHub ${branch}.`
+            );
+            await runStep('git', gitArgs('reset', '--hard', 'FETCH_HEAD'), {
+              timeout: 30_000,
+              env: gitEnv,
+              label: 'git reset --hard FETCH_HEAD',
+            });
+          }
         }
       }
 
-      const mergeRes = await execFileAsync(
-        'git',
-        ['-C', __dirname, 'merge', '--ff-only', 'FETCH_HEAD'],
-        { timeout: 30_000 }
-      );
-      if (mergeRes.stdout.trim()) outputLines.push(mergeRes.stdout.trim());
-
       if (packageChanged) {
-        const npmInstallRes = await execFileAsync(
-          'npm',
-          ['install', '--no-audit', '--no-fund'],
-          { cwd: __dirname, timeout: 180_000 }
-        );
-        if (npmInstallRes.stdout.trim()) outputLines.push(npmInstallRes.stdout.trim());
+        await runStep('npm', ['install', '--include=dev', '--no-audit', '--no-fund'], {
+          cwd: __dirname,
+          timeout: 240_000,
+          env: buildEnv,
+          label: 'npm install --include=dev --no-audit --no-fund',
+        });
       }
 
-      const buildRes = await execFileAsync('npm', ['run', 'build'], {
+      await runStep('npm', ['run', 'build'], {
         cwd: __dirname,
-        timeout: 180_000,
+        timeout: 240_000,
+        env: buildEnv,
+        label: 'npm run build',
       });
-      if (buildRes.stdout.trim()) outputLines.push(buildRes.stdout.trim());
+
+      let hasSystemdService = false;
+      try {
+        const { stdout: activeState } = await execFileAsync(
+          'systemctl',
+          ['is-active', 'dvswitch-webgui.service'],
+          { timeout: 5000, env: gitEnv }
+        );
+        hasSystemdService = activeState.trim() === 'active' || activeState.trim() === 'activating';
+      } catch {
+        hasSystemdService = fs.existsSync('/etc/systemd/system/dvswitch-webgui.service');
+      }
 
       appendLog(
         'mmdvm_bridge.service',
         'INFO',
-        `Updated DVSwitch-Console from GitHub (${previousCommit?.slice(0, 7) ?? 'unknown'} → ${targetCommit.slice(0, 7)}); restarting dvswitch-webgui.service`
+        `Updated DVSwitch-Console from GitHub (${previousCommit?.slice(0, 7) ?? 'unknown'} → ${targetCommit.slice(0, 7)})${
+          hasSystemdService ? '; restarting dvswitch-webgui.service' : ''
+        }`
       );
       persistState();
 
@@ -7331,23 +8033,32 @@ WantedBy=multi-user.target
         updated: true,
         previousCommit,
         newCommit: targetCommit,
-        restartedService: true,
-        message: `Updated to ${targetCommit.slice(0, 7)} and rebuilt. Restarting dvswitch-webgui.service...`,
-        output: outputLines.join('\n').slice(-4000),
+        restartedService: hasSystemdService,
+        message: hasSystemdService
+          ? `Updated to ${targetCommit.slice(0, 7)} and rebuilt. Restarting dvswitch-webgui.service...`
+          : `Updated to ${targetCommit.slice(0, 7)} and rebuilt. Restart the Node server to load the new backend.`,
+        output: outputLines.join('\n').slice(-6000),
       });
 
-      // Restart systemd service after flushing HTTP response to client
-      setTimeout(() => {
-        void execFileAsync('systemctl', ['restart', 'dvswitch-webgui.service']).catch(() => {
-          // Non-fatal if unit name differs or running outside systemd
-        });
-      }, 1200);
+      if (hasSystemdService) {
+        setTimeout(() => {
+          void execFileAsync('systemctl', ['restart', 'dvswitch-webgui.service'], {
+            env: gitEnv,
+          }).catch(() => {
+            // Non-fatal if running outside systemd
+          });
+        }, 1200);
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'GitHub update failed';
-      appendLog('mmdvm_bridge.service', 'ERROR', `GitHub update failed: ${msg}`);
+      const execErr = err as { stderr?: string; message?: string };
+      const detail =
+        execErr.stderr?.trim().split(/\r?\n/).slice(-3).join(' | ') ||
+        execErr.message ||
+        'GitHub update failed';
+      appendLog('mmdvm_bridge.service', 'ERROR', `GitHub update failed: ${detail}`);
       res.status(500).json({
-        error: `GitHub update failed: ${msg}`,
-        output: outputLines.join('\n').slice(-4000),
+        error: `GitHub update failed: ${detail}`,
+        output: outputLines.join('\n').slice(-6000),
       });
     } finally {
       githubUpdateRunning = false;

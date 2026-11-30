@@ -165,9 +165,12 @@ export function ServicesLogsView({
             </span>
             <GitHubUpdateButton
               checking={githubUpdate.checking}
+              applying={githubUpdate.applying}
               updateAvailable={githubUpdate.status?.updateAvailable}
+              canApply={githubUpdate.status?.canApplyInWebUi}
               behindBy={githubUpdate.status?.behindBy}
               onClick={() => void githubUpdate.checkForUpdates()}
+              onApply={() => void githubUpdate.applyUpdate()}
             />
             <button
               type="button"
@@ -189,8 +192,12 @@ export function ServicesLogsView({
           status={githubUpdate.status}
           applyResult={githubUpdate.applyResult}
           error={githubUpdate.error}
+          errorOutput={githubUpdate.errorOutput}
           applying={githubUpdate.applying}
+          checking={githubUpdate.checking}
+          reloadingAfterRestart={githubUpdate.reloadingAfterRestart}
           onApply={() => void githubUpdate.applyUpdate()}
+          onRecheck={() => void githubUpdate.checkForUpdates()}
           onDismiss={githubUpdate.dismiss}
           borderBottomOnly
         />

@@ -485,6 +485,14 @@ export interface Sa818Config {
   filterLowpass: boolean;
 }
 
+export interface Sa818RadioConfig extends Sa818Config {
+  id: string;
+  label: string;
+  aslNodeNumber: string;
+  firmwareVersion?: string | null;
+  lastProgrammedAt?: string | null;
+}
+
 export interface Sa818SerialPort {
   path: string;
   label: string;
@@ -507,6 +515,7 @@ export interface ConsoleSnapshot {
   allstar: AllStarConfig;
   allmon3: Allmon3Config;
   sa818: Sa818Config;
+  sa818Radios: Sa818RadioConfig[];
   analogReflector: AnalogReflectorConfig;
   p25Reflector: P25ReflectorConfig;
   ysfReflector: YsfReflectorConfig;

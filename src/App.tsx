@@ -30,7 +30,7 @@ import type {
   InstallerOptions,
   LogEntry,
   P25ReflectorConfig,
-  Sa818Config,
+  Sa818RadioConfig,
   ServiceUnit,
   StationIdentity,
   YsfReflectorConfig,
@@ -430,13 +430,19 @@ export default function App() {
       showNotice(body.error ?? 'Failed to add bridge');
       return;
     }
+    const warnings = res.headers.get('X-DVSwitch-Warnings');
     const created = (await res.json()) as BridgeConfig;
     setSnapshot((prev) =>
       prev ? { ...prev, bridges: [...prev.bridges, created] } : prev
     );
     setSelectedBridgeId(created.id);
     await fetchSnapshot();
-    showNotice(`Added Analog_Bridge-${getBridgeInstanceSlug(created)} + Audio Monitor`);
+    const slug = getBridgeInstanceSlug(created);
+    showNotice(
+      warnings
+        ? `Added Analog_Bridge-${slug} (warnings: ${warnings})`
+        : `Added Analog_Bridge-${slug} (MMDVM_Bridge, md380-emu, gateway & monitor configured)`
+    );
   };
 
   const handleUpdateBridge = async (id: string, patch: Partial<BridgeConfig>) => {
@@ -449,6 +455,7 @@ export default function App() {
       showNotice('Failed to update bridge settings');
       return;
     }
+    const warnings = res.headers.get('X-DVSwitch-Warnings');
     const updated = (await res.json()) as BridgeConfig;
     setSnapshot((prev) =>
       prev
@@ -460,7 +467,9 @@ export default function App() {
     );
     await fetchSnapshot();
     const slug = getBridgeInstanceSlug(updated);
-    if (patch.enabled === false) {
+    if (warnings) {
+      showNotice(`Updated Analog_Bridge-${slug} (warnings: ${warnings})`);
+    } else if (patch.enabled === false) {
       showNotice(`Disabled & stopped Analog_Bridge-${slug}`);
     } else if (patch.enabled === true) {
       showNotice(`Enabled & started Analog_Bridge-${slug}`);
@@ -855,30 +864,110 @@ export default function App() {
     return { ok: true };
   };
 
-  const handleSaveSa818 = async (
-    config: Sa818Config
-  ): Promise<{ ok: boolean; error?: string }> => {
-    const res = await authFetch('/api/sa818', {
-      method: 'PUT',
+  const handleAddSa818Radio = async (
+    payload: Omit<Sa818RadioConfig, 'id'>
+  ): Promise<{ ok: boolean; radio?: Sa818RadioConfig; error?: string }> => {
+    const res = await authFetch('/api/sa818/radios', {
+      method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(config),
+      body: JSON.stringify(payload),
     });
-    if (!res.ok) {
-      let errMsg = 'Unable to save SA818 radio settings';
-      try {
-        const body = (await res.json()) as { error?: string };
-        if (body?.error) errMsg = body.error;
-      } catch {
-        // Fallback
-      }
+    const body = (await res.json().catch(() => ({}))) as {
+      radio?: Sa818RadioConfig;
+      radios?: Sa818RadioConfig[];
+      error?: string;
+    };
+    if (!res.ok || !body.radio) {
+      const errMsg = body.error ?? 'Unable to add SA818 radio';
       showNotice(errMsg);
       return { ok: false, error: errMsg };
     }
-    const updated = (await res.json()) as Sa818Config;
-    setSnapshot((prev) => (prev ? { ...prev, sa818: updated } : prev));
-    showNotice(`Saved SA818 radio profile (${updated.rxFrequency} MHz)`);
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            sa818Radios: body.radios ?? [...prev.sa818Radios, body.radio!],
+            sa818: body.radios?.[0] ? { ...prev.sa818, ...body.radios[0] } : prev.sa818,
+          }
+        : prev
+    );
+    showNotice(`Added SA818 radio "${body.radio.label}" (${body.radio.rxFrequency} MHz)`);
+    return { ok: true, radio: body.radio };
+  };
+
+  const handleUpdateSa818Radio = async (
+    id: string,
+    payload: Partial<Sa818RadioConfig>
+  ): Promise<{ ok: boolean; radio?: Sa818RadioConfig; error?: string }> => {
+    const res = await authFetch(`/api/sa818/radios/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      radio?: Sa818RadioConfig;
+      radios?: Sa818RadioConfig[];
+      error?: string;
+    };
+    if (!res.ok || !body.radio) {
+      const errMsg = body.error ?? 'Unable to save SA818 radio settings';
+      showNotice(errMsg);
+      return { ok: false, error: errMsg };
+    }
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            sa818Radios:
+              body.radios ?? prev.sa818Radios.map((r) => (r.id === id ? body.radio! : r)),
+            sa818: body.radios?.[0] ? { ...prev.sa818, ...body.radios[0] } : prev.sa818,
+          }
+        : prev
+    );
+    showNotice(`Saved SA818 radio "${body.radio.label}" (${body.radio.rxFrequency} MHz)`);
+    return { ok: true, radio: body.radio };
+  };
+
+  const handleDeleteSa818Radio = async (
+    id: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const res = await authFetch(`/api/sa818/radios/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      radios?: Sa818RadioConfig[];
+      error?: string;
+    };
+    if (!res.ok || !body.ok) {
+      const errMsg = body.error ?? 'Unable to delete SA818 radio';
+      showNotice(errMsg);
+      return { ok: false, error: errMsg };
+    }
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            sa818Radios: body.radios ?? prev.sa818Radios.filter((r) => r.id !== id),
+            sa818: body.radios?.[0] ? { ...prev.sa818, ...body.radios[0] } : prev.sa818,
+          }
+        : prev
+    );
+    showNotice('Deleted SA818 radio profile');
     return { ok: true };
   };
+
+  const handleSyncSa818Radios = useCallback((radios: Sa818RadioConfig[]) => {
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            sa818Radios: radios,
+            sa818: radios[0] ? { ...prev.sa818, ...radios[0] } : prev.sa818,
+          }
+        : prev
+    );
+  }, []);
 
   const handleServiceAction = async (
     unit: string,
@@ -1588,8 +1677,12 @@ export default function App() {
                     {advancedSubTab === 'sa818' && (
                       <Sa818View
                         host={snapshot.host}
-                        config={snapshot.sa818}
-                        onSaveConfig={handleSaveSa818}
+                        allstar={snapshot.allstar}
+                        radios={snapshot.sa818Radios ?? []}
+                        onAddRadio={handleAddSa818Radio}
+                        onUpdateRadio={handleUpdateSa818Radio}
+                        onDeleteRadio={handleDeleteSa818Radio}
+                        onSyncRadios={handleSyncSa818Radios}
                       />
                     )}
 

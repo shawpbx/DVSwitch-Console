@@ -4,26 +4,31 @@ import {
   Check,
   Copy,
   Cpu,
+  Plus,
   Radio,
   RefreshCw,
   RotateCcw,
   Save,
   SlidersHorizontal,
   Terminal,
+  Trash2,
   Usb,
   Volume2,
+  X,
 } from 'lucide-react';
 import type {
+  AllStarConfig,
   HostEnvironment,
   Sa818CommandResult,
-  Sa818Config,
   Sa818DcsPolarity,
+  Sa818RadioConfig,
   Sa818SerialPort,
   Sa818ToneMode,
 } from '../types/dvswitch';
 import {
   buildSa818CliArgs,
   DEFAULT_SA818_CONFIG,
+  getAllStarNodes,
   SA818_CTCSS_TONES,
   SA818_DCS_CODES,
 } from '../lib/generators';
@@ -31,9 +36,20 @@ import { authFetch } from '../lib/auth';
 
 interface Sa818ViewProps {
   host: HostEnvironment;
-  config: Sa818Config;
-  onSaveConfig: (config: Sa818Config) => Promise<{ ok: boolean; error?: string }>;
+  allstar: AllStarConfig;
+  radios: Sa818RadioConfig[];
+  onAddRadio: (
+    radio: Omit<Sa818RadioConfig, 'id'>
+  ) => Promise<{ ok: boolean; radio?: Sa818RadioConfig; error?: string }>;
+  onUpdateRadio: (
+    id: string,
+    radio: Partial<Sa818RadioConfig>
+  ) => Promise<{ ok: boolean; radio?: Sa818RadioConfig; error?: string }>;
+  onDeleteRadio: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  onSyncRadios: (radios: Sa818RadioConfig[]) => void;
 }
+
+type Sa818RadioDraft = Omit<Sa818RadioConfig, 'id'>;
 
 const BAUD_RATES = [9600, 19200, 38400, 57600, 115200];
 
@@ -65,15 +81,88 @@ function computeTxFrequency(rxFreq: string, offset: string): {
   };
 }
 
-export function Sa818View({ host, config, onSaveConfig }: Sa818ViewProps) {
-  const [draft, setDraft] = useState<Sa818Config>(config);
-  const [sameTxRxTone, setSameTxRxTone] = useState<boolean>(
-    config.toneMode === 'ctcss'
-      ? config.rxCtcss === config.txCtcss
-      : config.toneMode === 'dcs'
-      ? config.rxDcsCode === config.txDcsCode && config.rxDcsPolarity === config.txDcsPolarity
-      : true
+function formatPlToneSummary(radio: Sa818RadioDraft): string {
+  if (radio.toneMode === 'none') return 'None (CSQ)';
+  if (radio.toneMode === 'ctcss') {
+    if (radio.txCtcss === radio.rxCtcss) return `PL ${radio.txCtcss} Hz`;
+    return `TX ${radio.txCtcss} / RX ${radio.rxCtcss} Hz`;
+  }
+  const txDcs = `D${radio.txDcsCode}${radio.txDcsPolarity}`;
+  const rxDcs = `D${radio.rxDcsCode}${radio.rxDcsPolarity}`;
+  return txDcs === rxDcs ? `DCS ${txDcs}` : `TX ${txDcs} / RX ${rxDcs}`;
+}
+
+function toDraft(radio: Sa818RadioConfig): Sa818RadioDraft {
+  const { id: _id, ...rest } = radio;
+  return { ...rest };
+}
+
+function hasMatchedTxRxTone(cfg: Sa818RadioDraft): boolean {
+  if (cfg.toneMode === 'ctcss') return cfg.rxCtcss === cfg.txCtcss;
+  if (cfg.toneMode === 'dcs') {
+    return cfg.rxDcsCode === cfg.txDcsCode && cfg.rxDcsPolarity === cfg.txDcsPolarity;
+  }
+  return true;
+}
+
+export function Sa818View({
+  host,
+  allstar,
+  radios,
+  onAddRadio,
+  onUpdateRadio,
+  onDeleteRadio,
+  onSyncRadios,
+}: Sa818ViewProps) {
+  const aslNodes = useMemo(() => getAllStarNodes(allstar), [allstar]);
+  const aslNodeMap = useMemo(
+    () => new Map(aslNodes.map((n) => [n.nodeNumber, n])),
+    [aslNodes]
   );
+
+  const [selectedId, setSelectedId] = useState<string | null>(() => radios[0]?.id ?? null);
+  const [isAddingNew, setIsAddingNew] = useState<boolean>(() => radios.length === 0);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const selectedRadio = useMemo(
+    () => (isAddingNew ? null : radios.find((r) => r.id === selectedId) ?? radios[0] ?? null),
+    [isAddingNew, radios, selectedId]
+  );
+
+  const buildNewRadioDraft = useCallback(
+    (detectedPorts: Sa818SerialPort[]): Sa818RadioDraft => {
+      const usedPorts = new Set(radios.map((r) => r.port));
+      const freePort =
+        detectedPorts.find((p) => !usedPorts.has(p.path))?.path ??
+        (usedPorts.has('/dev/ttyUSB0') ? `/dev/ttyUSB${radios.length}` : DEFAULT_SA818_CONFIG.port);
+
+      const usedNodes = new Set(radios.map((r) => r.aslNodeNumber).filter(Boolean));
+      const freeSimpleUsb = aslNodes.find(
+        (n) => n.rxChannel === 'simpleusb' && !usedNodes.has(n.nodeNumber)
+      );
+      const freeAnyNode = aslNodes.find((n) => !usedNodes.has(n.nodeNumber));
+      const defaultNode = freeSimpleUsb?.nodeNumber ?? freeAnyNode?.nodeNumber ?? '';
+
+      return {
+        ...DEFAULT_SA818_CONFIG,
+        port: freePort,
+        label: defaultNode
+          ? `SHARI Radio Node ${defaultNode}`
+          : `SHARI SA818 Radio ${radios.length + 1}`,
+        aslNodeNumber: defaultNode,
+        firmwareVersion: null,
+        lastProgrammedAt: null,
+      };
+    },
+    [radios, aslNodes]
+  );
+
+  const [draft, setDraft] = useState<Sa818RadioDraft>(() =>
+    selectedRadio ? toDraft(selectedRadio) : buildNewRadioDraft([])
+  );
+  const [sameTxRxTone, setSameTxRxTone] = useState<boolean>(() => hasMatchedTxRxTone(draft));
+  const [useCustomAslNode, setUseCustomAslNode] = useState<boolean>(false);
 
   const [ports, setPorts] = useState<Sa818SerialPort[]>([]);
   const [sa818Available, setSa818Available] = useState<boolean | null>(null);
@@ -85,21 +174,29 @@ export function Sa818View({ host, config, onSaveConfig }: Sa818ViewProps) {
   const [saveError, setSaveError] = useState<string | null>(null);
 
   const [checkingVersion, setCheckingVersion] = useState(false);
-  const [programming, setProgramming] = useState(false);
+  const [programmingId, setProgrammingId] = useState<string | null>(null);
   const [lastResult, setLastResult] = useState<Sa818CommandResult | null>(null);
-  const [firmwareVersion, setFirmwareVersion] = useState<string | null>(null);
   const [copiedCmds, setCopiedCmds] = useState(false);
 
+  // Sync draft when switching selected radio or when backend updates selected radio
   useEffect(() => {
-    setDraft(config);
-    setSameTxRxTone(
-      config.toneMode === 'ctcss'
-        ? config.rxCtcss === config.txCtcss
-        : config.toneMode === 'dcs'
-        ? config.rxDcsCode === config.txDcsCode && config.rxDcsPolarity === config.txDcsPolarity
-        : true
-    );
-  }, [config]);
+    if (isAddingNew) return;
+    if (selectedRadio) {
+      if (selectedId !== selectedRadio.id) {
+        setSelectedId(selectedRadio.id);
+      }
+      const next = toDraft(selectedRadio);
+      setDraft(next);
+      setSameTxRxTone(hasMatchedTxRxTone(next));
+      setUseCustomAslNode(Boolean(next.aslNodeNumber && !aslNodeMap.has(next.aslNodeNumber)));
+    } else {
+      setIsAddingNew(true);
+      const next = buildNewRadioDraft(ports);
+      setDraft(next);
+      setSameTxRxTone(hasMatchedTxRxTone(next));
+      setUseCustomAslNode(false);
+    }
+  }, [selectedRadio, isAddingNew, selectedId, aslNodeMap, buildNewRadioDraft, ports]);
 
   const scanSerialPorts = useCallback(async () => {
     setScanningPorts(true);
@@ -129,10 +226,10 @@ export function Sa818View({ host, config, onSaveConfig }: Sa818ViewProps) {
     void scanSerialPorts();
   }, [scanSerialPorts]);
 
-  const isDirty = useMemo(
-    () => JSON.stringify(draft) !== JSON.stringify(config),
-    [draft, config]
-  );
+  const isDirty = useMemo(() => {
+    if (isAddingNew || !selectedRadio) return true;
+    return JSON.stringify(draft) !== JSON.stringify(toDraft(selectedRadio));
+  }, [draft, isAddingNew, selectedRadio]);
 
   const txCalc = useMemo(
     () => computeTxFrequency(draft.rxFrequency, draft.offset),
@@ -140,6 +237,12 @@ export function Sa818View({ host, config, onSaveConfig }: Sa818ViewProps) {
   );
 
   const validationError = useMemo(() => {
+    if (!draft.label.trim()) {
+      return 'Enter a Radio Label (e.g. SHARI UHF Node 1999).';
+    }
+    if (draft.aslNodeNumber.trim() && !/^\d{1,7}$/.test(draft.aslNodeNumber.trim())) {
+      return 'Associated ASL Node must be numeric (1–7 digits) or left unassigned.';
+    }
     if (!/^\/dev\/(ttyUSB\d+|ttyACM\d+|ttyAMA\d+|ttyS\d+|serial\d+)$/.test(draft.port.trim())) {
       return 'Serial port must be a valid device path (e.g. /dev/ttyUSB0, /dev/ttyAMA0, /dev/ttyS0).';
     }
@@ -164,10 +267,37 @@ export function Sa818View({ host, config, onSaveConfig }: Sa818ViewProps) {
 
   const cliPlan = useMemo(() => buildSa818CliArgs(draft), [draft]);
 
-  const updateDraft = (patch: Partial<Sa818Config>) => {
+  const updateDraft = (patch: Partial<Sa818RadioDraft>) => {
     setSavedNotice(false);
     setSaveError(null);
     setDraft((prev) => ({ ...prev, ...patch }));
+  };
+
+  const handleSelectRadio = (radio: Sa818RadioConfig) => {
+    setIsAddingNew(false);
+    setSelectedId(radio.id);
+    setConfirmDeleteId(null);
+    setSaveError(null);
+    setSavedNotice(false);
+  };
+
+  const handleStartAddNew = () => {
+    const next = buildNewRadioDraft(ports);
+    setIsAddingNew(true);
+    setConfirmDeleteId(null);
+    setDraft(next);
+    setSameTxRxTone(hasMatchedTxRxTone(next));
+    setUseCustomAslNode(false);
+    setSaveError(null);
+    setSavedNotice(false);
+  };
+
+  const handleCancelAddNew = () => {
+    if (radios.length === 0) return;
+    setIsAddingNew(false);
+    const target = radios.find((r) => r.id === selectedId) ?? radios[0];
+    setSelectedId(target.id);
+    setSaveError(null);
   };
 
   const handleBandSwitch = (nextBand: 'UHF' | 'VHF') => {
@@ -182,33 +312,75 @@ export function Sa818View({ host, config, onSaveConfig }: Sa818ViewProps) {
   };
 
   const handleApplyShariDefaults = () => {
-    const currentPort = draft.port || DEFAULT_SA818_CONFIG.port;
-    setDraft({
+    setDraft((prev) => ({
       ...DEFAULT_SA818_CONFIG,
-      port: currentPort,
-    });
+      port: prev.port || DEFAULT_SA818_CONFIG.port,
+      label: prev.label,
+      aslNodeNumber: prev.aslNodeNumber,
+      firmwareVersion: prev.firmwareVersion ?? null,
+      lastProgrammedAt: prev.lastProgrammedAt ?? null,
+    }));
     setSameTxRxTone(true);
     setSavedNotice(false);
     setSaveError(null);
   };
 
-  const handleSave = async () => {
+  const handleSave = async (): Promise<Sa818RadioConfig | null> => {
     if (validationError) {
       setSaveError(validationError);
-      return;
+      return null;
     }
     setSaving(true);
     setSaveError(null);
     try {
-      const res = await onSaveConfig(draft);
-      if (!res.ok) {
-        setSaveError(res.error ?? 'Failed to save SA818 settings.');
-        return;
+      if (isAddingNew || !selectedRadio) {
+        const res = await onAddRadio(draft);
+        if (!res.ok || !res.radio) {
+          setSaveError(res.error ?? 'Failed to add SA818 radio.');
+          return null;
+        }
+        setIsAddingNew(false);
+        setSelectedId(res.radio.id);
+        setSavedNotice(true);
+        window.setTimeout(() => setSavedNotice(false), 2400);
+        return res.radio;
+      }
+
+      const res = await onUpdateRadio(selectedRadio.id, draft);
+      if (!res.ok || !res.radio) {
+        setSaveError(res.error ?? 'Failed to save SA818 radio settings.');
+        return null;
       }
       setSavedNotice(true);
       window.setTimeout(() => setSavedNotice(false), 2400);
+      return res.radio;
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    setDeletingId(id);
+    setSaveError(null);
+    try {
+      const res = await onDeleteRadio(id);
+      if (!res.ok) {
+        setSaveError(res.error ?? 'Failed to delete SA818 radio.');
+        return;
+      }
+      setConfirmDeleteId(null);
+      if (selectedId === id) {
+        const remaining = radios.filter((r) => r.id !== id);
+        if (remaining.length > 0) {
+          setSelectedId(remaining[0].id);
+          setIsAddingNew(false);
+        } else {
+          setSelectedId(null);
+          setIsAddingNew(true);
+        }
+      }
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -223,12 +395,22 @@ export function Sa818View({ host, config, onSaveConfig }: Sa818ViewProps) {
       const res = await authFetch('/api/sa818/version', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ port: draft.port, speed: draft.speed }),
+        body: JSON.stringify({
+          radioId: selectedRadio?.id,
+          port: draft.port,
+          speed: draft.speed,
+        }),
       });
-      const data = (await res.json()) as Sa818CommandResult & { error?: string };
+      const data = (await res.json()) as Sa818CommandResult & {
+        radios?: Sa818RadioConfig[];
+        error?: string;
+      };
       setLastResult(data);
       if (data.version) {
-        setFirmwareVersion(data.version);
+        setDraft((prev) => ({ ...prev, firmwareVersion: data.version }));
+      }
+      if (Array.isArray(data.radios)) {
+        onSyncRadios(data.radios);
       }
       if (!res.ok && data.error) {
         setSaveError(data.error);
@@ -240,23 +422,23 @@ export function Sa818View({ host, config, onSaveConfig }: Sa818ViewProps) {
     }
   };
 
-  const handleProgramRadio = async () => {
-    if (validationError) {
-      setSaveError(validationError);
-      return;
-    }
-    setProgramming(true);
+  const runProgramRequest = async (target: Sa818RadioConfig) => {
+    setProgrammingId(target.id);
     setSaveError(null);
     try {
       const res = await authFetch('/api/sa818/program', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(draft),
+        body: JSON.stringify(target),
       });
-      const data = (await res.json()) as Sa818CommandResult & { config?: Sa818Config; error?: string };
+      const data = (await res.json()) as Sa818CommandResult & {
+        radio?: Sa818RadioConfig;
+        radios?: Sa818RadioConfig[];
+        error?: string;
+      };
       setLastResult(data);
-      if (data.config) {
-        await onSaveConfig(data.config);
+      if (Array.isArray(data.radios)) {
+        onSyncRadios(data.radios);
       }
       if (!res.ok || !data.ok) {
         setSaveError(data.error ?? 'SA818 programming returned an error.');
@@ -264,8 +446,28 @@ export function Sa818View({ host, config, onSaveConfig }: Sa818ViewProps) {
     } catch (err) {
       setSaveError(`SA818 programming failed: ${(err as Error).message}`);
     } finally {
-      setProgramming(false);
+      setProgrammingId(null);
     }
+  };
+
+  const handleProgramEditorRadio = async () => {
+    if (validationError) {
+      setSaveError(validationError);
+      return;
+    }
+    let targetRadio: Sa818RadioConfig | null = selectedRadio;
+    if (isAddingNew || !targetRadio) {
+      targetRadio = await handleSave();
+      if (!targetRadio) return;
+    } else {
+      targetRadio = { ...draft, id: targetRadio.id };
+    }
+    await runProgramRequest(targetRadio);
+  };
+
+  const handleProgramRowRadio = async (radio: Sa818RadioConfig) => {
+    handleSelectRadio(radio);
+    await runProgramRequest(radio);
   };
 
   const handleCopyCommands = async () => {
@@ -278,6 +480,8 @@ export function Sa818View({ host, config, onSaveConfig }: Sa818ViewProps) {
     }
   };
 
+  const detectedPortSet = useMemo(() => new Set(ports.map((p) => p.path)), [ports]);
+
   const portOptions = useMemo(() => {
     const map = new Map<string, Sa818SerialPort>();
     for (const p of ports) {
@@ -289,14 +493,225 @@ export function Sa818View({ host, config, onSaveConfig }: Sa818ViewProps) {
     return Array.from(map.values());
   }, [ports, draft.port]);
 
+  const programming = programmingId !== null;
+  const activeFirmware = draft.firmwareVersion ?? selectedRadio?.firmwareVersion ?? null;
+
   return (
     <div className="space-y-6">
-      {/* Header Action Bar */}
+      {/* SA818 Radios Directory Table */}
+      <section className="rounded-md border border-[#222B38] bg-[#11161D] overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
+          <div>
+            <h2 className="text-sm font-semibold text-[#EEF2F6]">SA818 Radios</h2>
+            <p className="mt-0.5 text-xs text-[#94A3B8] font-mono tabular-nums">
+              {radios.length} configured radio{radios.length === 1 ? '' : 's'} ·{' '}
+              {sa818Available === null
+                ? 'Checking sa818 CLI...'
+                : sa818Available
+                ? 'sa818 CLI detected'
+                : host.mode === 'live-debian'
+                ? 'sa818 CLI not found (install sa818 package)'
+                : 'Workbench preview'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void scanSerialPorts()}
+              disabled={scanningPorts}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${scanningPorts ? 'animate-spin' : ''}`} />
+              <span>{scanningPorts ? 'Scanning Ports...' : 'Scan Serial Ports'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleStartAddNew}
+              disabled={saving || programming}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>Add SA818 Radio</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-[#222B38] bg-[#0E131A] font-mono text-[11px] uppercase tracking-wider text-[#64748B]">
+                <th className="px-4 py-2.5 font-medium">Radio</th>
+                <th className="px-4 py-2.5 font-medium">Frequency</th>
+                <th className="px-4 py-2.5 font-medium">PL Tone</th>
+                <th className="px-4 py-2.5 font-medium">Serial Port</th>
+                <th className="px-4 py-2.5 font-medium">ASL Node</th>
+                <th className="px-4 py-2.5 font-medium text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#1E2734] text-xs">
+              {radios.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-5 py-6 text-center text-[#94A3B8]">
+                    No SA818 radios saved yet. Configure the form below and click{' '}
+                    <span className="font-medium text-[#EEF2F6]">Add Radio</span> to add your first
+                    SA818 / SHARI transceiver.
+                  </td>
+                </tr>
+              ) : (
+                radios.map((radio) => {
+                  const isSelected = !isAddingNew && selectedRadio?.id === radio.id;
+                  const rowTx = computeTxFrequency(radio.rxFrequency, radio.offset);
+                  const isSimplex = Math.abs(Number(radio.offset)) < 0.0001;
+                  const matchedNode = radio.aslNodeNumber
+                    ? aslNodeMap.get(radio.aslNodeNumber)
+                    : undefined;
+                  const portDetected = detectedPortSet.has(radio.port);
+                  const isRowProgramming = programmingId === radio.id;
+
+                  return (
+                    <tr
+                      key={radio.id}
+                      onClick={() => handleSelectRadio(radio)}
+                      className={`transition-colors cursor-pointer ${
+                        isSelected
+                          ? 'bg-[#16202C] border-l-2 border-l-[#38BDF8]'
+                          : 'hover:bg-[#141B24]'
+                      }`}
+                    >
+                      <td className="px-4 py-3 align-middle">
+                        <div className="font-medium text-[#EEF2F6]">{radio.label}</div>
+                        <div className="font-mono text-[11px] text-[#64748B]">
+                          {radio.band} · {radio.bandwidth === 0 ? '12.5 kHz' : '25 kHz'}
+                          {radio.firmwareVersion ? ` · ${radio.firmwareVersion}` : ''}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 align-middle font-mono tabular-nums">
+                        <div className="text-[#EEF2F6]">{radio.rxFrequency} MHz</div>
+                        <div className="text-[11px] text-[#94A3B8]">
+                          {isSimplex
+                            ? 'Simplex'
+                            : `TX ${rowTx.txLabel} (${Number(radio.offset) > 0 ? '+' : ''}${radio.offset})`}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 align-middle font-mono text-[#CBD5E1] tabular-nums">
+                        {formatPlToneSummary(radio)}
+                      </td>
+                      <td className="px-4 py-3 align-middle font-mono">
+                        <div className="text-[#EEF2F6]">{radio.port}</div>
+                        <div className="text-[11px] text-[#94A3B8] tabular-nums">
+                          {radio.speed} bps
+                          {ports.length > 0 && (
+                            <span
+                              className={
+                                portDetected ? 'ml-1.5 text-[#22C55E]' : 'ml-1.5 text-[#64748B]'
+                              }
+                            >
+                              · {portDetected ? 'Detected' : 'Not present'}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 align-middle font-mono">
+                        {radio.aslNodeNumber ? (
+                          <>
+                            <div className="text-[#38BDF8] tabular-nums">
+                              Node {radio.aslNodeNumber}
+                            </div>
+                            <div className="text-[11px] text-[#94A3B8]">
+                              {matchedNode
+                                ? `${
+                                    matchedNode.rxChannel === 'simpleusb'
+                                      ? 'SimpleUSB'
+                                      : matchedNode.rxChannel === 'usbradio'
+                                      ? 'USBRadio'
+                                      : matchedNode.rxChannel === 'dahdi-pseudo'
+                                      ? 'DAHDI Pseudo'
+                                      : 'USRP'
+                                  }${matchedNode.label ? ` · ${matchedNode.label}` : ''}`
+                                : 'Custom ASL Node'}
+                            </div>
+                          </>
+                        ) : (
+                          <span className="text-[#64748B]">Unassigned</span>
+                        )}
+                      </td>
+                      <td
+                        className="px-4 py-3 align-middle text-right whitespace-nowrap"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleSelectRadio(radio)}
+                            className={`rounded border px-2.5 py-1 text-[11px] font-medium cursor-pointer ${
+                              isSelected
+                                ? 'border-[#38BDF8] bg-[#17202D] text-[#38BDF8]'
+                                : 'border-[#222B38] bg-[#0B0F14] text-[#CBD5E1] hover:border-[#38BDF8]'
+                            }`}
+                          >
+                            {isSelected ? 'Editing' : 'Edit'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={programming || checkingVersion}
+                            onClick={() => void handleProgramRowRadio(radio)}
+                            className="inline-flex items-center gap-1 rounded border border-[#0284C7]/60 bg-[#0C2438] px-2.5 py-1 text-[11px] font-medium text-[#38BDF8] hover:border-[#38BDF8] disabled:opacity-40 cursor-pointer"
+                          >
+                            <Radio
+                              className={`h-3 w-3 ${isRowProgramming ? 'animate-pulse' : ''}`}
+                            />
+                            <span>{isRowProgramming ? 'Programming...' : 'Program'}</span>
+                          </button>
+                          {confirmDeleteId === radio.id ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={deletingId === radio.id}
+                                onClick={() => void handleDelete(radio.id)}
+                                className="rounded border border-[#DC2626] bg-[#261114] px-2 py-1 text-[11px] font-medium text-[#FCA5A5] hover:bg-[#DC2626]/30 disabled:opacity-50 cursor-pointer"
+                              >
+                                {deletingId === radio.id ? '...' : 'Confirm'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="rounded border border-[#222B38] bg-[#0B0F14] px-1.5 py-1 text-[11px] text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
+                                aria-label="Cancel delete"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={programming}
+                              onClick={() => setConfirmDeleteId(radio.id)}
+                              title={`Delete ${radio.label}`}
+                              aria-label={`Delete ${radio.label}`}
+                              className="rounded border border-[#222B38] bg-[#0B0F14] p-1.5 text-[#94A3B8] hover:border-[#EF4444] hover:text-[#FCA5A5] disabled:opacity-40 cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Active Radio Programmer Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-md border border-[#222B38] bg-[#11161D] px-5 py-4">
         <div>
-          <h2 className="text-sm font-semibold text-[#EEF2F6]">
-            SA818 Radio Programmer (SHARI / AllStarLink 3)
-          </h2>
+          <h3 className="text-sm font-semibold text-[#EEF2F6]">
+            {isAddingNew
+              ? 'New SA818 Radio Profile'
+              : `Editing: ${selectedRadio?.label ?? draft.label}`}
+          </h3>
           <p className="mt-0.5 text-xs text-[#94A3B8]">
             Graphical programmer modeled on{' '}
             <span className="font-mono text-[#CBD5E1]">sa818-menu</span> using the ASL3{' '}
@@ -305,7 +720,18 @@ export function Sa818View({ host, config, onSaveConfig }: Sa818ViewProps) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {isDirty && (
+          {isAddingNew && radios.length > 0 && (
+            <button
+              type="button"
+              onClick={handleCancelAddNew}
+              disabled={saving || programming}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs font-medium text-[#94A3B8] hover:text-[#EEF2F6] disabled:opacity-40 whitespace-nowrap cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+              <span>Cancel</span>
+            </button>
+          )}
+          {!isAddingNew && isDirty && (
             <span className="font-mono text-[11px] text-[#F59E0B] whitespace-nowrap">
               Unsaved edits
             </span>
@@ -331,41 +757,43 @@ export function Sa818View({ host, config, onSaveConfig }: Sa818ViewProps) {
             className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3.5 py-2 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] disabled:opacity-50 whitespace-nowrap cursor-pointer"
           >
             <Save className="h-3.5 w-3.5" />
-            <span>{saving ? 'Saving...' : 'Save Settings'}</span>
+            <span>
+              {saving ? 'Saving...' : isAddingNew ? 'Add Radio' : 'Save Settings'}
+            </span>
           </button>
           <button
             type="button"
-            onClick={() => void handleProgramRadio()}
+            onClick={() => void handleProgramEditorRadio()}
             disabled={programming || checkingVersion || Boolean(validationError)}
             className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 whitespace-nowrap cursor-pointer"
           >
             <Radio className={`h-3.5 w-3.5 ${programming ? 'animate-pulse' : ''}`} />
-            <span>{programming ? 'Programming SA818...' : 'Program SA818 Radio'}</span>
+            <span>
+              {programming
+                ? 'Programming SA818...'
+                : isAddingNew
+                ? 'Add & Program SA818'
+                : 'Program SA818 Radio'}
+            </span>
           </button>
         </div>
       </div>
 
-      {/* Write-Only & Environment Notice */}
+      {/* Write-Only Notice */}
       <div className="flex flex-wrap items-start justify-between gap-3 rounded-md border border-[#222B38] bg-[#0E141C] px-4 py-3 text-xs text-[#94A3B8]">
         <div className="flex items-start gap-2.5 min-w-0">
           <Cpu className="mt-0.5 h-4 w-4 shrink-0 text-[#38BDF8]" />
           <div>
             <span className="font-medium text-[#EEF2F6]">SA818 modules are write-only:</span>{' '}
-            The NiceRF SA818-V / SA818-U transceiver cannot be read back over UART. Saved settings
-            below represent the profile that will be written to the module when you click{' '}
-            <span className="font-medium text-[#CBD5E1]">Program SA818 Radio</span>.
+            The NiceRF SA818-V / SA818-U transceiver cannot be read back over UART. Saved profiles
+            in the table above represent the exact configuration written to each module.
           </div>
         </div>
-        <span className="font-mono text-[11px] text-[#CBD5E1] shrink-0">
-          CLI:{' '}
-          {sa818Available === null
-            ? 'Checking...'
-            : sa818Available
-            ? 'sa818 detected'
-            : host.mode === 'live-debian'
-            ? 'sa818 not found (install sa818 package)'
-            : 'Workbench preview'}
-        </span>
+        {selectedRadio?.lastProgrammedAt && !isAddingNew && (
+          <span className="font-mono text-[11px] text-[#CBD5E1] shrink-0">
+            Last programmed: {new Date(selectedRadio.lastProgrammedAt).toLocaleString()}
+          </span>
+        )}
       </div>
 
       {(validationError || saveError) && (
@@ -382,25 +810,16 @@ export function Sa818View({ host, config, onSaveConfig }: Sa818ViewProps) {
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left Column: Radio Programming Form (7 cols) */}
         <div className="space-y-6 lg:col-span-7">
-          {/* Serial Connection Card */}
+          {/* Radio Identity & Serial Connection Card */}
           <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E2734] pb-3">
               <div className="flex items-center gap-2">
                 <Usb className="h-4 w-4 text-[#38BDF8]" />
                 <h3 className="text-sm font-semibold text-[#EEF2F6]">
-                  Serial Interface &amp; Module Handshake
+                  Radio Identity, ASL Node &amp; Serial Interface
                 </h3>
               </div>
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void scanSerialPorts()}
-                  disabled={scanningPorts}
-                  className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] disabled:opacity-50 cursor-pointer"
-                >
-                  <RefreshCw className={`h-3 w-3 ${scanningPorts ? 'animate-spin' : ''}`} />
-                  <span>{scanningPorts ? 'Scanning...' : 'Scan Serial Ports'}</span>
-                </button>
                 <button
                   type="button"
                   onClick={() => void handleCheckVersion()}
@@ -410,6 +829,74 @@ export function Sa818View({ host, config, onSaveConfig }: Sa818ViewProps) {
                   <Cpu className="h-3 w-3" />
                   <span>{checkingVersion ? 'Checking...' : 'Check Firmware'}</span>
                 </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs text-[#94A3B8]">Radio Name / Label</label>
+                <input
+                  type="text"
+                  value={draft.label}
+                  onChange={(e) => updateDraft({ label: e.target.value.slice(0, 48) })}
+                  placeholder="e.g. SHARI UHF Node 1999"
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-[#94A3B8]">Associated ASL Node</label>
+                <select
+                  value={
+                    useCustomAslNode
+                      ? '__custom__'
+                      : draft.aslNodeNumber && aslNodeMap.has(draft.aslNodeNumber)
+                      ? draft.aslNodeNumber
+                      : draft.aslNodeNumber
+                      ? '__custom__'
+                      : ''
+                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val === '__custom__') {
+                      setUseCustomAslNode(true);
+                    } else {
+                      setUseCustomAslNode(false);
+                      updateDraft({ aslNodeNumber: val });
+                    }
+                  }}
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  <option value="">Unassigned</option>
+                  {aslNodes.map((node) => (
+                    <option key={node.nodeNumber} value={node.nodeNumber}>
+                      Node {node.nodeNumber} —{' '}
+                      {node.rxChannel === 'simpleusb'
+                        ? 'SimpleUSB (SHARI)'
+                        : node.rxChannel === 'usbradio'
+                        ? 'USBRadio'
+                        : node.rxChannel === 'dahdi-pseudo'
+                        ? 'DAHDI Pseudo'
+                        : 'USRP'}
+                      {node.label ? ` (${node.label})` : ''}
+                    </option>
+                  ))}
+                  <option value="__custom__">Custom ASL Node Number...</option>
+                </select>
+                {(useCustomAslNode ||
+                  (draft.aslNodeNumber && !aslNodeMap.has(draft.aslNodeNumber))) && (
+                  <input
+                    type="text"
+                    value={draft.aslNodeNumber}
+                    onChange={(e) =>
+                      updateDraft({
+                        aslNodeNumber: e.target.value.replace(/[^0-9]/g, '').slice(0, 7),
+                      })
+                    }
+                    placeholder="Enter ASL node # (e.g. 1999)"
+                    className="mt-2 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                  />
+                )}
               </div>
             </div>
 
@@ -461,8 +948,8 @@ export function Sa818View({ host, config, onSaveConfig }: Sa818ViewProps) {
               </div>
               <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] px-3 py-2 font-mono text-[11px] text-[#94A3B8]">
                 <span className="text-[#64748B]">Detected Firmware: </span>
-                <span className={firmwareVersion ? 'text-[#22C55E]' : 'text-[#CBD5E1]'}>
-                  {firmwareVersion ?? 'Not queried yet'}
+                <span className={activeFirmware ? 'text-[#22C55E]' : 'text-[#CBD5E1]'}>
+                  {activeFirmware ?? 'Not queried yet'}
                 </span>
               </div>
             </div>
