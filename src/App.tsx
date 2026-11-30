@@ -174,6 +174,7 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [deployingConfigs, setDeployingConfigs] = useState(false);
+  const [addAslNodeTrigger, setAddAslNodeTrigger] = useState(0);
 
   const showNotice = useCallback((message: string) => {
     setNotice(message);
@@ -423,7 +424,8 @@ export default function App() {
       body: JSON.stringify(bridge),
     });
     if (!res.ok) {
-      showNotice('Failed to add bridge');
+      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      showNotice(body.error ?? 'Failed to add bridge');
       return;
     }
     const created = (await res.json()) as BridgeConfig;
@@ -1483,6 +1485,11 @@ export default function App() {
                     onDeleteBridge={handleDeleteBridge}
                     onStopDisabledInstances={handleStopDisabledInstances}
                     onDeployConfigs={handleDeployConfigs}
+                    onNavigateToAddAslNode={() => {
+                      setActiveTab('advanced');
+                      setAdvancedSubTab('asl-config');
+                      setAddAslNodeTrigger((n) => n + 1);
+                    }}
                   />
                 )}
 
@@ -1533,6 +1540,7 @@ export default function App() {
                         station={snapshot.station}
                         bridges={snapshot.bridges}
                         allstar={snapshot.allstar}
+                        autoAddNodeTrigger={addAslNodeTrigger}
                         onSaveAllStar={handleSaveAllStar}
                         onDeployAllStar={handleDeployAllStar}
                       />

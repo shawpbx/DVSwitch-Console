@@ -21,6 +21,7 @@ export interface StationIdentity {
   longitude: number;
   rxFrequency: number;
   txFrequency: number;
+  brandmeisterPassword?: string;
   configured?: boolean;
 }
 

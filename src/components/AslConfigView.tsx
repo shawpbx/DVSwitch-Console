@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
   Check,
+  CheckCircle2,
   Eye,
   EyeOff,
+  Loader2,
   PhoneCall,
   Plus,
   Radio,
@@ -12,6 +14,7 @@ import {
   RotateCcw,
   Save,
   Shield,
+  ShieldCheck,
   Trash2,
   Usb,
 } from 'lucide-react';
@@ -42,8 +45,25 @@ interface AslConfigViewProps {
   station: StationIdentity;
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
+  autoAddNodeTrigger?: number;
   onSaveAllStar: (config: AllStarConfig) => Promise<{ ok: boolean; error?: string }>;
   onDeployAllStar: (restartAsterisk?: boolean) => Promise<DeployConfigResult | null>;
+}
+
+function classifyAslNodeNumber(raw: string): {
+  clean: string;
+  numeric: number;
+  kind: 'placeholder' | 'private' | 'public';
+} {
+  const clean = raw.replace(/\D/g, '').trim();
+  const numeric = clean ? Number(clean) : 0;
+  if (!clean || !Number.isInteger(numeric) || numeric <= 0) {
+    return { clean: clean || '0000', numeric: 0, kind: 'placeholder' };
+  }
+  if (numeric < 2000) {
+    return { clean, numeric, kind: 'private' };
+  }
+  return { clean, numeric, kind: 'public' };
 }
 
 const DUPLEX_OPTIONS: { value: AslDuplexMode; label: string }[] = [
@@ -108,6 +128,7 @@ export function AslConfigView({
   station,
   bridges,
   allstar,
+  autoAddNodeTrigger = 0,
   onSaveAllStar,
   onDeployAllStar,
 }: AslConfigViewProps) {
@@ -123,11 +144,18 @@ export function AslConfigView({
   const [savedFeedback, setSavedFeedback] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [deployResult, setDeployResult] = useState<DeployConfigResult | null>(null);
+  const [verifyingNode, setVerifyingNode] = useState(false);
+  const [verifyFeedback, setVerifyFeedback] = useState<{
+    key: string;
+    verified: boolean;
+    message: string;
+  } | null>(null);
   const [soundCards, setSoundCards] = useState<AslSoundCard[]>([]);
   const [soundCardsScanned, setSoundCardsScanned] = useState(false);
   const [scanningSoundCards, setScanningSoundCards] = useState(false);
   const [soundCardsMessage, setSoundCardsMessage] = useState<string | null>(null);
   const [soundCardsRaw, setSoundCardsRaw] = useState<string>('');
+  const lastAutoAddTriggerRef = useRef(0);
 
   useEffect(() => {
     const next = normalizeDraft(allstar);
@@ -137,10 +165,65 @@ export function AslConfigView({
     );
   }, [allstar]);
 
+  useEffect(() => {
+    if (!autoAddNodeTrigger || autoAddNodeTrigger <= lastAutoAddTriggerRef.current) {
+      return;
+    }
+    lastAutoAddTriggerRef.current = autoAddNodeTrigger;
+    const currentNodes = getAllStarNodes(draft);
+    const existingPlaceholder = currentNodes.find(
+      (n) => classifyAslNodeNumber(n.nodeNumber).kind === 'placeholder'
+    );
+    if (existingPlaceholder) {
+      setSelectedNodeId(existingPlaceholder.id);
+      setSaveError(null);
+      setVerifyFeedback(null);
+      return;
+    }
+    const newId = `asl-node-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const freePorts = suggestNextFreeUsrpPorts(bridges, currentNodes);
+    const newNode: AllStarNodeConfig = {
+      id: newId,
+      label: 'New ASL Node',
+      nodeNumber: '0000',
+      nodePassword: '',
+      registrationServer: currentNodes[0]?.registrationServer || 'register.allstarlink.org',
+      enableHttpRegistration: false,
+      rxChannel: 'usrp',
+      usrpTxPort: freePorts.usrpTxPort,
+      usrpRxPort: freePorts.usrpRxPort,
+      duplex: 0,
+      idRecording: `|i${station.callsign}/R`,
+      idTimeSec: 540,
+      politeIdMs: 30000,
+      hangTimeMs: 100,
+      txTimeoutSec: 180,
+      statpostEnabled: true,
+      statpostUrl: 'http://stats.allstarlink.org/uhandler',
+    };
+    setDraft((prev) => {
+      const prevNodes = getAllStarNodes(prev);
+      if (prevNodes.some((n) => classifyAslNodeNumber(n.nodeNumber).kind === 'placeholder')) {
+        return prev;
+      }
+      return normalizeDraft({
+        ...prev,
+        nodes: [...prevNodes, newNode],
+      });
+    });
+    setSelectedNodeId(newId);
+    setSaveError(null);
+    setVerifyFeedback(null);
+  }, [autoAddNodeTrigger, bridges, draft, station.callsign]);
+
   const nodes = useMemo(() => getAllStarNodes(draft), [draft]);
   const selectedNode = useMemo(
     () => nodes.find((n) => n.id === selectedNodeId) ?? nodes[0],
     [nodes, selectedNodeId]
+  );
+  const selectedNodeClass = useMemo(
+    () => classifyAslNodeNumber(selectedNode.nodeNumber),
+    [selectedNode.nodeNumber]
   );
 
   const isDirty = useMemo(
@@ -151,12 +234,21 @@ export function AslConfigView({
   const nodeValidation = useMemo(() => {
     const counts = new Map<string, number>();
     const emptyIds = new Set<string>();
+    const zeroIds = new Set<string>();
+    const missingPublicPasswordIds = new Set<string>();
     for (const n of nodes) {
       const clean = n.nodeNumber.replace(/\D/g, '').trim();
+      const numeric = clean ? Number(clean) : 0;
       if (!clean) {
         emptyIds.add(n.id);
+      } else if (!Number.isInteger(numeric) || numeric <= 0) {
+        zeroIds.add(n.id);
       } else {
-        counts.set(clean, (counts.get(clean) ?? 0) + 1);
+        const canonical = String(numeric);
+        counts.set(canonical, (counts.get(canonical) ?? 0) + 1);
+        if (numeric >= 2000 && !n.nodePassword.trim()) {
+          missingPublicPasswordIds.add(n.id);
+        }
       }
     }
     const duplicateNumbers = new Set(
@@ -168,13 +260,28 @@ export function AslConfigView({
     if (emptyIds.size > 0) {
       messages.push('Every ASL3 node must have a numeric node number before saving or deploying.');
     }
+    if (zeroIds.size > 0) {
+      messages.push(
+        'Default node number 0000 must be changed to a private node (0001–1999) or your registered public AllStarLink node (2000+) before saving.'
+      );
+    }
     for (const dup of duplicateNumbers) {
       messages.push(
         `Duplicate node number ${dup}: multiple nodes cannot share /etc/asterisk/rpt.d/${getAslNodeFileName(dup)}.`
       );
     }
+    for (const n of nodes) {
+      if (missingPublicPasswordIds.has(n.id)) {
+        const clean = n.nodeNumber.replace(/\D/g, '').trim();
+        messages.push(
+          `Public AllStarLink node ${clean} (2000+) requires your AllStarLink portal node password so ownership can be verified with the registration server before saving.`
+        );
+      }
+    }
     return {
       emptyIds,
+      zeroIds,
+      missingPublicPasswordIds,
       duplicateNumbers,
       messages,
       hasErrors: messages.length > 0,
@@ -201,6 +308,7 @@ export function AslConfigView({
     alsoUpdateEchoAstNode?: { from: string; to: string }
   ) => {
     setSavedFeedback(false);
+    setSaveError(null);
     setDraft((prev) => {
       const currentNodes = getAllStarNodes(prev);
       const nextNodes = updater(currentNodes);
@@ -232,6 +340,59 @@ export function AslConfigView({
       (curr) => curr.map((n) => (n.id === selectedNode.id ? { ...n, ...patch } : n)),
       echoSync
     );
+  };
+
+  const selectedVerifyKey = `${selectedNode.id}|${selectedNode.nodeNumber.trim()}|${selectedNode.nodePassword}|${selectedNode.registrationServer.trim()}|${draft.iaxPort}`;
+  const activeVerifyFeedback =
+    verifyFeedback && verifyFeedback.key === selectedVerifyKey ? verifyFeedback : null;
+
+  const handleVerifySelectedNode = async () => {
+    if (selectedNodeClass.kind !== 'public') return;
+    if (!selectedNode.nodePassword.trim()) {
+      setVerifyFeedback({
+        key: selectedVerifyKey,
+        verified: false,
+        message: 'Enter your AllStarLink portal node password before verifying.',
+      });
+      return;
+    }
+    setVerifyingNode(true);
+    setSaveError(null);
+    try {
+      const res = await authFetch('/api/allstar/verify-node', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          nodeNumber: selectedNode.nodeNumber,
+          nodePassword: selectedNode.nodePassword,
+          registrationServer: selectedNode.registrationServer,
+          iaxPort: draft.iaxPort,
+        }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        verified?: boolean;
+        message?: string;
+        error?: string;
+      };
+      setVerifyFeedback({
+        key: selectedVerifyKey,
+        verified: Boolean(res.ok && body.verified),
+        message:
+          body.message ??
+          body.error ??
+          (res.ok
+            ? `Node ${selectedNodeClass.clean} verified with AllStarLink registration server.`
+            : 'AllStarLink node verification failed.'),
+      });
+    } catch {
+      setVerifyFeedback({
+        key: selectedVerifyKey,
+        verified: false,
+        message: 'Unable to reach backend verification endpoint.',
+      });
+    } finally {
+      setVerifyingNode(false);
+    }
   };
 
   const handleScanSoundCards = async () => {
@@ -345,21 +506,12 @@ export function AslConfigView({
   };
 
   const handleAddNode = () => {
-    const usedNums = new Set(nodes.map((n) => n.nodeNumber.trim()));
-    const numericNodes = nodes
-      .map((n) => Number(n.nodeNumber))
-      .filter((num) => Number.isInteger(num) && num > 0);
-    let nextNum = numericNodes.length > 0 ? Math.max(...numericNodes) + 1 : 1999;
-    while (usedNums.has(String(nextNum))) {
-      nextNum += 1;
-    }
-
     const freePorts = suggestNextFreeUsrpPorts(bridges, nodes);
     const newId = `asl-node-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const newNode: AllStarNodeConfig = {
       id: newId,
-      label: `Node ${nodes.length + 1}`,
-      nodeNumber: String(nextNum),
+      label: 'New ASL Node',
+      nodeNumber: '0000',
       nodePassword: '',
       registrationServer: selectedNode.registrationServer || 'register.allstarlink.org',
       enableHttpRegistration: false,
@@ -377,6 +529,7 @@ export function AslConfigView({
     };
 
     setSaveError(null);
+    setVerifyFeedback(null);
     applyNodesUpdate((curr) => [...curr, newNode]);
     setSelectedNodeId(newId);
   };
@@ -648,10 +801,14 @@ export function AslConfigView({
             <tbody className="divide-y divide-[#1A222E]">
               {nodes.map((node, index) => {
                 const isSelected = node.id === selectedNode.id;
+                const nodeInfo = classifyAslNodeNumber(node.nodeNumber);
                 const cleanNum = node.nodeNumber.replace(/\D/g, '').trim();
+                const canonicalNum = nodeInfo.numeric > 0 ? String(nodeInfo.numeric) : '';
                 const isNodeInvalid =
                   nodeValidation.emptyIds.has(node.id) ||
-                  (cleanNum !== '' && nodeValidation.duplicateNumbers.has(cleanNum));
+                  nodeValidation.zeroIds.has(node.id) ||
+                  nodeValidation.missingPublicPasswordIds.has(node.id) ||
+                  (canonicalNum !== '' && nodeValidation.duplicateNumbers.has(canonicalNum));
                 const nodeHasConflict = usrpConflicts.some((c) => c.nodeId === node.id);
                 return (
                   <tr
@@ -666,19 +823,21 @@ export function AslConfigView({
                         isNodeInvalid ? 'text-[#FCA5A5]' : 'text-[#38BDF8]'
                       }`}
                     >
-                      {cleanNum || 'Missing'}
+                      {cleanNum || '0000'}
                     </td>
                     <td className="px-4 py-2.5 text-[#EEF2F6]">
                       {node.label?.trim() || (index === 0 ? 'Primary Node' : `Node ${index + 1}`)}
                     </td>
                     <td className="px-4 py-2.5 font-mono text-[11px] tabular-nums">
-                      {cleanNum ? (
+                      {nodeInfo.kind === 'placeholder' ? (
+                        <span className="text-[#EF4444]">Set node # (0001–1999 or 2000+)</span>
+                      ) : (
                         <span className={isNodeInvalid ? 'text-[#EF4444]' : 'text-[#94A3B8]'}>
                           {getAslNodeFileName(cleanNum)}
-                          {nodeValidation.duplicateNumbers.has(cleanNum) ? ' (Duplicate)' : ''}
+                          {canonicalNum && nodeValidation.duplicateNumbers.has(canonicalNum)
+                            ? ' (Duplicate)'
+                            : ''}
                         </span>
-                      ) : (
-                        <span className="text-[#EF4444]">Enter node #</span>
                       )}
                     </td>
                     <td className="px-4 py-2.5 font-mono tabular-nums">
@@ -693,12 +852,14 @@ export function AslConfigView({
                       Mode {node.duplex}
                     </td>
                     <td className="px-4 py-2.5 font-mono text-[11px]">
-                      {node.enableHttpRegistration ? (
-                        <span className={node.nodePassword.trim() ? 'text-[#22C55E]' : 'text-[#F59E0B]'}>
-                          {node.nodePassword.trim() ? 'Configured' : 'Password needed'}
-                        </span>
+                      {nodeInfo.kind === 'placeholder' ? (
+                        <span className="text-[#EF4444]">Placeholder (0000)</span>
+                      ) : nodeInfo.kind === 'private' ? (
+                        <span className="text-[#64748B]">Private (0001–1999)</span>
+                      ) : node.nodePassword.trim() ? (
+                        <span className="text-[#22C55E]">Public · Verify on save</span>
                       ) : (
-                        <span className="text-[#64748B]">Private / Local</span>
+                        <span className="text-[#F59E0B]">Public · Password required</span>
                       )}
                     </td>
                     <td
@@ -760,11 +921,35 @@ export function AslConfigView({
                 value={selectedNode.nodeNumber}
                 onChange={(e) => {
                   const num = e.target.value.replace(/\D/g, '').slice(0, 7);
-                  updateSelectedNode({ nodeNumber: num });
+                  const numericVal = num ? Number(num) : 0;
+                  updateSelectedNode({
+                    nodeNumber: num,
+                    enableHttpRegistration:
+                      numericVal >= 2000
+                        ? true
+                        : numericVal > 0 && numericVal < 2000
+                        ? false
+                        : selectedNode.enableHttpRegistration,
+                  });
                 }}
-                placeholder="e.g. 50001 or 1999"
+                placeholder="0001–1999 (private) or 2000+ (public)"
                 className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
               />
+              <p
+                className={`mt-1 text-[11px] ${
+                  selectedNodeClass.kind === 'placeholder'
+                    ? 'text-[#FCA5A5]'
+                    : selectedNodeClass.kind === 'private'
+                    ? 'text-[#94A3B8]'
+                    : 'text-[#38BDF8]'
+                }`}
+              >
+                {selectedNodeClass.kind === 'placeholder'
+                  ? 'Placeholder 0000: enter 0001–1999 (private) or 2000+ (public ASL node).'
+                  : selectedNodeClass.kind === 'private'
+                  ? 'Private node (0001–1999): local only, no AllStarLink server verification required.'
+                  : 'Public node (2000+): verified against AllStarLink registration server before saving.'}
+              </p>
             </div>
 
             <div>
@@ -1226,13 +1411,17 @@ export function AslConfigView({
               <label className="inline-flex items-center gap-2.5 text-xs font-medium text-[#EEF2F6] cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={selectedNode.enableHttpRegistration}
+                  checked={selectedNodeClass.kind === 'public' ? true : selectedNode.enableHttpRegistration}
+                  disabled={selectedNodeClass.kind === 'public'}
                   onChange={(e) =>
                     updateSelectedNode({ enableHttpRegistration: e.target.checked })
                   }
                   className="h-4 w-4 accent-[#0284C7]"
                 />
-                <span>Enable ASL3 HTTP Node Registration for Node {selectedNode.nodeNumber || '—'}</span>
+                <span>
+                  Enable ASL3 HTTP Node Registration for Node {selectedNode.nodeNumber || '0000'}
+                  {selectedNodeClass.kind === 'public' ? ' (Required for Public Nodes 2000+)' : ''}
+                </span>
               </label>
               <span className="font-mono text-[11px] text-[#94A3B8]">
                 /etc/asterisk/rpt_http_registrations.conf
@@ -1241,12 +1430,20 @@ export function AslConfigView({
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className="block text-xs text-[#94A3B8]">ASL Node Password</label>
+                <label className="block text-xs text-[#94A3B8]">
+                  ASL Node Password
+                  {selectedNodeClass.kind === 'public' && (
+                    <span className="ml-1 text-[#38BDF8]">*</span>
+                  )}
+                </label>
                 <div className="relative mt-1.5">
                   <input
                     type={showAslPwd ? 'text' : 'password'}
+                    autoComplete="new-password"
                     value={selectedNode.nodePassword}
-                    disabled={!selectedNode.enableHttpRegistration}
+                    disabled={
+                      selectedNodeClass.kind !== 'public' && !selectedNode.enableHttpRegistration
+                    }
                     onChange={(e) => updateSelectedNode({ nodePassword: e.target.value })}
                     placeholder="AllStarLink portal node password"
                     className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] py-2 pl-3 pr-9 font-mono text-xs text-[#EEF2F6] disabled:opacity-40 focus:border-[#38BDF8] focus:outline-none"
@@ -1266,12 +1463,56 @@ export function AslConfigView({
                 <input
                   type="text"
                   value={selectedNode.registrationServer}
-                  disabled={!selectedNode.enableHttpRegistration}
+                  disabled={
+                    selectedNodeClass.kind !== 'public' && !selectedNode.enableHttpRegistration
+                  }
                   onChange={(e) => updateSelectedNode({ registrationServer: e.target.value })}
                   className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] disabled:opacity-40 focus:border-[#38BDF8] focus:outline-none"
                 />
               </div>
             </div>
+
+            {selectedNodeClass.kind === 'public' && (
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#1E2734] pt-3">
+                <div className="text-[11px] text-[#94A3B8]">
+                  Public nodes (2000+) are verified with{' '}
+                  <span className="font-mono text-[#CBD5E1]">
+                    {selectedNode.registrationServer || 'register.allstarlink.org'}
+                  </span>{' '}
+                  to confirm ownership before saving.
+                </div>
+                <button
+                  type="button"
+                  disabled={verifyingNode || !selectedNode.nodePassword.trim()}
+                  onClick={() => void handleVerifySelectedNode()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8] disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {verifyingNode ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                  )}
+                  <span>{verifyingNode ? 'Verifying...' : 'Verify Node Ownership'}</span>
+                </button>
+              </div>
+            )}
+
+            {activeVerifyFeedback && (
+              <div
+                className={`flex items-center gap-2 rounded-md border px-3 py-2 text-xs font-mono ${
+                  activeVerifyFeedback.verified
+                    ? 'border-[#22C55E]/40 bg-[#0D2115] text-[#86EFAC]'
+                    : 'border-[#DC2626]/50 bg-[#261114] text-[#FCA5A5]'
+                }`}
+              >
+                {activeVerifyFeedback.verified ? (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-[#22C55E]" />
+                ) : (
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-[#EF4444]" />
+                )}
+                <span>{activeVerifyFeedback.message}</span>
+              </div>
+            )}
           </div>
 
           {/* Timers & Statpost */}

@@ -31,6 +31,9 @@ import {
   getAnalogBridgeUnitName,
   getAslNodeFileName,
   getBridgeInstanceSlug,
+  getP25GatewayFileName,
+  getP25GatewayUnitName,
+  getP25StartupTalkgroup,
   getYsfGatewayFileName,
   getYsfGatewayUnitName,
   getYsfStartupReflector,
@@ -79,6 +82,7 @@ interface AnalogBridgeViewProps {
   onDeleteBridge: (id: string) => Promise<void>;
   onStopDisabledInstances?: () => Promise<void>;
   onDeployConfigs: () => Promise<DeployConfigResult | null>;
+  onNavigateToAddAslNode?: () => void;
 }
 
 const USRP_AUDIO_MODES: AnalogAudioMode[] = [
@@ -128,6 +132,7 @@ export function AnalogBridgeView({
   onDeleteBridge,
   onStopDisabledInstances,
   onDeployConfigs,
+  onNavigateToAddAslNode,
 }: AnalogBridgeViewProps) {
   const selectedBridge =
     bridges.find((b) => b.id === selectedBridgeId) ?? bridges[0];
@@ -137,6 +142,7 @@ export function AnalogBridgeView({
   const [newInstanceTarget, setNewInstanceTarget] = useState<AslTargetMode>(
     localAslEnabled ? 'local' : 'remote'
   );
+  const [noFreeNodeAlert, setNoFreeNodeAlert] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [deployReport, setDeployReport] = useState<DeployConfigResult | null>(null);
@@ -240,6 +246,32 @@ export function AnalogBridgeView({
   };
 
   const localAslNodes = useMemo(() => getAllStarNodes(allstar), [allstar]);
+
+  const assignedLocalNodeNums = useMemo(
+    () =>
+      new Set(
+        bridges
+          .filter((b) => isLocalAslBridge(b))
+          .map((b) => (b.aslNodeNumber ?? '').replace(/\D/g, '').trim())
+          .filter((num) => num !== '' && Number(num) > 0)
+      ),
+    [bridges]
+  );
+
+  const freeLocalAslNodes = useMemo(
+    () =>
+      localAslNodes.filter((n) => {
+        const clean = n.nodeNumber.replace(/\D/g, '').trim();
+        return clean !== '' && Number(clean) > 0 && !assignedLocalNodeNums.has(clean);
+      }),
+    [localAslNodes, assignedLocalNodeNums]
+  );
+
+  useEffect(() => {
+    if (freeLocalAslNodes.length > 0 || newInstanceTarget === 'remote') {
+      setNoFreeNodeAlert(false);
+    }
+  }, [freeLocalAslNodes.length, newInstanceTarget]);
 
   const matchedLocalAslNode = useMemo<AllStarNodeConfig | undefined>(() => {
     if (!effectiveDraft) return undefined;
@@ -426,17 +458,14 @@ export function AnalogBridgeView({
     const defaults = MODE_PORT_DEFAULTS[newInstanceMode];
     const { tlvRxPort, tlvTxPort } = generateFreeTlvPorts(newInstanceMode);
     const isLocal = newInstanceTarget === 'local';
-    const assignedLocalNodeNums = new Set(
-      bridges
-        .filter((b) => isLocalAslBridge(b))
-        .map((b) => (b.aslNodeNumber ?? '').trim())
-        .filter(Boolean)
-    );
+
+    if (isLocal && freeLocalAslNodes.length === 0) {
+      setNoFreeNodeAlert(true);
+      return;
+    }
+
     const unassignedLocalNode = isLocal
-      ? localAslNodes.find(
-          (n) => n.rxChannel === 'usrp' && !assignedLocalNodeNums.has(n.nodeNumber.trim())
-        ) ??
-        localAslNodes.find((n) => !assignedLocalNodeNums.has(n.nodeNumber.trim()))
+      ? freeLocalAslNodes.find((n) => n.rxChannel === 'usrp') ?? freeLocalAslNodes[0]
       : undefined;
 
     let usrpTxPort = 32001;
@@ -472,6 +501,7 @@ export function AnalogBridgeView({
       suffix += 1;
     }
 
+    setNoFreeNodeAlert(false);
     await onAddBridge({
       name: `${newInstanceMode} to ${isLocal ? 'Local ASL3' : 'Remote ASL'} Node ${nodeNum}`,
       instanceSlug: slug,
@@ -481,6 +511,10 @@ export function AnalogBridgeView({
       masterAddress:
         newInstanceMode === 'DMR' ? '3102.master.brandmeister.network' : '127.0.0.1',
       masterPort: defaults.masterPort,
+      masterPassword:
+        newInstanceMode === 'DMR'
+          ? station.brandmeisterPassword?.trim() || 'passw0rd'
+          : 'passw0rd',
       talkgroup: defaults.tg,
       talkgroupLabel: defaults.label,
       tlvRxPort,
@@ -512,20 +546,40 @@ export function AnalogBridgeView({
   };
 
   if (!effectiveDraft) {
+    const blockedNoFreeNode = newInstanceTarget === 'local' && freeLocalAslNodes.length === 0;
     return (
       <div className="rounded-md border border-[#222B38] bg-[#11161D] p-8 text-center">
         <h2 className="text-base font-semibold text-[#EEF2F6]">No Analog_Bridge Instances</h2>
         <p className="mt-2 text-sm text-[#94A3B8]">
           Create an Analog_Bridge instance to bridge a digital mode to a local or remote AllStarLink node.
         </p>
-        <button
-          type="button"
-          onClick={handleCreateInstance}
-          className="mt-4 inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          <span>Create First Analog_Bridge Instance</span>
-        </button>
+        {blockedNoFreeNode ? (
+          <div className="mx-auto mt-4 max-w-lg rounded-md border border-[#F59E0B]/50 bg-[#231A0B] p-4 text-left text-xs text-[#FDE68A]">
+            <div className="font-semibold text-[#FEF3C7]">No Free Local ASL3 Node Available</div>
+            <p className="mt-1">
+              Add and save a new local ASL3 node (0001–1999 private or verified 2000+ public) in ASL Configuration before creating a Local ASL3 bridge.
+            </p>
+            {onNavigateToAddAslNode && (
+              <button
+                type="button"
+                onClick={onNavigateToAddAslNode}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Add New ASL3 Node</span>
+              </button>
+            )}
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={handleCreateInstance}
+            className="mt-4 inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>Create First Analog_Bridge Instance</span>
+          </button>
+        )}
       </div>
     );
   }
@@ -604,10 +658,18 @@ export function AnalogBridgeView({
             <button
               type="button"
               onClick={handleCreateInstance}
-              className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] whitespace-nowrap shrink-0 cursor-pointer"
+              className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
+                newInstanceTarget === 'local' && freeLocalAslNodes.length === 0
+                  ? 'border-[#F59E0B]/50 bg-[#231A0B] text-[#FDE68A] hover:border-[#F59E0B]'
+                  : 'border-[#222B38] bg-[#181F29] text-[#EEF2F6] hover:border-[#38BDF8]'
+              }`}
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>Add Analog_Bridge Instance</span>
+              <span>
+                {newInstanceTarget === 'local' && freeLocalAslNodes.length === 0
+                  ? 'No Free ASL3 Node'
+                  : 'Add Analog_Bridge Instance'}
+              </span>
             </button>
             {disabledCount > 0 && onStopDisabledInstances && (
               <button
@@ -635,6 +697,35 @@ export function AnalogBridgeView({
             </button>
           </div>
         </div>
+
+        {(noFreeNodeAlert || (newInstanceTarget === 'local' && freeLocalAslNodes.length === 0)) && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-3 border-b border-[#F59E0B]/40 bg-[#231A0B] px-5 py-3 text-xs text-[#FDE68A]"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#F59E0B]" />
+              <div>
+                <div className="font-semibold text-[#FEF3C7]">
+                  No Free Local ASL3 Nodes Available
+                </div>
+                <div className="mt-0.5 text-[11px] text-[#FDE68A]/90">
+                  Every configured local ASL3 node is already assigned to a bridge (or still set to 0000). Add a new ASL3 node first before creating another Local ASL3 bridge, or switch the target to Remote ASL.
+                </div>
+              </div>
+            </div>
+            {onNavigateToAddAslNode && (
+              <button
+                type="button"
+                onClick={onNavigateToAddAslNode}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Add New ASL3 Node</span>
+              </button>
+            )}
+          </div>
+        )}
 
         {/* High-density Instance Table */}
         <div className="overflow-x-auto">
@@ -1323,6 +1414,24 @@ export function AnalogBridgeView({
                   </span>
                   <span className="text-[#64748B]">
                     {getYsfGatewayUnitName(effectiveDraft)}
+                  </span>
+                </div>
+              )}
+
+              {effectiveDraft.mode === 'P25' && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E2734] pt-2.5 font-mono text-[11px]">
+                  <span className="text-[#94A3B8]">
+                    Writes{' '}
+                    <span className="text-[#38BDF8]">
+                      /opt/P25Gateway/{getP25GatewayFileName(effectiveDraft)}
+                    </span>{' '}
+                    with{' '}
+                    <span className="text-[#22C55E]">
+                      Startup={getP25StartupTalkgroup(effectiveDraft) || '<none>'}
+                    </span>
+                  </span>
+                  <span className="text-[#64748B]">
+                    {getP25GatewayUnitName(effectiveDraft)}
                   </span>
                 </div>
               )}

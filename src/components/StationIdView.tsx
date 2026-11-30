@@ -3,6 +3,8 @@ import {
   AlertCircle,
   BadgeCheck,
   CheckCircle2,
+  Eye,
+  EyeOff,
   Loader2,
   MapPin,
   Radio,
@@ -50,7 +52,9 @@ export function StationIdView({
     nxdnId: station.nxdnId ?? '',
     ysfSuffix: station.ysfSuffix ?? 'RPT',
     zipCode: station.zipCode ?? '',
+    brandmeisterPassword: station.brandmeisterPassword ?? '',
   });
+  const [showBmPassword, setShowBmPassword] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savedFeedback, setSavedFeedback] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -79,6 +83,7 @@ export function StationIdView({
       nxdnId: station.nxdnId ?? '',
       ysfSuffix: station.ysfSuffix ?? 'RPT',
       zipCode: station.zipCode ?? '',
+      brandmeisterPassword: station.brandmeisterPassword ?? '',
     });
     setZipInput(station.zipCode ?? '');
   }, [station]);
@@ -93,6 +98,7 @@ export function StationIdView({
       draft.gridSquare !== station.gridSquare ||
       draft.location !== station.location ||
       (draft.zipCode ?? '') !== (station.zipCode ?? '') ||
+      (draft.brandmeisterPassword ?? '') !== (station.brandmeisterPassword ?? '') ||
       draft.latitude !== station.latitude ||
       draft.longitude !== station.longitude,
     [draft, station]
@@ -256,6 +262,7 @@ export function StationIdView({
         nxdnId: (draft.nxdnId ?? '').replace(/\D/g, ''),
         ysfSuffix: (draft.ysfSuffix ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3),
         zipCode: zipInput.trim(),
+        brandmeisterPassword: (draft.brandmeisterPassword ?? '').trim(),
         configured: true,
       });
       setSavedFeedback(true);
@@ -271,6 +278,7 @@ export function StationIdView({
       nxdnId: station.nxdnId ?? '',
       ysfSuffix: station.ysfSuffix ?? 'RPT',
       zipCode: station.zipCode ?? '',
+      brandmeisterPassword: station.brandmeisterPassword ?? '',
     });
     setZipInput(station.zipCode ?? '');
     setSavedFeedback(false);
@@ -280,7 +288,7 @@ export function StationIdView({
   const defaultInheritanceRows = [
     {
       module: 'MMDVM_Bridge (mmdvm_bridge-<slug>.ini & <slug>.ini)',
-      fields: `Callsign=${cleanCallsign}, Id=${computedRepeaterId}, NXDN fallbackID=${draft.nxdnId || '—'}, Grid=${draft.gridSquare || '—'}`,
+      fields: `Callsign=${cleanCallsign}, Id=${computedRepeaterId}, [DMR Network] Password=${draft.brandmeisterPassword?.trim() ? '••••••' : 'passw0rd'}, NXDN fallbackID=${draft.nxdnId || '—'}, Grid=${draft.gridSquare || '—'}`,
       overrideWhere: 'Optional per-instance overrides in Analog_Bridge',
     },
     {
@@ -693,6 +701,45 @@ export function StationIdView({
           </div>
         </div>
 
+        {/* Row 3: BrandMeister Hotspot Security Password */}
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 border-t border-[#1E2734] pt-4">
+          <div>
+            <label htmlFor="station-bm-password" className="block text-xs text-[#94A3B8]">
+              BrandMeister Password (<span className="font-mono text-[#CBD5E1]">MMDVM_Bridge.ini [DMR Network] Password=</span>)
+            </label>
+            <div className="relative mt-1.5">
+              <input
+                id="station-bm-password"
+                type={showBmPassword ? 'text' : 'password'}
+                autoComplete="new-password"
+                value={draft.brandmeisterPassword ?? ''}
+                onChange={(e) => {
+                  setSavedFeedback(false);
+                  setDraft({
+                    ...draft,
+                    brandmeisterPassword: e.target.value.replace(/[\r\n]/g, '').slice(0, 128),
+                  });
+                }}
+                placeholder="BrandMeister SelfCare Hotspot Security password"
+                className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] py-2 pl-3 pr-9 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setShowBmPassword((prev) => !prev)}
+                aria-label={showBmPassword ? 'Hide BrandMeister password' : 'Show BrandMeister password'}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
+              >
+                {showBmPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
+            </div>
+            <p className="mt-1 text-[11px] text-[#64748B]">
+              Applied to <span className="font-mono text-[#94A3B8]">[DMR Network] Password=</span> in{' '}
+              <span className="font-mono text-[#94A3B8]">MMDVM_Bridge.ini</span> and per-instance DMR{' '}
+              <span className="font-mono text-[#94A3B8]">mmdvm_bridge-*.ini</span> configs. Leave blank to use default <span className="font-mono">passw0rd</span>.
+            </p>
+          </div>
+        </div>
+
         {/* Summary Strip */}
         <div className="flex flex-wrap items-center gap-x-6 gap-y-1.5 rounded-md border border-[#1E2734] bg-[#0B0F14] px-4 py-2.5 font-mono text-xs tabular-nums">
           <span className="text-[#94A3B8]">
@@ -706,6 +753,12 @@ export function StationIdView({
           </span>
           <span className="text-[#94A3B8]">
             NXDN ID: <strong className="text-[#EEF2F6]">{draft.nxdnId || '—'}</strong>
+          </span>
+          <span className="text-[#94A3B8]">
+            BM Password:{' '}
+            <strong className={draft.brandmeisterPassword?.trim() ? 'text-[#22C55E]' : 'text-[#94A3B8]'}>
+              {draft.brandmeisterPassword?.trim() ? 'Configured' : 'Default'}
+            </strong>
           </span>
           <span className="text-[#94A3B8]">
             Grid: <strong className="text-[#EEF2F6]">{draft.gridSquare || '—'}</strong>

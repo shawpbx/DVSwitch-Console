@@ -122,6 +122,47 @@ WantedBy=multi-user.target
 `;
 }
 
+export function getP25GatewayFileName(bridge: BridgeConfig): string {
+  return `P25Gateway-${getBridgeInstanceSlug(bridge)}.ini`;
+}
+
+export function getP25GatewayUnitName(bridge: BridgeConfig): string {
+  return `p25gateway@${getBridgeInstanceSlug(bridge)}.service`;
+}
+
+export function getP25InstancePorts(
+  bridge: BridgeConfig,
+  allBridges?: BridgeConfig[]
+): { rptPort: number; localPort: number; networkPort: number; remotePort: number } {
+  const p25List = (allBridges ?? []).filter((b) => b.mode === 'P25');
+  const idx = Math.max(0, p25List.findIndex((b) => b.id === bridge.id));
+  const offset = idx * 10;
+  return {
+    rptPort: 32010 + offset,
+    localPort: 42020 + offset,
+    networkPort: 42010 + offset,
+    remotePort: 6074 + offset,
+  };
+}
+
+export function generateP25GatewayTemplateUnit(): string {
+  return `[Unit]
+Description=DVSwitch P25Gateway Multi-Instance (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/P25Gateway
+ExecStart=/opt/P25Gateway/P25Gateway /opt/P25Gateway/P25Gateway-%i.ini
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+`;
+}
+
 export function generateMmdvmBridgeTemplateUnit(): string {
   return `[Unit]
 Description=DVSwitch MMDVM_Bridge Multi-Instance (%i)
@@ -242,7 +283,7 @@ logLevel = ${logLevel}
 subscriberFile = /var/lib/dvswitch/subscriber_ids.csv
 exportMetadata = ${exportMetadata ? 'true' : 'false'}
 transferRootDir = /tmp
-decoderFallBack = ${useEmulator ? 'true' : 'false'}
+decoderFallBack = ${useEmulator || bridge.mode === 'P25' ? 'true' : 'false'}
 useEmulator = ${useEmulator ? 'true' : 'false'}
 emulatorAddress = 127.0.0.1:${bridge.vocoderPort}
 
@@ -503,7 +544,7 @@ Address=${dmrBridge ? dmrBridge.masterAddress : '3102.master.brandmeister.networ
 Port=${dmrBridge ? dmrBridge.masterPort : 62031}
 Jitter=${dmrBridge ? dmrBridge.jitterBufferMs : 360}
 Local=62032
-Password=${dmrBridge ? dmrBridge.masterPassword : 'passw0rd'}
+Password=${resolveDmrNetworkPassword(station, dmrBridge)}
 Slot1=0
 Slot2=1
 Debug=0
@@ -565,6 +606,7 @@ export function generateMmdvmBridgeInstanceIni(
   const unitName = getMmdvmBridgeUnitName(bridge);
   const resolved = resolveBridgeStation(station, bridge);
   const ysfPorts = getYsfInstancePorts(bridge, allBridges);
+  const p25Ports = getP25InstancePorts(bridge, allBridges);
 
   const isDmr = bridge.mode === 'DMR';
   const isYsf = bridge.mode === 'YSF';
@@ -582,7 +624,11 @@ export function generateMmdvmBridgeInstanceIni(
 ; Target Path    : /opt/MMDVM_Bridge/${fileName}
 ; Paired DVSwitch: /opt/MMDVM_Bridge/${dvswitchFile} (DVSWITCH_INI)
 ; Paired Analog  : /opt/Analog_Bridge/${getAnalogBridgeFileName(bridge)}${
-    isYsf ? `\n; Paired Gateway : /opt/YSFGateway/${getYsfGatewayFileName(bridge)} (${getYsfGatewayUnitName(bridge)})` : ''
+    isYsf
+      ? `\n; Paired Gateway : /opt/YSFGateway/${getYsfGatewayFileName(bridge)} (${getYsfGatewayUnitName(bridge)})`
+      : isP25
+      ? `\n; Paired Gateway : /opt/P25Gateway/${getP25GatewayFileName(bridge)} (${getP25GatewayUnitName(bridge)})`
+      : ''
   }
 ; Systemd Unit   : ${unitName}
 
@@ -621,7 +667,7 @@ Address=${isDmr ? bridge.masterAddress : '3102.master.brandmeister.network'}
 Port=${isDmr ? bridge.masterPort : 62031}
 Jitter=${bridge.jitterBufferMs || 360}
 Local=62032
-Password=${isDmr ? bridge.masterPassword : 'passw0rd'}
+Password=${isDmr ? resolveDmrNetworkPassword(station, bridge) : resolveDmrNetworkPassword(station)}
 Slot1=0
 Slot2=1
 Debug=0
@@ -655,8 +701,8 @@ NAC=293
 [P25 Network]
 Enable=${isP25 ? 1 : 0}
 GatewayAddress=127.0.0.1
-GatewayPort=42020
-LocalPort=32010
+GatewayPort=${isP25 ? p25Ports.localPort : 42020}
+LocalPort=${isP25 ? p25Ports.rptPort : 32010}
 Debug=0
 
 [NXDN]
@@ -815,11 +861,145 @@ function sanitizeIniValue(raw: string | undefined): string {
   return (raw ?? '').replace(/[\r\n\0]+/g, ' ').trim();
 }
 
+export function resolveDmrNetworkPassword(
+  station: StationIdentity,
+  bridge?: BridgeConfig
+): string {
+  const bridgePwd = sanitizeIniValue(bridge?.masterPassword);
+  const stationPwd = sanitizeIniValue(station.brandmeisterPassword);
+  if (bridgePwd && bridgePwd !== 'passw0rd') {
+    return bridgePwd;
+  }
+  return stationPwd || bridgePwd || 'passw0rd';
+}
+
 export function getYsfStartupReflector(bridge?: BridgeConfig): string {
   if (!bridge) return '';
   const label = sanitizeIniValue(bridge.talkgroupLabel);
   const tg = sanitizeIniValue(bridge.talkgroup);
   return label || tg;
+}
+
+export function getP25StartupTalkgroup(bridge?: BridgeConfig): string {
+  if (!bridge) return '';
+  const raw = sanitizeIniValue(bridge.talkgroup);
+  const lower = raw.toLowerCase();
+  if (!raw || lower === 'disconnect' || lower === 'unlink' || raw === '0' || raw === '9999') {
+    return '';
+  }
+  const digits = raw.replace(/\D/g, '');
+  return digits;
+}
+
+export function generateP25GatewayInstanceIni(
+  station: StationIdentity,
+  bridge: BridgeConfig,
+  allBridges?: BridgeConfig[]
+): string {
+  const slug = getBridgeInstanceSlug(bridge);
+  const fileName = getP25GatewayFileName(bridge);
+  const unitName = getP25GatewayUnitName(bridge);
+  const resolved = resolveBridgeStation(station, bridge);
+  const ports = getP25InstancePorts(bridge, allBridges);
+  const startupTg = getP25StartupTalkgroup(bridge);
+  const tgLabel = sanitizeIniValue(bridge.talkgroupLabel);
+
+  return `; ${fileName} — Dedicated Per-Instance P25Gateway for Debian 13 (Trixie)
+; Bridge Profile : ${bridge.name} (P25 -> ASL Node ${bridge.aslNodeNumber?.trim() || '1999'})
+; Target Path    : /opt/P25Gateway/${fileName}
+; Paired MMDVM   : /opt/MMDVM_Bridge/${getMmdvmBridgeFileName(bridge)} (${getMmdvmBridgeUnitName(bridge)})
+; Paired Analog  : /opt/Analog_Bridge/${getAnalogBridgeFileName(bridge)} (${getAnalogBridgeUnitName(bridge)})
+; Systemd Unit   : ${unitName}
+
+[General]
+Callsign=${resolved.callsign}
+RptAddress=127.0.0.1
+RptPort=${ports.rptPort}
+LocalPort=${ports.localPort}
+Daemon=0
+
+[Id Lookup]
+Name=/var/lib/mmdvm/DMRIds.dat
+Time=24
+
+[Voice]
+Enabled=1
+Language=en_GB
+Directory=/opt/P25Gateway/Audio
+
+[Log]
+DisplayLevel=1
+FileLevel=1
+FilePath=/var/log/mmdvm
+FileRoot=P25Gateway_${slug}
+
+[Network]
+Port=${ports.networkPort}
+HostsFile1=/var/lib/mmdvm/P25Hosts.txt
+HostsFile2=/var/lib/mmdvm/private_P25Hosts.txt
+ReloadTime=60
+ParrotAddress=127.0.0.1
+ParrotPort=42011
+${tgLabel ? `; Reflector: ${tgLabel}\n` : ''}${startupTg ? `Startup=${startupTg}` : '# Startup=10200'}
+InactivityTimeout=0
+Debug=0
+
+[Remote Commands]
+Enable=1
+Port=${ports.remotePort}
+`;
+}
+
+export function generateP25GatewayIni(
+  station: StationIdentity,
+  bridges: BridgeConfig[]
+): string {
+  const p25Bridge =
+    bridges.find((b) => b.mode === 'P25' && b.enabled) ??
+    bridges.find((b) => b.mode === 'P25');
+  const resolved = resolveBridgeStation(station, p25Bridge);
+  const startupTg = getP25StartupTalkgroup(p25Bridge);
+
+  return `; P25Gateway.ini — Generated for Debian 13 (Trixie)
+; Target Path : /opt/P25Gateway/P25Gateway.ini
+
+[General]
+Callsign=${resolved.callsign}
+RptAddress=127.0.0.1
+RptPort=32010
+LocalPort=42020
+Daemon=0
+
+[Id Lookup]
+Name=/var/lib/mmdvm/DMRIds.dat
+Time=24
+
+[Voice]
+Enabled=1
+Language=en_GB
+Directory=/opt/P25Gateway/Audio
+
+[Log]
+DisplayLevel=1
+FileLevel=1
+FilePath=/var/log/mmdvm
+FileRoot=P25Gateway
+
+[Network]
+Port=42010
+HostsFile1=/var/lib/mmdvm/P25Hosts.txt
+HostsFile2=/var/lib/mmdvm/private_P25Hosts.txt
+ReloadTime=60
+ParrotAddress=127.0.0.1
+ParrotPort=42011
+${startupTg ? `Startup=${startupTg}` : '# Startup=10200'}
+InactivityTimeout=0
+Debug=0
+
+[Remote Commands]
+Enable=1
+Port=6074
+`;
 }
 
 export function generateYsfGatewayInstanceIni(
@@ -1487,6 +1667,8 @@ export function generateDebian13InstallerScript(
     : '; No bridges configured';
   const analogBridgeTemplateUnit = generateAnalogBridgeTemplateUnit();
   const mmdvmBridgeTemplateUnit = generateMmdvmBridgeTemplateUnit();
+  const ysfGatewayTemplateUnit = generateYsfGatewayTemplateUnit();
+  const p25GatewayTemplateUnit = generateP25GatewayTemplateUnit();
   const mmdvmBridgeIni = generateMmdvmBridgeIni(station, bridges);
   const dvswitchIni = generateDvswitchIni(bridges);
   const localAslRptConf = generateLocalAslRptConf(station, bridges);
@@ -1507,6 +1689,9 @@ export function generateDebian13InstallerScript(
   if (options.installNxdnGateway) selectedPackages.push('nxdngateway');
   if (installP25Reflector) selectedPackages.push('p25reflector');
   if (options.installAnalogReflector) selectedPackages.push('analog-reflector');
+
+  const enabledYsfBridges = enabledBridges.filter((b) => b.mode === 'YSF');
+  const enabledP25Bridges = enabledBridges.filter((b) => b.mode === 'P25');
 
   const enabledUnits: string[] = [];
   if (options.installMd380Emu) enabledUnits.push('md380-emu.service');
@@ -1530,8 +1715,24 @@ export function generateDebian13InstallerScript(
       enabledUnits.push('analog_bridge.service');
     }
   }
-  if (options.installYsfGateway) enabledUnits.push('ysfgateway.service');
-  if (options.installP25Gateway) enabledUnits.push('p25gateway.service');
+  if (options.installYsfGateway) {
+    if (enabledYsfBridges.length > 0) {
+      for (const b of enabledYsfBridges) {
+        enabledUnits.push(getYsfGatewayUnitName(b));
+      }
+    } else {
+      enabledUnits.push('ysfgateway.service');
+    }
+  }
+  if (options.installP25Gateway) {
+    if (enabledP25Bridges.length > 0) {
+      for (const b of enabledP25Bridges) {
+        enabledUnits.push(getP25GatewayUnitName(b));
+      }
+    } else {
+      enabledUnits.push('p25gateway.service');
+    }
+  }
   if (options.installNxdnGateway) enabledUnits.push('nxdngateway.service');
   if (installP25Reflector) enabledUnits.push('p25reflector.service');
   if (installYsfReflector) enabledUnits.push('ysfreflector.service');
@@ -1551,11 +1752,24 @@ export function generateDebian13InstallerScript(
     .map((bridge) => {
       const mmdvmFile = getMmdvmBridgeFileName(bridge);
       const dvsFile = getDvswitchInstanceFileName(bridge);
-      const mmdvmContent = generateMmdvmBridgeInstanceIni(station, bridge).trimEnd();
+      const mmdvmContent = generateMmdvmBridgeInstanceIni(station, bridge, bridges).trimEnd();
       const dvsContent = generateDvswitchInstanceIni(station, bridge).trimEnd();
       return `cat > /opt/MMDVM_Bridge/${mmdvmFile} << 'EOF'\n${mmdvmContent}\nEOF\n\ncat > /opt/MMDVM_Bridge/${dvsFile} << 'EOF'\n${dvsContent}\nEOF`;
     })
     .join('\n\n');
+
+  const multiGatewayBlocks = [
+    ...enabledYsfBridges.map((bridge) => {
+      const ysfFile = getYsfGatewayFileName(bridge);
+      const ysfContent = generateYsfGatewayInstanceIni(station, bridge, bridges).trimEnd();
+      return `install -d -m 0755 /opt/YSFGateway\ncat > /opt/YSFGateway/${ysfFile} << 'EOF'\n${ysfContent}\nEOF`;
+    }),
+    ...enabledP25Bridges.map((bridge) => {
+      const p25File = getP25GatewayFileName(bridge);
+      const p25Content = generateP25GatewayInstanceIni(station, bridge, bridges).trimEnd();
+      return `install -d -m 0755 /opt/P25Gateway\ncat > /opt/P25Gateway/${p25File} << 'EOF'\n${p25Content}\nEOF`;
+    }),
+  ].join('\n\n');
 
   const udpPorts = new Set<number>();
   for (const b of enabledBridges) {
@@ -1570,8 +1784,8 @@ export function generateDebian13InstallerScript(
       udpPorts.add(b.masterPort);
       udpPorts.add(62032);
     }
-    if (b.mode === 'YSF') udpPorts.add(42000);
-    if (b.mode === 'P25') udpPorts.add(42020);
+    if (b.mode === 'YSF') udpPorts.add(getYsfInstancePorts(b, bridges).networkPort);
+    if (b.mode === 'P25') udpPorts.add(getP25InstancePorts(b, bridges).networkPort);
     if (b.mode === 'NXDN') udpPorts.add(42021);
   }
   if (options.installMd380Emu) udpPorts.add(2470);
@@ -1767,10 +1981,24 @@ cat > /etc/systemd/system/mmdvm_bridge@.service << 'EOF'
 ${mmdvmBridgeTemplateUnit.trimEnd()}
 EOF
 
-# Disable legacy single-instance services when using multi-instance template units
+cat > /etc/systemd/system/ysfgateway@.service << 'EOF'
+${ysfGatewayTemplateUnit.trimEnd()}
+EOF
+
+cat > /etc/systemd/system/p25gateway@.service << 'EOF'
+${p25GatewayTemplateUnit.trimEnd()}
+EOF
+
+${multiGatewayBlocks ? `# Per-instance YSFGateway & P25Gateway configs\n${multiGatewayBlocks}\n` : ''}# Disable legacy single-instance services when using multi-instance template units
 if [[ "${enabledBridges.length}" -gt 0 ]]; then
   systemctl disable --now analog_bridge.service 2>/dev/null || true
   systemctl disable --now mmdvm_bridge.service 2>/dev/null || true
+fi
+if [[ "${enabledYsfBridges.length}" -gt 0 ]]; then
+  systemctl disable --now ysfgateway.service 2>/dev/null || true
+fi
+if [[ "${enabledP25Bridges.length}" -gt 0 ]]; then
+  systemctl disable --now p25gateway.service 2>/dev/null || true
 fi
 
 cat > /opt/MMDVM_Bridge/MMDVM_Bridge.ini << 'EOF'

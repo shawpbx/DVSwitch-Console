@@ -60,6 +60,9 @@ import {
   generateMmdvmBridgeIni,
   generateMmdvmBridgeInstanceIni,
   generateMmdvmBridgeTemplateUnit,
+  generateP25GatewayIni,
+  generateP25GatewayInstanceIni,
+  generateP25GatewayTemplateUnit,
   generateP25ReflectorIni,
   generatePrivateP25HostsLine,
   generateRemoteAslRptConfSnippet,
@@ -78,6 +81,9 @@ import {
   getDvswitchInstanceFileName,
   getMmdvmBridgeFileName,
   getMmdvmBridgeUnitName,
+  getP25GatewayFileName,
+  getP25GatewayUnitName,
+  getP25InstancePorts,
   getYsfCallsignParts,
   getYsfGatewayFileName,
   getYsfGatewayUnitName,
@@ -147,7 +153,7 @@ function isSafeSlug(slug: string): boolean {
 
 function isAllowedSystemdUnit(unit: string): boolean {
   if (ALLOWED_SYSTEMD_UNITS.has(unit)) return true;
-  return /^(?:analog_bridge|mmdvm_bridge|ysfgateway)@[a-z0-9_-]{1,32}\.service$/.test(unit);
+  return /^(?:analog_bridge|mmdvm_bridge|ysfgateway|p25gateway)@[a-z0-9_-]{1,32}\.service$/.test(unit);
 }
 
 function safeUnlinkInDir(baseDir: string, fileName: string): string | null {
@@ -192,7 +198,7 @@ async function stopAndRemoveSingleUnit(unit: string, isLive: boolean): Promise<b
 
 async function stopAndRemoveBridgeArtifacts(
   slug: string,
-  options?: { ysfOnly?: boolean }
+  options?: { ysfOnly?: boolean; p25Only?: boolean }
 ): Promise<{ stoppedServices: string[]; removedFiles: string[] }> {
   const stoppedServices: string[] = [];
   const removedFiles: string[] = [];
@@ -203,10 +209,13 @@ async function stopAndRemoveBridgeArtifacts(
   const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
   const units = options?.ysfOnly
     ? [`ysfgateway@${slug}.service`]
+    : options?.p25Only
+    ? [`p25gateway@${slug}.service`]
     : [
         `analog_bridge@${slug}.service`,
         `mmdvm_bridge@${slug}.service`,
         `ysfgateway@${slug}.service`,
+        `p25gateway@${slug}.service`,
       ];
 
   for (const unit of units) {
@@ -221,11 +230,14 @@ async function stopAndRemoveBridgeArtifacts(
   if (isLive) {
     const liveTargets: [string, string][] = options?.ysfOnly
       ? [['/opt/YSFGateway', `YSFGateway-${slug}.ini`]]
+      : options?.p25Only
+      ? [['/opt/P25Gateway', `P25Gateway-${slug}.ini`]]
       : [
           ['/opt/Analog_Bridge', `Analog_Bridge_${slug}.ini`],
           ['/opt/MMDVM_Bridge', `mmdvm_bridge-${slug}.ini`],
           ['/opt/MMDVM_Bridge', `${slug}.ini`],
           ['/opt/YSFGateway', `YSFGateway-${slug}.ini`],
+          ['/opt/P25Gateway', `P25Gateway-${slug}.ini`],
         ];
     for (const [dir, file] of liveTargets) {
       const removedPath = safeUnlinkInDir(dir, file);
@@ -246,11 +258,14 @@ async function stopAndRemoveBridgeArtifacts(
   // Also clean up any staged copies in ./deployed-configs/
   const stagedFiles = options?.ysfOnly
     ? [`YSFGateway-${slug}.ini`]
+    : options?.p25Only
+    ? [`P25Gateway-${slug}.ini`]
     : [
         `Analog_Bridge_${slug}.ini`,
         `mmdvm_bridge-${slug}.ini`,
         `${slug}.ini`,
         `YSFGateway-${slug}.ini`,
+        `P25Gateway-${slug}.ini`,
       ];
   for (const file of stagedFiles) {
     const removedPath = safeUnlinkInDir(DEPLOYED_CONFIG_DIR, file);
@@ -488,6 +503,7 @@ function createInitialState(): {
       longitude: -72.7272,
       rxFrequency: 444550000,
       txFrequency: 444550000,
+      brandmeisterPassword: '',
       configured: false,
     },
     bridges: [
@@ -1230,6 +1246,7 @@ function syncAnalogBridgeServices() {
       !s.unit.startsWith('analog_bridge@') &&
       !s.unit.startsWith('mmdvm_bridge@') &&
       !s.unit.startsWith('ysfgateway@') &&
+      !s.unit.startsWith('p25gateway@') &&
       s.unit !== 'asterisk.service' &&
       s.unit !== 'allmon3.service' &&
       s.unit !== 'p25reflector.service' &&
@@ -1242,13 +1259,14 @@ function syncAnalogBridgeServices() {
     const dvsFile = getDvswitchInstanceFileName(bridge);
     const prev = existingByUnit.get(unit);
     const ysfPorts = getYsfInstancePorts(bridge, state.bridges);
+    const p25Ports = getP25InstancePorts(bridge, state.bridges);
     const modeNetworkPort =
       bridge.mode === 'DMR'
         ? `UDP ${bridge.masterPort || 62031}`
         : bridge.mode === 'YSF'
         ? `UDP ${ysfPorts.rptPort}/${ysfPorts.localPort}`
         : bridge.mode === 'P25'
-        ? 'UDP 32010/42020'
+        ? `UDP ${p25Ports.rptPort}/${p25Ports.localPort}`
         : bridge.mode === 'NXDN'
         ? 'UDP 32021/42021'
         : 'UDP 20010/20011';
@@ -1286,6 +1304,29 @@ function syncAnalogBridgeServices() {
         uptimeSec: !bridge.enabled ? 0 : prev ? prev.uptimeSec : 184290,
         ports: [`UDP ${ysfPorts.networkPort}`, `Local ${ysfPorts.localPort}/${ysfPorts.rptPort}`, `Cmd ${ysfPorts.remotePort}`],
         configPath: `/opt/YSFGateway/${ysfFile}`,
+      };
+    });
+
+  const p25GatewayInstanceUnits: ServiceUnit[] = state.bridges
+    .filter((bridge) => bridge.mode === 'P25')
+    .map((bridge, idx) => {
+      const slug = getBridgeInstanceSlug(bridge);
+      const unit = getP25GatewayUnitName(bridge);
+      const p25File = getP25GatewayFileName(bridge);
+      const prev = existingByUnit.get(unit);
+      const p25Ports = getP25InstancePorts(bridge, state.bridges);
+      const startupTarget = bridge.talkgroup?.trim() || 'Manual';
+      return {
+        unit,
+        label: `P25Gateway (${slug})`,
+        description: `P25 Reflector Gateway (${p25File} · Startup=${startupTarget})`,
+        status: !bridge.enabled ? 'stopped' : prev ? prev.status : 'running',
+        pid: !bridge.enabled ? null : prev ? prev.pid : 1720 + idx * 17,
+        memoryMb: !bridge.enabled ? 0 : prev ? prev.memoryMb : Number((8.2 + idx * 0.5).toFixed(1)),
+        cpuPct: !bridge.enabled ? 0 : prev ? prev.cpuPct : Number((0.3 + idx * 0.1).toFixed(1)),
+        uptimeSec: !bridge.enabled ? 0 : prev ? prev.uptimeSec : 184285,
+        ports: [`UDP ${p25Ports.networkPort}`, `Local ${p25Ports.localPort}/${p25Ports.rptPort}`, `Cmd ${p25Ports.remotePort}`],
+        configPath: `/opt/P25Gateway/${p25File}`,
       };
     });
 
@@ -1416,13 +1457,14 @@ function syncAnalogBridgeServices() {
     });
   }
 
-  // Place per-mode MMDVM_Bridge instances, Analog_Bridge instances, YSFGateway instances, AllStarLink, Reflectors, then legacy services
+  // Place per-mode MMDVM_Bridge instances, Analog_Bridge instances, YSFGateway & P25Gateway instances, AllStarLink, Reflectors, then legacy services
   const mmdvm = nonManaged.find((s) => s.unit === 'mmdvm_bridge.service');
   const rest = nonManaged.filter((s) => s.unit !== 'mmdvm_bridge.service');
   state.services = [
     ...mmdvmInstanceUnits,
     ...instanceUnits,
     ...ysfGatewayInstanceUnits,
+    ...p25GatewayInstanceUnits,
     ...aslUnits,
     ...reflectorUnits,
     ...(mmdvm ? [mmdvm] : []),
@@ -1436,6 +1478,8 @@ function getBridgeManagedUnits(bridge: BridgeConfig): string[] {
   const units = [getAnalogBridgeUnitName(bridge), getMmdvmBridgeUnitName(bridge)];
   if (bridge.mode === 'YSF') {
     units.push(getYsfGatewayUnitName(bridge));
+  } else if (bridge.mode === 'P25') {
+    units.push(getP25GatewayUnitName(bridge));
   }
   return units;
 }
@@ -1643,6 +1687,68 @@ async function tuneLiveBridgeTarget(bridge: BridgeConfig, cleanTg: string): Prom
       execFile('/opt/MMDVM_Bridge/dvswitch.sh', ['tune', fallbackTuneArg], () => {
         // Best effort async tune
       });
+    }
+    return;
+  }
+
+  if (bridge.mode === 'P25') {
+    const p25Unit = getP25GatewayUnitName(bridge);
+    const p25InstanceIniPath = `/opt/P25Gateway/${getP25GatewayFileName(bridge)}`;
+    if (hostEnv.configWritable) {
+      try {
+        fs.mkdirSync('/opt/P25Gateway', { recursive: true });
+        fs.writeFileSync(
+          p25InstanceIniPath,
+          generateP25GatewayInstanceIni(state.station, bridge, state.bridges),
+          'utf8'
+        );
+        fs.writeFileSync(
+          '/etc/systemd/system/p25gateway@.service',
+          generateP25GatewayTemplateUnit(),
+          'utf8'
+        );
+        fs.writeFileSync(
+          `/opt/Analog_Bridge/${getAnalogBridgeFileName(bridge)}`,
+          generateAnalogBridgeIni(state.station, bridge),
+          'utf8'
+        );
+        fs.writeFileSync(
+          `/opt/MMDVM_Bridge/${getDvswitchInstanceFileName(bridge)}`,
+          generateDvswitchInstanceIni(state.station, bridge),
+          'utf8'
+        );
+      } catch (err) {
+        appendLog(p25Unit, 'WARN', `Failed to update P25Gateway config for tune: ${(err as Error).message}`);
+      }
+    }
+
+    // Also update Analog_Bridge live txTg via dvswitch.sh if available
+    if (fs.existsSync('/opt/MMDVM_Bridge/dvswitch.sh')) {
+      const abInfoCandidate = `/tmp/ABInfo_${bridge.usrpTxPort}.json`;
+      const env = fs.existsSync(abInfoCandidate)
+        ? { ...process.env, ABINFO: abInfoCandidate }
+        : process.env;
+      execFile('/opt/MMDVM_Bridge/dvswitch.sh', ['tune', cleanTg], { env }, () => {
+        // Best effort async tune
+      });
+    }
+
+    // Restart per-instance p25gateway@<slug>.service so P25Gateway links cleanly to the new Startup TG
+    const targetUnit = fs.existsSync(p25InstanceIniPath) ? p25Unit : 'p25gateway.service';
+    try {
+      await execFileAsync('systemctl', ['daemon-reload']);
+      if (targetUnit !== 'p25gateway.service') {
+        try {
+          await execFileAsync('systemctl', ['disable', '--now', 'p25gateway.service']);
+        } catch {
+          // Legacy unit already stopped
+        }
+      }
+      await execFileAsync('systemctl', ['enable', '--now', targetUnit]);
+      await execFileAsync('systemctl', ['restart', targetUnit]);
+      appendLog(targetUnit, 'INFO', `Reloaded ${targetUnit} for P25 reflector/TG ${cleanTg}`);
+    } catch (err) {
+      appendLog(targetUnit, 'WARN', `Failed to reload ${targetUnit}: ${(err as Error).message}`);
     }
     return;
   }
@@ -2290,6 +2396,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
   const templateUnitContent = generateAnalogBridgeTemplateUnit();
   const mmdvmTemplateUnitContent = generateMmdvmBridgeTemplateUnit();
   const ysfTemplateUnitContent = generateYsfGatewayTemplateUnit();
+  const p25TemplateUnitContent = generateP25GatewayTemplateUnit();
   const managedAslNodeNumbers = getAllStarNodes(state.allstar).map((n) => n.nodeNumber);
   const localAslContent = generateLocalAslRptConf(
     state.station,
@@ -2312,6 +2419,9 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
       writeFileSafe('/etc/systemd/system/mmdvm_bridge@.service', mmdvmTemplateUnitContent);
       if (state.bridges.some((b) => b.mode === 'YSF')) {
         writeFileSafe('/etc/systemd/system/ysfgateway@.service', ysfTemplateUnitContent);
+      }
+      if (state.bridges.some((b) => b.mode === 'P25')) {
+        writeFileSafe('/etc/systemd/system/p25gateway@.service', p25TemplateUnitContent);
       }
       if (primaryBridge) {
         writeFileSafe(
@@ -2340,6 +2450,13 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
           writeFileSafe(
             `/opt/YSFGateway/${ysfFile}`,
             generateYsfGatewayInstanceIni(state.station, bridge, state.bridges)
+          );
+        }
+        if (bridge.mode === 'P25') {
+          const p25File = getP25GatewayFileName(bridge);
+          writeFileSafe(
+            `/opt/P25Gateway/${p25File}`,
+            generateP25GatewayInstanceIni(state.station, bridge, state.bridges)
           );
         }
       }
@@ -2388,9 +2505,14 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         path.join(DEPLOYED_CONFIG_DIR, 'YSFGateway.ini'),
         generateYsfGatewayIni(state.station, state.bridges)
       );
+      writeFileSafe(
+        path.join(DEPLOYED_CONFIG_DIR, 'P25Gateway.ini'),
+        generateP25GatewayIni(state.station, state.bridges)
+      );
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'analog_bridge@.service'), templateUnitContent);
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'mmdvm_bridge@.service'), mmdvmTemplateUnitContent);
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'ysfgateway@.service'), ysfTemplateUnitContent);
+      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'p25gateway@.service'), p25TemplateUnitContent);
       writeFileSafe(
         path.join(DEPLOYED_CONFIG_DIR, 'rpt-all-nodes.conf'),
         generateAllRemoteAslRptConf(state.station, state.bridges)
@@ -2421,6 +2543,13 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
             generateYsfGatewayInstanceIni(state.station, bridge, state.bridges)
           );
         }
+        if (bridge.mode === 'P25') {
+          const p25File = getP25GatewayFileName(bridge);
+          writeFileSafe(
+            path.join(DEPLOYED_CONFIG_DIR, p25File),
+            generateP25GatewayInstanceIni(state.station, bridge, state.bridges)
+          );
+        }
       }
     }
   } catch (err) {
@@ -2431,12 +2560,14 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
 
   if (restartServices) {
     const enabledYsfBridges = enabledBridges.filter((b) => b.mode === 'YSF');
+    const enabledP25Bridges = enabledBridges.filter((b) => b.mode === 'P25');
     const unitsToRestart = [
       ...(enabledBridges.length > 0
         ? enabledBridges.map((b) => getMmdvmBridgeUnitName(b))
         : ['mmdvm_bridge.service']),
       ...enabledBridges.map((b) => getAnalogBridgeUnitName(b)),
       ...enabledYsfBridges.map((b) => getYsfGatewayUnitName(b)),
+      ...enabledP25Bridges.map((b) => getP25GatewayUnitName(b)),
       ...(includeLocalAsl ? ['asterisk.service'] : []),
     ];
 
@@ -2466,6 +2597,14 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         // Stop legacy single-instance ysfgateway.service so per-instance ysfgateway@<slug>.service owns UDP 42000/4200
         try {
           await execFileAsync('systemctl', ['disable', '--now', 'ysfgateway.service']);
+        } catch {
+          // Already stopped/disabled
+        }
+      }
+      if (enabledP25Bridges.length > 0) {
+        // Stop legacy single-instance p25gateway.service so per-instance p25gateway@<slug>.service owns UDP 42010/42020/32010
+        try {
+          await execFileAsync('systemctl', ['disable', '--now', 'p25gateway.service']);
         } catch {
           // Already stopped/disabled
         }
@@ -3320,7 +3459,203 @@ async function startServer() {
     res.json(snapshot);
   });
 
-  app.put('/api/allstar', (req, res) => {
+  const verifiedAslNodesCache = new Map<string, number>();
+  const ASL_VERIFY_CACHE_TTL_MS = 30 * 60 * 1000;
+
+  function sanitizeAllStarRegistrationServer(raw?: string): { host: string; port: number | null } | null {
+    const cleaned = (raw ?? 'register.allstarlink.org')
+      .trim()
+      .replace(/^https?:\/\//i, '')
+      .replace(/\/.*$/, '');
+    if (!cleaned) {
+      return { host: 'register.allstarlink.org', port: null };
+    }
+    const parts = cleaned.split(':');
+    if (parts.length > 2) return null;
+    const host = parts[0].toLowerCase();
+    // Strict SSRF allowlist: only official AllStarLink registration hosts
+    if (host !== 'register.allstarlink.org' && !/^[a-z0-9-]+(\.[a-z0-9-]+)*\.allstarlink\.org$/.test(host)) {
+      return null;
+    }
+    let port: number | null = null;
+    if (parts.length === 2 && parts[1] !== '') {
+      const parsedPort = Number(parts[1]);
+      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+        return null;
+      }
+      port = parsedPort;
+    }
+    return { host, port };
+  }
+
+  function makeAslVerifyCacheKey(nodeNumber: string, nodePassword: string, serverHost: string): string {
+    const pwdHash = crypto.createHash('sha256').update(nodePassword).digest('hex');
+    return `${nodeNumber}|${serverHost}|${pwdHash}`;
+  }
+
+  async function verifyAllStarNodeRegistration(
+    nodeNumber: string,
+    nodePassword: string,
+    registrationServer?: string,
+    iaxPort = 4569
+  ): Promise<{ ok: boolean; verified: boolean; message: string; server: string }> {
+    const cleanNum = nodeNumber.replace(/\D/g, '').slice(0, 7);
+    const numVal = Number(cleanNum);
+    if (!cleanNum || !Number.isInteger(numVal) || numVal <= 0) {
+      return {
+        ok: false,
+        verified: false,
+        message: 'Node number must be a positive integer (0001–1999 for private, 2000+ for public).',
+        server: 'register.allstarlink.org',
+      };
+    }
+    if (numVal < 2000) {
+      return {
+        ok: true,
+        verified: true,
+        message: `Node ${cleanNum} is a private node (0001–1999); AllStarLink registration server verification is not required.`,
+        server: 'local',
+      };
+    }
+    const cleanPwd = nodePassword.trim();
+    if (!cleanPwd) {
+      return {
+        ok: false,
+        verified: false,
+        message: `Public AllStarLink node ${cleanNum} (2000+) requires your AllStarLink portal node password for ownership verification.`,
+        server: 'register.allstarlink.org',
+      };
+    }
+
+    const parsedServer = sanitizeAllStarRegistrationServer(registrationServer);
+    if (!parsedServer) {
+      return {
+        ok: false,
+        verified: false,
+        message: 'Registration server must be register.allstarlink.org or an official *.allstarlink.org hostname.',
+        server: registrationServer ?? 'register.allstarlink.org',
+      };
+    }
+
+    const serverDisplay = parsedServer.port
+      ? `${parsedServer.host}:${parsedServer.port}`
+      : parsedServer.host;
+    const url = `https://${serverDisplay}/`;
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const payload = {
+        port: Number.isInteger(iaxPort) && iaxPort >= 1 && iaxPort <= 65535 ? iaxPort : 4569,
+        data: {
+          nodes: {
+            [cleanNum]: {
+              node: cleanNum,
+              passwd: cleanPwd,
+              remote: 0,
+            },
+          },
+        },
+      };
+
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'User-Agent': 'ASL3-DVSwitch-Console/1.0',
+        },
+        body: JSON.stringify(payload),
+        redirect: 'error',
+        signal: controller.signal,
+      });
+
+      const rawText = await resp.text();
+      let dataText = rawText;
+      try {
+        const parsed = JSON.parse(rawText) as { data?: unknown };
+        if (parsed && parsed.data !== undefined) {
+          if (Array.isArray(parsed.data)) {
+            dataText = parsed.data.map((entry) => String(entry)).join(' ');
+          } else if (typeof parsed.data === 'string') {
+            dataText = parsed.data;
+          } else {
+            dataText = JSON.stringify(parsed.data);
+          }
+        }
+      } catch {
+        // Keep rawText fallback
+      }
+
+      if (resp.ok && /successfully\s+registered/i.test(dataText)) {
+        const cacheKey = makeAslVerifyCacheKey(cleanNum, cleanPwd, serverDisplay);
+        verifiedAslNodesCache.set(cacheKey, Date.now() + ASL_VERIFY_CACHE_TTL_MS);
+        appendLog(
+          'asterisk.service',
+          'INFO',
+          `Verified ownership of public AllStarLink node ${cleanNum} against ${serverDisplay}`
+        );
+        return {
+          ok: true,
+          verified: true,
+          message: `Node ${cleanNum} verified with ${serverDisplay}.`,
+          server: serverDisplay,
+        };
+      }
+
+      const cleanReason = dataText.replace(/[\r\n]+/g, ' ').trim().slice(0, 220);
+      appendLog(
+        'asterisk.service',
+        'WARN',
+        `Public AllStarLink node ${cleanNum} failed verification against ${serverDisplay}`
+      );
+      return {
+        ok: false,
+        verified: false,
+        message: cleanReason
+          ? `AllStarLink registration check failed for node ${cleanNum}: ${cleanReason}`
+          : `AllStarLink registration check failed for node ${cleanNum} (HTTP ${resp.status}). Verify your node number and portal node password.`,
+        server: serverDisplay,
+      };
+    } catch (err) {
+      const errMsg = (err as Error).name === 'AbortError'
+        ? `Timed out contacting ${serverDisplay}`
+        : `Unable to reach ${serverDisplay}: ${(err as Error).message}`;
+      return {
+        ok: false,
+        verified: false,
+        message: `Could not verify public AllStarLink node ${cleanNum}: ${errMsg}`,
+        server: serverDisplay,
+      };
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  app.post('/api/allstar/verify-node', async (req, res) => {
+    const body = req.body as {
+      nodeNumber?: string;
+      nodePassword?: string;
+      registrationServer?: string;
+      iaxPort?: number;
+    };
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ ok: false, verified: false, message: 'Invalid verification payload.' });
+      return;
+    }
+    const cleanNum = String(body.nodeNumber ?? '').replace(/\D/g, '').slice(0, 7);
+    const pwd = typeof body.nodePassword === 'string' ? body.nodePassword : '';
+    const iaxPort = Number(body.iaxPort ?? state.allstar.iaxPort ?? 4569);
+    const result = await verifyAllStarNodeRegistration(
+      cleanNum,
+      pwd,
+      typeof body.registrationServer === 'string' ? body.registrationServer : 'register.allstarlink.org',
+      iaxPort
+    );
+    res.status(result.verified ? 200 : 400).json({ ...result, nodeNumber: cleanNum });
+  });
+
+  app.put('/api/allstar', async (req, res) => {
     const patch = req.body as Partial<AllStarConfig>;
     if (!patch || typeof patch !== 'object') {
       res.status(400).json({ error: 'Invalid AllStarLink configuration payload' });
@@ -3384,6 +3719,13 @@ async function startServer() {
           });
           return;
         }
+        const numericVal = Number(rawNum);
+        if (!Number.isInteger(numericVal) || numericVal <= 0) {
+          res.status(400).json({
+            error: `Node number ${rawNum} is a placeholder and cannot be saved. Enter a private node (0001–1999) or a verified public AllStarLink node (2000+).`,
+          });
+          return;
+        }
         if (seenNodeNumbers.has(rawNum)) {
           res.status(400).json({
             error: `Duplicate AllStarLink node number ${rawNum}. Each node must have a unique node number so /etc/asterisk/rpt.d/dvswitch-asl-${rawNum}.conf is not overwritten.`,
@@ -3392,6 +3734,57 @@ async function startServer() {
         }
         seenNodeNumbers.add(rawNum);
 
+        const isPublicNode = numericVal >= 2000;
+        const cleanNodePassword =
+          typeof raw.nodePassword === 'string'
+            ? raw.nodePassword.trim().slice(0, 64)
+            : fallback?.nodePassword || '';
+        const rawRegServer =
+          typeof raw.registrationServer === 'string'
+            ? raw.registrationServer.trim().slice(0, 128) || 'register.allstarlink.org'
+            : fallback?.registrationServer || 'register.allstarlink.org';
+        const parsedServer = sanitizeAllStarRegistrationServer(rawRegServer);
+        const cleanRegServer = parsedServer
+          ? parsedServer.port
+            ? `${parsedServer.host}:${parsedServer.port}`
+            : parsedServer.host
+          : 'register.allstarlink.org';
+
+        if (isPublicNode) {
+          if (!parsedServer) {
+            res.status(400).json({
+              error: `Node ${rawNum}: Registration server must be register.allstarlink.org or an official *.allstarlink.org host.`,
+              failedNodeNumber: rawNum,
+            });
+            return;
+          }
+          if (!cleanNodePassword) {
+            res.status(400).json({
+              error: `Public AllStarLink node ${rawNum} (2000+) requires your AllStarLink portal node password so ownership can be verified before saving.`,
+              failedNodeNumber: rawNum,
+            });
+            return;
+          }
+          const cacheKey = makeAslVerifyCacheKey(rawNum, cleanNodePassword, cleanRegServer);
+          const cachedExpiry = verifiedAslNodesCache.get(cacheKey);
+          const isCachedValid = typeof cachedExpiry === 'number' && cachedExpiry > Date.now();
+          if (!isCachedValid) {
+            const verification = await verifyAllStarNodeRegistration(
+              rawNum,
+              cleanNodePassword,
+              cleanRegServer,
+              validIaxPort
+            );
+            if (!verification.verified) {
+              res.status(400).json({
+                error: verification.message,
+                failedNodeNumber: rawNum,
+              });
+              return;
+            }
+          }
+        }
+
         nextNodes.push({
           id: cleanId,
           label:
@@ -3399,18 +3792,13 @@ async function startServer() {
               ? raw.label.trim().slice(0, 48)
               : fallback?.label || (idx === 0 ? 'Primary Node' : `Node ${idx + 1}`),
           nodeNumber: rawNum,
-          nodePassword:
-            typeof raw.nodePassword === 'string'
-              ? raw.nodePassword.trim().slice(0, 64)
-              : fallback?.nodePassword || '',
-          registrationServer:
-            typeof raw.registrationServer === 'string'
-              ? raw.registrationServer.trim().slice(0, 128) || 'register.allstarlink.org'
-              : fallback?.registrationServer || 'register.allstarlink.org',
-          enableHttpRegistration:
-            typeof raw.enableHttpRegistration === 'boolean'
-              ? raw.enableHttpRegistration
-              : fallback?.enableHttpRegistration ?? (idx === 0),
+          nodePassword: cleanNodePassword,
+          registrationServer: cleanRegServer,
+          enableHttpRegistration: isPublicNode
+            ? true
+            : typeof raw.enableHttpRegistration === 'boolean'
+            ? raw.enableHttpRegistration
+            : fallback?.enableHttpRegistration ?? false,
           rxChannel: sanitizeRxChannel(raw.rxChannel, fallback?.rxChannel ?? 'usrp'),
           usrpTxPort: sanitizePort(raw.usrpTxPort, fallback?.usrpTxPort ?? 34001 + idx * 10),
           usrpRxPort: sanitizePort(raw.usrpRxPort, fallback?.usrpRxPort ?? 32001 + idx * 10),
@@ -3445,21 +3833,64 @@ async function startServer() {
         typeof patch.nodeNumber === 'string'
           ? patch.nodeNumber.replace(/\D/g, '').slice(0, 7) || state.allstar.nodeNumber
           : state.allstar.nodeNumber;
+      const numericVal = Number(cleanNode);
+      if (!Number.isInteger(numericVal) || numericVal <= 0) {
+        res.status(400).json({
+          error: `Node number ${cleanNode || '0000'} is invalid. Enter a private node (0001–1999) or a verified public node (2000+).`,
+        });
+        return;
+      }
+      const cleanNodePassword =
+        typeof patch.nodePassword === 'string'
+          ? patch.nodePassword.trim().slice(0, 64)
+          : state.allstar.nodePassword;
+      const rawRegServer =
+        typeof patch.registrationServer === 'string'
+          ? patch.registrationServer.trim().slice(0, 128) || 'register.allstarlink.org'
+          : state.allstar.registrationServer;
+      const parsedServer = sanitizeAllStarRegistrationServer(rawRegServer);
+      const cleanRegServer = parsedServer
+        ? parsedServer.port
+          ? `${parsedServer.host}:${parsedServer.port}`
+          : parsedServer.host
+        : 'register.allstarlink.org';
+      const isPublicNode = numericVal >= 2000;
+      if (isPublicNode) {
+        if (!parsedServer) {
+          res.status(400).json({
+            error: 'Registration server must be register.allstarlink.org or an official *.allstarlink.org host.',
+            failedNodeNumber: cleanNode,
+          });
+          return;
+        }
+        const cacheKey = makeAslVerifyCacheKey(cleanNode, cleanNodePassword, cleanRegServer);
+        const cachedExpiry = verifiedAslNodesCache.get(cacheKey);
+        if (!(typeof cachedExpiry === 'number' && cachedExpiry > Date.now())) {
+          const verification = await verifyAllStarNodeRegistration(
+            cleanNode,
+            cleanNodePassword,
+            cleanRegServer,
+            validIaxPort
+          );
+          if (!verification.verified) {
+            res.status(400).json({
+              error: verification.message,
+              failedNodeNumber: cleanNode,
+            });
+            return;
+          }
+        }
+      }
       const primaryUpdated: AllStarNodeConfig = {
         ...existingNodes[0],
         nodeNumber: cleanNode,
-        nodePassword:
-          typeof patch.nodePassword === 'string'
-            ? patch.nodePassword.trim().slice(0, 64)
-            : state.allstar.nodePassword,
-        registrationServer:
-          typeof patch.registrationServer === 'string'
-            ? patch.registrationServer.trim().slice(0, 128) || 'register.allstarlink.org'
-            : state.allstar.registrationServer,
-        enableHttpRegistration:
-          typeof patch.enableHttpRegistration === 'boolean'
-            ? patch.enableHttpRegistration
-            : state.allstar.enableHttpRegistration,
+        nodePassword: cleanNodePassword,
+        registrationServer: cleanRegServer,
+        enableHttpRegistration: isPublicNode
+          ? true
+          : typeof patch.enableHttpRegistration === 'boolean'
+          ? patch.enableHttpRegistration
+          : state.allstar.enableHttpRegistration,
         rxChannel: sanitizeRxChannel(patch.rxChannel, state.allstar.rxChannel),
         usrpTxPort: sanitizePort(patch.usrpTxPort, state.allstar.usrpTxPort ?? 34001),
         usrpRxPort: sanitizePort(patch.usrpRxPort, state.allstar.usrpRxPort ?? 32001),
@@ -4500,10 +4931,28 @@ async function startServer() {
         typeof body.txFrequency === 'number' && Number.isFinite(body.txFrequency)
           ? body.txFrequency
           : state.station.txFrequency,
+      brandmeisterPassword:
+        typeof body.brandmeisterPassword === 'string'
+          ? body.brandmeisterPassword.replace(/[\r\n\0]+/g, '').trim().slice(0, 64)
+          : state.station.brandmeisterPassword ?? '',
       configured: true,
     };
 
     state.station = next;
+
+    // Cascade BrandMeister password to DMR bridges still using the placeholder or previous Station ID password
+    const nextBmPwd = (next.brandmeisterPassword ?? '').trim();
+    const prevBmPwd = (prev.brandmeisterPassword ?? '').trim();
+    if (nextBmPwd !== prevBmPwd) {
+      state.bridges = state.bridges.map((b) => {
+        if (b.mode !== 'DMR') return b;
+        const currPwd = (b.masterPassword ?? '').trim();
+        if (!currPwd || currPwd === 'passw0rd' || (prevBmPwd && currPwd === prevBmPwd)) {
+          return { ...b, masterPassword: nextBmPwd || 'passw0rd' };
+        }
+        return b;
+      });
+    }
 
     // Cascade Station ID defaults to any module fields that still hold previous defaults or placeholders
     if (next.callsign && next.callsign !== prev.callsign) {
@@ -4552,7 +5001,7 @@ async function startServer() {
     appendLog(
       'mmdvm_bridge.service',
       'INFO',
-      `Updated station identity: ${state.station.callsign} (DMR ${state.station.dmrId}${state.station.repeaterSuffix}${state.station.nxdnId ? `, NXDN ${state.station.nxdnId}` : ''}${state.station.ysfSuffix ? `, YSF -${state.station.ysfSuffix}` : ''})`
+      `Updated station identity: ${state.station.callsign} (DMR ${state.station.dmrId}${state.station.repeaterSuffix}${state.station.nxdnId ? `, NXDN ${state.station.nxdnId}` : ''}${state.station.ysfSuffix ? `, YSF -${state.station.ysfSuffix}` : ''}${nextBmPwd ? ', BrandMeister password set' : ''})`
     );
     persistState();
     res.json(state.station);
@@ -4569,6 +5018,53 @@ async function startServer() {
         : 'local';
     const usrpHost = targetMode === 'local' ? '127.0.0.1' : input.usrpHost || '192.168.1.50';
 
+    let resolvedAslNodeNumber = (input.aslNodeNumber ?? '').replace(/\D/g, '').slice(0, 7);
+    if (targetMode === 'local') {
+      const configuredLocalNodes = getAllStarNodes(state.allstar).filter((n) => {
+        const clean = n.nodeNumber.replace(/\D/g, '').trim();
+        return clean !== '' && Number(clean) > 0;
+      });
+      const assignedLocalNodeNums = new Set(
+        state.bridges
+          .filter((b) => isLocalAslBridge(b))
+          .map((b) => (b.aslNodeNumber ?? '').replace(/\D/g, '').trim())
+          .filter(Boolean)
+      );
+      const freeLocalNodes = configuredLocalNodes.filter(
+        (n) => !assignedLocalNodeNums.has(n.nodeNumber.replace(/\D/g, '').trim())
+      );
+
+      if (freeLocalNodes.length === 0) {
+        res.status(400).json({
+          code: 'NO_FREE_ASL_NODE',
+          error:
+            'No free local ASL3 nodes are available. Add a new ASL3 node in Advanced Settings → ASL Configuration before creating a new local bridge.',
+        });
+        return;
+      }
+
+      const requestedFree = resolvedAslNodeNumber
+        ? freeLocalNodes.find(
+            (n) => n.nodeNumber.replace(/\D/g, '').trim() === resolvedAslNodeNumber
+          )
+        : undefined;
+      const chosenNode =
+        requestedFree ??
+        freeLocalNodes.find((n) => n.rxChannel === 'usrp') ??
+        freeLocalNodes[0];
+      resolvedAslNodeNumber = chosenNode.nodeNumber.replace(/\D/g, '').trim();
+    } else if (!resolvedAslNodeNumber) {
+      resolvedAslNodeNumber = '1999';
+    }
+
+    const mode = input.mode ?? 'DMR';
+    const defaultMasterPassword =
+      mode === 'DMR'
+        ? (typeof input.masterPassword === 'string' && input.masterPassword.trim()
+            ? input.masterPassword.trim()
+            : state.station.brandmeisterPassword?.trim() || 'passw0rd')
+        : input.masterPassword ?? '';
+
     const newBridge: BridgeConfig = {
       id,
       instanceSlug:
@@ -4577,12 +5073,12 @@ async function startServer() {
           : undefined,
       name: typeof input.name === 'string' && input.name.trim() ? input.name.trim().slice(0, 64) : 'New Digital Bridge',
       enabled: input.enabled ?? true,
-      mode: input.mode ?? 'DMR',
+      mode,
       endpointType: input.endpointType ?? 'AllStar USRP',
       aslTargetMode: targetMode,
-      masterAddress: input.masterAddress ?? '3102.master.brandmeister.network',
+      masterAddress: input.masterAddress ?? (mode === 'DMR' ? '3102.master.brandmeister.network' : '127.0.0.1'),
       masterPort: Number(input.masterPort ?? 62031),
-      masterPassword: input.masterPassword ?? 'passw0rd',
+      masterPassword: defaultMasterPassword,
       talkgroup: String(input.talkgroup ?? '3100'),
       talkgroupLabel: input.talkgroupLabel ?? 'Talkgroup 3100',
       ysfCallsign:
@@ -4613,14 +5109,14 @@ async function startServer() {
         typeof input.locationOverride === 'string'
           ? input.locationOverride.trim().slice(0, 64) || undefined
           : undefined,
-      timeslot: (input.mode ?? 'DMR') === 'DMR' ? 2 : input.timeslot === 1 ? 1 : 2,
-      colorCode: (input.mode ?? 'DMR') === 'DMR' ? 1 : Number(input.colorCode ?? 1),
+      timeslot: mode === 'DMR' ? 2 : input.timeslot === 1 ? 1 : 2,
+      colorCode: mode === 'DMR' ? 1 : Number(input.colorCode ?? 1),
       tlvRxPort: Number(input.tlvRxPort ?? 36100),
       tlvTxPort: Number(input.tlvTxPort ?? 36103),
       usrpRxPort: Number(input.usrpRxPort ?? 34031),
       usrpTxPort: Number(input.usrpTxPort ?? 32031),
       usrpHost,
-      aslNodeNumber: input.aslNodeNumber ?? '1999',
+      aslNodeNumber: resolvedAslNodeNumber,
       dvswitchPublicIp: input.dvswitchPublicIp ?? '',
       usrpAudioMode: input.usrpAudioMode ?? 'AUDIO_USE_AGC',
       tlvAudioMode: input.tlvAudioMode ?? 'AUDIO_USE_GAIN',
@@ -4631,7 +5127,7 @@ async function startServer() {
       vocoderPort: Number(input.vocoderPort ?? 2470),
       vocoderDevice: input.vocoderDevice ?? '/dev/ttyUSB0',
       vocoderBaud: Number(input.vocoderBaud ?? 460800),
-      ambeMode: input.ambeMode ?? (input.mode ?? 'DMR'),
+      ambeMode: input.ambeMode ?? (mode === 'YSF' ? 'YSFN' : mode),
       txAudioGain: Number(input.txAudioGain ?? 0),
       rxAudioGain: Number(input.rxAudioGain ?? 0),
       agcEnabled: input.agcEnabled ?? true,
@@ -4688,6 +5184,20 @@ async function startServer() {
             'utf8'
           );
         }
+        if (newBridge.mode === 'P25') {
+          fs.mkdirSync('/opt/P25Gateway', { recursive: true });
+          const p25File = getP25GatewayFileName(newBridge);
+          fs.writeFileSync(
+            `/opt/P25Gateway/${p25File}`,
+            generateP25GatewayInstanceIni(state.station, newBridge, state.bridges),
+            'utf8'
+          );
+          fs.writeFileSync(
+            '/etc/systemd/system/p25gateway@.service',
+            generateP25GatewayTemplateUnit(),
+            'utf8'
+          );
+        }
         fs.writeFileSync(
           '/opt/MMDVM_Bridge/MMDVM_Bridge.ini',
           generateMmdvmBridgeIni(state.station, state.bridges),
@@ -4710,7 +5220,13 @@ async function startServer() {
     appendLog(
       getAnalogBridgeUnitName(newBridge),
       'INFO',
-      `Added bridge "${newBridge.name}" (${getMmdvmBridgeFileName(newBridge)}, ${getDvswitchInstanceFileName(newBridge)}, ${getAnalogBridgeFileName(newBridge)}${newBridge.mode === 'YSF' ? `, ${getYsfGatewayFileName(newBridge)}` : ''})`
+      `Added bridge "${newBridge.name}" (${getMmdvmBridgeFileName(newBridge)}, ${getDvswitchInstanceFileName(newBridge)}, ${getAnalogBridgeFileName(newBridge)}${
+        newBridge.mode === 'YSF'
+          ? `, ${getYsfGatewayFileName(newBridge)}`
+          : newBridge.mode === 'P25'
+          ? `, ${getP25GatewayFileName(newBridge)}`
+          : ''
+      })`
     );
     persistState();
     res.status(201).json(newBridge);
@@ -4784,11 +5300,13 @@ async function startServer() {
     state.bridges[idx] = updated;
     syncAnalogBridgeServices();
 
-    // Clean up stale per-slug services/files if slug changed or mode switched away from YSF
+    // Clean up stale per-slug services/files if slug changed or mode switched away from YSF/P25
     if (oldSlug !== newSlug) {
       await stopAndRemoveBridgeArtifacts(oldSlug);
     } else if (existing.mode === 'YSF' && updated.mode !== 'YSF') {
       await stopAndRemoveBridgeArtifacts(oldSlug, { ysfOnly: true });
+    } else if (existing.mode === 'P25' && updated.mode !== 'P25') {
+      await stopAndRemoveBridgeArtifacts(oldSlug, { p25Only: true });
     }
 
     // If running in live Debian mode with writable /opt configs, sync the instance INIs immediately
@@ -4838,6 +5356,20 @@ async function startServer() {
             'utf8'
           );
         }
+        if (updated.mode === 'P25') {
+          fs.mkdirSync('/opt/P25Gateway', { recursive: true });
+          const p25InstanceFile = getP25GatewayFileName(updated);
+          fs.writeFileSync(
+            `/opt/P25Gateway/${p25InstanceFile}`,
+            generateP25GatewayInstanceIni(state.station, updated, state.bridges),
+            'utf8'
+          );
+          fs.writeFileSync(
+            '/etc/systemd/system/p25gateway@.service',
+            generateP25GatewayTemplateUnit(),
+            'utf8'
+          );
+        }
         fs.writeFileSync('/opt/MMDVM_Bridge/MMDVM_Bridge.ini', generateMmdvmBridgeIni(state.station, state.bridges), 'utf8');
         fs.writeFileSync('/opt/MMDVM_Bridge/DVSwitch.ini', generateDvswitchIni(state.bridges), 'utf8');
         if (updated.mode === 'YSF' && fs.existsSync('/opt/YSFGateway/YSFGateway.ini')) {
@@ -4883,7 +5415,13 @@ async function startServer() {
     appendLog(
       getAnalogBridgeUnitName(updated),
       'INFO',
-      `Saved ${getMmdvmBridgeFileName(updated)}, ${getDvswitchInstanceFileName(updated)}, ${getAnalogBridgeFileName(updated)}${updated.mode === 'YSF' ? `, and ${getYsfGatewayFileName(updated)}` : ''} (${resolvedTargetMode === 'local' ? 'Local ASL3' : `Remote ${updated.usrpHost}`} USRP ${updated.usrpTxPort}/${updated.usrpRxPort})`
+      `Saved ${getMmdvmBridgeFileName(updated)}, ${getDvswitchInstanceFileName(updated)}, ${getAnalogBridgeFileName(updated)}${
+        updated.mode === 'YSF'
+          ? `, and ${getYsfGatewayFileName(updated)}`
+          : updated.mode === 'P25'
+          ? `, and ${getP25GatewayFileName(updated)}`
+          : ''
+      } (${resolvedTargetMode === 'local' ? 'Local ASL3' : `Remote ${updated.usrpHost}`} USRP ${updated.usrpTxPort}/${updated.usrpRxPort})`
     );
     persistState();
     res.json(updated);
@@ -4967,7 +5505,7 @@ async function startServer() {
     bridge.talkgroup = cleanTg;
     bridge.talkgroupLabel = (talkgroupLabel && talkgroupLabel.trim()) || (bridge.mode === 'DMR' ? `TG ${cleanTg}` : cleanTg);
 
-    // Keep YSFGateway-<slug>.ini Startup= synced with the tuned reflector on live Debian
+    // Keep YSFGateway-<slug>.ini / P25Gateway-<slug>.ini Startup= synced with the tuned reflector on live Debian
     if (bridge.mode === 'YSF' && hostEnv.mode === 'live-debian' && hostEnv.configWritable) {
       try {
         fs.mkdirSync('/opt/YSFGateway', { recursive: true });
@@ -4981,7 +5519,7 @@ async function startServer() {
       }
     }
 
-    // On Debian 13: sends "LinkYSF <id>" directly to YSFGateway UDP remote port for YSF, or dvswitch.sh tune for other modes
+    // On Debian 13: sends UDP LinkYSF for YSF, updates/reloads P25Gateway for P25, or runs dvswitch.sh tune
     await tuneLiveBridgeTarget(bridge, cleanTg);
 
     appendLog('mmdvm_bridge.service', 'INFO', `Tuned "${bridge.name}" to ${bridge.talkgroupLabel} (${bridge.talkgroup})`);
@@ -5975,6 +6513,23 @@ WantedBy=multi-user.target
         res.send(generateYsfGatewayInstanceIni(state.station, targetBridge, state.bridges));
         return;
       }
+      case 'p25gateway@.service': {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="p25gateway@.service"');
+        res.send(generateP25GatewayTemplateUnit());
+        return;
+      }
+      case 'p25gateway-instance.ini': {
+        if (!targetBridge) {
+          res.status(404).send('; No bridge configured\n');
+          return;
+        }
+        const fileName = getP25GatewayFileName(targetBridge);
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+        res.send(generateP25GatewayInstanceIni(state.station, targetBridge, state.bridges));
+        return;
+      }
       case 'mmdvm_bridge-instance.ini': {
         if (!targetBridge) {
           res.status(404).send('; No bridge configured\n');
@@ -6013,6 +6568,12 @@ WantedBy=multi-user.target
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.setHeader('Content-Disposition', 'attachment; filename="YSFGateway.ini"');
         res.send(generateYsfGatewayIni(state.station, state.bridges));
+        return;
+      }
+      case 'P25Gateway.ini': {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="P25Gateway.ini"');
+        res.send(generateP25GatewayIni(state.station, state.bridges));
         return;
       }
       case 'dvswitch-webgui.service': {

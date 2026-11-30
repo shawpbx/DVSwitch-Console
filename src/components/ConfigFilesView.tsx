@@ -29,6 +29,9 @@ import {
   generateMmdvmBridgeIni,
   generateMmdvmBridgeInstanceIni,
   generateMmdvmBridgeTemplateUnit,
+  generateP25GatewayIni,
+  generateP25GatewayInstanceIni,
+  generateP25GatewayTemplateUnit,
   generateRemoteAslRptConfSnippet,
   generateSingleAslNodeRptConf,
   generateWebGuiServiceUnit,
@@ -41,6 +44,7 @@ import {
   getBridgeInstanceSlug,
   getDvswitchInstanceFileName,
   getMmdvmBridgeFileName,
+  getP25GatewayFileName,
   getYsfGatewayFileName,
 } from '../lib/generators';
 import { downloadAuthenticatedFile } from '../lib/auth';
@@ -110,6 +114,10 @@ export function ConfigFilesView({
       selectedBridge && selectedBridge.mode === 'YSF'
         ? getYsfGatewayFileName(selectedBridge)
         : null;
+    const p25InstanceFileName =
+      selectedBridge && selectedBridge.mode === 'P25'
+        ? getP25GatewayFileName(selectedBridge)
+        : null;
     const bridgeSlug = selectedBridge ? getBridgeInstanceSlug(selectedBridge) : 'node';
     const bridgeQuery = selectedBridge ? `?bridgeId=${encodeURIComponent(selectedBridge.id)}` : '';
 
@@ -168,6 +176,21 @@ export function ConfigFilesView({
             },
           ]
         : []),
+      ...(selectedBridge && p25InstanceFileName
+        ? [
+            {
+              id: 'p25gateway-instance-ini',
+              category: 'dvswitch' as const,
+              label: p25InstanceFileName,
+              fileName: p25InstanceFileName,
+              targetPath: `/opt/P25Gateway/${p25InstanceFileName}`,
+              description: 'Per-instance P25Gateway INI with Startup TG, public/private P25Hosts, and isolated UDP ports',
+              perBridge: true,
+              downloadHref: `/api/config/p25gateway-instance.ini${bridgeQuery}`,
+              content: generateP25GatewayInstanceIni(station, selectedBridge, bridges),
+            },
+          ]
+        : []),
       {
         id: 'mmdvm-bridge-ini',
         category: 'dvswitch',
@@ -197,6 +220,16 @@ export function ConfigFilesView({
         description: 'YSF callsign/suffix, startup reflector, and remote control UDP listener',
         downloadHref: '/api/config/YSFGateway.ini',
         content: generateYsfGatewayIni(station, bridges),
+      },
+      {
+        id: 'p25gateway-ini',
+        category: 'dvswitch',
+        label: 'P25Gateway.ini',
+        fileName: 'P25Gateway.ini',
+        targetPath: '/opt/P25Gateway/P25Gateway.ini',
+        description: 'P25 callsign, startup talkgroup, public/private P25Hosts, and remote control UDP listener',
+        downloadHref: '/api/config/P25Gateway.ini',
+        content: generateP25GatewayIni(station, bridges),
       },
       {
         id: 'analog-reflector-json',
@@ -318,6 +351,16 @@ export function ConfigFilesView({
         description: 'Systemd template unit launching YSFGateway-%i.ini per YSF bridge',
         downloadHref: '/api/config/ysfgateway@.service',
         content: generateYsfGatewayTemplateUnit(),
+      },
+      {
+        id: 'p25gateway-unit',
+        category: 'systemd',
+        label: 'p25gateway@.service',
+        fileName: 'p25gateway@.service',
+        targetPath: '/etc/systemd/system/p25gateway@.service',
+        description: 'Systemd template unit launching P25Gateway-%i.ini per P25 bridge',
+        downloadHref: '/api/config/p25gateway@.service',
+        content: generateP25GatewayTemplateUnit(),
       },
       {
         id: 'webgui-unit',
