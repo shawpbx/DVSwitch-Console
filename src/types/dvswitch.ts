@@ -276,6 +276,33 @@ export interface EchoLinkConfig {
   deny: string;
 }
 
+export interface SimpleUsbNodeSettings {
+  devstr: string;
+  soundCardLabel?: string;
+  hdwtype: number;
+  rxboost: boolean;
+  carrierfrom: 'no' | 'usb' | 'usbinvert' | 'vox';
+  ctcssfrom: 'no' | 'usb' | 'usbinvert';
+  txmixa: 'no' | 'voice' | 'tone' | 'composite' | 'auxvoice';
+  txmixb: 'no' | 'voice' | 'tone' | 'composite' | 'auxvoice';
+  invertptt: boolean;
+  duplex: boolean;
+  plfilter: boolean;
+  deemphasis: boolean;
+  preemphasis: boolean;
+  rxaudiodelay: number;
+  rxmixerset: number;
+  txmixaset: number;
+  txmixbset: number;
+}
+
+export interface AslSoundCard {
+  devstr: string;
+  usbId: string;
+  description: string;
+  rawLine: string;
+}
+
 export interface AllStarNodeConfig {
   id: string;
   label?: string;
@@ -286,6 +313,7 @@ export interface AllStarNodeConfig {
   rxChannel: AslRxChannelType;
   usrpTxPort?: number;
   usrpRxPort?: number;
+  simpleusb?: SimpleUsbNodeSettings;
   duplex: AslDuplexMode;
   idRecording: string;
   idTimeSec: number;
@@ -431,12 +459,53 @@ export interface Allmon3Config {
   nodes: Allmon3NodeEntry[];
 }
 
+export type Sa818ToneMode = 'none' | 'ctcss' | 'dcs';
+export type Sa818DcsPolarity = 'N' | 'I';
+
+export interface Sa818Config {
+  port: string;
+  speed: number;
+  band: 'UHF' | 'VHF';
+  bandwidth: 0 | 1;
+  rxFrequency: string;
+  offset: string;
+  squelch: number;
+  toneMode: Sa818ToneMode;
+  rxCtcss: string;
+  txCtcss: string;
+  rxDcsCode: string;
+  rxDcsPolarity: Sa818DcsPolarity;
+  txDcsCode: string;
+  txDcsPolarity: Sa818DcsPolarity;
+  tail: 'open' | 'close';
+  volume: number;
+  filterEmphasis: boolean;
+  filterHighpass: boolean;
+  filterLowpass: boolean;
+}
+
+export interface Sa818SerialPort {
+  path: string;
+  label: string;
+}
+
+export interface Sa818CommandResult {
+  ok: boolean;
+  executedAt: string;
+  mode: 'live-debian' | 'workbench';
+  commands: string[];
+  output: string[];
+  version?: string | null;
+  error?: string;
+}
+
 export interface ConsoleSnapshot {
   host: HostEnvironment;
   station: StationIdentity;
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
   allmon3: Allmon3Config;
+  sa818: Sa818Config;
   analogReflector: AnalogReflectorConfig;
   p25Reflector: P25ReflectorConfig;
   ysfReflector: YsfReflectorConfig;

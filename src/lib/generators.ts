@@ -10,6 +10,8 @@ import type {
   InstallerOptions,
   P25ReflectorConfig,
   PortConflict,
+  Sa818Config,
+  SimpleUsbNodeSettings,
   StationIdentity,
   YsfReflectorConfig,
 } from '../types/dvswitch.ts';
@@ -1228,12 +1230,20 @@ export function generateSingleAslNodeRptConf(
   );
 
   let rxChannelLine = 'rxchannel = DAHDI/pseudo';
+  let simpleUsbComment = '';
   if (n.rxChannel === 'usrp') {
     const txToBridge = n.usrpTxPort ?? matchingUsrpBridge?.usrpRxPort ?? 34001 + index * 10;
     const rxFromBridge = n.usrpRxPort ?? matchingUsrpBridge?.usrpTxPort ?? 32001 + index * 10;
     rxChannelLine = `rxchannel = USRP/127.0.0.1:${txToBridge}:${rxFromBridge}`;
   } else if (n.rxChannel === 'simpleusb') {
-    rxChannelLine = `rxchannel = SimpleUSB/usb_${node}`;
+    rxChannelLine = `rxchannel = SimpleUSB/${node}`;
+    const usb = normalizeSimpleUsbSettings(n.simpleusb);
+    if (usb.devstr) {
+      const cardDesc = usb.soundCardLabel ? ` (${usb.soundCardLabel})` : '';
+      simpleUsbComment = `; SimpleUSB (SHARI Node) sound card in /etc/asterisk/simpleusb.conf: devstr = ${usb.devstr}${cardDesc}\n`;
+    } else {
+      simpleUsbComment = `; SimpleUSB (SHARI Node) stanza [${node}] defined in /etc/asterisk/simpleusb.conf\n`;
+    }
   } else if (n.rxChannel === 'usbradio') {
     rxChannelLine = `rxchannel = USBRadio/usb_${node}`;
   }
@@ -1262,7 +1272,7 @@ export function generateSingleAslNodeRptConf(
 ; ==============================================================================
 
 [${node}](node-main)
-${rxChannelLine}
+${simpleUsbComment}${rxChannelLine}
 duplex = ${n.duplex}
 idrecording = ${idRec}
 idtime = ${idTimeMs}
@@ -2373,6 +2383,272 @@ export function parseAllmon3WebIni(raw: string, current: Allmon3Config): Allmon3
     return current;
   }
 }
+
+export const DEFAULT_SHARI_SIMPLEUSB: SimpleUsbNodeSettings = {
+  devstr: '',
+  soundCardLabel: '',
+  hdwtype: 0,
+  rxboost: false,
+  carrierfrom: 'usbinvert',
+  ctcssfrom: 'no',
+  txmixa: 'voice',
+  txmixb: 'no',
+  invertptt: false,
+  duplex: false,
+  plfilter: false,
+  deemphasis: false,
+  preemphasis: false,
+  rxaudiodelay: 0,
+  rxmixerset: 500,
+  txmixaset: 500,
+  txmixbset: 500,
+};
+
+export function normalizeSimpleUsbSettings(
+  input?: Partial<SimpleUsbNodeSettings> | null
+): SimpleUsbNodeSettings {
+  const validCarrier = new Set(['no', 'usb', 'usbinvert', 'vox']);
+  const validCtcss = new Set(['no', 'usb', 'usbinvert']);
+  const validTxMix = new Set(['no', 'voice', 'tone', 'composite', 'auxvoice']);
+
+  const devstr =
+    typeof input?.devstr === 'string'
+      ? input.devstr.trim().replace(/[^a-zA-Z0-9._:-]/g, '').slice(0, 64)
+      : '';
+  const soundCardLabel =
+    typeof input?.soundCardLabel === 'string'
+      ? input.soundCardLabel.replace(/[\r\n]+/g, ' ').trim().slice(0, 120)
+      : '';
+
+  const clampInt = (val: unknown, fb: number, min: number, max: number) => {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : fb;
+  };
+
+  return {
+    devstr,
+    soundCardLabel,
+    hdwtype: clampInt(input?.hdwtype, DEFAULT_SHARI_SIMPLEUSB.hdwtype, 0, 1),
+    rxboost: typeof input?.rxboost === 'boolean' ? input.rxboost : DEFAULT_SHARI_SIMPLEUSB.rxboost,
+    carrierfrom:
+      typeof input?.carrierfrom === 'string' && validCarrier.has(input.carrierfrom)
+        ? (input.carrierfrom as SimpleUsbNodeSettings['carrierfrom'])
+        : DEFAULT_SHARI_SIMPLEUSB.carrierfrom,
+    ctcssfrom:
+      typeof input?.ctcssfrom === 'string' && validCtcss.has(input.ctcssfrom)
+        ? (input.ctcssfrom as SimpleUsbNodeSettings['ctcssfrom'])
+        : DEFAULT_SHARI_SIMPLEUSB.ctcssfrom,
+    txmixa:
+      typeof input?.txmixa === 'string' && validTxMix.has(input.txmixa)
+        ? (input.txmixa as SimpleUsbNodeSettings['txmixa'])
+        : DEFAULT_SHARI_SIMPLEUSB.txmixa,
+    txmixb:
+      typeof input?.txmixb === 'string' && validTxMix.has(input.txmixb)
+        ? (input.txmixb as SimpleUsbNodeSettings['txmixb'])
+        : DEFAULT_SHARI_SIMPLEUSB.txmixb,
+    invertptt:
+      typeof input?.invertptt === 'boolean' ? input.invertptt : DEFAULT_SHARI_SIMPLEUSB.invertptt,
+    duplex: typeof input?.duplex === 'boolean' ? input.duplex : DEFAULT_SHARI_SIMPLEUSB.duplex,
+    plfilter:
+      typeof input?.plfilter === 'boolean' ? input.plfilter : DEFAULT_SHARI_SIMPLEUSB.plfilter,
+    deemphasis:
+      typeof input?.deemphasis === 'boolean'
+        ? input.deemphasis
+        : DEFAULT_SHARI_SIMPLEUSB.deemphasis,
+    preemphasis:
+      typeof input?.preemphasis === 'boolean'
+        ? input.preemphasis
+        : DEFAULT_SHARI_SIMPLEUSB.preemphasis,
+    rxaudiodelay: clampInt(input?.rxaudiodelay, DEFAULT_SHARI_SIMPLEUSB.rxaudiodelay, 0, 24),
+    rxmixerset: clampInt(input?.rxmixerset, DEFAULT_SHARI_SIMPLEUSB.rxmixerset, 0, 999),
+    txmixaset: clampInt(input?.txmixaset, DEFAULT_SHARI_SIMPLEUSB.txmixaset, 0, 999),
+    txmixbset: clampInt(input?.txmixbset, DEFAULT_SHARI_SIMPLEUSB.txmixbset, 0, 999),
+  };
+}
+
+export function generateSimpleUsbConf(allstar: AllStarConfig): string {
+  const simpleUsbNodes = getAllStarNodes(allstar).filter((n) => n.rxChannel === 'simpleusb');
+  const lines: string[] = [
+    '; ==============================================================================',
+    '; /etc/asterisk/simpleusb.conf — AllStarLink 3 (ASL3) SimpleUSB / SHARI Node',
+    '; Generated by DVSwitch WebGUI',
+    '; ==============================================================================',
+    '',
+    '[general]',
+    '',
+    '[node-main](!)',
+    '; Default SHARI Node (C-Media CM108/CM119) parameters',
+    'hdwtype = 0',
+    'rxboost = 0',
+    'carrierfrom = usbinvert',
+    'ctcssfrom = no',
+    'txmixa = voice',
+    'txmixb = no',
+    'invertptt = 0',
+    'duplex = 0',
+    'plfilter = no',
+    'deemphasis = no',
+    'preemphasis = no',
+    'rxaudiodelay = 0',
+    'rxmixerset = 500',
+    'txmixaset = 500',
+    'txmixbset = 500',
+    '',
+  ];
+
+  if (simpleUsbNodes.length === 0) {
+    lines.push('; No ASL3 nodes currently use SimpleUSB (SHARI Node).');
+    return `${lines.join('\n')}\n`;
+  }
+
+  for (const node of simpleUsbNodes) {
+    const cleanNum = node.nodeNumber.replace(/\D/g, '').slice(0, 7) || '1999';
+    const usb = normalizeSimpleUsbSettings(node.simpleusb);
+    lines.push(`[${cleanNum}](node-main)`);
+    if (usb.soundCardLabel) {
+      lines.push(`; Selected USB Sound Card: ${usb.soundCardLabel}`);
+    }
+    if (usb.devstr) {
+      lines.push(`devstr = ${usb.devstr}`);
+    } else {
+      lines.push('; devstr = (run asl-find-sound and select a USB sound card)');
+    }
+    lines.push(`hdwtype = ${usb.hdwtype}`);
+    lines.push(`rxboost = ${usb.rxboost ? 1 : 0}`);
+    lines.push(`carrierfrom = ${usb.carrierfrom}`);
+    lines.push(`ctcssfrom = ${usb.ctcssfrom}`);
+    lines.push(`txmixa = ${usb.txmixa}`);
+    lines.push(`txmixb = ${usb.txmixb}`);
+    lines.push(`invertptt = ${usb.invertptt ? 1 : 0}`);
+    lines.push(`duplex = ${usb.duplex ? 1 : 0}`);
+    lines.push(`plfilter = ${usb.plfilter ? 'yes' : 'no'}`);
+    lines.push(`deemphasis = ${usb.deemphasis ? 'yes' : 'no'}`);
+    lines.push(`preemphasis = ${usb.preemphasis ? 'yes' : 'no'}`);
+    lines.push(`rxaudiodelay = ${usb.rxaudiodelay}`);
+    lines.push(`rxmixerset = ${usb.rxmixerset}`);
+    lines.push(`txmixaset = ${usb.txmixaset}`);
+    lines.push(`txmixbset = ${usb.txmixbset}`);
+    lines.push('');
+  }
+
+  return `${lines.join('\n').trimEnd()}\n`;
+}
+
+export const SA818_CTCSS_TONES: string[] = [
+  '67.0', '71.9', '74.4', '77.0', '79.7', '82.5', '85.4', '88.5', '91.5', '94.8',
+  '97.4', '100.0', '103.5', '107.2', '110.9', '114.8', '118.8', '123.0', '127.3', '131.8',
+  '136.5', '141.3', '146.2', '151.4', '156.7', '162.2', '167.9', '173.8', '179.9', '186.2',
+  '192.8', '203.5', '210.7', '218.1', '225.7', '233.6', '241.8', '250.3',
+];
+
+export const SA818_DCS_CODES: string[] = [
+  '023', '025', '026', '031', '032', '036', '043', '047', '051', '053', '054', '065', '071',
+  '072', '073', '074', '114', '115', '116', '125', '131', '132', '134', '143', '152', '155',
+  '156', '162', '165', '172', '174', '205', '223', '226', '243', '244', '245', '251', '261',
+  '263', '265', '271', '306', '311', '315', '331', '343', '346', '351', '364', '365', '371',
+  '411', '412', '413', '423', '431', '432', '445', '464', '465', '466', '503', '506', '516',
+  '532', '546', '565', '606', '612', '624', '627', '631', '632', '654', '662', '664', '703',
+  '712', '723', '731', '732', '734', '743', '754',
+];
+
+export const DEFAULT_SA818_CONFIG: Sa818Config = {
+  port: '/dev/ttyUSB0',
+  speed: 9600,
+  band: 'UHF',
+  bandwidth: 0,
+  rxFrequency: '446.1000',
+  offset: '0.0000',
+  squelch: 4,
+  toneMode: 'ctcss',
+  rxCtcss: '100.0',
+  txCtcss: '100.0',
+  rxDcsCode: '023',
+  rxDcsPolarity: 'N',
+  txDcsCode: '023',
+  txDcsPolarity: 'N',
+  tail: 'close',
+  volume: 4,
+  filterEmphasis: false,
+  filterHighpass: false,
+  filterLowpass: false,
+};
+
+export interface Sa818CliPlan {
+  radioArgs: string[];
+  volumeArgs: string[];
+  filtersArgs: string[];
+  versionArgs: string[];
+  previewCommands: string[];
+}
+
+export function buildSa818CliArgs(config: Sa818Config): Sa818CliPlan {
+  const baseArgs = ['--port', config.port, '--speed', String(config.speed)];
+  const freqNum = Number(config.rxFrequency);
+  const offsetNum = Number(config.offset);
+  const freqStr = Number.isFinite(freqNum) ? freqNum.toFixed(4) : '446.1000';
+  const offsetStr = Number.isFinite(offsetNum) ? offsetNum.toFixed(4) : '0.0000';
+
+  const radioArgs = [
+    ...baseArgs,
+    'radio',
+    '--frequency',
+    freqStr,
+    '--offset',
+    offsetStr,
+    '--bw',
+    String(config.bandwidth === 1 ? 1 : 0),
+    '--squelch',
+    String(Math.max(0, Math.min(8, Math.round(config.squelch)))),
+  ];
+
+  if (config.toneMode === 'ctcss') {
+    const tonePair =
+      config.txCtcss === config.rxCtcss
+        ? config.txCtcss
+        : `${config.txCtcss},${config.rxCtcss}`;
+    radioArgs.push('--ctcss', tonePair);
+  } else if (config.toneMode === 'dcs') {
+    const txDcs = `${config.txDcsCode}${config.txDcsPolarity}`;
+    const rxDcs = `${config.rxDcsCode}${config.rxDcsPolarity}`;
+    const dcsPair = txDcs === rxDcs ? txDcs : `${txDcs},${rxDcs}`;
+    radioArgs.push('--dcs', dcsPair);
+  }
+
+  radioArgs.push('--tail', config.tail === 'open' ? 'open' : 'close');
+
+  const volumeArgs = [
+    ...baseArgs,
+    'volume',
+    '--level',
+    String(Math.max(1, Math.min(8, Math.round(config.volume)))),
+  ];
+
+  const filtersArgs = [
+    ...baseArgs,
+    'filters',
+    '--emphasis',
+    config.filterEmphasis ? 'enable' : 'disable',
+    '--highpass',
+    config.filterHighpass ? 'enable' : 'disable',
+    '--lowpass',
+    config.filterLowpass ? 'enable' : 'disable',
+  ];
+
+  const versionArgs = [...baseArgs, 'version'];
+
+  return {
+    radioArgs,
+    volumeArgs,
+    filtersArgs,
+    versionArgs,
+    previewCommands: [
+      `sa818 ${radioArgs.join(' ')}`,
+      `sa818 ${volumeArgs.join(' ')}`,
+      `sa818 ${filtersArgs.join(' ')}`,
+    ],
+  };
+}
+
 
 
 

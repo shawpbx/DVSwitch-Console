@@ -21,7 +21,6 @@ import type {
   BridgeConfig,
   DeployConfigResult,
   DigitalMode,
-  P25ReflectorConfig,
   StationIdentity,
   VocoderEngine,
 } from '../types/dvswitch';
@@ -32,7 +31,6 @@ import {
   getAnalogBridgeUnitName,
   getAslNodeFileName,
   getBridgeInstanceSlug,
-  getLocalP25HostNumber,
   getYsfGatewayFileName,
   getYsfGatewayUnitName,
   getYsfStartupReflector,
@@ -73,7 +71,6 @@ interface AnalogBridgeViewProps {
   station: StationIdentity;
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
-  p25Reflector?: P25ReflectorConfig;
   selectedBridgeId: string;
   localAslEnabled?: boolean;
   onSelectBridge: (id: string) => void;
@@ -123,7 +120,6 @@ export function AnalogBridgeView({
   station,
   bridges,
   allstar,
-  p25Reflector,
   selectedBridgeId,
   localAslEnabled = true,
   onSelectBridge,
@@ -207,27 +203,8 @@ export function AnalogBridgeView({
     if (activeMode === 'DMR' || activeMode === 'DSTAR') {
       return STATIC_MODE_REFLECTORS[activeMode] ?? [];
     }
-    const list = reflectorsByMode[activeMode]?.entries ?? [];
-    if (activeMode === 'P25') {
-      const localHostNum = getLocalP25HostNumber(p25Reflector);
-      const localPort = p25Reflector?.port || 41000;
-      const localEntry: ReflectorOption = {
-        id: localHostNum,
-        name: `Local P25Reflector ${localHostNum} 127.0.0.1 ${localPort}`,
-        description: `${localHostNum} 127.0.0.1 ${localPort}`,
-        startupValue: localHostNum,
-        address: '127.0.0.1',
-        port: localPort,
-      };
-      return [
-        localEntry,
-        ...list.filter(
-          (r) => r.id !== localHostNum && r.id !== '127.0.0.1' && r.address !== '127.0.0.1'
-        ),
-      ];
-    }
-    return list;
-  }, [activeMode, reflectorsByMode, p25Reflector]);
+    return reflectorsByMode[activeMode]?.entries ?? [];
+  }, [activeMode, reflectorsByMode]);
 
   const filteredReflectors = useMemo<ReflectorOption[]>(() => {
     const q = reflectorFilter.trim().toLowerCase();
@@ -1215,9 +1192,7 @@ export function AnalogBridgeView({
                         )}
                         {filteredReflectors.map((r) => (
                           <option key={`${r.id}-${r.name}`} value={r.id}>
-                            {effectiveDraft.mode === 'P25' && r.address === '127.0.0.1'
-                              ? r.name
-                              : effectiveDraft.mode === 'YSF'
+                            {effectiveDraft.mode === 'YSF'
                               ? `${r.id} — ${r.name}${r.description && r.description !== r.name ? ` (${r.description})` : ''}`
                               : `${r.id} — ${r.name}${r.description ? ` (${r.description})` : ''}`}
                           </option>

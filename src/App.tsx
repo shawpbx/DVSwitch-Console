@@ -29,6 +29,7 @@ import type {
   InstallerOptions,
   LogEntry,
   P25ReflectorConfig,
+  Sa818Config,
   ServiceUnit,
   StationIdentity,
   YsfReflectorConfig,
@@ -37,6 +38,7 @@ import { AudioMonitorView } from './components/AudioMonitorView';
 import { AnalogBridgeView } from './components/AnalogBridgeView';
 import { AslConfigView } from './components/AslConfigView';
 import { Allmon3View } from './components/Allmon3View';
+import { Sa818View } from './components/Sa818View';
 import { AnalogReflectorView } from './components/AnalogReflectorView';
 import { P25ReflectorView } from './components/P25ReflectorView';
 import { YsfReflectorView } from './components/YsfReflectorView';
@@ -59,6 +61,7 @@ type AdvancedSubTab =
   | 'station-id'
   | 'asl-config'
   | 'allmon3'
+  | 'sa818'
   | 'analog-reflector'
   | 'p25-reflector'
   | 'ysf-reflector'
@@ -111,6 +114,12 @@ const ADVANCED_SUB_TABS: {
     label: 'Allmon3',
     breadcrumb: 'Allmon3 Configuration',
     icon: Globe,
+  },
+  {
+    id: 'sa818',
+    label: 'SA818 Radio',
+    breadcrumb: 'SA818 Radio Programmer',
+    icon: Radio,
   },
   {
     id: 'analog-reflector',
@@ -842,6 +851,31 @@ export default function App() {
     return { ok: true };
   };
 
+  const handleSaveSa818 = async (
+    config: Sa818Config
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const res = await authFetch('/api/sa818', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(config),
+    });
+    if (!res.ok) {
+      let errMsg = 'Unable to save SA818 radio settings';
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body?.error) errMsg = body.error;
+      } catch {
+        // Fallback
+      }
+      showNotice(errMsg);
+      return { ok: false, error: errMsg };
+    }
+    const updated = (await res.json()) as Sa818Config;
+    setSnapshot((prev) => (prev ? { ...prev, sa818: updated } : prev));
+    showNotice(`Saved SA818 radio profile (${updated.rxFrequency} MHz)`);
+    return { ok: true };
+  };
+
   const handleServiceAction = async (
     unit: string,
     action: 'start' | 'stop' | 'restart'
@@ -1441,7 +1475,6 @@ export default function App() {
                     station={snapshot.station}
                     bridges={snapshot.bridges}
                     allstar={snapshot.allstar}
-                    p25Reflector={snapshot.p25Reflector}
                     selectedBridgeId={selectedBridgeId}
                     localAslEnabled={snapshot.installer.installLocalAllStarLink}
                     onSelectBridge={setSelectedBridgeId}
@@ -1513,6 +1546,14 @@ export default function App() {
                         onSaveConfig={handleSaveAllmon3}
                         onDeployConfig={handleDeployAllmon3}
                         onImportFromHost={handleImportAllmon3}
+                      />
+                    )}
+
+                    {advancedSubTab === 'sa818' && (
+                      <Sa818View
+                        host={snapshot.host}
+                        config={snapshot.sa818}
+                        onSaveConfig={handleSaveSa818}
                       />
                     )}
 

@@ -16,6 +16,7 @@ import type {
   AnalogReflectorAbBridge,
   AnalogReflectorAslBridge,
   AnalogReflectorConfig,
+  AslSoundCard,
   AudioStreamTelemetry,
   AuthStatusResponse,
   BridgeConfig,
@@ -31,12 +32,17 @@ import type {
   LogEntry,
   P25ReflectorClientsResponse,
   P25ReflectorConfig,
+  Sa818CommandResult,
+  Sa818Config,
+  Sa818SerialPort,
   ServiceUnit,
   StationIdentity,
   YsfReflectorConfig,
   ZipLookupResult,
 } from './src/types/dvswitch.ts';
 import {
+  buildSa818CliArgs,
+  DEFAULT_SA818_CONFIG,
   generateAllmon3Ini,
   generateAllmon3WebIni,
   generateAllRemoteAslRptConf,
@@ -57,6 +63,7 @@ import {
   generateP25ReflectorIni,
   generatePrivateP25HostsLine,
   generateRemoteAslRptConfSnippet,
+  generateSimpleUsbConf,
   generateSingleAslNodeRptConf,
   generateWebGuiServiceUnit,
   generateYsfGatewayIni,
@@ -69,7 +76,6 @@ import {
   getAslNodeFileName,
   getBridgeInstanceSlug,
   getDvswitchInstanceFileName,
-  getLocalP25HostNumber,
   getMmdvmBridgeFileName,
   getMmdvmBridgeUnitName,
   getYsfCallsignParts,
@@ -77,6 +83,7 @@ import {
   getYsfGatewayUnitName,
   getYsfInstancePorts,
   isLocalAslBridge,
+  normalizeSimpleUsbSettings,
   parseAllmon3Ini,
   parseAllmon3WebIni,
   parseAnalogReflectorJson,
@@ -86,6 +93,8 @@ import {
   patchIaxBindPort,
   patchYsfGatewayIniCallsign,
   removeNodesFromRptConf,
+  SA818_CTCSS_TONES,
+  SA818_DCS_CODES,
 } from './src/lib/generators.ts';
 import {
   getHostDirectory,
@@ -452,6 +461,7 @@ function createInitialState(): {
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
   allmon3: Allmon3Config;
+  sa818: Sa818Config;
   analogReflector: AnalogReflectorConfig;
   p25Reflector: P25ReflectorConfig;
   ysfReflector: YsfReflectorConfig;
@@ -726,6 +736,7 @@ function createInitialState(): {
       blockListFile: '/etc/YSFReflector/deny.db',
       blockListTime: 5,
     } as YsfReflectorConfig,
+    sa818: { ...DEFAULT_SA818_CONFIG },
     installer: {
       architecture: 'amd64',
       installMmdvmBridge: true,
@@ -1069,6 +1080,10 @@ function loadState() {
                     : new Date().toISOString(),
               }
             : null;
+        const mergedSa818: Sa818Config = {
+          ...defaults.sa818,
+          ...(parsed.sa818 && typeof parsed.sa818 === 'object' ? parsed.sa818 : {}),
+        };
         return {
           ...defaults,
           ...parsed,
@@ -1077,6 +1092,7 @@ function loadState() {
           bridges,
           allstar: mergedAllstar,
           allmon3: mergedAllmon3,
+          sa818: mergedSa818,
           analogReflector: mergedAnalogReflector,
           p25Reflector: mergedP25Reflector,
           ysfReflector: mergedYsfReflector,
@@ -1679,6 +1695,8 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
   const httpRegContent = generateAslHttpRegistrationsConf(state.allstar);
   const echolinkContent = generateEchoLinkConf(state.station, state.allstar);
   const modulesSnippet = generateEchoLinkModulesSnippet(state.allstar);
+  const hasSimpleUsbNode = aslNodes.some((n) => n.rxChannel === 'simpleusb');
+  const simpleUsbContent = generateSimpleUsbConf(state.allstar);
   const managedNodeNumbers = perNodeFiles.map((f) => f.nodeNumber);
 
   const writeFileSafe = (filePath: string, content: string) => {
@@ -1751,6 +1769,16 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
         }
       }
 
+      if (hasSimpleUsbNode) {
+        if (fs.existsSync('/etc/asterisk/simpleusb.conf')) {
+          const simpleUsbBackup = '/etc/asterisk/simpleusb.conf.dvswitch.bak';
+          if (!fs.existsSync(simpleUsbBackup)) {
+            fs.copyFileSync('/etc/asterisk/simpleusb.conf', simpleUsbBackup);
+          }
+        }
+        writeFileSafe('/etc/asterisk/simpleusb.conf', simpleUsbContent);
+      }
+
       if (state.allstar.echolink.enabled) {
         writeFileSafe('/etc/asterisk/echolink.conf', echolinkContent);
       }
@@ -1798,6 +1826,9 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'rpt_http_registrations.conf'), httpRegContent);
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'echolink.conf'), echolinkContent);
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'modules-echolink.conf'), modulesSnippet);
+      if (hasSimpleUsbNode) {
+        writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'simpleusb.conf'), simpleUsbContent);
+      }
     }
   } catch (err) {
     warnings.push(`ASL3/EchoLink config write error: ${(err as Error).message}`);
@@ -3277,6 +3308,7 @@ async function startServer() {
       bridges: state.bridges,
       allstar: state.allstar,
       allmon3: state.allmon3,
+      sa818: state.sa818,
       analogReflector: state.analogReflector,
       p25Reflector: state.p25Reflector,
       ysfReflector: state.ysfReflector,
@@ -3382,6 +3414,12 @@ async function startServer() {
           rxChannel: sanitizeRxChannel(raw.rxChannel, fallback?.rxChannel ?? 'usrp'),
           usrpTxPort: sanitizePort(raw.usrpTxPort, fallback?.usrpTxPort ?? 34001 + idx * 10),
           usrpRxPort: sanitizePort(raw.usrpRxPort, fallback?.usrpRxPort ?? 32001 + idx * 10),
+          simpleusb:
+            raw.simpleusb && typeof raw.simpleusb === 'object'
+              ? normalizeSimpleUsbSettings(raw.simpleusb)
+              : fallback?.simpleusb
+              ? normalizeSimpleUsbSettings(fallback.simpleusb)
+              : undefined,
           duplex: sanitizeDuplex(raw.duplex, fallback?.duplex ?? 0),
           idRecording:
             typeof raw.idRecording === 'string'
@@ -3425,6 +3463,9 @@ async function startServer() {
         rxChannel: sanitizeRxChannel(patch.rxChannel, state.allstar.rxChannel),
         usrpTxPort: sanitizePort(patch.usrpTxPort, state.allstar.usrpTxPort ?? 34001),
         usrpRxPort: sanitizePort(patch.usrpRxPort, state.allstar.usrpRxPort ?? 32001),
+        simpleusb: existingNodes[0]?.simpleusb
+          ? normalizeSimpleUsbSettings(existingNodes[0].simpleusb)
+          : undefined,
         duplex: sanitizeDuplex(patch.duplex, state.allstar.duplex),
         idRecording:
           typeof patch.idRecording === 'string'
@@ -3551,6 +3592,84 @@ async function startServer() {
     const restartAsterisk = req.body?.restartAsterisk !== false;
     const result = await deployAllStarConfigurations(restartAsterisk);
     res.json(result);
+  });
+
+  app.get('/api/allstar/sound-cards', async (_req, res) => {
+    const candidateBins = ['/usr/sbin/asl-find-sound', '/usr/bin/asl-find-sound', 'asl-find-sound'];
+    let binPath: string | null = null;
+    for (const candidate of candidateBins) {
+      if (candidate.startsWith('/')) {
+        if (fs.existsSync(candidate)) {
+          binPath = candidate;
+          break;
+        }
+      } else {
+        binPath = candidate;
+      }
+    }
+
+    if (!binPath) {
+      res.json({
+        available: false,
+        cards: [] as AslSoundCard[],
+        rawOutput: '',
+        message: 'asl-find-sound is not installed on this host (install the asl3 package).',
+      });
+      return;
+    }
+
+    try {
+      const { stdout, stderr } = await execFileAsync(binPath, [], { timeout: 10_000 });
+      const rawOutput = `${stdout || ''}${stderr ? `\n${stderr}` : ''}`.trim();
+      const cards: AslSoundCard[] = [];
+      const seenDevstr = new Set<string>();
+
+      for (const rawLine of rawOutput.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const match = line.match(/^([0-9a-zA-Z._:-]+)\s*-->\s*([0-9a-fA-F]{4}:[0-9a-fA-F]{4})?\s*(.*)$/);
+        if (!match) continue;
+        const devstr = match[1].trim();
+        const usbId = (match[2] ?? '').trim();
+        const description = (match[3] ?? '').trim();
+        if (!devstr || seenDevstr.has(devstr)) continue;
+        seenDevstr.add(devstr);
+        cards.push({ devstr, usbId, description, rawLine: line });
+      }
+
+      res.json({
+        available: true,
+        cards,
+        rawOutput,
+        message:
+          cards.length > 0
+            ? `Found ${cards.length} USB sound card(s) via asl-find-sound.`
+            : 'asl-find-sound ran cleanly, but no USB sound cards were detected.',
+      });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        res.json({
+          available: false,
+          cards: [] as AslSoundCard[],
+          rawOutput: '',
+          message:
+            hostEnv.mode === 'live-debian'
+              ? 'asl-find-sound binary was not found. Install ASL3 (asl3 package) to scan USB sound cards.'
+              : 'Workbench preview: asl-find-sound runs on your live Debian 13 ASL3 host.',
+        });
+        return;
+      }
+      const errOut =
+        ((err as { stdout?: string; stderr?: string })?.stdout ?? '') +
+        ((err as { stderr?: string })?.stderr ?? '');
+      res.json({
+        available: true,
+        cards: [] as AslSoundCard[],
+        rawOutput: errOut.trim(),
+        message: `asl-find-sound exited with an error: ${(err as Error).message}`,
+      });
+    }
   });
 
   app.put('/api/analog-reflector', (req, res) => {
@@ -3976,6 +4095,355 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({ error: `Failed to read ${hostFile}: ${(err as Error).message}` });
     }
+  });
+
+  // SA818 Radio Programmer Helpers & Endpoints
+  const SA818_DEVICE_REGEX = /^\/dev\/(ttyUSB\d+|ttyACM\d+|ttyAMA\d+|ttyS\d+|serial\d+)$/;
+  const SA818_ALLOWED_BAUDS = new Set([9600, 19200, 38400, 57600, 115200]);
+  const SA818_CTCSS_SET = new Set(SA818_CTCSS_TONES);
+  const SA818_DCS_SET = new Set(SA818_DCS_CODES);
+
+  const findSa818Binary = (): string | null => {
+    for (const candidate of ['/usr/bin/sa818', '/usr/local/bin/sa818', '/usr/sbin/sa818']) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return null;
+  };
+
+  const validateSa818Config = (
+    input: Partial<Sa818Config>,
+    fallback: Sa818Config
+  ): { ok: true; config: Sa818Config } | { ok: false; error: string } => {
+    const port = typeof input.port === 'string' ? input.port.trim() : fallback.port;
+    if (!SA818_DEVICE_REGEX.test(port)) {
+      return {
+        ok: false,
+        error: 'Invalid serial port. Allowed devices: /dev/ttyUSB*, /dev/ttyACM*, /dev/ttyAMA*, /dev/ttyS*, /dev/serial*.',
+      };
+    }
+
+    const speed = Number(input.speed ?? fallback.speed);
+    if (!SA818_ALLOWED_BAUDS.has(speed)) {
+      return { ok: false, error: 'Unsupported baud rate (use 9600, 19200, 38400, 57600, or 115200).' };
+    }
+
+    const band: 'UHF' | 'VHF' = input.band === 'VHF' ? 'VHF' : input.band === 'UHF' ? 'UHF' : fallback.band;
+    const bandwidth: 0 | 1 = Number(input.bandwidth ?? fallback.bandwidth) === 1 ? 1 : 0;
+
+    const rxNum = Number(input.rxFrequency ?? fallback.rxFrequency);
+    const offsetNum = Number(input.offset ?? fallback.offset);
+    if (!Number.isFinite(rxNum) || !Number.isFinite(offsetNum)) {
+      return { ok: false, error: 'RX frequency and TX offset must be valid numbers in MHz.' };
+    }
+    const [minMhz, maxMhz] = band === 'VHF' ? [134, 174] : [400, 480];
+    if (rxNum < minMhz || rxNum > maxMhz) {
+      return { ok: false, error: `RX frequency must be between ${minMhz} and ${maxMhz} MHz for ${band}.` };
+    }
+    const txNum = rxNum + offsetNum;
+    if (txNum < minMhz || txNum > maxMhz) {
+      return {
+        ok: false,
+        error: `Computed TX frequency (${txNum.toFixed(4)} MHz) is outside the ${band} range (${minMhz}–${maxMhz} MHz).`,
+      };
+    }
+
+    const squelch = Math.round(Number(input.squelch ?? fallback.squelch));
+    if (!Number.isInteger(squelch) || squelch < 0 || squelch > 8) {
+      return { ok: false, error: 'Squelch must be an integer between 0 and 8.' };
+    }
+
+    const volume = Math.round(Number(input.volume ?? fallback.volume));
+    if (!Number.isInteger(volume) || volume < 1 || volume > 8) {
+      return { ok: false, error: 'Volume must be an integer between 1 and 8.' };
+    }
+
+    const toneMode =
+      input.toneMode === 'none' || input.toneMode === 'ctcss' || input.toneMode === 'dcs'
+        ? input.toneMode
+        : fallback.toneMode;
+
+    const rxCtcss =
+      typeof input.rxCtcss === 'string' && SA818_CTCSS_SET.has(input.rxCtcss)
+        ? input.rxCtcss
+        : fallback.rxCtcss;
+    const txCtcss =
+      typeof input.txCtcss === 'string' && SA818_CTCSS_SET.has(input.txCtcss)
+        ? input.txCtcss
+        : fallback.txCtcss;
+
+    const rxDcsCode =
+      typeof input.rxDcsCode === 'string' && SA818_DCS_SET.has(input.rxDcsCode)
+        ? input.rxDcsCode
+        : fallback.rxDcsCode;
+    const txDcsCode =
+      typeof input.txDcsCode === 'string' && SA818_DCS_SET.has(input.txDcsCode)
+        ? input.txDcsCode
+        : fallback.txDcsCode;
+    const rxDcsPolarity = input.rxDcsPolarity === 'I' ? 'I' : 'N';
+    const txDcsPolarity = input.txDcsPolarity === 'I' ? 'I' : 'N';
+
+    const tail = input.tail === 'open' ? 'open' : 'close';
+
+    return {
+      ok: true,
+      config: {
+        port,
+        speed,
+        band,
+        bandwidth,
+        rxFrequency: rxNum.toFixed(4),
+        offset: offsetNum.toFixed(4),
+        squelch,
+        toneMode,
+        rxCtcss,
+        txCtcss,
+        rxDcsCode,
+        rxDcsPolarity,
+        txDcsCode,
+        txDcsPolarity,
+        tail,
+        volume,
+        filterEmphasis:
+          typeof input.filterEmphasis === 'boolean' ? input.filterEmphasis : fallback.filterEmphasis,
+        filterHighpass:
+          typeof input.filterHighpass === 'boolean' ? input.filterHighpass : fallback.filterHighpass,
+        filterLowpass:
+          typeof input.filterLowpass === 'boolean' ? input.filterLowpass : fallback.filterLowpass,
+      },
+    };
+  };
+
+  app.get('/api/sa818/ports', (_req, res) => {
+    const ports: Sa818SerialPort[] = [];
+    const byIdLabels = new Map<string, string>();
+
+    try {
+      if (fs.existsSync('/dev/serial/by-id')) {
+        for (const entry of fs.readdirSync('/dev/serial/by-id')) {
+          try {
+            const resolved = fs.realpathSync(path.join('/dev/serial/by-id', entry));
+            if (SA818_DEVICE_REGEX.test(resolved)) {
+              byIdLabels.set(resolved, `${resolved} — ${entry}`);
+            }
+          } catch {
+            // Skip unreadable symlink
+          }
+        }
+      }
+    } catch {
+      // /dev/serial/by-id may not exist
+    }
+
+    try {
+      if (fs.existsSync('/dev')) {
+        const names = fs.readdirSync('/dev').sort();
+        for (const name of names) {
+          if (!/^(ttyUSB\d+|ttyACM\d+|ttyAMA\d+|ttyS[0-3]|serial\d+)$/.test(name)) continue;
+          const fullPath = `/dev/${name}`;
+          ports.push({
+            path: fullPath,
+            label: byIdLabels.get(fullPath) ?? fullPath,
+          });
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+
+    const sa818Bin = findSa818Binary();
+    res.json({
+      available: Boolean(sa818Bin),
+      ports,
+      message:
+        ports.length === 0
+          ? 'No matching serial devices detected under /dev (ttyUSB*, ttyACM*, ttyAMA*, ttyS0–3, serial*).'
+          : undefined,
+    });
+  });
+
+  app.put('/api/sa818', (req, res) => {
+    const body = req.body as Partial<Sa818Config>;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Invalid SA818 configuration payload.' });
+      return;
+    }
+    const validated = validateSa818Config(body, state.sa818);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    state.sa818 = validated.config;
+    persistState();
+    appendLog(
+      'asterisk.service',
+      'INFO',
+      `Saved SA818 profile (${state.sa818.port}, RX ${state.sa818.rxFrequency} MHz, offset ${state.sa818.offset} MHz)`
+    );
+    res.json(state.sa818);
+  });
+
+  app.post('/api/sa818/version', async (req, res) => {
+    const port = typeof req.body?.port === 'string' ? req.body.port.trim() : state.sa818.port;
+    const speed = Number(req.body?.speed ?? state.sa818.speed);
+    if (!SA818_DEVICE_REGEX.test(port)) {
+      res.status(400).json({ error: 'Invalid serial port device path.' });
+      return;
+    }
+    if (!SA818_ALLOWED_BAUDS.has(speed)) {
+      res.status(400).json({ error: 'Invalid serial baud rate.' });
+      return;
+    }
+
+    const sa818Bin = findSa818Binary();
+    const args = ['--port', port, '--speed', String(speed), 'version'];
+    const cmdDisplay = `sa818 ${args.join(' ')}`;
+
+    if (!sa818Bin) {
+      const result: Sa818CommandResult = {
+        ok: false,
+        executedAt: new Date().toISOString(),
+        mode: hostEnv.mode,
+        commands: [cmdDisplay],
+        output: [`$ ${cmdDisplay}`],
+        version: null,
+        error:
+          hostEnv.mode === 'live-debian'
+            ? 'sa818 CLI binary not found. Install the sa818 / asl3 package on Debian 13.'
+            : 'Workbench preview: sa818 hardware commands run on your live Debian 13 host.',
+      };
+      res.status(hostEnv.mode === 'live-debian' ? 500 : 200).json(result);
+      return;
+    }
+
+    try {
+      const { stdout, stderr } = await execFileAsync(sa818Bin, args, { timeout: 15_000 });
+      const lines = [`$ ${cmdDisplay}`];
+      const combined = `${stdout || ''}\n${stderr || ''}`.trim();
+      if (combined) {
+        lines.push(...combined.split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+      }
+      const versionLine =
+        lines.find((l) => !l.startsWith('$ ') && /sa818|version|v\d/i.test(l)) ??
+        lines.find((l) => !l.startsWith('$ ')) ??
+        null;
+      const result: Sa818CommandResult = {
+        ok: true,
+        executedAt: new Date().toISOString(),
+        mode: hostEnv.mode,
+        commands: [cmdDisplay],
+        output: lines,
+        version: versionLine,
+      };
+      res.json(result);
+    } catch (err) {
+      const errOut = `${(err as { stdout?: string })?.stdout ?? ''}\n${(err as { stderr?: string })?.stderr ?? ''}`.trim();
+      const lines = [`$ ${cmdDisplay}`];
+      if (errOut) {
+        lines.push(...errOut.split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+      }
+      const result: Sa818CommandResult = {
+        ok: false,
+        executedAt: new Date().toISOString(),
+        mode: hostEnv.mode,
+        commands: [cmdDisplay],
+        output: lines,
+        version: null,
+        error: (err as Error).message,
+      };
+      res.status(500).json(result);
+    }
+  });
+
+  app.post('/api/sa818/program', async (req, res) => {
+    const body = req.body as Partial<Sa818Config>;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Invalid SA818 configuration payload.' });
+      return;
+    }
+    const validated = validateSa818Config(body, state.sa818);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    state.sa818 = validated.config;
+    persistState();
+
+    const plan = buildSa818CliArgs(state.sa818);
+    const sa818Bin = findSa818Binary();
+
+    if (!sa818Bin) {
+      const result: Sa818CommandResult & { config: Sa818Config } = {
+        ok: false,
+        executedAt: new Date().toISOString(),
+        mode: hostEnv.mode,
+        commands: plan.previewCommands,
+        output: plan.previewCommands.map((c) => `$ ${c}`),
+        error:
+          hostEnv.mode === 'live-debian'
+            ? 'sa818 CLI binary not found. Install sa818 (or asl3) on Debian 13, then click Program SA818 Radio again.'
+            : 'Workbench preview: settings were saved. Run on your live Debian 13 host with an attached SA818/SHARI module to write to hardware.',
+        config: state.sa818,
+      };
+      res.status(hostEnv.mode === 'live-debian' ? 500 : 200).json(result);
+      return;
+    }
+
+    const steps = [
+      { label: 'radio', args: plan.radioArgs, display: plan.previewCommands[0] },
+      { label: 'volume', args: plan.volumeArgs, display: plan.previewCommands[1] },
+      { label: 'filters', args: plan.filtersArgs, display: plan.previewCommands[2] },
+    ];
+    const outputLines: string[] = [];
+
+    for (const step of steps) {
+      outputLines.push(`$ ${step.display}`);
+      try {
+        const { stdout, stderr } = await execFileAsync(sa818Bin, step.args, { timeout: 15_000 });
+        const combined = `${stdout || ''}\n${stderr || ''}`.trim();
+        if (combined) {
+          outputLines.push(...combined.split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+        } else {
+          outputLines.push(`[OK] sa818 ${step.label} applied.`);
+        }
+      } catch (err) {
+        const errOut = `${(err as { stdout?: string })?.stdout ?? ''}\n${(err as { stderr?: string })?.stderr ?? ''}`.trim();
+        if (errOut) {
+          outputLines.push(...errOut.split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+        }
+        appendLog(
+          'asterisk.service',
+          'ERROR',
+          `SA818 ${step.label} programming failed on ${state.sa818.port}: ${(err as Error).message}`
+        );
+        const result: Sa818CommandResult & { config: Sa818Config } = {
+          ok: false,
+          executedAt: new Date().toISOString(),
+          mode: hostEnv.mode,
+          commands: plan.previewCommands,
+          output: outputLines,
+          error: `SA818 ${step.label} step failed: ${(err as Error).message}`,
+          config: state.sa818,
+        };
+        res.status(500).json(result);
+        return;
+      }
+    }
+
+    appendLog(
+      'asterisk.service',
+      'INFO',
+      `Programmed SA818 on ${state.sa818.port}: RX ${state.sa818.rxFrequency} MHz, offset ${state.sa818.offset} MHz, vol ${state.sa818.volume}`
+    );
+    const result: Sa818CommandResult & { config: Sa818Config } = {
+      ok: true,
+      executedAt: new Date().toISOString(),
+      mode: hostEnv.mode,
+      commands: plan.previewCommands,
+      output: outputLines,
+      config: state.sa818,
+    };
+    res.json(result);
   });
 
   app.put('/api/station', (req, res) => {
@@ -5667,32 +6135,13 @@ WantedBy=multi-user.target
         `Downloaded ${dir.fileName} (${dir.count} entries from ${dir.source})`
       );
     }
-    const localP25HostNum = getLocalP25HostNumber(state.p25Reflector);
-    const localP25Port = state.p25Reflector?.port || 41000;
-    const entries =
-      mode === 'P25'
-        ? [
-            {
-              id: localP25HostNum,
-              name: `Local P25Reflector ${localP25HostNum} 127.0.0.1 ${localP25Port}`,
-              description: `${localP25HostNum} 127.0.0.1 ${localP25Port}`,
-              address: '127.0.0.1',
-              port: localP25Port,
-              mode: 'P25' as const,
-            },
-            ...dir.entries.filter(
-              (e) => e.id !== localP25HostNum && e.id !== '127.0.0.1'
-            ),
-          ]
-        : dir.entries;
-
     res.json({
       mode: dir.mode,
       fileName: dir.fileName,
       source: dir.source,
       updatedAt: dir.updatedAt,
-      count: entries.length,
-      entries,
+      count: dir.entries.length,
+      entries: dir.entries,
     });
   });
 

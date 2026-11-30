@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
+  Check,
   Eye,
   EyeOff,
   PhoneCall,
@@ -12,23 +13,30 @@ import {
   Save,
   Shield,
   Trash2,
+  Usb,
 } from 'lucide-react';
 import type {
   AllStarConfig,
   AllStarNodeConfig,
   AslDuplexMode,
   AslRxChannelType,
+  AslSoundCard,
   BridgeConfig,
   DeployConfigResult,
   EchoLinkAnnounceMode,
+  SimpleUsbNodeSettings,
   StationIdentity,
 } from '../types/dvswitch';
 import {
+  DEFAULT_SHARI_SIMPLEUSB,
   detectAslUsrpPortConflicts,
+  generateSimpleUsbConf,
   getAllStarNodes,
   getAslNodeFileName,
+  normalizeSimpleUsbSettings,
   suggestNextFreeUsrpPorts,
 } from '../lib/generators';
+import { authFetch } from '../lib/auth';
 
 interface AslConfigViewProps {
   station: StationIdentity;
@@ -49,7 +57,7 @@ const DUPLEX_OPTIONS: { value: AslDuplexMode; label: string }[] = [
 const RX_CHANNEL_OPTIONS: { value: AslRxChannelType; label: string }[] = [
   { value: 'usrp', label: 'USRP (DVSwitch Analog_Bridge Loopback)' },
   { value: 'dahdi-pseudo', label: 'DAHDI/pseudo (Hub / Audio-less Node)' },
-  { value: 'simpleusb', label: 'SimpleUSB (USB Radio Interface)' },
+  { value: 'simpleusb', label: 'SimpleUSB (SHARI Node)' },
   { value: 'usbradio', label: 'USBRadio (DSP Squelch / CTCSS)' },
 ];
 
@@ -63,7 +71,11 @@ function rxChannelShortLabel(node: AllStarNodeConfig): string {
   if (node.rxChannel === 'usrp') {
     return `USRP ${node.usrpTxPort ?? 34001}/${node.usrpRxPort ?? 32001}`;
   }
-  if (node.rxChannel === 'simpleusb') return 'SimpleUSB';
+  if (node.rxChannel === 'simpleusb') {
+    return node.simpleusb?.devstr
+      ? `SimpleUSB (${node.simpleusb.devstr})`
+      : 'SimpleUSB (SHARI)';
+  }
   if (node.rxChannel === 'usbradio') return 'USBRadio';
   return 'DAHDI/pseudo';
 }
@@ -111,6 +123,11 @@ export function AslConfigView({
   const [savedFeedback, setSavedFeedback] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [deployResult, setDeployResult] = useState<DeployConfigResult | null>(null);
+  const [soundCards, setSoundCards] = useState<AslSoundCard[]>([]);
+  const [soundCardsScanned, setSoundCardsScanned] = useState(false);
+  const [scanningSoundCards, setScanningSoundCards] = useState(false);
+  const [soundCardsMessage, setSoundCardsMessage] = useState<string | null>(null);
+  const [soundCardsRaw, setSoundCardsRaw] = useState<string>('');
 
   useEffect(() => {
     const next = normalizeDraft(allstar);
@@ -217,6 +234,74 @@ export function AslConfigView({
     );
   };
 
+  const handleScanSoundCards = async () => {
+    setScanningSoundCards(true);
+    setSoundCardsMessage(null);
+    try {
+      const res = await authFetch('/api/allstar/sound-cards', { cache: 'no-store' });
+      if (!res.ok) {
+        setSoundCardsMessage('Unable to run asl-find-sound on host.');
+        return;
+      }
+      const data = (await res.json()) as {
+        available: boolean;
+        cards: AslSoundCard[];
+        rawOutput?: string;
+        message?: string;
+      };
+      setSoundCards(Array.isArray(data.cards) ? data.cards : []);
+      setSoundCardsRaw(data.rawOutput ?? '');
+      setSoundCardsScanned(true);
+      if (data.message) {
+        setSoundCardsMessage(data.message);
+      } else if (data.cards.length === 0) {
+        setSoundCardsMessage('asl-find-sound completed with no USB sound cards detected.');
+      }
+    } catch {
+      setSoundCardsMessage('Failed to query USB sound cards from backend.');
+    } finally {
+      setScanningSoundCards(false);
+    }
+  };
+
+  const selectedSimpleUsb = useMemo(
+    () => normalizeSimpleUsbSettings(selectedNode.simpleusb),
+    [selectedNode.simpleusb]
+  );
+
+  const updateSelectedSimpleUsb = (patch: Partial<SimpleUsbNodeSettings>) => {
+    updateSelectedNode({
+      simpleusb: normalizeSimpleUsbSettings({
+        ...selectedSimpleUsb,
+        ...patch,
+      }),
+    });
+  };
+
+  const handleSelectSoundCard = (card: AslSoundCard) => {
+    const label = [card.usbId, card.description].filter(Boolean).join(' ').trim();
+    updateSelectedNode({
+      rxChannel: 'simpleusb',
+      simpleusb: normalizeSimpleUsbSettings({
+        ...selectedSimpleUsb,
+        devstr: card.devstr,
+        soundCardLabel: label,
+      }),
+    });
+  };
+
+  const handleResetShariDefaults = () => {
+    updateSelectedNode({
+      rxChannel: 'simpleusb',
+      duplex: 1,
+      simpleusb: {
+        ...DEFAULT_SHARI_SIMPLEUSB,
+        devstr: selectedSimpleUsb.devstr,
+        soundCardLabel: selectedSimpleUsb.soundCardLabel,
+      },
+    });
+  };
+
   const handleRxChannelChange = (nextChannel: AslRxChannelType) => {
     if (nextChannel === 'usrp') {
       // Check whether the node's current USRP ports collide or are unset; if so, auto-suggest free non-conflicting ports
@@ -243,6 +328,18 @@ export function AslConfigView({
         });
         return;
       }
+    } else if (nextChannel === 'simpleusb') {
+      const nextUsb = selectedNode.simpleusb
+        ? normalizeSimpleUsbSettings(selectedNode.simpleusb)
+        : { ...DEFAULT_SHARI_SIMPLEUSB };
+      updateSelectedNode({
+        rxChannel: 'simpleusb',
+        simpleusb: nextUsb,
+      });
+      if (!soundCardsScanned && !scanningSoundCards) {
+        void handleScanSoundCards();
+      }
+      return;
     }
     updateSelectedNode({ rxChannel: nextChannel });
   };
@@ -817,6 +914,309 @@ export function AslConfigView({
                   </div>
                 </div>
               )}
+            </div>
+          )}
+
+          {/* SimpleUSB (SHARI Node) Sound Card & simpleusb.conf Assignment */}
+          {selectedNode.rxChannel === 'simpleusb' && (
+            <div className="rounded-md border border-[#1E2734] bg-[#0B0F14]/80 p-4 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Usb className="h-4 w-4 text-[#38BDF8]" />
+                  <div>
+                    <div className="text-xs font-semibold text-[#EEF2F6]">
+                      SimpleUSB (SHARI Node) — USB Sound Card &amp; simpleusb.conf
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[#94A3B8]">
+                      Detect attached USB audio interfaces with{' '}
+                      <span className="font-mono text-[#CBD5E1]">asl-find-sound</span> and bind the
+                      selected card to node{' '}
+                      <span className="font-mono text-[#CBD5E1]">
+                        {selectedNode.nodeNumber || '1999'}
+                      </span>{' '}
+                      in <span className="font-mono text-[#CBD5E1]">rpt.conf</span> and{' '}
+                      <span className="font-mono text-[#CBD5E1]">/etc/asterisk/simpleusb.conf</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleResetShariDefaults}
+                    className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>SHARI Defaults</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={scanningSoundCards}
+                    onClick={() => void handleScanSoundCards()}
+                    className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#181F29] px-2.5 py-1.5 text-[11px] font-medium text-[#38BDF8] hover:border-[#38BDF8] disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${scanningSoundCards ? 'animate-spin' : ''}`} />
+                    <span>
+                      {scanningSoundCards ? 'Scanning...' : 'Scan USB Sound Cards (asl-find-sound)'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Detected USB Sound Cards List */}
+              <div className="space-y-2">
+                <div className="text-[11px] font-medium text-[#94A3B8]">
+                  Detected USB Sound Cards ({soundCards.length})
+                </div>
+                {soundCards.length > 0 ? (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {soundCards.map((card) => {
+                      const isPicked = selectedSimpleUsb.devstr === card.devstr;
+                      return (
+                        <button
+                          key={`${card.devstr}-${card.usbId}`}
+                          type="button"
+                          onClick={() => handleSelectSoundCard(card)}
+                          className={`flex items-start justify-between gap-3 rounded-md border px-3 py-2.5 text-left transition-colors cursor-pointer ${
+                            isPicked
+                              ? 'border-[#38BDF8] bg-[#17202D]'
+                              : 'border-[#222B38] bg-[#11161D] hover:border-[#334155]'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono text-xs font-semibold text-[#38BDF8]">
+                              {card.devstr}
+                            </div>
+                            <div className="mt-0.5 truncate text-xs text-[#EEF2F6]">
+                              {card.description || 'USB Audio Device'}
+                            </div>
+                            {card.usbId && (
+                              <div className="font-mono text-[10px] text-[#64748B]">
+                                USB ID: {card.usbId}
+                              </div>
+                            )}
+                          </div>
+                          {isPicked && (
+                            <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[#22C55E] shrink-0">
+                              <Check className="h-3.5 w-3.5" />
+                              Selected
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2.5 font-mono text-[11px] text-[#94A3B8]">
+                    {soundCardsMessage ||
+                      'Click "Scan USB Sound Cards (asl-find-sound)" to detect connected SHARI / C-Media USB sound cards, or enter devstr manually below.'}
+                  </div>
+                )}
+                {soundCardsRaw && soundCards.length === 0 && (
+                  <pre className="rounded border border-[#1E2734] bg-[#0B0F14] p-2.5 font-mono text-[10px] text-[#64748B] overflow-x-auto">
+                    {soundCardsRaw}
+                  </pre>
+                )}
+              </div>
+
+              {/* Assigned devstr + Generated rpt.conf line */}
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 items-end">
+                <div>
+                  <label className="block text-xs text-[#94A3B8]">
+                    Assigned USB Sound Card Device String (<span className="font-mono">devstr</span>)
+                  </label>
+                  <input
+                    type="text"
+                    value={selectedSimpleUsb.devstr}
+                    onChange={(e) =>
+                      updateSelectedSimpleUsb({
+                        devstr: e.target.value.replace(/[^a-zA-Z0-9._:-]/g, '').slice(0, 64),
+                      })
+                    }
+                    placeholder="e.g. 1-1.4:1.0"
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+
+                <div className="rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2 font-mono text-[11px] text-[#CBD5E1]">
+                  <div className="text-[10px] text-[#64748B]">Generated rpt.conf channel binding</div>
+                  <div className="mt-0.5 text-[#38BDF8] truncate">
+                    rxchannel = SimpleUSB/{selectedNode.nodeNumber || '1999'}
+                  </div>
+                  {selectedSimpleUsb.devstr && (
+                    <div className="mt-0.5 text-[10px] text-[#94A3B8] truncate">
+                      simpleusb.conf [{selectedNode.nodeNumber || '1999'}] → devstr ={' '}
+                      {selectedSimpleUsb.devstr}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* SHARI simpleusb.conf Default Settings */}
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">carrierfrom (COS)</label>
+                  <select
+                    value={selectedSimpleUsb.carrierfrom}
+                    onChange={(e) =>
+                      updateSelectedSimpleUsb({
+                        carrierfrom: e.target.value as SimpleUsbNodeSettings['carrierfrom'],
+                      })
+                    }
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    <option value="usbinvert">usbinvert (SHARI)</option>
+                    <option value="usb">usb</option>
+                    <option value="no">no</option>
+                    <option value="vox">vox</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">ctcssfrom</label>
+                  <select
+                    value={selectedSimpleUsb.ctcssfrom}
+                    onChange={(e) =>
+                      updateSelectedSimpleUsb({
+                        ctcssfrom: e.target.value as SimpleUsbNodeSettings['ctcssfrom'],
+                      })
+                    }
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    <option value="no">no (SHARI)</option>
+                    <option value="usbinvert">usbinvert</option>
+                    <option value="usb">usb</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">txmixa</label>
+                  <select
+                    value={selectedSimpleUsb.txmixa}
+                    onChange={(e) =>
+                      updateSelectedSimpleUsb({
+                        txmixa: e.target.value as SimpleUsbNodeSettings['txmixa'],
+                      })
+                    }
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    <option value="voice">voice (SHARI)</option>
+                    <option value="no">no</option>
+                    <option value="tone">tone</option>
+                    <option value="composite">composite</option>
+                    <option value="auxvoice">auxvoice</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">txmixb</label>
+                  <select
+                    value={selectedSimpleUsb.txmixb}
+                    onChange={(e) =>
+                      updateSelectedSimpleUsb({
+                        txmixb: e.target.value as SimpleUsbNodeSettings['txmixb'],
+                      })
+                    }
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    <option value="no">no (SHARI)</option>
+                    <option value="voice">voice</option>
+                    <option value="tone">tone</option>
+                    <option value="composite">composite</option>
+                    <option value="auxvoice">auxvoice</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">rxmixerset (0–999)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={999}
+                    value={selectedSimpleUsb.rxmixerset}
+                    onChange={(e) =>
+                      updateSelectedSimpleUsb({ rxmixerset: Number(e.target.value) })
+                    }
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">txmixaset (0–999)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={999}
+                    value={selectedSimpleUsb.txmixaset}
+                    onChange={(e) =>
+                      updateSelectedSimpleUsb({ txmixaset: Number(e.target.value) })
+                    }
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">txmixbset (0–999)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={999}
+                    value={selectedSimpleUsb.txmixbset}
+                    onChange={(e) =>
+                      updateSelectedSimpleUsb({ txmixbset: Number(e.target.value) })
+                    }
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">rxaudiodelay (0–24)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={24}
+                    value={selectedSimpleUsb.rxaudiodelay}
+                    onChange={(e) =>
+                      updateSelectedSimpleUsb({ rxaudiodelay: Number(e.target.value) })
+                    }
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-x-5 gap-y-2 text-xs text-[#CBD5E1]">
+                {(
+                  [
+                    { key: 'rxboost', label: 'rxboost (0)' },
+                    { key: 'invertptt', label: 'invertptt (0)' },
+                    { key: 'duplex', label: 'simpleusb duplex (0)' },
+                    { key: 'plfilter', label: 'plfilter (no)' },
+                    { key: 'deemphasis', label: 'deemphasis (no)' },
+                    { key: 'preemphasis', label: 'preemphasis (no)' },
+                  ] as const
+                ).map((flag) => (
+                  <label key={flag.key} className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={selectedSimpleUsb[flag.key]}
+                      onChange={(e) =>
+                        updateSelectedSimpleUsb({ [flag.key]: e.target.checked })
+                      }
+                      className="h-3.5 w-3.5 accent-[#0284C7]"
+                    />
+                    <span className="font-mono text-[11px]">{flag.label}</span>
+                  </label>
+                ))}
+              </div>
+
+              {/* Live /etc/asterisk/simpleusb.conf Preview */}
+              <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] overflow-hidden">
+                <div className="border-b border-[#1E2734] bg-[#11161D] px-3 py-1.5 font-mono text-[11px] text-[#94A3B8]">
+                  Preview: /etc/asterisk/simpleusb.conf
+                </div>
+                <pre className="max-h-52 overflow-auto p-3 font-mono text-[11px] leading-relaxed text-[#CBD5E1]">
+                  {generateSimpleUsbConf(draft)}
+                </pre>
+              </div>
             </div>
           )}
 

@@ -32,7 +32,7 @@ const CACHE_DIR = path.resolve(__dirname, '../../host-cache');
 
 const HOST_SOURCES: Record<
   HostDirectoryMode,
-  { fileName: string; urls: string[]; livePath: string }
+  { fileName: string; urls: string[]; livePath: string; privatePaths?: string[] }
 > = {
   DMR: {
     fileName: 'DMR_Hosts.txt',
@@ -50,6 +50,10 @@ const HOST_SOURCES: Record<
       'https://raw.githubusercontent.com/g4klx/YSFClients/master/YSFGateway/YSFHosts.txt',
     ],
     livePath: '/var/lib/mmdvm/YSFHosts.txt',
+    privatePaths: [
+      '/var/lib/mmdvm/private_YSFHost.txt',
+      '/var/lib/mmdvm/private_YSFHosts.txt',
+    ],
   },
   P25: {
     fileName: 'P25Hosts.txt',
@@ -58,6 +62,7 @@ const HOST_SOURCES: Record<
       'https://raw.githubusercontent.com/g4klx/P25Clients/master/P25Gateway/P25Hosts.txt',
     ],
     livePath: '/var/lib/mmdvm/P25Hosts.txt',
+    privatePaths: ['/var/lib/mmdvm/private_P25Hosts.txt'],
   },
   NXDN: {
     fileName: 'NXDNHosts.txt',
@@ -66,6 +71,7 @@ const HOST_SOURCES: Record<
       'https://raw.githubusercontent.com/g4klx/NXDNClients/master/NXDNGateway/NXDNHosts.txt',
     ],
     livePath: '/var/lib/mmdvm/NXDNHosts.txt',
+    privatePaths: ['/var/lib/mmdvm/private_NXDNHosts.txt'],
   },
 };
 
@@ -151,49 +157,74 @@ function parseDmrBrandMeister(raw: string): HostDirectoryEntry[] {
   return entries.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function parseYsfHosts(raw: string): HostDirectoryEntry[] {
+function parseYsfHosts(raw: string, isPrivate = false): HostDirectoryEntry[] {
   const entries: HostDirectoryEntry[] = [];
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
-    const cols = trimmed.split(';');
-    if (cols.length < 5) continue;
-    const id = cols[0].trim();
-    const name = cols[1].trim();
-    const description = cols[2].trim();
-    const address = cols[3].trim();
-    const port = Number(cols[4].trim());
-    if (!id || !address || !Number.isInteger(port) || port <= 0) continue;
-    entries.push({
-      id,
-      name: name || `YSF ${id}`,
-      description: description || name || `YSF Reflector ${id}`,
-      address,
-      port,
-      mode: 'YSF',
-    });
+    if (trimmed.includes(';')) {
+      const cols = trimmed.split(';');
+      if (cols.length < 5) continue;
+      const id = cols[0].trim();
+      const name = cols[1].trim();
+      const description = cols[2].trim();
+      const address = cols[3].trim();
+      const port = Number(cols[4].trim());
+      if (!id || !address || !Number.isInteger(port) || port <= 0) continue;
+      const baseDesc = description || name || `YSF Reflector ${id}`;
+      entries.push({
+        id,
+        name: name || `YSF ${id}`,
+        description: isPrivate ? `${baseDesc} (Private)` : baseDesc,
+        address,
+        port,
+        mode: 'YSF',
+      });
+    } else if (isPrivate) {
+      // Also support whitespace/tab-delimited private YSF lines: ID Address Port [Name]
+      const cols = trimmed.split(/\s+/);
+      if (cols.length < 3) continue;
+      const id = cols[0].trim();
+      const address = cols[1].trim();
+      const port = Number(cols[2].trim());
+      if (!id || !address || !Number.isInteger(port) || port <= 0) continue;
+      const label = cols.slice(3).join(' ').replace(/^#+\s*/, '').trim();
+      entries.push({
+        id,
+        name: label || `Private YSF ${id}`,
+        description: `${address}:${port} (Private)`,
+        address,
+        port,
+        mode: 'YSF',
+      });
+    }
   }
   return entries;
 }
 
 function parseSimpleTgHosts(
   raw: string,
-  mode: 'P25' | 'NXDN'
+  mode: 'P25' | 'NXDN',
+  isPrivate = false
 ): HostDirectoryEntry[] {
   const entries: HostDirectoryEntry[] = [];
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
-    const cols = trimmed.split(/\s+/);
+    const [mainPart, commentPart] = trimmed.split('#');
+    const cols = mainPart.trim().split(/\s+/);
     if (cols.length < 3) continue;
     const id = cols[0].trim();
     const address = cols[1].trim();
     const port = Number(cols[2].trim());
     if (!id || !address || !Number.isInteger(port) || port <= 0) continue;
+    const commentLabel = (commentPart ?? '').trim();
     entries.push({
       id,
-      name: `${mode} TG ${id}`,
-      description: `${address}:${port}`,
+      name: isPrivate
+        ? commentLabel || `Private ${mode} ${id}`
+        : `${mode} TG ${id}`,
+      description: isPrivate ? `${address}:${port} (Private)` : `${address}:${port}`,
       address,
       port,
       mode,
@@ -202,10 +233,51 @@ function parseSimpleTgHosts(
   return entries.sort((a, b) => Number(a.id) - Number(b.id));
 }
 
-function parseHostFile(mode: HostDirectoryMode, raw: string): HostDirectoryEntry[] {
+function parseHostFile(
+  mode: HostDirectoryMode,
+  raw: string,
+  isPrivate = false
+): HostDirectoryEntry[] {
   if (mode === 'DMR') return parseDmrBrandMeister(raw);
-  if (mode === 'YSF') return parseYsfHosts(raw);
-  return parseSimpleTgHosts(raw, mode);
+  if (mode === 'YSF') return parseYsfHosts(raw, isPrivate);
+  return parseSimpleTgHosts(raw, mode, isPrivate);
+}
+
+export function readPrivateHostEntries(mode: HostDirectoryMode): HostDirectoryEntry[] {
+  const paths = HOST_SOURCES[mode].privatePaths ?? [];
+  const entries: HostDirectoryEntry[] = [];
+  const seenIds = new Set<string>();
+  for (const filePath of paths) {
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const parsed = parseHostFile(mode, raw, true);
+      for (const entry of parsed) {
+        if (!seenIds.has(entry.id)) {
+          seenIds.add(entry.id);
+          entries.push(entry);
+        }
+      }
+    } catch {
+      // Ignore unreadable or missing private host file
+    }
+  }
+  return entries;
+}
+
+function mergeWithPrivateEntries(result: HostDirectoryResult): HostDirectoryResult {
+  const privateEntries = readPrivateHostEntries(result.mode);
+  if (privateEntries.length === 0) return result;
+  const privateIds = new Set(privateEntries.map((e) => e.id));
+  const merged = [
+    ...privateEntries,
+    ...result.entries.filter((e) => !privateIds.has(e.id)),
+  ];
+  return {
+    ...result,
+    count: merged.length,
+    entries: merged,
+  };
 }
 
 const memoryCache = new Map<HostDirectoryMode, HostDirectoryResult>();
@@ -267,7 +339,7 @@ export async function getHostDirectory(
 
   if (!forceRefresh) {
     const cached = memoryCache.get(mode);
-    if (cached) return cached;
+    if (cached) return mergeWithPrivateEntries(cached);
 
     const onDisk = readDiskCache(mode);
     if (onDisk) {
@@ -285,7 +357,7 @@ export async function getHostDirectory(
           writtenToHost: fs.existsSync(meta.livePath),
         };
         memoryCache.set(mode, result);
-        return result;
+        return mergeWithPrivateEntries(result);
       }
     }
   }
@@ -314,7 +386,7 @@ export async function getHostDirectory(
           writtenToHost,
         };
         memoryCache.set(mode, result);
-        return result;
+        return mergeWithPrivateEntries(result);
       }
     } catch {
       // Try next mirror
@@ -337,5 +409,5 @@ export async function getHostDirectory(
     writtenToHost,
   };
   memoryCache.set(mode, fallbackResult);
-  return fallbackResult;
+  return mergeWithPrivateEntries(fallbackResult);
 }
