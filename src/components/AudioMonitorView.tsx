@@ -771,19 +771,21 @@ export function AudioMonitorView({
 
   const filteredHeard = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return heard.filter((entry) => {
-      if (viewMode === 'single' && activeBridge && entry.bridgeId !== activeBridge.id) {
-        return false;
-      }
-      if (modeFilter !== 'ALL' && entry.mode !== modeFilter) return false;
-      if (!q) return true;
-      return (
-        entry.callsign.toLowerCase().includes(q) ||
-        entry.dmrId.includes(q) ||
-        entry.talkgroup.toLowerCase().includes(q) ||
-        entry.operator.toLowerCase().includes(q)
-      );
-    });
+    return heard
+      .filter((entry) => {
+        if (viewMode === 'single' && activeBridge && entry.bridgeId !== activeBridge.id) {
+          return false;
+        }
+        if (modeFilter !== 'ALL' && entry.mode !== modeFilter) return false;
+        if (!q) return true;
+        return (
+          entry.callsign.toLowerCase().includes(q) ||
+          entry.dmrId.includes(q) ||
+          entry.talkgroup.toLowerCase().includes(q) ||
+          entry.operator.toLowerCase().includes(q)
+        );
+      })
+      .slice(0, 10);
   }, [heard, searchQuery, modeFilter, viewMode, activeBridge]);
 
   if (bridges.length === 0 || !activeBridge) {
@@ -892,7 +894,8 @@ export function AudioMonitorView({
             <p className="text-xs text-[#94A3B8] font-mono">
               {viewMode === 'single'
                 ? `/var/log/mmdvm/MMDVM_Bridge_${getBridgeInstanceSlug(activeBridge)}-*.log`
-                : '/var/log/mmdvm/MMDVM_Bridge*.log'}
+                : '/var/log/mmdvm/MMDVM_Bridge*.log'}{' '}
+              · Last 10 lines
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">

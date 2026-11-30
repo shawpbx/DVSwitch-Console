@@ -26,6 +26,8 @@ import {
   generateEchoLinkConf,
   generateEchoLinkModulesSnippet,
   generateLocalAslRptConf,
+  generateMd380EmuEnvFile,
+  generateMd380EmuTemplateUnit,
   generateMmdvmBridgeIni,
   generateMmdvmBridgeInstanceIni,
   generateMmdvmBridgeTemplateUnit,
@@ -43,6 +45,7 @@ import {
   getAslNodeFileName,
   getBridgeInstanceSlug,
   getDvswitchInstanceFileName,
+  getMd380EmuEnvFileName,
   getMmdvmBridgeFileName,
   getP25GatewayFileName,
   getYsfGatewayFileName,
@@ -161,6 +164,21 @@ export function ConfigFilesView({
           ? generateAnalogBridgeIni(station, selectedBridge)
           : '; No bridge profile configured\n',
       },
+      ...(selectedBridge && selectedBridge.vocoderEngine === 'md380-emu'
+        ? [
+            {
+              id: 'md380-emu-instance-env',
+              category: 'dvswitch' as const,
+              label: getMd380EmuEnvFileName(selectedBridge),
+              fileName: getMd380EmuEnvFileName(selectedBridge),
+              targetPath: `/etc/default/${getMd380EmuEnvFileName(selectedBridge)}`,
+              description: `Dedicated md380-emu UDP port (${selectedBridge.vocoderPort}) for Analog_Bridge-${bridgeSlug}`,
+              perBridge: true,
+              downloadHref: `/api/config/md380-emu-instance.env${bridgeQuery}`,
+              content: generateMd380EmuEnvFile(selectedBridge),
+            },
+          ]
+        : []),
       ...(selectedBridge && ysfInstanceFileName
         ? [
             {
@@ -341,6 +359,16 @@ export function ConfigFilesView({
         description: 'Systemd template unit for multi-instance Analog_Bridge profiles',
         downloadHref: '/api/config/analog_bridge@.service',
         content: generateAnalogBridgeTemplateUnit(),
+      },
+      {
+        id: 'md380-emu-unit',
+        category: 'systemd',
+        label: 'md380-emu@.service',
+        fileName: 'md380-emu@.service',
+        targetPath: '/etc/systemd/system/md380-emu@.service',
+        description: 'Systemd template unit launching a dedicated md380-emu vocoder port per Analog_Bridge instance',
+        downloadHref: '/api/config/md380-emu@.service',
+        content: generateMd380EmuTemplateUnit(),
       },
       {
         id: 'ysfgateway-unit',

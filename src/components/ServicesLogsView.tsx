@@ -13,6 +13,11 @@ import {
 } from 'lucide-react';
 import type { HostEnvironment, LogEntry, ServiceUnit } from '../types/dvswitch';
 import { authFetch } from '../lib/auth';
+import {
+  GitHubUpdateBanner,
+  GitHubUpdateButton,
+  useGitHubUpdate,
+} from './GitHubUpdateControl';
 
 interface HostSyncItem {
   mode: string;
@@ -28,6 +33,7 @@ interface ServicesLogsViewProps {
   host: HostEnvironment;
   services: ServiceUnit[];
   logs: LogEntry[];
+  githubCheckTrigger?: number;
   onServiceAction: (unit: string, action: 'start' | 'stop' | 'restart') => Promise<void>;
 }
 
@@ -58,6 +64,7 @@ export function ServicesLogsView({
   host,
   services,
   logs,
+  githubCheckTrigger,
   onServiceAction,
 }: ServicesLogsViewProps) {
   const [busyUnit, setBusyUnit] = useState<string | null>(null);
@@ -70,6 +77,7 @@ export function ServicesLogsView({
   const [syncingHosts, setSyncingHosts] = useState(false);
   const [hostSyncResults, setHostSyncResults] = useState<HostSyncItem[] | null>(null);
   const [hostSyncError, setHostSyncError] = useState<string | null>(null);
+  const githubUpdate = useGitHubUpdate(githubCheckTrigger);
 
   const visibleLogsSource = paused ? frozenLogs : logs;
 
@@ -149,12 +157,18 @@ export function ServicesLogsView({
               {runningCount} of {services.length} active · Host {host.hostname} ({host.osRelease})
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <span className="text-xs text-[#94A3B8] font-mono">
               {host.mode === 'live-debian'
                 ? 'Live systemctl control active'
                 : 'Workbench simulation · Deploy to Debian 13 for live systemctl'}
             </span>
+            <GitHubUpdateButton
+              checking={githubUpdate.checking}
+              updateAvailable={githubUpdate.status?.updateAvailable}
+              behindBy={githubUpdate.status?.behindBy}
+              onClick={() => void githubUpdate.checkForUpdates()}
+            />
             <button
               type="button"
               disabled={syncingHosts}
@@ -170,6 +184,16 @@ export function ServicesLogsView({
             </button>
           </div>
         </div>
+
+        <GitHubUpdateBanner
+          status={githubUpdate.status}
+          applyResult={githubUpdate.applyResult}
+          error={githubUpdate.error}
+          applying={githubUpdate.applying}
+          onApply={() => void githubUpdate.applyUpdate()}
+          onDismiss={githubUpdate.dismiss}
+          borderBottomOnly
+        />
 
         {hostSyncError && (
           <div

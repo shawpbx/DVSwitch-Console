@@ -4,6 +4,7 @@ import {
   BadgeCheck,
   ExternalLink,
   FileCode2,
+  GitBranch,
   Globe,
   LogOut,
   Menu,
@@ -175,6 +176,7 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [deployingConfigs, setDeployingConfigs] = useState(false);
   const [addAslNodeTrigger, setAddAslNodeTrigger] = useState(0);
+  const [githubCheckTrigger, setGithubCheckTrigger] = useState(0);
 
   const showNotice = useCallback((message: string) => {
     setNotice(message);
@@ -1164,6 +1166,19 @@ export default function App() {
           </a>
           <button
             type="button"
+            onClick={() => {
+              setActiveTab('advanced');
+              setAdvancedSubTab('services');
+              setGithubCheckTrigger((n) => n + 1);
+            }}
+            title="Check https://github.com/shawpbx/DVSwitch-Console for updates"
+            className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium text-[#94A3B8] transition-colors hover:bg-[#131922] hover:text-[#EEF2F6] whitespace-nowrap cursor-pointer"
+          >
+            <GitBranch className="h-4 w-4 shrink-0 text-[#38BDF8]" />
+            <span>GitHub Updates</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('advanced')}
             className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
               activeTab === 'advanced'
@@ -1352,6 +1367,19 @@ export default function App() {
                 </span>
                 <ExternalLink className="h-3.5 w-3.5 shrink-0 text-[#64748B]" />
               </a>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('advanced');
+                  setAdvancedSubTab('services');
+                  setGithubCheckTrigger((n) => n + 1);
+                  setMobileNavOpen(false);
+                }}
+                className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6] cursor-pointer"
+              >
+                <GitBranch className="h-4 w-4 text-[#38BDF8]" />
+                <span>GitHub Updates</span>
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -1604,6 +1632,7 @@ export default function App() {
                         host={snapshot.host}
                         services={snapshot.services}
                         logs={snapshot.logs}
+                        githubCheckTrigger={githubCheckTrigger}
                         onServiceAction={handleServiceAction}
                       />
                     )}

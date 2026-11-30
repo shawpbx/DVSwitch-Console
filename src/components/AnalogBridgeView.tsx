@@ -26,11 +26,14 @@ import type {
 } from '../types/dvswitch';
 import {
   detectPortConflicts,
+  findNextFreeVocoderPort,
   getAllStarNodes,
   getAnalogBridgeFileName,
   getAnalogBridgeUnitName,
   getAslNodeFileName,
   getBridgeInstanceSlug,
+  getMd380EmuEnvFileName,
+  getMd380EmuUnitName,
   getP25GatewayFileName,
   getP25GatewayUnitName,
   getP25StartupTalkgroup,
@@ -530,7 +533,7 @@ export function AnalogBridgeView({
       logLevel: 2,
       exportMetadata: true,
       vocoderEngine: 'md380-emu',
-      vocoderPort: 2470,
+      vocoderPort: findNextFreeVocoderPort(bridges),
       vocoderBaud: 460800,
       ambeMode: newInstanceMode === 'YSF' ? 'YSFN' : newInstanceMode,
     });
@@ -1867,15 +1870,33 @@ export function AnalogBridgeView({
                 <label className="block text-xs text-[#94A3B8]">Vocoder Engine</label>
                 <select
                   value={effectiveDraft.vocoderEngine}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const nextEngine = e.target.value as VocoderEngine;
+                    let nextPort = effectiveDraft.vocoderPort;
+                    if (nextEngine === 'md380-emu') {
+                      const otherPorts = new Set(
+                        bridges
+                          .filter((b) => b.id !== effectiveDraft.id && b.vocoderEngine === 'md380-emu')
+                          .map((b) => b.vocoderPort)
+                      );
+                      if (
+                        !Number.isInteger(nextPort) ||
+                        nextPort < 1024 ||
+                        nextPort > 65535 ||
+                        otherPorts.has(nextPort)
+                      ) {
+                        nextPort = findNextFreeVocoderPort(bridges, effectiveDraft.id);
+                      }
+                    }
                     setDraft({
                       ...effectiveDraft,
-                      vocoderEngine: e.target.value as VocoderEngine,
-                    })
-                  }
+                      vocoderEngine: nextEngine,
+                      vocoderPort: nextPort,
+                    });
+                  }}
                   className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                 >
-                  <option value="md380-emu">md380-emu (Software)</option>
+                  <option value="md380-emu">md380-emu (Dedicated Per-Instance)</option>
                   <option value="ambe3000-usb">DV3000 / ThumbDV USB</option>
                   <option value="ambe3000-server">AMBEserver UDP</option>
                 </select>
@@ -1894,14 +1915,32 @@ export function AnalogBridgeView({
                     className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                   />
                 ) : (
-                  <input
-                    type="number"
-                    value={effectiveDraft.vocoderPort}
-                    onChange={(e) =>
-                      setDraft({ ...effectiveDraft, vocoderPort: Number(e.target.value) })
-                    }
-                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                  />
+                  <div className="mt-1.5 flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      value={effectiveDraft.vocoderPort}
+                      onChange={(e) =>
+                        setDraft({ ...effectiveDraft, vocoderPort: Number(e.target.value) })
+                      }
+                      className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                    />
+                    {effectiveDraft.vocoderEngine === 'md380-emu' && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraft({
+                            ...effectiveDraft,
+                            vocoderPort: findNextFreeVocoderPort(bridges, effectiveDraft.id),
+                          })
+                        }
+                        title="Assign next free md380-emu UDP port"
+                        className="inline-flex items-center gap-1 rounded-md border border-[#222B38] bg-[#181F29] px-2.5 py-2 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] shrink-0 cursor-pointer"
+                      >
+                        <Shuffle className="h-3 w-3 text-[#38BDF8]" />
+                        <span>Auto</span>
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
               <div>
@@ -1936,6 +1975,15 @@ export function AnalogBridgeView({
                 )}
               </div>
             </div>
+
+            {effectiveDraft.vocoderEngine === 'md380-emu' && (
+              <div className="rounded border border-[#1E2734] bg-[#0D1219] px-3 py-2 font-mono text-[11px] text-[#94A3B8]">
+                Dedicated Vocoder Service:{' '}
+                <span className="text-[#38BDF8]">{getMd380EmuUnitName(effectiveDraft)}</span> ·{' '}
+                <span className="text-[#CBD5E1]">/etc/default/{getMd380EmuEnvFileName(effectiveDraft)}</span>{' '}
+                (UDP 127.0.0.1:{effectiveDraft.vocoderPort}) — automatically removed when this instance is deleted.
+              </div>
+            )}
 
             <label className="inline-flex items-center gap-2.5 text-xs text-[#CBD5E1] cursor-pointer">
               <input

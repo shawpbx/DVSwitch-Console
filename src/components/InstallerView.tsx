@@ -28,6 +28,11 @@ import {
   isLocalAslBridge,
 } from '../lib/generators';
 import { authFetch, downloadAuthenticatedFile } from '../lib/auth';
+import {
+  GitHubUpdateBanner,
+  GitHubUpdateButton,
+  useGitHubUpdate,
+} from './GitHubUpdateControl';
 
 interface InstallerViewProps {
   host: HostEnvironment;
@@ -159,6 +164,7 @@ export function InstallerView({
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [activeComponentKey, setActiveComponentKey] = useState<string | null>(null);
   const [upgradingAll, setUpgradingAll] = useState(false);
+  const githubUpdate = useGitHubUpdate();
 
   const fetchPackages = useCallback(async () => {
     try {
@@ -533,6 +539,14 @@ export function InstallerView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <GitHubUpdateButton
+              checking={githubUpdate.checking}
+              updateAvailable={githubUpdate.status?.updateAvailable}
+              behindBy={githubUpdate.status?.behindBy}
+              disabled={isRunning}
+              onClick={() => void githubUpdate.checkForUpdates()}
+            />
+
             <button
               type="button"
               disabled={checkingUpdates || isRunning}
@@ -540,7 +554,7 @@ export function InstallerView({
               className="inline-flex items-center gap-2 rounded-md border border-[#222B38] bg-[#0B0F14] px-3.5 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdates ? 'animate-spin text-[#38BDF8]' : ''}`} />
-              <span>{checkingUpdates ? 'Checking...' : 'Check for Updates'}</span>
+              <span>{checkingUpdates ? 'Checking...' : 'Check APT Updates'}</span>
             </button>
 
             {outdatedCount > 0 && (
@@ -582,6 +596,16 @@ export function InstallerView({
             </button>
           </div>
         </div>
+
+        {/* GitHub Console Update Report */}
+        <GitHubUpdateBanner
+          status={githubUpdate.status}
+          applyResult={githubUpdate.applyResult}
+          error={githubUpdate.error}
+          applying={githubUpdate.applying}
+          onApply={() => void githubUpdate.applyUpdate()}
+          onDismiss={githubUpdate.dismiss}
+        />
 
         {/* Save-without-reinstall report */}
         {deployResult && (

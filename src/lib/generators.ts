@@ -38,6 +38,9 @@ export function detectPortConflicts(bridges: BridgeConfig[]): PortConflict[] {
     register(bridge.tlvTxPort, bridge, 'TLV TX');
     register(bridge.usrpRxPort, bridge, 'USRP RX');
     register(bridge.usrpTxPort, bridge, 'USRP TX');
+    if (bridge.vocoderEngine === 'md380-emu') {
+      register(bridge.vocoderPort, bridge, 'md380-emu UDP');
+    }
   }
 
   const conflicts: PortConflict[] = [];
@@ -182,10 +185,72 @@ WantedBy=multi-user.target
 `;
 }
 
+export function getMd380EmuUnitName(bridge: BridgeConfig): string {
+  return `md380-emu@${getBridgeInstanceSlug(bridge)}.service`;
+}
+
+export function getMd380EmuEnvFileName(bridge: BridgeConfig): string {
+  return `md380-emu-${getBridgeInstanceSlug(bridge)}`;
+}
+
+export function findNextFreeVocoderPort(
+  bridges: BridgeConfig[],
+  excludeBridgeId?: string,
+  startPort = 2470
+): number {
+  const used = new Set<number>();
+  for (const b of bridges) {
+    if (excludeBridgeId && b.id === excludeBridgeId) continue;
+    if (b.vocoderPort > 0) used.add(b.vocoderPort);
+    if (b.tlvRxPort > 0) used.add(b.tlvRxPort);
+    if (b.tlvTxPort > 0) used.add(b.tlvTxPort);
+    if (b.usrpRxPort > 0) used.add(b.usrpRxPort);
+    if (b.usrpTxPort > 0) used.add(b.usrpTxPort);
+  }
+  let candidate = startPort;
+  while (used.has(candidate) && candidate < 65535) {
+    candidate += 1;
+  }
+  return candidate;
+}
+
+export function generateMd380EmuEnvFile(bridge: BridgeConfig): string {
+  const slug = getBridgeInstanceSlug(bridge);
+  const port =
+    Number.isInteger(bridge.vocoderPort) && bridge.vocoderPort >= 1024 && bridge.vocoderPort <= 65535
+      ? bridge.vocoderPort
+      : 2470;
+  return `# /etc/default/${getMd380EmuEnvFileName(bridge)}
+# Dedicated md380-emu vocoder port for Analog_Bridge-${slug} (${bridge.name})
+MD380_EMU_PORT=${port}
+`;
+}
+
+export function generateMd380EmuTemplateUnit(binaryPath = '/usr/bin/md380-emu'): string {
+  const safeBin =
+    binaryPath === '/opt/md380-emu/md380-emu' ? '/opt/md380-emu/md380-emu' : '/usr/bin/md380-emu';
+  return `[Unit]
+Description=DVSwitch md380-emu Software Vocoder Multi-Instance (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=MD380_EMU_PORT=2470
+EnvironmentFile=-/etc/default/md380-emu-%i
+ExecStart=${safeBin} -S \${MD380_EMU_PORT}
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+`;
+}
+
 export function generateAnalogBridgeTemplateUnit(): string {
   return `[Unit]
 Description=DVSwitch Analog_Bridge Multi-Instance (%i)
-After=network-online.target mmdvm_bridge.service mmdvm_bridge@%i.service md380-emu.service
+After=network-online.target mmdvm_bridge.service mmdvm_bridge@%i.service md380-emu.service md380-emu@%i.service
 Wants=network-online.target
 
 [Service]
@@ -1692,9 +1757,18 @@ export function generateDebian13InstallerScript(
 
   const enabledYsfBridges = enabledBridges.filter((b) => b.mode === 'YSF');
   const enabledP25Bridges = enabledBridges.filter((b) => b.mode === 'P25');
+  const enabledMd380Bridges = enabledBridges.filter((b) => b.vocoderEngine === 'md380-emu');
 
   const enabledUnits: string[] = [];
-  if (options.installMd380Emu) enabledUnits.push('md380-emu.service');
+  if (options.installMd380Emu) {
+    if (enabledMd380Bridges.length > 0) {
+      for (const b of enabledMd380Bridges) {
+        enabledUnits.push(getMd380EmuUnitName(b));
+      }
+    } else {
+      enabledUnits.push('md380-emu.service');
+    }
+  }
   if (options.installMmdvmBridge) {
     if (enabledBridges.length > 0) {
       for (const b of enabledBridges) {
@@ -1770,6 +1844,14 @@ export function generateDebian13InstallerScript(
       return `install -d -m 0755 /opt/P25Gateway\ncat > /opt/P25Gateway/${p25File} << 'EOF'\n${p25Content}\nEOF`;
     }),
   ].join('\n\n');
+
+  const multiMd380Blocks = enabledMd380Bridges
+    .map((bridge) => {
+      const envFile = getMd380EmuEnvFileName(bridge);
+      const envContent = generateMd380EmuEnvFile(bridge).trimEnd();
+      return `cat > /etc/default/${envFile} << 'EOF'\n${envContent}\nEOF`;
+    })
+    .join('\n\n');
 
   const udpPorts = new Set<number>();
   for (const b of enabledBridges) {
@@ -1989,10 +2071,35 @@ cat > /etc/systemd/system/p25gateway@.service << 'EOF'
 ${p25GatewayTemplateUnit.trimEnd()}
 EOF
 
-${multiGatewayBlocks ? `# Per-instance YSFGateway & P25Gateway configs\n${multiGatewayBlocks}\n` : ''}# Disable legacy single-instance services when using multi-instance template units
+MD380_BIN="/usr/bin/md380-emu"
+if [[ ! -x "\${MD380_BIN}" && -x /opt/md380-emu/md380-emu ]]; then
+  MD380_BIN="/opt/md380-emu/md380-emu"
+fi
+cat > /etc/systemd/system/md380-emu@.service << EOF
+[Unit]
+Description=DVSwitch md380-emu Software Vocoder Multi-Instance (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=MD380_EMU_PORT=2470
+EnvironmentFile=-/etc/default/md380-emu-%i
+ExecStart=\${MD380_BIN} -S \\\${MD380_EMU_PORT}
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+${multiMd380Blocks ? `# Per-instance md380-emu UDP port files\n${multiMd380Blocks}\n\n` : ''}${multiGatewayBlocks ? `# Per-instance YSFGateway & P25Gateway configs\n${multiGatewayBlocks}\n` : ''}# Disable legacy single-instance services when using multi-instance template units
 if [[ "${enabledBridges.length}" -gt 0 ]]; then
   systemctl disable --now analog_bridge.service 2>/dev/null || true
   systemctl disable --now mmdvm_bridge.service 2>/dev/null || true
+fi
+if [[ "${enabledMd380Bridges.length}" -gt 0 ]]; then
+  systemctl disable --now md380-emu.service 2>/dev/null || true
 fi
 if [[ "${enabledYsfBridges.length}" -gt 0 ]]; then
   systemctl disable --now ysfgateway.service 2>/dev/null || true
