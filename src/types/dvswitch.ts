@@ -331,6 +331,7 @@ export interface AllStarNodeConfig {
   txTimeoutSec: number;
   statpostEnabled: boolean;
   statpostUrl: string;
+  startupMacro?: string;
 }
 
 export interface AllStarConfig {
@@ -351,6 +352,7 @@ export interface AllStarConfig {
   txTimeoutSec: number;
   statpostEnabled: boolean;
   statpostUrl: string;
+  startupMacro?: string;
   nodes?: AllStarNodeConfig[];
   echolink: EchoLinkConfig;
 }

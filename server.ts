@@ -120,6 +120,7 @@ import {
   SA818_CTCSS_TONES,
   SA818_DCS_CODES,
   sanitizeManagerSecret,
+  upsertRptConfLocalNodes,
 } from './src/lib/generators.ts';
 import {
   getHostDirectory,
@@ -2362,8 +2363,18 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
           new Set(['1999', ...perNodeFiles.map((f) => f.nodeNumber)])
         );
         const cleanedRpt = removeNodesFromRptConf(currentRpt, nodesToStrip);
-        if (cleanedRpt !== currentRpt) {
-          writeFileSafe('/etc/asterisk/rpt.conf', cleanedRpt);
+        const allLocalNodeNums = Array.from(
+          new Set([
+            ...perNodeFiles.map((f) => f.nodeNumber),
+            ...state.bridges
+              .filter((b) => b.enabled && isLocalAslBridge(b))
+              .map((b) => b.aslNodeNumber?.trim() || '')
+              .filter(Boolean),
+          ])
+        );
+        const updatedRpt = upsertRptConfLocalNodes(cleanedRpt, allLocalNodeNums);
+        if (updatedRpt !== currentRpt) {
+          writeFileSafe('/etc/asterisk/rpt.conf', updatedRpt);
         }
       }
 
@@ -3075,8 +3086,20 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
               .filter(Boolean),
           ];
           const cleanedRpt = removeNodesFromRptConf(currentRpt, localNodesToStrip);
-          if (cleanedRpt !== currentRpt) {
-            writeFileSafe('/etc/asterisk/rpt.conf', cleanedRpt);
+          const allLocalNodeNums = Array.from(
+            new Set([
+              ...getAllStarNodes(state.allstar)
+                .map((n) => n.nodeNumber.trim())
+                .filter(Boolean),
+              ...enabledBridges
+                .filter((b) => isLocalAslBridge(b))
+                .map((b) => b.aslNodeNumber?.trim() || '')
+                .filter(Boolean),
+            ])
+          );
+          const updatedRpt = upsertRptConfLocalNodes(cleanedRpt, allLocalNodeNums);
+          if (updatedRpt !== currentRpt) {
+            writeFileSafe('/etc/asterisk/rpt.conf', updatedRpt);
           }
         }
       } catch (aslErr) {
@@ -4437,6 +4460,10 @@ async function startServer() {
             typeof raw.statpostUrl === 'string'
               ? raw.statpostUrl.trim().slice(0, 160)
               : fallback?.statpostUrl || 'http://stats.allstarlink.org/uhandler',
+          startupMacro:
+            typeof raw.startupMacro === 'string'
+              ? raw.startupMacro.replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '').trim().slice(0, 64)
+              : fallback?.startupMacro ?? '',
         });
       }
       sanitizedNodes = nextNodes;
@@ -4531,6 +4558,10 @@ async function startServer() {
           typeof patch.statpostUrl === 'string'
             ? patch.statpostUrl.trim().slice(0, 160)
             : state.allstar.statpostUrl,
+        startupMacro:
+          typeof patch.startupMacro === 'string'
+            ? patch.startupMacro.replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '').trim().slice(0, 64)
+            : state.allstar.startupMacro ?? '',
       };
       sanitizedNodes = [primaryUpdated, ...existingNodes.slice(1)];
     }
@@ -4573,6 +4604,7 @@ async function startServer() {
       txTimeoutSec: primary.txTimeoutSec,
       statpostEnabled: primary.statpostEnabled,
       statpostUrl: primary.statpostUrl,
+      startupMacro: primary.startupMacro ?? '',
       nodes: sanitizedNodes,
       echolink: {
         ...state.allstar.echolink,

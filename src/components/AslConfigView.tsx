@@ -128,6 +128,7 @@ function normalizeDraft(config: AllStarConfig): AllStarConfig {
     txTimeoutSec: primary.txTimeoutSec,
     statpostEnabled: primary.statpostEnabled,
     statpostUrl: primary.statpostUrl,
+    startupMacro: primary.startupMacro ?? '',
     managerAdminSecret: config.managerAdminSecret ?? 'llcgi',
     nodes,
   };
@@ -210,6 +211,7 @@ export function AslConfigView({
       txTimeoutSec: 180,
       statpostEnabled: true,
       statpostUrl: 'http://stats.allstarlink.org/uhandler',
+      startupMacro: '',
     };
     setDraft((prev) => {
       const prevNodes = getAllStarNodes(prev);
@@ -570,6 +572,7 @@ export function AslConfigView({
       txTimeoutSec: 180,
       statpostEnabled: true,
       statpostUrl: 'http://stats.allstarlink.org/uhandler',
+      startupMacro: '',
     };
 
     setSaveError(null);
@@ -1526,7 +1529,7 @@ export function AslConfigView({
                     { key: 'rxboost', label: isSelectedAllScan ? 'rxboost (no)' : 'rxboost (0)' },
                     { key: 'invertptt', label: 'invertptt (0)' },
                     { key: 'duplex', label: 'simpleusb duplex (0)' },
-                    { key: 'plfilter', label: 'plfilter (no)' },
+                    { key: 'plfilter', label: isSelectedAllScan ? 'plfilter (no)' : 'plfilter (yes)' },
                     { key: 'deemphasis', label: 'deemphasis (no)' },
                     { key: 'preemphasis', label: 'preemphasis (no)' },
                   ] as const
@@ -1715,6 +1718,33 @@ export function AslConfigView({
                 className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
               />
             </div>
+          </div>
+
+          {/* Startup Macro */}
+          <div className="rounded-md border border-[#1E2734] bg-[#0B0F14]/70 p-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="text-xs font-medium text-[#EEF2F6]">
+                Startup Macro (<span className="font-mono text-[#38BDF8]">startup_macro =</span>)
+              </label>
+              <span className="font-mono text-[11px] text-[#94A3B8]">
+                /etc/asterisk/rpt.d/{getAslNodeFileName(selectedNode.nodeNumber || '0000')}
+              </span>
+            </div>
+            <input
+              type="text"
+              value={selectedNode.startupMacro ?? ''}
+              onChange={(e) =>
+                updateSelectedNode({
+                  startupMacro: e.target.value.replace(/[\r\n;[\]]/g, '').slice(0, 64),
+                })
+              }
+              placeholder="e.g. *31998 (optional DTMF macro run when Asterisk starts)"
+              className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+            />
+            <p className="text-[11px] text-[#94A3B8]">
+              Optional DTMF command sequence executed automatically on node startup (for example{' '}
+              <span className="font-mono text-[#CBD5E1]">*31998</span> to auto-connect to a local private bridge node). Leave blank to omit.
+            </p>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#1E2734] pt-3.5">
