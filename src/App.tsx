@@ -558,15 +558,28 @@ export default function App() {
       return { ok: false, error: errMsg };
     }
     const updated = (await res.json()) as AllStarConfig;
-    setSnapshot((prev) =>
-      prev
-        ? {
-            ...prev,
-            allstar: updated,
-            installer: { ...prev.installer, aslIaxPort: updated.iaxPort },
-          }
-        : prev
-    );
+    setSnapshot((prev) => {
+      if (!prev) return prev;
+      const prevSecret = prev.allstar.managerAdminSecret ?? 'llcgi';
+      const nextSecret = updated.managerAdminSecret ?? prevSecret;
+      const syncedAllmonNodes =
+        nextSecret && Array.isArray(prev.allmon3.nodes)
+          ? prev.allmon3.nodes.map((node) => {
+              const isLocalAdmin =
+                node.user.trim().toLowerCase() === 'admin' &&
+                (node.host.trim() === '127.0.0.1' ||
+                  node.host.trim().toLowerCase() === 'localhost' ||
+                  node.pass === prevSecret);
+              return isLocalAdmin ? { ...node, pass: nextSecret } : node;
+            })
+          : prev.allmon3.nodes;
+      return {
+        ...prev,
+        allstar: updated,
+        allmon3: { ...prev.allmon3, nodes: syncedAllmonNodes },
+        installer: { ...prev.installer, aslIaxPort: updated.iaxPort },
+      };
+    });
     const nodeCount = updated.nodes?.length ?? 1;
     const nodeSummary =
       nodeCount > 1

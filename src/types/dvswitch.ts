@@ -331,6 +331,7 @@ export interface AllStarConfig {
   registrationServer: string;
   enableHttpRegistration: boolean;
   iaxPort: number;
+  managerAdminSecret?: string;
   rxChannel: AslRxChannelType;
   usrpTxPort?: number;
   usrpRxPort?: number;

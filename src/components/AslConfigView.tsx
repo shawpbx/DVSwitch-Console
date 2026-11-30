@@ -120,6 +120,7 @@ function normalizeDraft(config: AllStarConfig): AllStarConfig {
     txTimeoutSec: primary.txTimeoutSec,
     statpostEnabled: primary.statpostEnabled,
     statpostUrl: primary.statpostUrl,
+    managerAdminSecret: config.managerAdminSecret ?? 'llcgi',
     nodes,
   };
 }
@@ -139,6 +140,7 @@ export function AslConfigView({
   );
   const [showAslPwd, setShowAslPwd] = useState(false);
   const [showEchoPwd, setShowEchoPwd] = useState(false);
+  const [showManagerSecret, setShowManagerSecret] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [savedFeedback, setSavedFeedback] = useState(false);
@@ -278,15 +280,25 @@ export function AslConfigView({
         );
       }
     }
+    const rawManagerSecret = draft.managerAdminSecret ?? '';
+    const managerSecretTrimmed = rawManagerSecret.trim();
+    const managerSecretInvalid =
+      !managerSecretTrimmed || /[\r\n;[\]]/.test(managerSecretTrimmed);
+    if (managerSecretInvalid) {
+      messages.push(
+        'Asterisk manager.conf [admin] secret cannot be empty or contain invalid characters (; [ ] or newlines).'
+      );
+    }
     return {
       emptyIds,
       zeroIds,
       missingPublicPasswordIds,
       duplicateNumbers,
+      managerSecretInvalid,
       messages,
       hasErrors: messages.length > 0,
     };
-  }, [nodes]);
+  }, [nodes, draft.managerAdminSecret]);
 
   const usrpConflicts = useMemo(
     () => detectAslUsrpPortConflicts(bridges, nodes),
@@ -753,27 +765,6 @@ export function AslConfigView({
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            <div className="flex items-center gap-2">
-              <label
-                htmlFor="asl-global-iax-port"
-                className="text-xs text-[#94A3B8] whitespace-nowrap"
-              >
-                IAX2 UDP Port:
-              </label>
-              <input
-                id="asl-global-iax-port"
-                type="number"
-                min={1024}
-                max={65535}
-                value={draft.iaxPort}
-                onChange={(e) => {
-                  setSavedFeedback(false);
-                  setDraft({ ...draft, iaxPort: Number(e.target.value) });
-                }}
-                className="w-24 rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-              />
-            </div>
-
             <button
               type="button"
               onClick={handleAddNode}
@@ -782,6 +773,81 @@ export function AslConfigView({
               <Plus className="h-3.5 w-3.5" />
               <span>Add Node</span>
             </button>
+          </div>
+        </div>
+
+        {/* Global Asterisk Host Settings (iax.conf & manager.conf) */}
+        <div className="grid grid-cols-1 gap-4 border-b border-[#222B38] bg-[#0E131A] px-5 py-3.5 md:grid-cols-2">
+          <div>
+            <label
+              htmlFor="asl-global-iax-port"
+              className="block text-xs font-medium text-[#CBD5E1]"
+            >
+              IAX2 UDP Port (<span className="font-mono text-[#94A3B8]">/etc/asterisk/iax.conf</span>)
+            </label>
+            <div className="mt-1.5 flex items-center gap-2.5">
+              <input
+                id="asl-global-iax-port"
+                type="number"
+                min={1024}
+                max={65535}
+                value={draft.iaxPort}
+                onChange={(e) => {
+                  setSavedFeedback(false);
+                  setSaveError(null);
+                  setDraft({ ...draft, iaxPort: Number(e.target.value) });
+                }}
+                className="w-28 rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+              />
+              <span className="text-[11px] text-[#94A3B8]">
+                UDP port shared by all AllStarLink 3 nodes on this host
+              </span>
+            </div>
+          </div>
+
+          <div>
+            <label
+              htmlFor="asl-manager-admin-secret"
+              className="block text-xs font-medium text-[#CBD5E1]"
+            >
+              AMI <span className="font-mono text-[#38BDF8]">[admin]</span> Secret (
+              <span className="font-mono text-[#94A3B8]">/etc/asterisk/manager.conf</span>)
+            </label>
+            <div className="mt-1.5 flex items-center gap-1.5">
+              <input
+                id="asl-manager-admin-secret"
+                type={showManagerSecret ? 'text' : 'password'}
+                maxLength={64}
+                value={draft.managerAdminSecret ?? ''}
+                onChange={(e) => {
+                  const cleaned = e.target.value.replace(/[\r\n;[\]]/g, '');
+                  setSavedFeedback(false);
+                  setSaveError(null);
+                  setDraft({ ...draft, managerAdminSecret: cleaned });
+                }}
+                placeholder="llcgi"
+                autoComplete="new-password"
+                className={`w-full rounded-md border bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:outline-none ${
+                  nodeValidation.managerSecretInvalid
+                    ? 'border-[#DC2626] focus:border-[#EF4444]'
+                    : 'border-[#222B38] focus:border-[#38BDF8]'
+                }`}
+              />
+              <button
+                type="button"
+                onClick={() => setShowManagerSecret((v) => !v)}
+                aria-label={showManagerSecret ? 'Hide manager.conf secret' : 'Show manager.conf secret'}
+                className="rounded-md border border-[#222B38] bg-[#0B0F14] p-1.5 text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
+              >
+                {showManagerSecret ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
+            </div>
+            <p className="mt-1 text-[11px] text-[#94A3B8]">
+              Sets <span className="font-mono text-[#CBD5E1]">secret =</span> under{' '}
+              <span className="font-mono text-[#CBD5E1]">[admin]</span> in{' '}
+              <span className="font-mono text-[#CBD5E1]">manager.conf</span> and automatically syncs{' '}
+              <span className="text-[#CBD5E1]">Allmon3 → AMI Password (pass)</span>.
+            </p>
           </div>
         </div>
 

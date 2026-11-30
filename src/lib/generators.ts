@@ -1693,6 +1693,111 @@ export function patchIaxBindPort(existingConf: string, iaxPort: number): string 
   return out.join('\n');
 }
 
+export function sanitizeManagerSecret(raw: string): string {
+  return raw
+    .replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '')
+    .trim()
+    .slice(0, 64);
+}
+
+export function parseManagerAdminSecret(existingConf: string): string | null {
+  const lines = existingConf.split(/\r?\n/);
+  let inAdmin = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith(';') || trimmed.startsWith('#')) continue;
+    const sectionMatch = trimmed.match(/^\[([^\]]+)\]$/);
+    if (sectionMatch) {
+      inAdmin = sectionMatch[1].trim().toLowerCase() === 'admin';
+      continue;
+    }
+    if (inAdmin) {
+      const m = trimmed.match(/^secret\s*=\s*(.*)$/i);
+      if (m) {
+        const val = m[1].split(';')[0].trim();
+        const cleaned = sanitizeManagerSecret(val);
+        return cleaned || null;
+      }
+    }
+  }
+  return null;
+}
+
+export function patchManagerAdminSecret(existingConf: string, rawSecret: string): string {
+  const secret = sanitizeManagerSecret(rawSecret);
+  if (!secret) return existingConf;
+
+  const lines = existingConf.split(/\r?\n/);
+  let inAdmin = false;
+  let seenAdmin = false;
+  let replaced = false;
+  const out: string[] = [];
+
+  for (const line of lines) {
+    const sectionMatch = line.match(/^\s*\[([^\]]+)\]\s*(?:;.*)?$/);
+    if (sectionMatch) {
+      if (inAdmin && !replaced) {
+        out.push(`secret = ${secret}`);
+        replaced = true;
+      }
+      inAdmin = sectionMatch[1].trim().toLowerCase() === 'admin';
+      if (inAdmin) seenAdmin = true;
+      out.push(line);
+      continue;
+    }
+    if (inAdmin && /^\s*;?\s*secret\s*=/i.test(line)) {
+      if (!replaced) {
+        out.push(`secret = ${secret}`);
+        replaced = true;
+      }
+      continue;
+    }
+    out.push(line);
+  }
+
+  if (inAdmin && !replaced) {
+    out.push(`secret = ${secret}`);
+    replaced = true;
+  }
+
+  if (!seenAdmin) {
+    out.push(
+      '',
+      '; Managed by DVSwitch Console (AllStarLink 3 AMI)',
+      '[admin]',
+      `secret = ${secret}`,
+      'read = all,system,call,log,verbose,command,agent,user,config',
+      'write = all,system,call,log,verbose,command,agent,user,config',
+      'deny = 0.0.0.0/0.0.0.0',
+      'permit = 127.0.0.1/255.255.255.0'
+    );
+  }
+
+  return out.join('\n');
+}
+
+export function generateManagerConf(rawSecret: string): string {
+  const secret = sanitizeManagerSecret(rawSecret) || 'llcgi';
+  return [
+    '; /etc/asterisk/manager.conf — AllStarLink 3 (ASL3) Asterisk Manager Interface (AMI)',
+    '; Managed by DVSwitch Console',
+    '',
+    '[general]',
+    'displaysystemname = yes',
+    'enabled = yes',
+    'port = 5038',
+    'bindaddr = 127.0.0.1',
+    '',
+    '[admin]',
+    `secret = ${secret}`,
+    'read = all,system,call,log,verbose,command,agent,user,config',
+    'write = all,system,call,log,verbose,command,agent,user,config',
+    'deny = 0.0.0.0/0.0.0.0',
+    'permit = 127.0.0.1/255.255.255.0',
+    '',
+  ].join('\n');
+}
+
 export function generateWebGuiServiceUnit(options: InstallerOptions): string {
   const afterDeps = options.installLocalAllStarLink
     ? 'network-online.target mmdvm_bridge.service asterisk.service'

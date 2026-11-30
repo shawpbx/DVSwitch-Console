@@ -59,6 +59,7 @@ import {
   generateEchoLinkConf,
   generateEchoLinkModulesSnippet,
   generateLocalAslRptConf,
+  generateManagerConf,
   generateMd380EmuEnvFile,
   generateMd380EmuTemplateUnit,
   generateMmdvmBridgeIni,
@@ -99,14 +100,17 @@ import {
   parseAllmon3Ini,
   parseAllmon3WebIni,
   parseAnalogReflectorJson,
+  parseManagerAdminSecret,
   parseP25ReflectorIni,
   parseYsfReflectorIni,
   patchAsteriskModulesConfForEchoLink,
   patchIaxBindPort,
+  patchManagerAdminSecret,
   patchYsfGatewayIniCallsign,
   removeNodesFromRptConf,
   SA818_CTCSS_TONES,
   SA818_DCS_CODES,
+  sanitizeManagerSecret,
 } from './src/lib/generators.ts';
 import {
   getHostDirectory,
@@ -652,6 +656,7 @@ function createInitialState(): {
       registrationServer: 'register.allstarlink.org',
       enableHttpRegistration: true,
       iaxPort: 4569,
+      managerAdminSecret: 'llcgi',
       rxChannel: 'usrp',
       usrpTxPort: 34001,
       usrpRxPort: 32001,
@@ -1134,6 +1139,26 @@ function loadState() {
             // Non-fatal fallback
           }
         }
+        const savedManagerSecret =
+          typeof parsed.allstar?.managerAdminSecret === 'string'
+            ? sanitizeManagerSecret(parsed.allstar.managerAdminSecret)
+            : '';
+        if (savedManagerSecret) {
+          mergedAllstar.managerAdminSecret = savedManagerSecret;
+        } else {
+          let diskManagerSecret: string | null = null;
+          if (fs.existsSync('/etc/asterisk/manager.conf')) {
+            try {
+              diskManagerSecret = parseManagerAdminSecret(
+                fs.readFileSync('/etc/asterisk/manager.conf', 'utf8')
+              );
+            } catch {
+              // Non-fatal fallback
+            }
+          }
+          mergedAllstar.managerAdminSecret =
+            diskManagerSecret || mergedAllmon3.nodes[0]?.pass || 'llcgi';
+        }
         const mergedStationRaw: StationIdentity = {
           ...defaults.station,
           ...(parsed.station ?? {}),
@@ -1264,6 +1289,24 @@ function loadState() {
       if (fs.existsSync('/etc/allmon3/web.ini')) {
         const webIni = fs.readFileSync('/etc/allmon3/web.ini', 'utf8');
         defaults.allmon3 = parseAllmon3WebIni(webIni, defaults.allmon3);
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+  if (fs.existsSync('/etc/asterisk/manager.conf')) {
+    try {
+      const diskSecret = parseManagerAdminSecret(
+        fs.readFileSync('/etc/asterisk/manager.conf', 'utf8')
+      );
+      if (diskSecret) {
+        defaults.allstar.managerAdminSecret = diskSecret;
+        if (!fs.existsSync('/etc/allmon3/allmon3.ini')) {
+          defaults.allmon3.nodes = defaults.allmon3.nodes.map((n) => ({
+            ...n,
+            pass: diskSecret,
+          }));
+        }
       }
     } catch {
       // Non-fatal fallback
@@ -2287,6 +2330,40 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
         }
       }
 
+      const managerSecret = sanitizeManagerSecret(state.allstar.managerAdminSecret || '');
+      if (managerSecret) {
+        if (fs.existsSync('/etc/asterisk/manager.conf')) {
+          const currentManager = fs.readFileSync('/etc/asterisk/manager.conf', 'utf8');
+          const managerBackup = '/etc/asterisk/manager.conf.dvswitch.bak';
+          if (!fs.existsSync(managerBackup)) {
+            fs.copyFileSync('/etc/asterisk/manager.conf', managerBackup);
+          }
+          const patchedManager = patchManagerAdminSecret(currentManager, managerSecret);
+          if (patchedManager !== currentManager) {
+            writeFileSafe('/etc/asterisk/manager.conf', patchedManager);
+          }
+        } else {
+          fs.writeFileSync('/etc/asterisk/manager.conf', generateManagerConf(managerSecret), {
+            encoding: 'utf8',
+            mode: 0o640,
+          });
+          writtenFiles.push('/etc/asterisk/manager.conf');
+        }
+
+        // Keep /etc/allmon3/allmon3.ini synchronized if already installed on host
+        if (fs.existsSync('/etc/allmon3/allmon3.ini')) {
+          try {
+            const nextAllmonIni = generateAllmon3Ini(state.allmon3);
+            const currentAllmonIni = fs.readFileSync('/etc/allmon3/allmon3.ini', 'utf8');
+            if (nextAllmonIni !== currentAllmonIni) {
+              writeFileSafe('/etc/allmon3/allmon3.ini', nextAllmonIni);
+            }
+          } catch {
+            // Non-fatal sync
+          }
+        }
+      }
+
       if (hasSimpleUsbNode) {
         if (fs.existsSync('/etc/asterisk/simpleusb.conf')) {
           const simpleUsbBackup = '/etc/asterisk/simpleusb.conf.dvswitch.bak';
@@ -2344,6 +2421,13 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'rpt_http_registrations.conf'), httpRegContent);
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'echolink.conf'), echolinkContent);
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'modules-echolink.conf'), modulesSnippet);
+      const stagedManagerSecret = sanitizeManagerSecret(state.allstar.managerAdminSecret || '');
+      if (stagedManagerSecret) {
+        writeFileSafe(
+          path.join(DEPLOYED_CONFIG_DIR, 'manager.conf'),
+          generateManagerConf(stagedManagerSecret)
+        );
+      }
       if (hasSimpleUsbNode) {
         writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'simpleusb.conf'), simpleUsbContent);
       }
@@ -2359,6 +2443,20 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
         restartedServices.push('asterisk.service');
       } catch (err) {
         warnings.push(`Failed to restart asterisk.service: ${(err as Error).message}`);
+      }
+      if (writtenFiles.includes('/etc/allmon3/allmon3.ini')) {
+        try {
+          const { stdout: allmonState } = await execFileAsync('systemctl', [
+            'is-active',
+            'allmon3.service',
+          ]);
+          if (allmonState.trim() === 'active') {
+            await execFileAsync('systemctl', ['restart', 'allmon3.service']);
+            restartedServices.push('allmon3.service');
+          }
+        } catch {
+          // allmon3.service not active or not installed — non-fatal
+        }
       }
     } else {
       const svc = state.services.find((s) => s.unit === 'asterisk.service');
@@ -4371,6 +4469,20 @@ async function startServer() {
     const rawEann = Number(elPatch.eannMode ?? state.allstar.echolink.eannMode);
     const validEann = rawEann === 1 || rawEann === 2 || rawEann === 3 ? rawEann : state.allstar.echolink.eannMode;
 
+    const prevManagerSecret = sanitizeManagerSecret(state.allstar.managerAdminSecret || '');
+    let nextManagerSecret = prevManagerSecret || 'llcgi';
+    if (typeof patch.managerAdminSecret === 'string') {
+      const cleanedSecret = sanitizeManagerSecret(patch.managerAdminSecret);
+      if (!cleanedSecret) {
+        res.status(400).json({
+          error:
+            'Asterisk manager.conf [admin] secret cannot be empty or contain invalid characters (; [ ] or newlines).',
+        });
+        return;
+      }
+      nextManagerSecret = cleanedSecret;
+    }
+
     state.allstar = {
       ...state.allstar,
       nodeNumber: primary.nodeNumber,
@@ -4378,6 +4490,7 @@ async function startServer() {
       registrationServer: primary.registrationServer,
       enableHttpRegistration: primary.enableHttpRegistration,
       iaxPort: validIaxPort,
+      managerAdminSecret: nextManagerSecret,
       rxChannel: primary.rxChannel,
       usrpTxPort: primary.usrpTxPort,
       usrpRxPort: primary.usrpRxPort,
@@ -4456,12 +4569,24 @@ async function startServer() {
       },
     };
 
+    // Sync local Allmon3 AMI Password (pass) with /etc/asterisk/manager.conf [admin] secret
+    if (nextManagerSecret && Array.isArray(state.allmon3.nodes)) {
+      state.allmon3.nodes = state.allmon3.nodes.map((node) => {
+        const isLocalAdmin =
+          node.user.trim().toLowerCase() === 'admin' &&
+          (node.host.trim() === '127.0.0.1' ||
+            node.host.trim().toLowerCase() === 'localhost' ||
+            node.pass === prevManagerSecret);
+        return isLocalAdmin ? { ...node, pass: nextManagerSecret } : node;
+      });
+    }
+
     state.installer.aslIaxPort = validIaxPort;
     syncAnalogBridgeServices();
     appendLog(
       'asterisk.service',
       'INFO',
-      `Saved ASL3 configuration (${sanitizedNodes.length} node(s): ${sanitizedNodes.map((n) => n.nodeNumber).join(', ')}, IAX2 UDP ${state.allstar.iaxPort}, EchoLink ${state.allstar.echolink.enabled ? state.allstar.echolink.callsign : 'disabled'})`
+      `Saved ASL3 configuration (${sanitizedNodes.length} node(s): ${sanitizedNodes.map((n) => n.nodeNumber).join(', ')}, IAX2 UDP ${state.allstar.iaxPort}, AMI [admin] secret updated, EchoLink ${state.allstar.echolink.enabled ? state.allstar.echolink.callsign : 'disabled'})`
     );
     persistState();
     res.json(state.allstar);

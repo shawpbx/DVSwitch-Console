@@ -95,6 +95,8 @@ export function Allmon3View({
     }));
   };
 
+  const aslManagerSecret = (allstar.managerAdminSecret ?? '').trim() || 'llcgi';
+
   const handleAddNode = () => {
     const nextIdx = draft.nodes.length + 1;
     const newNode: Allmon3NodeEntry = {
@@ -103,7 +105,7 @@ export function Allmon3View({
       host: '127.0.0.1',
       port: 5038,
       user: 'admin',
-      pass: 'llcgi',
+      pass: aslManagerSecret,
       pollInterval: 1,
       retryInterval: 15,
       multinodes: '',
@@ -124,13 +126,18 @@ export function Allmon3View({
     const synced: Allmon3NodeEntry[] = aslNodes.map((asl, idx) => {
       const num = asl.nodeNumber.trim() || String(1999 + idx);
       const existing = existingByNum.get(num);
+      const hostVal = existing?.host ?? '127.0.0.1';
+      const userVal = existing?.user ?? 'admin';
+      const isLocalAdmin =
+        userVal.trim().toLowerCase() === 'admin' &&
+        (hostVal.trim() === '127.0.0.1' || hostVal.trim().toLowerCase() === 'localhost');
       return {
         id: existing?.id ?? `allmon-asl-${num}-${idx}`,
         nodeNumber: num,
-        host: existing?.host ?? '127.0.0.1',
+        host: hostVal,
         port: existing?.port ?? 5038,
-        user: existing?.user ?? 'admin',
-        pass: existing?.pass ?? 'llcgi',
+        user: userVal,
+        pass: isLocalAdmin ? aslManagerSecret : existing?.pass ?? aslManagerSecret,
         pollInterval: existing?.pollInterval ?? 1,
         retryInterval: existing?.retryInterval ?? 15,
         multinodes: existing?.multinodes ?? '',
@@ -570,13 +577,28 @@ export function Allmon3View({
                         </div>
 
                         <div>
-                          <label className="block text-[11px] text-[#94A3B8]">AMI Password (pass)</label>
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="block text-[11px] text-[#94A3B8]">AMI Password (pass)</label>
+                            {node.pass === aslManagerSecret ? (
+                              <span className="font-mono text-[10px] text-[#22C55E]">
+                                Matches manager.conf
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => updateNode(node.id, { pass: aslManagerSecret })}
+                                className="font-mono text-[10px] text-[#38BDF8] hover:underline cursor-pointer"
+                              >
+                                Use ASL Secret
+                              </button>
+                            )}
+                          </div>
                           <div className="mt-1 flex items-center gap-1">
                             <input
                               type={showPass ? 'text' : 'password'}
                               value={node.pass}
                               onChange={(e) => updateNode(node.id, { pass: e.target.value })}
-                              placeholder="llcgi"
+                              placeholder={aslManagerSecret}
                               className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                             />
                             <button
