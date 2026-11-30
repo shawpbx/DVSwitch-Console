@@ -10,7 +10,12 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import type {
   Allmon3Config,
+  Allmon3MenuItem,
+  Allmon3MenuSection,
   Allmon3NodeEntry,
+  Allmon3SysCmd,
+  Allmon3UserSummary,
+  Allmon3VoterTitle,
   AllStarConfig,
   AllStarNodeConfig,
   AnalogReflectorAbBridge,
@@ -43,9 +48,11 @@ import type {
 } from './src/types/dvswitch.ts';
 import {
   buildSa818CliArgs,
+  DEFAULT_ALLMON3_SYSCMDS,
   DEFAULT_SA818_CONFIG,
   findNextFreeVocoderPort,
   generateAllmon3Ini,
+  generateAllmon3MenuIni,
   generateAllmon3WebIni,
   generateAllRemoteAslRptConf,
   generateAnalogBridgeIni,
@@ -96,8 +103,10 @@ import {
   getYsfGatewayUnitName,
   getYsfInstancePorts,
   isLocalAslBridge,
+  isSimpleUsbChannel,
   normalizeSimpleUsbSettings,
   parseAllmon3Ini,
+  parseAllmon3MenuIni,
   parseAllmon3WebIni,
   parseAnalogReflectorJson,
   parseManagerAdminSecret,
@@ -758,6 +767,32 @@ function createInitialState(): {
       webPath: '/allmon3/',
       headerTitle: 'AllStarLink 3 — Allmon3 Dashboard',
       footerText: 'Managed by DVSwitch Console',
+      logoImg: '',
+      wsBindAddr: '',
+      syscmds: DEFAULT_ALLMON3_SYSCMDS.map((c) => ({ ...c })),
+      voterTitles: [],
+      webUseRaw: false,
+      webCustomRaw: '',
+      menuEnabled: true,
+      menuSections: [
+        {
+          id: 'menu-single-1999',
+          name: '1999',
+          type: 'single',
+          heading: '',
+          items: [{ id: 'menu-item-1999', label: '1999', target: '1999' }],
+        },
+        {
+          id: 'menu-links',
+          name: 'Links',
+          type: 'menu',
+          heading: 'Useful Links',
+          items: [
+            { id: 'menu-link-asl', label: 'AllStarLink Portal', target: 'https://www.allstarlink.org' },
+            { id: 'menu-link-stats', label: 'AllStarLink Stats', target: 'https://stats.allstarlink.org' },
+          ],
+        },
+      ],
       nodes: [
         {
           id: 'allmon-node-1',
@@ -1121,6 +1156,15 @@ function loadState() {
         let mergedAllmon3: Allmon3Config = {
           ...defaults.allmon3,
           ...(parsed.allmon3 ?? {}),
+          syscmds: Array.isArray(parsed.allmon3?.syscmds)
+            ? parsed.allmon3.syscmds
+            : defaults.allmon3.syscmds,
+          voterTitles: Array.isArray(parsed.allmon3?.voterTitles)
+            ? parsed.allmon3.voterTitles
+            : defaults.allmon3.voterTitles,
+          menuSections: Array.isArray(parsed.allmon3?.menuSections)
+            ? parsed.allmon3.menuSections
+            : defaults.allmon3.menuSections,
           nodes:
             Array.isArray(parsed.allmon3?.nodes) && parsed.allmon3.nodes.length > 0
               ? parsed.allmon3.nodes
@@ -1134,6 +1178,10 @@ function loadState() {
             if (fs.existsSync('/etc/allmon3/web.ini')) {
               const webIni = fs.readFileSync('/etc/allmon3/web.ini', 'utf8');
               mergedAllmon3 = parseAllmon3WebIni(webIni, mergedAllmon3);
+            }
+            if (fs.existsSync('/etc/allmon3/menu.ini')) {
+              const menuIni = fs.readFileSync('/etc/allmon3/menu.ini', 'utf8');
+              mergedAllmon3 = parseAllmon3MenuIni(menuIni, mergedAllmon3);
             }
           } catch {
             // Non-fatal fallback
@@ -1197,7 +1245,7 @@ function loadState() {
         const rawSa818Radios = (parsed as { sa818Radios?: unknown }).sa818Radios;
         const allAslNodes = getAllStarNodes(mergedAllstar);
         const defaultSimpleUsbNode =
-          allAslNodes.find((n) => n.rxChannel === 'simpleusb')?.nodeNumber ?? '';
+          allAslNodes.find((n) => isSimpleUsbChannel(n.rxChannel))?.nodeNumber ?? '';
         const mergedSa818Radios: Sa818RadioConfig[] =
           Array.isArray(rawSa818Radios)
             ? rawSa818Radios
@@ -1289,6 +1337,10 @@ function loadState() {
       if (fs.existsSync('/etc/allmon3/web.ini')) {
         const webIni = fs.readFileSync('/etc/allmon3/web.ini', 'utf8');
         defaults.allmon3 = parseAllmon3WebIni(webIni, defaults.allmon3);
+      }
+      if (fs.existsSync('/etc/allmon3/menu.ini')) {
+        const menuIni = fs.readFileSync('/etc/allmon3/menu.ini', 'utf8');
+        defaults.allmon3 = parseAllmon3MenuIni(menuIni, defaults.allmon3);
       }
     } catch {
       // Non-fatal fallback
@@ -2256,7 +2308,7 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
   const httpRegContent = generateAslHttpRegistrationsConf(state.allstar);
   const echolinkContent = generateEchoLinkConf(state.station, state.allstar);
   const modulesSnippet = generateEchoLinkModulesSnippet(state.allstar);
-  const hasSimpleUsbNode = aslNodes.some((n) => n.rxChannel === 'simpleusb');
+  const hasSimpleUsbNode = aslNodes.some((n) => isSimpleUsbChannel(n.rxChannel));
   const simpleUsbContent = generateSimpleUsbConf(state.allstar);
   const managedNodeNumbers = perNodeFiles.map((f) => f.nodeNumber);
 
@@ -2817,6 +2869,7 @@ async function deployAllmon3Configuration(applyService: boolean): Promise<Deploy
   const targetDir = isLive ? '/etc/allmon3' : path.join(DEPLOYED_CONFIG_DIR, 'allmon3');
   const allmonIniPath = path.join(targetDir, 'allmon3.ini');
   const webIniPath = path.join(targetDir, 'web.ini');
+  const menuIniPath = path.join(targetDir, 'menu.ini');
 
   try {
     fs.mkdirSync(targetDir, { recursive: true });
@@ -2824,6 +2877,13 @@ async function deployAllmon3Configuration(applyService: boolean): Promise<Deploy
     writtenFiles.push(allmonIniPath);
     fs.writeFileSync(webIniPath, generateAllmon3WebIni(state.allmon3), { encoding: 'utf8', mode: 0o644 });
     writtenFiles.push(webIniPath);
+    if (state.allmon3.menuEnabled !== false) {
+      fs.writeFileSync(menuIniPath, generateAllmon3MenuIni(state.allmon3), {
+        encoding: 'utf8',
+        mode: 0o644,
+      });
+      writtenFiles.push(menuIniPath);
+    }
 
     if (isLive && state.allmon3.webPort) {
       try {
@@ -4228,7 +4288,11 @@ async function startServer() {
       val: unknown,
       fallback: AllStarNodeConfig['rxChannel']
     ): AllStarNodeConfig['rxChannel'] =>
-      val === 'usrp' || val === 'dahdi-pseudo' || val === 'simpleusb' || val === 'usbradio'
+      val === 'usrp' ||
+      val === 'dahdi-pseudo' ||
+      val === 'simpleusb' ||
+      val === 'simpleusb-allscan' ||
+      val === 'usbradio'
         ? val
         : fallback;
 
@@ -4331,6 +4395,8 @@ async function startServer() {
           }
         }
 
+        const nextRxChannel = sanitizeRxChannel(raw.rxChannel, fallback?.rxChannel ?? 'usrp');
+        const usbProfile = nextRxChannel === 'simpleusb-allscan' ? 'allscan-uci' : 'shari';
         nextNodes.push({
           id: cleanId,
           label:
@@ -4345,14 +4411,14 @@ async function startServer() {
             : typeof raw.enableHttpRegistration === 'boolean'
             ? raw.enableHttpRegistration
             : fallback?.enableHttpRegistration ?? false,
-          rxChannel: sanitizeRxChannel(raw.rxChannel, fallback?.rxChannel ?? 'usrp'),
+          rxChannel: nextRxChannel,
           usrpTxPort: sanitizePort(raw.usrpTxPort, fallback?.usrpTxPort ?? 34001 + idx * 10),
           usrpRxPort: sanitizePort(raw.usrpRxPort, fallback?.usrpRxPort ?? 32001 + idx * 10),
           simpleusb:
             raw.simpleusb && typeof raw.simpleusb === 'object'
-              ? normalizeSimpleUsbSettings(raw.simpleusb)
+              ? normalizeSimpleUsbSettings(raw.simpleusb, usbProfile)
               : fallback?.simpleusb
-              ? normalizeSimpleUsbSettings(fallback.simpleusb)
+              ? normalizeSimpleUsbSettings(fallback.simpleusb, usbProfile)
               : undefined,
           duplex: sanitizeDuplex(raw.duplex, fallback?.duplex ?? 0),
           idRecording:
@@ -4441,7 +4507,12 @@ async function startServer() {
         usrpTxPort: sanitizePort(patch.usrpTxPort, state.allstar.usrpTxPort ?? 34001),
         usrpRxPort: sanitizePort(patch.usrpRxPort, state.allstar.usrpRxPort ?? 32001),
         simpleusb: existingNodes[0]?.simpleusb
-          ? normalizeSimpleUsbSettings(existingNodes[0].simpleusb)
+          ? normalizeSimpleUsbSettings(
+              existingNodes[0].simpleusb,
+              sanitizeRxChannel(patch.rxChannel, state.allstar.rxChannel) === 'simpleusb-allscan'
+                ? 'allscan-uci'
+                : 'shari'
+            )
           : undefined,
         duplex: sanitizeDuplex(patch.duplex, state.allstar.duplex),
         idRecording:
@@ -5051,6 +5122,54 @@ async function startServer() {
       }));
     }
 
+    let sanitizedSyscmds: Allmon3SysCmd[] = cur.syscmds ?? [];
+    if (Array.isArray(body.syscmds)) {
+      sanitizedSyscmds = body.syscmds
+        .slice(0, 32)
+        .map((cmd, idx) => ({
+          id: cleanStr(cmd?.id, `syscmd-${idx + 1}`, 48) || `syscmd-${idx + 1}`,
+          label: cleanStr(cmd?.label, '', 80).replace(/[=[\]]/g, ''),
+          command: cleanStr(cmd?.command, '', 160),
+        }))
+        .filter((cmd) => cmd.label || cmd.command);
+    }
+
+    let sanitizedVoters: Allmon3VoterTitle[] = cur.voterTitles ?? [];
+    if (Array.isArray(body.voterTitles)) {
+      sanitizedVoters = body.voterTitles
+        .slice(0, 32)
+        .map((vt, idx) => ({
+          id: cleanStr(vt?.id, `voter-${idx + 1}`, 48) || `voter-${idx + 1}`,
+          nodeNumber: cleanStr(vt?.nodeNumber, '', 12).replace(/[^0-9]/g, ''),
+          title: cleanStr(vt?.title, '', 120),
+        }))
+        .filter((vt) => vt.nodeNumber || vt.title);
+    }
+
+    let sanitizedMenuSections: Allmon3MenuSection[] = cur.menuSections ?? [];
+    if (Array.isArray(body.menuSections)) {
+      sanitizedMenuSections = body.menuSections.slice(0, 32).map((sec, sIdx) => {
+        const rawItems = Array.isArray(sec?.items) ? sec.items.slice(0, 40) : [];
+        const items: Allmon3MenuItem[] = rawItems.map((it, iIdx) => ({
+          id: cleanStr(it?.id, `menu-item-${sIdx + 1}-${iIdx + 1}`, 48) || `menu-item-${sIdx + 1}-${iIdx + 1}`,
+          label: cleanStr(it?.label, '', 80).replace(/[=[\]]/g, ''),
+          target: cleanStr(it?.target, '', 240),
+        }));
+        return {
+          id: cleanStr(sec?.id, `menu-sec-${sIdx + 1}`, 48) || `menu-sec-${sIdx + 1}`,
+          name: cleanStr(sec?.name, `Section-${sIdx + 1}`, 64).replace(/[[\]]/g, '') || `Section-${sIdx + 1}`,
+          type: sec?.type === 'single' ? 'single' : 'menu',
+          heading: cleanStr(sec?.heading, '', 120),
+          items,
+        };
+      });
+    }
+
+    const cleanWebCustomRaw =
+      typeof body.webCustomRaw === 'string'
+        ? body.webCustomRaw.replace(/\x00/g, '').slice(0, 16384)
+        : cur.webCustomRaw ?? '';
+
     state.allmon3 = {
       enableAtBoot: typeof body.enableAtBoot === 'boolean' ? body.enableAtBoot : cur.enableAtBoot,
       webProtocol: body.webProtocol === 'https' ? 'https' : 'http',
@@ -5059,11 +5178,26 @@ async function startServer() {
       webPath: cleanWebPath,
       headerTitle: cleanStr(body.headerTitle, cur.headerTitle, 120) || 'AllStarLink 3 — Allmon3 Dashboard',
       footerText: cleanStr(body.footerText, cur.footerText, 160),
+      logoImg: typeof body.logoImg === 'string' ? cleanStr(body.logoImg, '', 240) : cur.logoImg ?? '',
+      wsBindAddr:
+        typeof body.wsBindAddr === 'string'
+          ? body.wsBindAddr.replace(/[^a-zA-Z0-9.:-]/g, '').slice(0, 64)
+          : cur.wsBindAddr ?? '',
+      syscmds: sanitizedSyscmds,
+      voterTitles: sanitizedVoters,
+      webUseRaw: typeof body.webUseRaw === 'boolean' ? body.webUseRaw : cur.webUseRaw ?? false,
+      webCustomRaw: cleanWebCustomRaw,
+      menuEnabled: typeof body.menuEnabled === 'boolean' ? body.menuEnabled : cur.menuEnabled ?? true,
+      menuSections: sanitizedMenuSections,
       nodes: sanitizedNodes,
     };
 
     syncAnalogBridgeServices();
-    appendLog('allmon3.service', 'INFO', `Saved Allmon3 configuration (${state.allmon3.nodes.length} node(s))`);
+    appendLog(
+      'allmon3.service',
+      'INFO',
+      `Saved Allmon3 configuration (${state.allmon3.nodes.length} node(s), ${(state.allmon3.menuSections ?? []).length} menu section(s))`
+    );
     persistState();
     res.json(state.allmon3);
   });
@@ -5091,13 +5225,329 @@ async function startServer() {
         const webRaw = fs.readFileSync('/etc/allmon3/web.ini', 'utf8');
         parsed = parseAllmon3WebIni(webRaw, parsed);
       }
+      if (fs.existsSync('/etc/allmon3/menu.ini')) {
+        const menuRaw = fs.readFileSync('/etc/allmon3/menu.ini', 'utf8');
+        parsed = parseAllmon3MenuIni(menuRaw, parsed);
+      }
       state.allmon3 = parsed;
       syncAnalogBridgeServices();
       persistState();
-      appendLog('allmon3.service', 'INFO', `Imported ${hostFile} into console configuration`);
+      appendLog('allmon3.service', 'INFO', `Imported Allmon3 config files from /etc/allmon3`);
       res.json(state.allmon3);
     } catch (err) {
       res.status(500).json({ error: `Failed to read ${hostFile}: ${(err as Error).message}` });
+    }
+  });
+
+  // Allmon3 Web Users (/etc/allmon3/users) Management Helpers & Endpoints
+  const ALLMON3_USER_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$/;
+
+  const findAllmon3PasswdBinary = (): string | null => {
+    for (const candidate of [
+      '/usr/bin/allmon3-passwd',
+      '/usr/sbin/allmon3-passwd',
+      '/usr/local/bin/allmon3-passwd',
+    ]) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return null;
+  };
+
+  const getAllmon3UsersFilePath = (): string => {
+    const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
+    return isLive ? '/etc/allmon3/users' : path.join(DEPLOYED_CONFIG_DIR, 'allmon3', 'users');
+  };
+
+  const detectHashScheme = (hashVal: string): string => {
+    if (hashVal.startsWith('$argon2')) return 'argon2';
+    if (hashVal.startsWith('$2a$') || hashVal.startsWith('$2b$') || hashVal.startsWith('$2y$')) return 'bcrypt';
+    if (hashVal.startsWith('$scrypt$')) return 'scrypt';
+    if (hashVal.startsWith('$6$')) return 'sha512';
+    if (hashVal.startsWith('$apr1$') || hashVal.startsWith('$1$')) return 'md5';
+    return 'hashed';
+  };
+
+  const readAllmon3UsersList = (usersPath: string): Allmon3UserSummary[] => {
+    if (!fs.existsSync(usersPath)) return [];
+    const raw = fs.readFileSync(usersPath, 'utf8');
+    const seen = new Set<string>();
+    const users: Allmon3UserSummary[] = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
+      const colonIdx = trimmed.indexOf(':');
+      if (colonIdx <= 0) continue;
+      const username = trimmed.slice(0, colonIdx).trim();
+      const hashVal = trimmed.slice(colonIdx + 1).trim();
+      if (!username || seen.has(username)) continue;
+      seen.add(username);
+      users.push({ username, hashScheme: detectHashScheme(hashVal) });
+    }
+    return users;
+  };
+
+  const upsertAllmon3UsersFileEntry = (usersPath: string, username: string, hash: string) => {
+    fs.mkdirSync(path.dirname(usersPath), { recursive: true });
+    const existingLines = fs.existsSync(usersPath)
+      ? fs.readFileSync(usersPath, 'utf8').split(/\r?\n/)
+      : [];
+    let replaced = false;
+    const out: string[] = [];
+    for (const line of existingLines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (!trimmed.startsWith('#') && !trimmed.startsWith(';')) {
+        const colonIdx = trimmed.indexOf(':');
+        if (colonIdx > 0 && trimmed.slice(0, colonIdx).trim() === username) {
+          if (!replaced) {
+            out.push(`${username}:${hash}`);
+            replaced = true;
+          }
+          continue;
+        }
+      }
+      out.push(line);
+    }
+    if (!replaced) {
+      out.push(`${username}:${hash}`);
+    }
+    fs.writeFileSync(usersPath, `${out.join('\n')}\n`, { encoding: 'utf8', mode: 0o640 });
+  };
+
+  const removeAllmon3UsersFileEntry = (usersPath: string, username: string): boolean => {
+    if (!fs.existsSync(usersPath)) return false;
+    const existingLines = fs.readFileSync(usersPath, 'utf8').split(/\r?\n/);
+    let removed = false;
+    const out: string[] = [];
+    for (const line of existingLines) {
+      const trimmed = line.trim();
+      if (trimmed && !trimmed.startsWith('#') && !trimmed.startsWith(';')) {
+        const colonIdx = trimmed.indexOf(':');
+        if (colonIdx > 0 && trimmed.slice(0, colonIdx).trim() === username) {
+          removed = true;
+          continue;
+        }
+      }
+      if (trimmed) out.push(line);
+    }
+    if (removed) {
+      fs.writeFileSync(usersPath, out.length > 0 ? `${out.join('\n')}\n` : '', {
+        encoding: 'utf8',
+        mode: 0o640,
+      });
+    }
+    return removed;
+  };
+
+  const runSpawnWithStdin = (
+    bin: string,
+    args: string[],
+    stdinPayload: string,
+    timeoutMs = 8000
+  ): Promise<{ code: number | null; stdout: string; stderr: string }> =>
+    new Promise((resolve) => {
+      const child = spawn(bin, args, {
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          resolve({ code: -1, stdout, stderr: 'Process timed out' });
+        }
+      }, timeoutMs);
+      child.stdout?.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+      child.on('error', (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve({ code: -1, stdout, stderr: err.message });
+        }
+      });
+      child.on('close', (code) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve({ code, stdout, stderr });
+        }
+      });
+      try {
+        child.stdin?.write(stdinPayload);
+        child.stdin?.end();
+      } catch {
+        // ignore broken pipe
+      }
+    });
+
+  const reloadAllmon3ServiceQuiet = async (): Promise<boolean> => {
+    if (hostEnv.mode !== 'live-debian' || !hostEnv.configWritable) return false;
+    try {
+      await execFileAsync('systemctl', ['reload', 'allmon3.service']);
+      return true;
+    } catch {
+      try {
+        const { stdout } = await execFileAsync('systemctl', ['is-active', 'allmon3.service']);
+        if (stdout.trim() === 'active') {
+          await execFileAsync('systemctl', ['restart', 'allmon3.service']);
+          return true;
+        }
+      } catch {
+        // allmon3.service may not be installed or running yet
+      }
+      return false;
+    }
+  };
+
+  app.get('/api/allmon3/users', (_req, res) => {
+    const usersPath = getAllmon3UsersFilePath();
+    try {
+      const users = readAllmon3UsersList(usersPath);
+      res.json({
+        users,
+        usersFilePath: usersPath,
+        mode: hostEnv.mode,
+        hasAllmon3Passwd: Boolean(findAllmon3PasswdBinary()),
+        hasDefaultAllmon3User: users.some((u) => u.username === 'allmon3'),
+      });
+    } catch (err) {
+      res.status(500).json({ error: `Unable to read ${usersPath}: ${(err as Error).message}` });
+    }
+  });
+
+  app.post('/api/allmon3/users', async (req, res) => {
+    const rawUser = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const rawPass = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!ALLMON3_USER_REGEX.test(rawUser)) {
+      res.status(400).json({
+        error:
+          'Username must be 1–32 characters using only letters, numbers, dots, underscores, or hyphens (starting with a letter or number).',
+      });
+      return;
+    }
+    if (rawPass.length < 4 || rawPass.length > 128 || /[\r\n\0]/.test(rawPass)) {
+      res.status(400).json({
+        error: 'Password must be 4–128 characters and cannot contain newlines.',
+      });
+      return;
+    }
+
+    const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
+    const usersPath = getAllmon3UsersFilePath();
+    let method = 'workbench-scrypt';
+
+    try {
+      if (isLive) {
+        let updatedViaCli = false;
+        const passwdBin = findAllmon3PasswdBinary();
+        if (passwdBin) {
+          const cliRes = await runSpawnWithStdin(passwdBin, [rawUser], `${rawPass}\n${rawPass}\n`);
+          if (cliRes.code === 0) {
+            const currentUsers = readAllmon3UsersList(usersPath);
+            if (currentUsers.some((u) => u.username === rawUser)) {
+              updatedViaCli = true;
+              method = 'allmon3-passwd';
+            }
+          }
+        }
+
+        if (!updatedViaCli) {
+          // Fallback on live ASL3 host: generate Allmon3-compatible Argon2 hash via python3 stdin (never argv)
+          const pyRes = await runSpawnWithStdin(
+            'python3',
+            [
+              '-c',
+              'import sys; from argon2 import PasswordHasher; print(PasswordHasher().hash(sys.stdin.read()))',
+            ],
+            rawPass
+          );
+          const hash = pyRes.stdout.trim();
+          if (pyRes.code !== 0 || !hash.startsWith('$argon2')) {
+            res.status(500).json({
+              error:
+                'Unable to hash Allmon3 password on host. Install allmon3 (or python3-argon2) and ensure allmon3-passwd is available.',
+            });
+            return;
+          }
+          upsertAllmon3UsersFileEntry(usersPath, rawUser, hash);
+          method = 'python3-argon2';
+        }
+
+        await reloadAllmon3ServiceQuiet();
+      } else {
+        const salt = crypto.randomBytes(16).toString('hex');
+        const derived = crypto.scryptSync(rawPass, salt, 32).toString('hex');
+        upsertAllmon3UsersFileEntry(usersPath, rawUser, `$scrypt$${salt}$${derived}`);
+      }
+
+      const users = readAllmon3UsersList(usersPath);
+      appendLog('allmon3.service', 'INFO', `Updated Allmon3 web user "${rawUser}" in ${usersPath}`);
+      res.json({
+        ok: true,
+        username: rawUser,
+        method,
+        users,
+        usersFilePath: usersPath,
+        hasDefaultAllmon3User: users.some((u) => u.username === 'allmon3'),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: `Failed to update Allmon3 user "${rawUser}": ${(err as Error).message}`,
+      });
+    }
+  });
+
+  app.delete('/api/allmon3/users/:username', async (req, res) => {
+    const rawUser = typeof req.params.username === 'string' ? req.params.username.trim() : '';
+    if (!ALLMON3_USER_REGEX.test(rawUser)) {
+      res.status(400).json({ error: 'Invalid Allmon3 username.' });
+      return;
+    }
+
+    const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
+    const usersPath = getAllmon3UsersFilePath();
+
+    try {
+      if (isLive) {
+        const passwdBin = findAllmon3PasswdBinary();
+        if (passwdBin) {
+          try {
+            await execFileAsync(passwdBin, ['--delete', rawUser]);
+          } catch {
+            // Fall through to file cleanup if needed
+          }
+        }
+      }
+      removeAllmon3UsersFileEntry(usersPath, rawUser);
+      if (isLive) {
+        await reloadAllmon3ServiceQuiet();
+      }
+
+      const users = readAllmon3UsersList(usersPath);
+      appendLog('allmon3.service', 'INFO', `Removed Allmon3 web user "${rawUser}" from ${usersPath}`);
+      res.json({
+        ok: true,
+        username: rawUser,
+        users,
+        usersFilePath: usersPath,
+        hasDefaultAllmon3User: users.some((u) => u.username === 'allmon3'),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: `Failed to delete Allmon3 user "${rawUser}": ${(err as Error).message}`,
+      });
     }
   });
 

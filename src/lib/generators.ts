@@ -1,11 +1,16 @@
 import type {
   Allmon3Config,
+  Allmon3MenuItem,
+  Allmon3MenuSection,
   Allmon3NodeEntry,
+  Allmon3SysCmd,
+  Allmon3VoterTitle,
   AllStarConfig,
   AllStarNodeConfig,
   AnalogReflectorAbBridge,
   AnalogReflectorAslBridge,
   AnalogReflectorConfig,
+  AslRxChannelType,
   BridgeConfig,
   InstallerOptions,
   P25ReflectorConfig,
@@ -1480,14 +1485,16 @@ export function generateSingleAslNodeRptConf(
     const txToBridge = n.usrpTxPort ?? matchingUsrpBridge?.usrpRxPort ?? 34001 + index * 10;
     const rxFromBridge = n.usrpRxPort ?? matchingUsrpBridge?.usrpTxPort ?? 32001 + index * 10;
     rxChannelLine = `rxchannel = USRP/127.0.0.1:${txToBridge}:${rxFromBridge}`;
-  } else if (n.rxChannel === 'simpleusb') {
+  } else if (n.rxChannel === 'simpleusb' || n.rxChannel === 'simpleusb-allscan') {
     rxChannelLine = `rxchannel = SimpleUSB/${node}`;
-    const usb = normalizeSimpleUsbSettings(n.simpleusb);
+    const isAllScan = n.rxChannel === 'simpleusb-allscan';
+    const profileLabel = isAllScan ? 'SimpleUSB (AllScan UCI Node)' : 'SimpleUSB (SHARI Node)';
+    const usb = normalizeSimpleUsbSettings(n.simpleusb, isAllScan ? 'allscan-uci' : 'shari');
     if (usb.devstr) {
       const cardDesc = usb.soundCardLabel ? ` (${usb.soundCardLabel})` : '';
-      simpleUsbComment = `; SimpleUSB (SHARI Node) sound card in /etc/asterisk/simpleusb.conf: devstr = ${usb.devstr}${cardDesc}\n`;
+      simpleUsbComment = `; ${profileLabel} sound card in /etc/asterisk/simpleusb.conf: devstr = ${usb.devstr}${cardDesc}\n`;
     } else {
-      simpleUsbComment = `; SimpleUSB (SHARI Node) stanza [${node}] defined in /etc/asterisk/simpleusb.conf\n`;
+      simpleUsbComment = `; ${profileLabel} stanza [${node}] defined in /etc/asterisk/simpleusb.conf\n`;
     }
   } else if (n.rxChannel === 'usbradio') {
     rxChannelLine = `rxchannel = USBRadio/usb_${node}`;
@@ -1725,9 +1732,9 @@ export function parseManagerAdminSecret(existingConf: string): string | null {
 
 export function patchManagerAdminSecret(existingConf: string, rawSecret: string): string {
   const secret = sanitizeManagerSecret(rawSecret);
-  if (!secret) return existingConf;
 
   const lines = existingConf.split(/\r?\n/);
+  let inGeneral = false;
   let inAdmin = false;
   let seenAdmin = false;
   let replaced = false;
@@ -1736,16 +1743,26 @@ export function patchManagerAdminSecret(existingConf: string, rawSecret: string)
   for (const line of lines) {
     const sectionMatch = line.match(/^\s*\[([^\]]+)\]\s*(?:;.*)?$/);
     if (sectionMatch) {
-      if (inAdmin && !replaced) {
+      if (inAdmin && !replaced && secret) {
         out.push(`secret = ${secret}`);
         replaced = true;
       }
-      inAdmin = sectionMatch[1].trim().toLowerCase() === 'admin';
+      const sectionName = sectionMatch[1].trim().toLowerCase();
+      inGeneral = sectionName === 'general';
+      inAdmin = sectionName === 'admin';
       if (inAdmin) seenAdmin = true;
       out.push(line);
       continue;
     }
-    if (inAdmin && /^\s*;?\s*secret\s*=/i.test(line)) {
+    // Comment out active bindaddr = 127.0.0.1 inside [general]
+    if (inGeneral) {
+      const bindMatch = line.match(/^(\s*)(bindaddr\s*=\s*127\.0\.0\.1\b.*)$/i);
+      if (bindMatch) {
+        out.push(`${bindMatch[1]};${bindMatch[2]}`);
+        continue;
+      }
+    }
+    if (inAdmin && secret && /^\s*;?\s*secret\s*=/i.test(line)) {
       if (!replaced) {
         out.push(`secret = ${secret}`);
         replaced = true;
@@ -1755,12 +1772,12 @@ export function patchManagerAdminSecret(existingConf: string, rawSecret: string)
     out.push(line);
   }
 
-  if (inAdmin && !replaced) {
+  if (inAdmin && !replaced && secret) {
     out.push(`secret = ${secret}`);
     replaced = true;
   }
 
-  if (!seenAdmin) {
+  if (!seenAdmin && secret) {
     out.push(
       '',
       '; Managed by DVSwitch Console (AllStarLink 3 AMI)',
@@ -1786,7 +1803,7 @@ export function generateManagerConf(rawSecret: string): string {
     'displaysystemname = yes',
     'enabled = yes',
     'port = 5038',
-    'bindaddr = 127.0.0.1',
+    ';bindaddr = 127.0.0.1',
     '',
     '[admin]',
     `secret = ${secret}`,
@@ -2723,9 +2740,32 @@ export function generateAllmon3Ini(config: Allmon3Config): string {
   return `${lines.join('\n').trimEnd()}\n`;
 }
 
-export function generateAllmon3WebIni(config: Allmon3Config): string {
+export const DEFAULT_ALLMON3_SYSCMDS: Allmon3SysCmd[] = [
+  { id: 'syscmd-time', label: 'Say Time (*81)', command: 'rpt fun @ *81' },
+  { id: 'syscmd-status', label: 'Node Status (*70)', command: 'rpt fun @ *70' },
+  { id: 'syscmd-disc', label: 'Disconnect All (*76)', command: 'rpt fun @ *76' },
+];
+
+function sanitizeIniKey(raw: string, fallback = ''): string {
+  return (raw || fallback)
+    .replace(/[\r\n\x00-\x1f\x7f=[\]]/g, '')
+    .trim()
+    .slice(0, 80);
+}
+
+function sanitizeIniSectionName(raw: string, fallback = 'Section'): string {
+  const cleaned = (raw || '')
+    .replace(/[\r\n\x00-\x1f\x7f[\]]/g, '')
+    .trim()
+    .slice(0, 64);
+  return cleaned || fallback;
+}
+
+export function generateAllmon3WebIniStructured(config: Allmon3Config): string {
   const headerTitle = sanitizeIniLine(config.headerTitle, 'AllStarLink 3 — Allmon3 Dashboard');
   const footerText = sanitizeIniLine(config.footerText, 'Managed by DVSwitch Console');
+  const logoImg = sanitizeIniLine(config.logoImg ?? '', '');
+  const wsBindAddr = sanitizeIniLine(config.wsBindAddr ?? '', '').replace(/[^a-zA-Z0-9.:-]/g, '');
 
   const lines: string[] = [
     '; /etc/allmon3/web.ini',
@@ -2734,8 +2774,25 @@ export function generateAllmon3WebIni(config: Allmon3Config): string {
     '[web]',
     `CONFIG_HEADER_TITLE = ${headerTitle}`,
     `CONFIG_FOOTER = ${footerText}`,
-    '',
   ];
+  if (logoImg) lines.push(`CONFIG_LOGO_IMG = ${logoImg}`);
+  if (wsBindAddr) lines.push(`WS_BIND_ADDR = ${wsBindAddr}`);
+  lines.push('');
+
+  const syscmds = (config.syscmds ?? [])
+    .map((cmd) => ({
+      label: sanitizeIniKey(cmd.label),
+      command: sanitizeIniLine(cmd.command, ''),
+    }))
+    .filter((cmd) => cmd.label && cmd.command);
+
+  if (syscmds.length > 0) {
+    lines.push('[syscmds]');
+    for (const cmd of syscmds) {
+      lines.push(`${cmd.label} = ${cmd.command}`);
+    }
+    lines.push('');
+  }
 
   const overrides = config.nodes
     .map((n) => ({
@@ -2752,7 +2809,190 @@ export function generateAllmon3WebIni(config: Allmon3Config): string {
     lines.push('');
   }
 
+  const voterTitles = (config.voterTitles ?? [])
+    .map((vt) => ({
+      nodeNumber: sanitizeIniLine(vt.nodeNumber, '').replace(/[^0-9]/g, ''),
+      title: sanitizeIniLine(vt.title, ''),
+    }))
+    .filter((vt) => vt.nodeNumber && vt.title);
+
+  if (voterTitles.length > 0) {
+    lines.push('[voter-titles]');
+    for (const vt of voterTitles) {
+      lines.push(`${vt.nodeNumber} = ${vt.title}`);
+    }
+    lines.push('');
+  }
+
   return `${lines.join('\n').trimEnd()}\n`;
+}
+
+export function generateAllmon3WebIni(config: Allmon3Config): string {
+  if (config.webUseRaw && typeof config.webCustomRaw === 'string' && config.webCustomRaw.trim()) {
+    const cleaned = config.webCustomRaw.replace(/\x00/g, '').replace(/\r\n/g, '\n');
+    return `${cleaned.trimEnd()}\n`;
+  }
+  return generateAllmon3WebIniStructured(config);
+}
+
+export function buildAutoAllmon3MenuSections(
+  nodes: Allmon3NodeEntry[],
+  station?: StationIdentity,
+  webGuiUrl?: string
+): Allmon3MenuSection[] {
+  const validNodes = nodes
+    .map((n) => ({
+      nodeNumber: n.nodeNumber.replace(/[^0-9]/g, '').trim(),
+      label: n.overrideLabel.trim(),
+    }))
+    .filter((n) => n.nodeNumber);
+
+  const sections: Allmon3MenuSection[] = [];
+
+  if (validNodes.length === 1) {
+    const single = validNodes[0];
+    sections.push({
+      id: `menu-single-${single.nodeNumber}`,
+      name: single.nodeNumber,
+      type: 'single',
+      heading: '',
+      items: [
+        {
+          id: `menu-item-${single.nodeNumber}`,
+          label: single.nodeNumber,
+          target: single.nodeNumber,
+        },
+      ],
+    });
+  } else if (validNodes.length > 1) {
+    const groupTitle = station?.callsign?.trim()
+      ? `${station.callsign.trim().toUpperCase()} Nodes`
+      : 'Local Nodes';
+    sections.push({
+      id: 'menu-local-nodes',
+      name: 'Local-Nodes',
+      type: 'menu',
+      heading: groupTitle,
+      items: validNodes.map((n, idx) => ({
+        id: `menu-node-item-${idx + 1}`,
+        label: n.nodeNumber,
+        target: n.label || `ASL3 Node ${n.nodeNumber}`,
+      })),
+    });
+  }
+
+  const linkItems: Allmon3MenuItem[] = [
+    {
+      id: 'menu-link-asl',
+      label: 'AllStarLink Portal',
+      target: 'https://www.allstarlink.org',
+    },
+    {
+      id: 'menu-link-stats',
+      label: 'AllStarLink Stats',
+      target: 'https://stats.allstarlink.org',
+    },
+  ];
+  if (webGuiUrl && /^https?:\/\//i.test(webGuiUrl)) {
+    linkItems.unshift({
+      id: 'menu-link-dvswitch',
+      label: 'DVSwitch Console',
+      target: webGuiUrl,
+    });
+  }
+
+  sections.push({
+    id: 'menu-links',
+    name: 'Links',
+    type: 'menu',
+    heading: 'Useful Links',
+    items: linkItems,
+  });
+
+  return sections;
+}
+
+export function generateAllmon3MenuIni(config: Allmon3Config): string {
+  const lines: string[] = [
+    '; /etc/allmon3/menu.ini',
+    '; Generated by DVSwitch WebGUI',
+    '; Controls navigation menu sections and links in the Allmon3 dashboard.',
+    '; Restart allmon3.service after changes: sudo systemctl restart allmon3',
+    '',
+  ];
+
+  const sections = config.menuSections ?? [];
+  if (sections.length === 0) {
+    lines.push('; No custom menu sections configured. Allmon3 will list nodes from allmon3.ini.');
+    return `${lines.join('\n')}\n`;
+  }
+
+  for (let i = 0; i < sections.length; i++) {
+    const sec = sections[i];
+    const sectionName = sanitizeIniSectionName(sec.name, `Menu-${i + 1}`);
+    const type: 'single' | 'menu' = sec.type === 'single' ? 'single' : 'menu';
+    const heading = sanitizeIniLine(sec.heading, '');
+
+    lines.push(`[${sectionName}]`);
+    lines.push(`type = ${type}`);
+    if (type === 'menu' && heading) {
+      lines.push(`heading = ${heading}`);
+    }
+    for (const item of sec.items ?? []) {
+      const k = sanitizeIniKey(item.label);
+      const v = sanitizeIniLine(item.target, '');
+      if (k && v) {
+        lines.push(`${k} = ${v}`);
+      }
+    }
+    lines.push('');
+  }
+
+  return `${lines.join('\n').trimEnd()}\n`;
+}
+
+export function parseAllmon3MenuIni(raw: string, current: Allmon3Config): Allmon3Config {
+  try {
+    const sections = parseIniSections(raw);
+    const parsedSections: Allmon3MenuSection[] = [];
+    let sIdx = 1;
+    for (const [sectionName, kv] of Object.entries(sections)) {
+      if (Object.keys(kv).length === 0) continue;
+      const cleanName = sanitizeIniSectionName(sectionName, `Menu-${sIdx}`);
+      const rawType = (kv.type ?? kv.Type ?? '').trim().toLowerCase();
+      const type: 'single' | 'menu' = rawType === 'single' ? 'single' : 'menu';
+      const heading = sanitizeIniLine(kv.heading ?? kv.Heading ?? '', '');
+      const items: Allmon3MenuItem[] = [];
+      let iIdx = 1;
+      for (const [k, v] of Object.entries(kv)) {
+        const lower = k.trim().toLowerCase();
+        if (lower === 'type' || lower === 'heading') continue;
+        const cleanKey = sanitizeIniKey(k);
+        const cleanVal = sanitizeIniLine(v, '');
+        if (cleanKey && cleanVal) {
+          items.push({
+            id: `menu-item-${sIdx}-${iIdx++}`,
+            label: cleanKey,
+            target: cleanVal,
+          });
+        }
+      }
+      parsedSections.push({
+        id: `menu-sec-${sIdx++}`,
+        name: cleanName,
+        type,
+        heading,
+        items,
+      });
+    }
+    return {
+      ...current,
+      menuEnabled: parsedSections.length > 0 ? true : current.menuEnabled,
+      menuSections: parsedSections.length > 0 ? parsedSections : current.menuSections,
+    };
+  } catch {
+    return current;
+  }
 }
 
 export function parseAllmon3Ini(
@@ -2807,10 +3047,37 @@ export function parseAllmon3WebIni(raw: string, current: Allmon3Config): Allmon3
     const sections = parseIniSections(raw);
     const web = sections['web'] ?? {};
     const overrides = sections['node-overrides'] ?? {};
+    const rawSyscmds = sections['syscmds'] ?? {};
+    const rawVoters = sections['voter-titles'] ?? {};
+
+    const parsedSyscmds: Allmon3SysCmd[] = Object.entries(rawSyscmds)
+      .map(([label, command], idx) => ({
+        id: `syscmd-imp-${idx + 1}`,
+        label: sanitizeIniKey(label),
+        command: sanitizeIniLine(command, ''),
+      }))
+      .filter((c) => c.label && c.command);
+
+    const parsedVoters: Allmon3VoterTitle[] = Object.entries(rawVoters)
+      .map(([nodeNumber, title], idx) => ({
+        id: `voter-imp-${idx + 1}`,
+        nodeNumber: nodeNumber.replace(/[^0-9]/g, ''),
+        title: sanitizeIniLine(title, ''),
+      }))
+      .filter((v) => v.nodeNumber && v.title);
+
     return {
       ...current,
       headerTitle: sanitizeIniLine(web.CONFIG_HEADER_TITLE ?? '', current.headerTitle),
       footerText: sanitizeIniLine(web.CONFIG_FOOTER ?? '', current.footerText),
+      logoImg: web.CONFIG_LOGO_IMG !== undefined ? sanitizeIniLine(web.CONFIG_LOGO_IMG, '') : current.logoImg,
+      wsBindAddr:
+        web.WS_BIND_ADDR !== undefined
+          ? sanitizeIniLine(web.WS_BIND_ADDR, '').replace(/[^a-zA-Z0-9.:-]/g, '')
+          : current.wsBindAddr,
+      syscmds: parsedSyscmds.length > 0 ? parsedSyscmds : current.syscmds,
+      voterTitles: parsedVoters.length > 0 ? parsedVoters : current.voterTitles,
+      webCustomRaw: raw,
       nodes: current.nodes.map((node) => ({
         ...node,
         overrideLabel:
@@ -2822,6 +3089,10 @@ export function parseAllmon3WebIni(raw: string, current: Allmon3Config): Allmon3
   } catch {
     return current;
   }
+}
+
+export function isSimpleUsbChannel(rxChannel: AslRxChannelType): boolean {
+  return rxChannel === 'simpleusb' || rxChannel === 'simpleusb-allscan';
 }
 
 export const DEFAULT_SHARI_SIMPLEUSB: SimpleUsbNodeSettings = {
@@ -2838,15 +3109,43 @@ export const DEFAULT_SHARI_SIMPLEUSB: SimpleUsbNodeSettings = {
   plfilter: false,
   deemphasis: false,
   preemphasis: false,
+  rxondelay: 0,
   rxaudiodelay: 0,
   rxmixerset: 500,
   txmixaset: 500,
   txmixbset: 500,
+  clipledgpio: 0,
+  legacyaudioscaling: false,
+};
+
+export const DEFAULT_ALLSCAN_UCI_SIMPLEUSB: SimpleUsbNodeSettings = {
+  devstr: '',
+  soundCardLabel: '',
+  hdwtype: 0,
+  rxboost: false,
+  carrierfrom: 'usbinvert',
+  ctcssfrom: 'no',
+  txmixa: 'voice',
+  txmixb: 'no',
+  invertptt: false,
+  duplex: false,
+  plfilter: false,
+  deemphasis: false,
+  preemphasis: false,
+  rxondelay: 0,
+  rxaudiodelay: 0,
+  rxmixerset: 500,
+  txmixaset: 500,
+  txmixbset: 500,
+  clipledgpio: 1,
+  legacyaudioscaling: false,
 };
 
 export function normalizeSimpleUsbSettings(
-  input?: Partial<SimpleUsbNodeSettings> | null
+  input?: Partial<SimpleUsbNodeSettings> | null,
+  profile: 'shari' | 'allscan-uci' = 'shari'
 ): SimpleUsbNodeSettings {
+  const defaults = profile === 'allscan-uci' ? DEFAULT_ALLSCAN_UCI_SIMPLEUSB : DEFAULT_SHARI_SIMPLEUSB;
   const validCarrier = new Set(['no', 'usb', 'usbinvert', 'vox']);
   const validCtcss = new Set(['no', 'usb', 'usbinvert']);
   const validTxMix = new Set(['no', 'voice', 'tone', 'composite', 'auxvoice']);
@@ -2868,58 +3167,64 @@ export function normalizeSimpleUsbSettings(
   return {
     devstr,
     soundCardLabel,
-    hdwtype: clampInt(input?.hdwtype, DEFAULT_SHARI_SIMPLEUSB.hdwtype, 0, 1),
-    rxboost: typeof input?.rxboost === 'boolean' ? input.rxboost : DEFAULT_SHARI_SIMPLEUSB.rxboost,
+    hdwtype: clampInt(input?.hdwtype, defaults.hdwtype, 0, 1),
+    rxboost: typeof input?.rxboost === 'boolean' ? input.rxboost : defaults.rxboost,
     carrierfrom:
       typeof input?.carrierfrom === 'string' && validCarrier.has(input.carrierfrom)
         ? (input.carrierfrom as SimpleUsbNodeSettings['carrierfrom'])
-        : DEFAULT_SHARI_SIMPLEUSB.carrierfrom,
+        : defaults.carrierfrom,
     ctcssfrom:
       typeof input?.ctcssfrom === 'string' && validCtcss.has(input.ctcssfrom)
         ? (input.ctcssfrom as SimpleUsbNodeSettings['ctcssfrom'])
-        : DEFAULT_SHARI_SIMPLEUSB.ctcssfrom,
+        : defaults.ctcssfrom,
     txmixa:
       typeof input?.txmixa === 'string' && validTxMix.has(input.txmixa)
         ? (input.txmixa as SimpleUsbNodeSettings['txmixa'])
-        : DEFAULT_SHARI_SIMPLEUSB.txmixa,
+        : defaults.txmixa,
     txmixb:
       typeof input?.txmixb === 'string' && validTxMix.has(input.txmixb)
         ? (input.txmixb as SimpleUsbNodeSettings['txmixb'])
-        : DEFAULT_SHARI_SIMPLEUSB.txmixb,
+        : defaults.txmixb,
     invertptt:
-      typeof input?.invertptt === 'boolean' ? input.invertptt : DEFAULT_SHARI_SIMPLEUSB.invertptt,
-    duplex: typeof input?.duplex === 'boolean' ? input.duplex : DEFAULT_SHARI_SIMPLEUSB.duplex,
+      typeof input?.invertptt === 'boolean' ? input.invertptt : defaults.invertptt,
+    duplex: typeof input?.duplex === 'boolean' ? input.duplex : defaults.duplex,
     plfilter:
-      typeof input?.plfilter === 'boolean' ? input.plfilter : DEFAULT_SHARI_SIMPLEUSB.plfilter,
+      typeof input?.plfilter === 'boolean' ? input.plfilter : defaults.plfilter,
     deemphasis:
       typeof input?.deemphasis === 'boolean'
         ? input.deemphasis
-        : DEFAULT_SHARI_SIMPLEUSB.deemphasis,
+        : defaults.deemphasis,
     preemphasis:
       typeof input?.preemphasis === 'boolean'
         ? input.preemphasis
-        : DEFAULT_SHARI_SIMPLEUSB.preemphasis,
-    rxaudiodelay: clampInt(input?.rxaudiodelay, DEFAULT_SHARI_SIMPLEUSB.rxaudiodelay, 0, 24),
-    rxmixerset: clampInt(input?.rxmixerset, DEFAULT_SHARI_SIMPLEUSB.rxmixerset, 0, 999),
-    txmixaset: clampInt(input?.txmixaset, DEFAULT_SHARI_SIMPLEUSB.txmixaset, 0, 999),
-    txmixbset: clampInt(input?.txmixbset, DEFAULT_SHARI_SIMPLEUSB.txmixbset, 0, 999),
+        : defaults.preemphasis,
+    rxondelay: clampInt(input?.rxondelay, defaults.rxondelay ?? 0, 0, 100),
+    rxaudiodelay: clampInt(input?.rxaudiodelay, defaults.rxaudiodelay, 0, 24),
+    rxmixerset: clampInt(input?.rxmixerset, defaults.rxmixerset, 0, 999),
+    txmixaset: clampInt(input?.txmixaset, defaults.txmixaset, 0, 999),
+    txmixbset: clampInt(input?.txmixbset, defaults.txmixbset, 0, 999),
+    clipledgpio: clampInt(input?.clipledgpio, defaults.clipledgpio ?? 0, 0, 8),
+    legacyaudioscaling:
+      typeof input?.legacyaudioscaling === 'boolean'
+        ? input.legacyaudioscaling
+        : defaults.legacyaudioscaling ?? false,
   };
 }
 
 export function generateSimpleUsbConf(allstar: AllStarConfig): string {
-  const simpleUsbNodes = getAllStarNodes(allstar).filter((n) => n.rxChannel === 'simpleusb');
+  const simpleUsbNodes = getAllStarNodes(allstar).filter((n) => isSimpleUsbChannel(n.rxChannel));
   const lines: string[] = [
     '; ==============================================================================',
-    '; /etc/asterisk/simpleusb.conf — AllStarLink 3 (ASL3) SimpleUSB / SHARI Node',
+    '; /etc/asterisk/simpleusb.conf — AllStarLink 3 (ASL3) SimpleUSB (SHARI / AllScan UCI)',
     '; Generated by DVSwitch WebGUI',
     '; ==============================================================================',
     '',
     '[general]',
     '',
     '[node-main](!)',
-    '; Default SHARI Node (C-Media CM108/CM119) parameters',
+    '; Default SimpleUSB (C-Media CM108/CM119) parameters',
     'hdwtype = 0',
-    'rxboost = 0',
+    'rxboost = no',
     'carrierfrom = usbinvert',
     'ctcssfrom = no',
     'txmixa = voice',
@@ -2929,6 +3234,7 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
     'plfilter = no',
     'deemphasis = no',
     'preemphasis = no',
+    'rxondelay = 0',
     'rxaudiodelay = 0',
     'rxmixerset = 500',
     'txmixaset = 500',
@@ -2937,14 +3243,20 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
   ];
 
   if (simpleUsbNodes.length === 0) {
-    lines.push('; No ASL3 nodes currently use SimpleUSB (SHARI Node).');
+    lines.push('; No ASL3 nodes currently use SimpleUSB (SHARI or AllScan UCI).');
     return `${lines.join('\n')}\n`;
   }
 
   for (const node of simpleUsbNodes) {
     const cleanNum = node.nodeNumber.replace(/\D/g, '').slice(0, 7) || '1999';
-    const usb = normalizeSimpleUsbSettings(node.simpleusb);
+    const isAllScan = node.rxChannel === 'simpleusb-allscan';
+    const usb = normalizeSimpleUsbSettings(node.simpleusb, isAllScan ? 'allscan-uci' : 'shari');
     lines.push(`[${cleanNum}](node-main)`);
+    lines.push(
+      isAllScan
+        ? '; Hardware Profile: AllScan UCI Node (CM108/CM119 USB Communications Interface)'
+        : '; Hardware Profile: SHARI Node (C-Media CM108/CM119)'
+    );
     if (usb.soundCardLabel) {
       lines.push(`; Selected USB Sound Card: ${usb.soundCardLabel}`);
     }
@@ -2954,7 +3266,7 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
       lines.push('; devstr = (run asl-find-sound and select a USB sound card)');
     }
     lines.push(`hdwtype = ${usb.hdwtype}`);
-    lines.push(`rxboost = ${usb.rxboost ? 1 : 0}`);
+    lines.push(`rxboost = ${isAllScan ? (usb.rxboost ? 'yes' : 'no') : usb.rxboost ? 1 : 0}`);
     lines.push(`carrierfrom = ${usb.carrierfrom}`);
     lines.push(`ctcssfrom = ${usb.ctcssfrom}`);
     lines.push(`txmixa = ${usb.txmixa}`);
@@ -2964,10 +3276,15 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
     lines.push(`plfilter = ${usb.plfilter ? 'yes' : 'no'}`);
     lines.push(`deemphasis = ${usb.deemphasis ? 'yes' : 'no'}`);
     lines.push(`preemphasis = ${usb.preemphasis ? 'yes' : 'no'}`);
+    lines.push(`rxondelay = ${usb.rxondelay ?? 0}`);
     lines.push(`rxaudiodelay = ${usb.rxaudiodelay}`);
     lines.push(`rxmixerset = ${usb.rxmixerset}`);
     lines.push(`txmixaset = ${usb.txmixaset}`);
     lines.push(`txmixbset = ${usb.txmixbset}`);
+    if (isAllScan) {
+      lines.push(`clipledgpio = ${usb.clipledgpio ?? 1}`);
+      lines.push(`legacyaudioscaling = ${usb.legacyaudioscaling ? 'yes' : 'no'}`);
+    }
     lines.push('');
   }
 

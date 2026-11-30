@@ -249,7 +249,12 @@ export interface HostEnvironment {
   configWritable: boolean;
 }
 
-export type AslRxChannelType = 'usrp' | 'dahdi-pseudo' | 'simpleusb' | 'usbradio';
+export type AslRxChannelType =
+  | 'usrp'
+  | 'dahdi-pseudo'
+  | 'simpleusb'
+  | 'simpleusb-allscan'
+  | 'usbradio';
 
 export type AslDuplexMode = 0 | 1 | 2 | 3 | 4;
 
@@ -292,9 +297,12 @@ export interface SimpleUsbNodeSettings {
   deemphasis: boolean;
   preemphasis: boolean;
   rxaudiodelay: number;
+  rxondelay?: number;
   rxmixerset: number;
   txmixaset: number;
   txmixbset: number;
+  clipledgpio?: number;
+  legacyaudioscaling?: boolean;
 }
 
 export interface AslSoundCard {
@@ -450,6 +458,37 @@ export interface Allmon3NodeEntry {
   overrideLabel: string;
 }
 
+export interface Allmon3MenuItem {
+  id: string;
+  label: string;
+  target: string;
+}
+
+export interface Allmon3MenuSection {
+  id: string;
+  name: string;
+  type: 'single' | 'menu';
+  heading: string;
+  items: Allmon3MenuItem[];
+}
+
+export interface Allmon3SysCmd {
+  id: string;
+  label: string;
+  command: string;
+}
+
+export interface Allmon3VoterTitle {
+  id: string;
+  nodeNumber: string;
+  title: string;
+}
+
+export interface Allmon3UserSummary {
+  username: string;
+  hashScheme: string;
+}
+
 export interface Allmon3Config {
   enableAtBoot: boolean;
   webProtocol: 'http' | 'https';
@@ -458,6 +497,14 @@ export interface Allmon3Config {
   webPath: string;
   headerTitle: string;
   footerText: string;
+  logoImg?: string;
+  wsBindAddr?: string;
+  syscmds?: Allmon3SysCmd[];
+  voterTitles?: Allmon3VoterTitle[];
+  webUseRaw?: boolean;
+  webCustomRaw?: string;
+  menuEnabled?: boolean;
+  menuSections?: Allmon3MenuSection[];
   nodes: Allmon3NodeEntry[];
 }
 

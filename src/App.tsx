@@ -1679,7 +1679,9 @@ export default function App() {
                     {advancedSubTab === 'allmon3' && (
                       <Allmon3View
                         host={snapshot.host}
+                        station={snapshot.station}
                         allstar={snapshot.allstar}
+                        webGuiPort={snapshot.installer.webGuiPort}
                         config={snapshot.allmon3}
                         onSaveConfig={handleSaveAllmon3}
                         onDeployConfig={handleDeployAllmon3}
