@@ -2464,17 +2464,22 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
           aslNodes.some((n) => n.rxChannel === 'usrp') ||
           state.bridges.some((b) => b.enabled && isLocalAslBridge(b));
         const hasUsbRadioNode = aslNodes.some((n) => n.rxChannel === 'usbradio');
-        const hasDahdiNode = aslNodes.some((n) => n.rxChannel === 'dahdi-pseudo');
         const patchedModules = patchAsteriskModulesConf(currentModules, {
           echoLink: state.allstar.echolink.enabled,
           usrp: hasUsrpNode,
           simpleusb: hasSimpleUsbNode,
           usbradio: hasUsbRadioNode,
-          dahdi: hasDahdiNode,
         });
         if (patchedModules !== currentModules) {
           writeFileSafe('/etc/asterisk/modules.conf', patchedModules);
         }
+      }
+
+      // Ensure Asterisk (running as -U asterisk) owns and can read all config files in /etc/asterisk
+      try {
+        await execFileAsync('chown', ['-R', 'asterisk:asterisk', '/etc/asterisk']);
+      } catch {
+        // asterisk user/group may not exist yet — non-fatal
       }
 
       // Open EchoLink & IAX2 ports in UFW if active
@@ -3187,16 +3192,19 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
             enabledBridges.some((b) => isLocalAslBridge(b));
           const hasSimpleUsbNode = aslNodes.some((n) => isSimpleUsbChannel(n.rxChannel));
           const hasUsbRadioNode = aslNodes.some((n) => n.rxChannel === 'usbradio');
-          const hasDahdiNode = aslNodes.some((n) => n.rxChannel === 'dahdi-pseudo');
           const patchedModules = patchAsteriskModulesConf(currentModules, {
             usrp: hasUsrpNode,
             simpleusb: hasSimpleUsbNode,
             usbradio: hasUsbRadioNode,
-            dahdi: hasDahdiNode,
           });
           if (patchedModules !== currentModules) {
             writeFileSafe('/etc/asterisk/modules.conf', patchedModules);
           }
+        }
+        try {
+          await execFileAsync('chown', ['-R', 'asterisk:asterisk', '/etc/asterisk']);
+        } catch {
+          // Non-fatal if asterisk user does not exist
         }
       } catch (aslErr) {
         warnings.push(`Local ASL3 config write warning: ${(aslErr as Error).message}`);
@@ -7574,10 +7582,25 @@ WantedBy=multi-user.target
       );
       if (code !== 0) return code;
 
+      // If /etc/asterisk/modules.conf was truncated/overwritten (missing autoload), move it aside so
+      // dpkg --force-confmiss restores the full factory ASL3 modules.conf.
+      if (fs.existsSync('/etc/asterisk/modules.conf')) {
+        try {
+          const modContent = fs.readFileSync('/etc/asterisk/modules.conf', 'utf8');
+          if (!/^\s*autoload\s*=/im.test(modContent)) {
+            fs.renameSync('/etc/asterisk/modules.conf', '/etc/asterisk/modules.conf.broken.bak');
+            pushLog('Backed up truncated /etc/asterisk/modules.conf so factory modules.conf can be restored.');
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+
       // If any core /etc/asterisk master config files are still missing (e.g. asl3-asterisk-config
       // remained installed across a prior metapackage-only removal), force-reinstall the config packages.
       const coreAsteriskConfigs = [
         '/etc/asterisk/asterisk.conf',
+        '/etc/asterisk/modules.conf',
         '/etc/asterisk/rpt.conf',
         '/etc/asterisk/extensions.conf',
         '/etc/asterisk/iax.conf',
@@ -7609,6 +7632,7 @@ WantedBy=multi-user.target
           if (code !== 0) return code;
         }
       }
+      await runLoggedCommand('chown', ['-R', 'asterisk:asterisk', '/etc/asterisk'], pushLog);
     } else {
       const aptArgs =
         action === 'upgrade'
