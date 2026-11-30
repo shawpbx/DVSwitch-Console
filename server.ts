@@ -7484,7 +7484,38 @@ WantedBy=multi-user.target
       pushLog(`Stopping and disabling ${comp.unit} before removing ${comp.pkg}...`);
       await runLoggedCommand('systemctl', ['disable', '--now', comp.unit], pushLog);
       await runLoggedCommand('systemctl', ['reset-failed', comp.unit], pushLog);
-      const code = await runLoggedCommand('apt-get', ['remove', '-y', comp.pkg], pushLog);
+      let code: number;
+      if (comp.key === 'asl3') {
+        // asl3 is a metapackage; purge asl3 + its core asterisk subpackages so a future reinstall
+        // cleanly restores all /etc/asterisk/*.conf conffiles instead of leaving orphaned/missing configs.
+        const aslCandidates = [
+          'asl3',
+          'asl3-asterisk',
+          'asl3-asterisk-config',
+          'asl3-asterisk-modules',
+          'asl3-menu',
+        ];
+        const installedAslPkgs: string[] = [];
+        for (const pkgName of aslCandidates) {
+          try {
+            const { stdout } = await execFileAsync('dpkg-query', ['-W', '-f=${Status}', pkgName], {
+              timeout: 5000,
+            });
+            if (stdout.includes('installed') || stdout.includes('config-files')) {
+              installedAslPkgs.push(pkgName);
+            }
+          } catch {
+            // Package not installed
+          }
+        }
+        const pkgsToPurge = installedAslPkgs.length > 0 ? installedAslPkgs : ['asl3'];
+        code = await runLoggedCommand('apt-get', ['purge', '-y', ...pkgsToPurge], pushLog);
+        if (code === 0) {
+          await runLoggedCommand('apt-get', ['autoremove', '-y'], pushLog);
+        }
+      } else {
+        code = await runLoggedCommand('apt-get', ['remove', '-y', comp.pkg], pushLog);
+      }
       if (code === 0) {
         setInstallerFlag(comp.optionKey, false);
         syncAnalogBridgeServices();
@@ -7497,12 +7528,95 @@ WantedBy=multi-user.target
     let code = await runLoggedCommand('apt-get', ['update', '-qq'], pushLog);
     if (code !== 0) return code;
 
-    const aptArgs =
-      action === 'upgrade'
-        ? ['install', '--only-upgrade', '-y', comp.pkg]
-        : ['install', '-y', comp.pkg];
-    code = await runLoggedCommand('apt-get', aptArgs, pushLog);
-    if (code !== 0) return code;
+    if (comp.key === 'asl3' && action === 'install') {
+      // Ensure AllStarLink APT repo is registered if asl3 is not yet in the APT cache
+      const hasAslInCache = await runLoggedCommand('apt-cache', ['show', 'asl3'], () => {});
+      if (hasAslInCache !== 0) {
+        pushLog('AllStarLink 3 APT repository not detected; installing asl-apt-repos package...');
+        const tmpDeb = '/tmp/asl-apt-repos.deb';
+        let dlCode = await runLoggedCommand(
+          'curl',
+          ['-fsSL', 'https://repo.allstarlink.org/public/asl-apt-repos.deb13_all.deb', '-o', tmpDeb],
+          pushLog
+        );
+        if (dlCode !== 0) {
+          dlCode = await runLoggedCommand(
+            'curl',
+            ['-fsSL', 'https://repo.allstarlink.org/public/asl-apt-repos.deb12_all.deb', '-o', tmpDeb],
+            pushLog
+          );
+        }
+        if (dlCode === 0) {
+          await runLoggedCommand('dpkg', ['-i', tmpDeb], pushLog);
+          try {
+            fs.unlinkSync(tmpDeb);
+          } catch {
+            // Non-fatal
+          }
+          await runLoggedCommand('apt-get', ['update', '--allow-releaseinfo-change', '-qq'], pushLog);
+        }
+      }
+
+      // Use --force-confmiss so dpkg ALWAYS restores missing /etc/asterisk/*.conf files
+      // (asterisk.conf, rpt.conf, extensions.conf, iax.conf, etc.) after a prior removal.
+      code = await runLoggedCommand(
+        'apt-get',
+        [
+          'install',
+          '-y',
+          '-o',
+          'Dpkg::Options::=--force-confmiss',
+          '-o',
+          'Dpkg::Options::=--force-confold',
+          'asl3',
+        ],
+        pushLog
+      );
+      if (code !== 0) return code;
+
+      // If any core /etc/asterisk master config files are still missing (e.g. asl3-asterisk-config
+      // remained installed across a prior metapackage-only removal), force-reinstall the config packages.
+      const coreAsteriskConfigs = [
+        '/etc/asterisk/asterisk.conf',
+        '/etc/asterisk/rpt.conf',
+        '/etc/asterisk/extensions.conf',
+        '/etc/asterisk/iax.conf',
+      ];
+      if (coreAsteriskConfigs.some((cfg) => !fs.existsSync(cfg))) {
+        pushLog(
+          'Missing core /etc/asterisk/*.conf files detected; reinstalling ASL3 Asterisk config packages with --force-confmiss...'
+        );
+        const reinstallTargets: string[] = [];
+        for (const subPkg of ['asl3-asterisk-config', 'asl3-asterisk', 'asl3-asterisk-modules']) {
+          const checkCode = await runLoggedCommand('apt-cache', ['show', subPkg], () => {});
+          if (checkCode === 0) reinstallTargets.push(subPkg);
+        }
+        if (reinstallTargets.length > 0) {
+          code = await runLoggedCommand(
+            'apt-get',
+            [
+              'install',
+              '-y',
+              '--reinstall',
+              '-o',
+              'Dpkg::Options::=--force-confmiss',
+              '-o',
+              'Dpkg::Options::=--force-confold',
+              ...reinstallTargets,
+            ],
+            pushLog
+          );
+          if (code !== 0) return code;
+        }
+      }
+    } else {
+      const aptArgs =
+        action === 'upgrade'
+          ? ['install', '--only-upgrade', '-y', comp.pkg]
+          : ['install', '-y', comp.pkg];
+      code = await runLoggedCommand('apt-get', aptArgs, pushLog);
+      if (code !== 0) return code;
+    }
 
     if (action === 'install') {
       setInstallerFlag(comp.optionKey, true);
@@ -7515,6 +7629,9 @@ WantedBy=multi-user.target
       await deployAnalogReflectorConfiguration(true);
     } else if (comp.key === 'allmon3') {
       await deployAllmon3Configuration(true);
+    } else if (comp.key === 'asl3' && action === 'install') {
+      await runLoggedCommand('systemctl', ['enable', 'asterisk.service'], pushLog);
+      await deployAllStarConfigurations(true);
     } else if (action === 'install') {
       await runLoggedCommand('systemctl', ['enable', '--now', comp.unit], pushLog);
     } else if (action === 'upgrade') {

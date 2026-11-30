@@ -2278,7 +2278,11 @@ ${
   installAsl3
     ? `
 echo "    Installing local AllStarLink 3 service (asl3${installAllmon ? ' + allmon3' : ''})..."
-apt-get install -y asl3${installAllmon ? ' allmon3' : ''}
+apt-get install -y -o Dpkg::Options::="--force-confmiss" -o Dpkg::Options::="--force-confold" asl3${installAllmon ? ' allmon3' : ''}
+if [[ ! -f /etc/asterisk/asterisk.conf || ! -f /etc/asterisk/rpt.conf || ! -f /etc/asterisk/extensions.conf ]]; then
+  echo "    Restoring missing /etc/asterisk/*.conf files via asl3-asterisk-config..."
+  apt-get install -y --reinstall -o Dpkg::Options::="--force-confmiss" -o Dpkg::Options::="--force-confold" asl3-asterisk-config asl3-asterisk asl3-asterisk-modules
+fi
 `
     : ''
 }${
