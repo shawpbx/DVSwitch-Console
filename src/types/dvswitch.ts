@@ -95,6 +95,8 @@ export interface BridgeConfig {
   repeaterSuffixOverride?: string;
   gridSquareOverride?: string;
   locationOverride?: string;
+  rxFrequency?: number; // Hz (per-instance unique amateur simplex frequency)
+  txFrequency?: number; // Hz
   timeslot: 1 | 2;
   colorCode: number;
   tlvRxPort: number;

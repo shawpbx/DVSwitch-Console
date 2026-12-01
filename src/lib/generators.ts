@@ -163,6 +163,70 @@ export function getDmrLocalPort(
   return 62032 + idx * 2;
 }
 
+const BRIDGE_FREQ_BANDS_HZ: ReadonlyArray<{ minHz: number; maxHz: number; stepHz: number }> = [
+  { minHz: 144_500_000, maxHz: 147_975_000, stepHz: 12_500 }, // 2m (144–148 MHz)
+  { minHz: 222_250_000, maxHz: 224_975_000, stepHz: 12_500 }, // 1.25m (222–225 MHz)
+  { minHz: 430_025_000, maxHz: 448_975_000, stepHz: 12_500 }, // 70cm (430–449 MHz)
+];
+
+const RESERVED_BRIDGE_FREQS_HZ = new Set<number>([
+  146_520_000, // 2m national simplex calling
+  146_525_000,
+  444_550_000, // legacy default station frequency
+  446_000_000, // 70cm national simplex calling
+]);
+
+export function isValidBridgeFrequencyHz(freq: unknown): freq is number {
+  if (typeof freq !== 'number' || !Number.isFinite(freq)) return false;
+  const hz = Math.round(freq);
+  return (
+    (hz >= 144_000_000 && hz <= 148_000_000) ||
+    (hz >= 222_000_000 && hz <= 225_000_000) ||
+    (hz >= 430_000_000 && hz <= 449_000_000)
+  );
+}
+
+export function pickRandomBridgeFrequencyHz(usedFrequenciesHz?: Set<number>): number {
+  for (let attempt = 0; attempt < 64; attempt++) {
+    const band = BRIDGE_FREQ_BANDS_HZ[Math.floor(Math.random() * BRIDGE_FREQ_BANDS_HZ.length)];
+    const steps = Math.floor((band.maxHz - band.minHz) / band.stepHz);
+    const freq = band.minHz + Math.floor(Math.random() * (steps + 1)) * band.stepHz;
+    if (RESERVED_BRIDGE_FREQS_HZ.has(freq)) continue;
+    if (usedFrequenciesHz && usedFrequenciesHz.has(freq)) continue;
+    return freq;
+  }
+  return 434_125_000;
+}
+
+export function deriveDeterministicBridgeFrequencyHz(slug: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < slug.length; i++) {
+    hash ^= slug.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  const band = BRIDGE_FREQ_BANDS_HZ[hash % BRIDGE_FREQ_BANDS_HZ.length];
+  const steps = Math.floor((band.maxHz - band.minHz) / band.stepHz);
+  let freq = band.minHz + ((hash >>> 3) % (steps + 1)) * band.stepHz;
+  if (RESERVED_BRIDGE_FREQS_HZ.has(freq)) {
+    freq += band.stepHz;
+  }
+  return freq;
+}
+
+export function resolveBridgeFrequencies(
+  bridge: BridgeConfig,
+  _station?: StationIdentity
+): { rxFrequency: number; txFrequency: number } {
+  const slug = getBridgeInstanceSlug(bridge);
+  const rx = isValidBridgeFrequencyHz(bridge.rxFrequency)
+    ? Math.round(bridge.rxFrequency)
+    : deriveDeterministicBridgeFrequencyHz(slug);
+  const tx = isValidBridgeFrequencyHz(bridge.txFrequency)
+    ? Math.round(bridge.txFrequency)
+    : rx;
+  return { rxFrequency: rx, txFrequency: tx };
+}
+
 export function generateP25GatewayTemplateUnit(
   binaryPath = '/opt/P25Gateway/P25Gateway'
 ): string {
@@ -639,11 +703,15 @@ FileLevel=1
 FilePath=/var/log/mmdvm
 FileRoot=MMDVM_Bridge
 
+[DMR Id Lookup]
+File=/var/lib/mmdvm/DMRIds.dat
+Time=24
+
 [DMR]
 Enable=${dmrBridge ? 1 : 0}
 ColorCode=${dmrBridge ? dmrBridge.colorCode || 1 : 1}
-EmbeddedLCOnly=1
-DumpTAData=0
+EmbeddedLCOnly=0
+DumpTAData=1
 CallHang=10
 ModeHang=3
 
@@ -717,6 +785,7 @@ export function generateMmdvmBridgeInstanceIni(
   const dvswitchFile = getDvswitchInstanceFileName(bridge);
   const unitName = getMmdvmBridgeUnitName(bridge);
   const resolved = resolveBridgeStation(station, bridge);
+  const freqs = resolveBridgeFrequencies(bridge, station);
   const ysfPorts = getYsfInstancePorts(bridge, allBridges);
   const p25Ports = getP25InstancePorts(bridge, allBridges);
   const dmrLocalPort = getDmrLocalPort(bridge, allBridges);
@@ -752,8 +821,8 @@ Timeout=180
 Duplex=0
 
 [Info]
-RXFrequency=${station.rxFrequency}
-TXFrequency=${station.txFrequency}
+RXFrequency=${freqs.rxFrequency}
+TXFrequency=${freqs.txFrequency}
 Power=1
 Latitude=${station.latitude}
 Longitude=${station.longitude}
@@ -768,11 +837,15 @@ FileLevel=1
 FilePath=/var/log/mmdvm
 FileRoot=MMDVM_Bridge_${slug}
 
+[DMR Id Lookup]
+File=/var/lib/mmdvm/DMRIds.dat
+Time=24
+
 [DMR]
 Enable=${isDmr ? 1 : 0}
 ColorCode=${isDmr ? bridge.colorCode || 1 : 1}
-EmbeddedLCOnly=1
-DumpTAData=0
+EmbeddedLCOnly=0
+DumpTAData=1
 CallHang=10
 ModeHang=3
 
@@ -1167,8 +1240,8 @@ Debug=0
 Daemon=0
 
 [Info]
-RXFrequency=${station.rxFrequency}
-TXFrequency=${station.txFrequency}
+RXFrequency=${resolveBridgeFrequencies(bridge, station).rxFrequency}
+TXFrequency=${resolveBridgeFrequencies(bridge, station).txFrequency}
 Power=1
 Latitude=${station.latitude}
 Longitude=${station.longitude}

@@ -43,6 +43,8 @@ import {
   getYsfGatewayUnitName,
   getYsfStartupReflector,
   isLocalAslBridge,
+  pickRandomBridgeFrequencyHz,
+  resolveBridgeFrequencies,
 } from '../lib/generators';
 import { authFetch } from '../lib/auth';
 
@@ -1453,6 +1455,43 @@ export function AnalogBridgeView({
                       </p>
                     </div>
                   </div>
+
+                  {(() => {
+                    const freqs = resolveBridgeFrequencies(effectiveDraft, station);
+                    const freqMhz = (freqs.rxFrequency / 1_000_000).toFixed(4);
+                    return (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#1E2734] bg-[#0B0F14] px-3 py-2">
+                        <div className="text-[11px] text-[#94A3B8]">
+                          Instance Frequency (<span className="font-mono text-[#CBD5E1]">[Info] RXFrequency / TXFrequency</span>):{' '}
+                          <span className="font-mono font-semibold text-[#38BDF8] tabular-nums">
+                            {freqMhz} MHz
+                          </span>{' '}
+                          <span className="text-[#64748B]">(unique per slug · 144–148 / 222–225 / 430–449 MHz)</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const used = new Set<number>(
+                              bridges
+                                .filter((b) => b.id !== effectiveDraft.id)
+                                .map((b) => resolveBridgeFrequencies(b, station).rxFrequency)
+                            );
+                            used.add(freqs.rxFrequency);
+                            const nextFreq = pickRandomBridgeFrequencyHz(used);
+                            setDraft({
+                              ...effectiveDraft,
+                              rxFrequency: nextFreq,
+                              txFrequency: nextFreq,
+                            });
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                        >
+                          <Shuffle className="h-3 w-3" />
+                          <span>Randomize Freq</span>
+                        </button>
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })()}

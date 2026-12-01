@@ -106,7 +106,10 @@ import {
   getYsfInstancePorts,
   isLocalAslBridge,
   isSimpleUsbChannel,
+  isValidBridgeFrequencyHz,
   normalizeSimpleUsbSettings,
+  pickRandomBridgeFrequencyHz,
+  resolveBridgeFrequencies,
   parseAllmon3Ini,
   parseAllmon3MenuIni,
   parseAllmon3WebIni,
@@ -1102,19 +1105,34 @@ function loadState() {
           aslTargetMode: b.aslTargetMode ?? (isLocalAslBridge(b) ? 'local' : 'remote'),
         }));
         // Ensure each md380-emu bridge has a unique, non-colliding UDP port
+        // and each bridge <slug> has a unique random amateur frequency (144-148, 222-225, 430-449 MHz)
         const seenMd380Ports = new Set<number>();
+        const seenBridgeFreqs = new Set<number>();
         for (const b of bridges) {
-          if (b.vocoderEngine !== 'md380-emu') continue;
-          const validPort =
-            Number.isInteger(b.vocoderPort) && b.vocoderPort >= 1024 && b.vocoderPort <= 65535;
-          if (!validPort || seenMd380Ports.has(b.vocoderPort)) {
-            let nextPort = 2470;
-            while (seenMd380Ports.has(nextPort)) {
-              nextPort += 1;
+          if (b.vocoderEngine === 'md380-emu') {
+            const validPort =
+              Number.isInteger(b.vocoderPort) && b.vocoderPort >= 1024 && b.vocoderPort <= 65535;
+            if (!validPort || seenMd380Ports.has(b.vocoderPort)) {
+              let nextPort = 2470;
+              while (seenMd380Ports.has(nextPort)) {
+                nextPort += 1;
+              }
+              b.vocoderPort = nextPort;
             }
-            b.vocoderPort = nextPort;
+            seenMd380Ports.add(b.vocoderPort);
           }
-          seenMd380Ports.add(b.vocoderPort);
+          const validRx = isValidBridgeFrequencyHz(b.rxFrequency);
+          if (!validRx || seenBridgeFreqs.has(Math.round(b.rxFrequency!))) {
+            const assigned = pickRandomBridgeFrequencyHz(seenBridgeFreqs);
+            b.rxFrequency = assigned;
+            b.txFrequency = assigned;
+          } else {
+            b.rxFrequency = Math.round(b.rxFrequency!);
+            b.txFrequency = isValidBridgeFrequencyHz(b.txFrequency)
+              ? Math.round(b.txFrequency!)
+              : b.rxFrequency;
+          }
+          seenBridgeFreqs.add(b.rxFrequency);
         }
         const hasSavedNodes =
           Array.isArray(parsed.allstar?.nodes) && parsed.allstar.nodes.length > 0;
@@ -7109,6 +7127,19 @@ async function startServer() {
       slugSuffix += 1;
     }
 
+    const usedBridgeFreqs = new Set<number>(
+      state.bridges
+        .map((b) => (isValidBridgeFrequencyHz(b.rxFrequency) ? Math.round(b.rxFrequency) : 0))
+        .filter((f) => f > 0)
+    );
+    const assignedFreq =
+      isValidBridgeFrequencyHz(input.rxFrequency) && !usedBridgeFreqs.has(Math.round(input.rxFrequency))
+        ? Math.round(input.rxFrequency)
+        : pickRandomBridgeFrequencyHz(usedBridgeFreqs);
+    const assignedTxFreq = isValidBridgeFrequencyHz(input.txFrequency)
+      ? Math.round(input.txFrequency)
+      : assignedFreq;
+
     const newBridge: BridgeConfig = {
       id,
       instanceSlug: uniqueSlug,
@@ -7150,6 +7181,8 @@ async function startServer() {
         typeof input.locationOverride === 'string'
           ? input.locationOverride.trim().slice(0, 64) || undefined
           : undefined,
+      rxFrequency: assignedFreq,
+      txFrequency: assignedTxFreq,
       timeslot: mode === 'DMR' ? 2 : input.timeslot === 1 ? 1 : 2,
       colorCode: mode === 'DMR' ? 1 : Number(input.colorCode ?? 1),
       tlvRxPort: Number(input.tlvRxPort ?? 36100),
@@ -7288,6 +7321,16 @@ async function startServer() {
         patch.locationOverride !== undefined
           ? patch.locationOverride.trim().slice(0, 64) || undefined
           : existing.locationOverride,
+      rxFrequency:
+        patch.rxFrequency !== undefined && isValidBridgeFrequencyHz(Number(patch.rxFrequency))
+          ? Math.round(Number(patch.rxFrequency))
+          : existing.rxFrequency ?? resolveBridgeFrequencies(existing, state.station).rxFrequency,
+      txFrequency:
+        patch.txFrequency !== undefined && isValidBridgeFrequencyHz(Number(patch.txFrequency))
+          ? Math.round(Number(patch.txFrequency))
+          : patch.rxFrequency !== undefined && isValidBridgeFrequencyHz(Number(patch.rxFrequency))
+          ? Math.round(Number(patch.rxFrequency))
+          : existing.txFrequency ?? existing.rxFrequency ?? resolveBridgeFrequencies(existing, state.station).txFrequency,
       txAudioGain: Math.max(-12, Math.min(12, Number(patch.txAudioGain ?? existing.txAudioGain))),
       rxAudioGain: Math.max(-12, Math.min(12, Number(patch.rxAudioGain ?? existing.rxAudioGain))),
       ...((patch.mode ?? existing.mode) === 'DMR' ? { timeslot: 2 as const, colorCode: 1 } : {}),
@@ -7350,7 +7393,9 @@ async function startServer() {
       existing.jitterBufferMs !== updated.jitterBufferMs ||
       existing.repeaterSuffixOverride !== updated.repeaterSuffixOverride ||
       existing.dmrIdOverride !== updated.dmrIdOverride ||
-      existing.callsignOverride !== updated.callsignOverride;
+      existing.callsignOverride !== updated.callsignOverride ||
+      existing.rxFrequency !== updated.rxFrequency ||
+      existing.txFrequency !== updated.txFrequency;
 
     if (!updated.enabled) {
       const stoppedUnits = await stopBridgeInstanceServices(updated);
