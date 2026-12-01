@@ -144,7 +144,7 @@ export function ConfigFilesView({
         label: dvsInstanceFileName,
         fileName: dvsInstanceFileName,
         targetPath: `/opt/MMDVM_Bridge/${dvsInstanceFileName}`,
-        description: 'Per-instance DVSwitch TLV port map (loaded via DVSWITCH_INI env var)',
+        description: 'Per-instance DVSwitch TLV port map & DMR/mode exportTG (loaded via DVSWITCH env var)',
         perBridge: true,
         downloadHref: `/api/config/dvswitch-instance.ini${bridgeQuery}`,
         content: selectedBridge
@@ -346,7 +346,7 @@ export function ConfigFilesView({
         label: 'mmdvm_bridge@.service',
         fileName: 'mmdvm_bridge@.service',
         targetPath: '/etc/systemd/system/mmdvm_bridge@.service',
-        description: 'Systemd template unit launching mmdvm_bridge-%i.ini with DVSWITCH_INI=%i.ini',
+        description: 'Systemd template unit launching mmdvm_bridge-%i.ini with DVSWITCH=DVSwitch_%i.ini',
         downloadHref: '/api/config/mmdvm_bridge@.service',
         content: generateMmdvmBridgeTemplateUnit(),
       },

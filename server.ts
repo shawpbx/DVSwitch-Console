@@ -361,9 +361,43 @@ async function stopAndRemoveSingleUnit(unit: string, isLive: boolean): Promise<b
   return stopped;
 }
 
-async function stopAndRemoveBridgeArtifacts(
+function removeBridgeLogFilesForSlug(
   slug: string,
   options?: { ysfOnly?: boolean; p25Only?: boolean; md380Only?: boolean }
+): string[] {
+  const removed: string[] = [];
+  if (!isSafeSlug(slug) || options?.md380Only) return removed;
+
+  const escapedSlug = slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const prefixes = options?.ysfOnly
+    ? ['YSFGateway']
+    : options?.p25Only
+    ? ['P25Gateway']
+    : ['MMDVM_Bridge', 'YSFGateway', 'P25Gateway', 'Analog_Bridge', 'DVSwitch'];
+  const filePattern = new RegExp(
+    `^(?:${prefixes.join('|')})[_-]${escapedSlug}(?:[-.].*)?\\.log(?:\\.\\d+)?(?:\\.gz)?$`,
+    'i'
+  );
+
+  const logDirs = Array.from(new Set([MMDVM_LOG_DIR, '/var/log/mmdvm', '/var/log/dvswitch']));
+  for (const dir of logDirs) {
+    try {
+      if (!fs.existsSync(dir)) continue;
+      for (const entry of fs.readdirSync(dir)) {
+        if (!filePattern.test(entry)) continue;
+        const unlinked = safeUnlinkInDir(dir, entry);
+        if (unlinked) removed.push(unlinked);
+      }
+    } catch {
+      // Non-fatal if log dir is inaccessible
+    }
+  }
+  return removed;
+}
+
+async function stopAndRemoveBridgeArtifacts(
+  slug: string,
+  options?: { ysfOnly?: boolean; p25Only?: boolean; md380Only?: boolean; bridge?: BridgeConfig }
 ): Promise<{ stoppedServices: string[]; removedFiles: string[] }> {
   const stoppedServices: string[] = [];
   const removedFiles: string[] = [];
@@ -407,6 +441,7 @@ async function stopAndRemoveBridgeArtifacts(
           ['/opt/Analog_Bridge', `Analog_Bridge_${slug}.ini`],
           ['/etc/default', `md380-emu-${slug}`],
           ['/opt/MMDVM_Bridge', `mmdvm_bridge-${slug}.ini`],
+          ['/opt/MMDVM_Bridge', `DVSwitch_${slug}.ini`],
           ['/opt/MMDVM_Bridge', `${slug}.ini`],
           ['/opt/YSFGateway', `YSFGateway-${slug}.ini`],
           ['/opt/P25Gateway', `P25Gateway-${slug}.ini`],
@@ -415,6 +450,19 @@ async function stopAndRemoveBridgeArtifacts(
       const removedPath = safeUnlinkInDir(dir, file);
       if (removedPath) removedFiles.push(removedPath);
     }
+
+    // Delete on-disk per-slug logs (/var/log/mmdvm & /var/log/dvswitch)
+    removedFiles.push(...removeBridgeLogFilesForSlug(slug, options));
+
+    // Delete matching /tmp/ABInfo_*.json if removing the full bridge
+    if (!options?.ysfOnly && !options?.p25Only && !options?.md380Only && options?.bridge) {
+      const abInfoPath = findAbInfoFileForBridge(options.bridge);
+      if (abInfoPath) {
+        const unlinkedAb = safeUnlinkInDir('/tmp', path.basename(abInfoPath));
+        if (unlinkedAb) removedFiles.push(unlinkedAb);
+      }
+    }
+
     try {
       await execFileAsync('systemctl', ['daemon-reload']);
     } catch {
@@ -439,6 +487,7 @@ async function stopAndRemoveBridgeArtifacts(
         `md380-emu-${slug}`,
         `md380-emu-${slug}.env`,
         `mmdvm_bridge-${slug}.ini`,
+        `DVSwitch_${slug}.ini`,
         `${slug}.ini`,
         `YSFGateway-${slug}.ini`,
         `P25Gateway-${slug}.ini`,
@@ -1440,7 +1489,7 @@ function syncAnalogBridgeServices() {
     return {
       unit,
       label: `MMDVM_Bridge (${getBridgeInstanceSlug(bridge)})`,
-      description: `${bridge.mode} dedicated instance (${mmdvmFile} · DVSWITCH_INI=${dvsFile})`,
+      description: `${bridge.mode} dedicated instance (${mmdvmFile} · DVSWITCH=${dvsFile})`,
       status: !bridge.enabled ? 'stopped' : prev ? prev.status : 'running',
       pid: !bridge.enabled ? null : prev ? prev.pid : 1380 + idx * 17,
       memoryMb: !bridge.enabled ? 0 : prev ? prev.memoryMb : Number((16.2 + idx * 0.9).toFixed(1)),
@@ -1745,6 +1794,10 @@ function provisionBridgeInstanceFiles(
     }
     safeWriteFileInDir('/opt/MMDVM_Bridge', mmdvmFile, mmdvmContent, writtenFiles, warnings);
     safeWriteFileInDir('/opt/MMDVM_Bridge', dvsFile, dvsContent, writtenFiles, warnings);
+    // Clean up legacy <slug>.ini if it exists alongside the new DVSwitch_<slug>.ini
+    if (dvsFile !== `${slug}.ini`) {
+      safeUnlinkInDir('/opt/MMDVM_Bridge', `${slug}.ini`);
+    }
     safeWriteFileInDir(
       '/etc/systemd/system',
       'analog_bridge@.service',
@@ -2180,6 +2233,60 @@ async function runDvswitchTuneForBridge(
   }
 }
 
+async function sendUsrpPttKerchunk(bridge: BridgeConfig, targetTg: string): Promise<void> {
+  if (hostEnv.mode !== 'live-debian') return;
+  const numericTg = Number(targetTg.replace(/\D/g, ''));
+  if (!Number.isInteger(numericTg) || numericTg <= 0) return;
+
+  const rxPort = bridge.usrpRxPort;
+  if (!Number.isInteger(rxPort) || rxPort <= 0 || rxPort > 65535) return;
+
+  // Send a brief 400ms silent USRP voice burst (20 frames x 20ms) + unkey frames directly to Analog_Bridge [USRP] rxPort.
+  // This causes Analog_Bridge -> MMDVM_Bridge to transmit a genuine DMR Group Call voice header on TS2 so BrandMeister activates the TG.
+  const socket = dgram.createSocket('udp4');
+  const sendFrame = (seq: number, keyup: number) =>
+    new Promise<void>((resolve) => {
+      const pkt = Buffer.alloc(352);
+      pkt.write('USRP', 0, 4, 'ascii');
+      pkt.writeUInt32BE(seq >>> 0, 4);
+      pkt.writeUInt32BE(0, 8);
+      pkt.writeUInt32BE(keyup ? 1 : 0, 12);
+      pkt.writeUInt32BE(numericTg >>> 0, 16);
+      pkt.writeUInt32BE(0, 20); // USRP_TYPE_VOICE
+      pkt.writeUInt32BE(0, 24);
+      pkt.writeUInt32BE(0, 28);
+      socket.send(pkt, 0, pkt.length, rxPort, '127.0.0.1', () => resolve());
+    });
+
+  try {
+    for (let i = 1; i <= 20; i++) {
+      await sendFrame(i, 1);
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    for (let i = 21; i <= 23; i++) {
+      await sendFrame(i, 0);
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    appendLog(
+      getAnalogBridgeUnitName(bridge),
+      'INFO',
+      `Sent 400ms USRP PTT keyup to 127.0.0.1:${rxPort} to activate ${bridge.mode} TG ${numericTg} on master`
+    );
+  } catch (err) {
+    appendLog(
+      getAnalogBridgeUnitName(bridge),
+      'WARN',
+      `USRP PTT keyup for TG ${numericTg} failed: ${(err as Error).message}`
+    );
+  } finally {
+    try {
+      socket.close();
+    } catch {
+      // Ignore close error
+    }
+  }
+}
+
 function scheduleBridgeAutoTune(bridge: BridgeConfig): void {
   if (hostEnv.mode !== 'live-debian' || !bridge.enabled) return;
   const tg = bridge.talkgroup?.trim();
@@ -2190,10 +2297,13 @@ function scheduleBridgeAutoTune(bridge: BridgeConfig): void {
       void tuneLiveBridgeTarget(bridge, tg);
     }, 700);
   } else if (bridge.mode === 'DMR') {
-    // Wait ~3s so MMDVM_Bridge completes BrandMeister login and Analog_Bridge writes /tmp/ABInfo_<port>.json
+    // Wait ~3.5s so MMDVM_Bridge completes BrandMeister login and Analog_Bridge writes /tmp/ABInfo_<port>.json
     setTimeout(() => {
-      void runDvswitchTuneForBridge(bridge, tg, 1);
-    }, 3000);
+      void (async () => {
+        await runDvswitchTuneForBridge(bridge, tg, 1);
+        await sendUsrpPttKerchunk(bridge, tg);
+      })();
+    }, 3500);
   } else if (bridge.mode === 'P25') {
     // P25Gateway already links via Startup= & Static=; sync Analog_Bridge txTg after services settle
     setTimeout(() => {
@@ -2313,6 +2423,9 @@ async function tuneLiveBridgeTarget(bridge: BridgeConfig, cleanTg: string): Prom
     }
   }
   await runDvswitchTuneForBridge(bridge, cleanTg, 1);
+  if (bridge.mode === 'DMR') {
+    await sendUsrpPttKerchunk(bridge, cleanTg);
+  }
 }
 
 async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<DeployConfigResult> {
@@ -3112,6 +3225,10 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         `/opt/MMDVM_Bridge/${dvsFile}`,
         generateDvswitchInstanceIni(state.station, bridge)
       );
+      const legacySlugIni = `${getBridgeInstanceSlug(bridge)}.ini`;
+      if (legacySlugIni !== dvsFile) {
+        safeUnlinkInDir('/opt/MMDVM_Bridge', legacySlugIni);
+      }
       if (bridge.mode === 'YSF') {
         const ysfFile = getYsfGatewayFileName(bridge);
         writeFileSafe(
@@ -6940,8 +7057,28 @@ async function startServer() {
     const removedSlug = getBridgeInstanceSlug(removed);
     runtimeStreams.delete(removed.id);
     liveTapTelemetry.delete(removed.id);
+    liveLogActiveStreams.delete(removed.id);
 
-    const { stoppedServices, removedFiles } = await stopAndRemoveBridgeArtifacts(removedSlug);
+    const { stoppedServices, removedFiles } = await stopAndRemoveBridgeArtifacts(removedSlug, {
+      bridge: removed,
+    });
+
+    // Purge in-memory WebGUI logs and Last Heard entries belonging to the deleted Analog_Bridge <slug>
+    const deletedUnits = new Set([
+      `analog_bridge@${removedSlug}.service`,
+      `mmdvm_bridge@${removedSlug}.service`,
+      `md380-emu@${removedSlug}.service`,
+      `ysfgateway@${removedSlug}.service`,
+      `p25gateway@${removedSlug}.service`,
+    ]);
+    const slugMarkerRe = new RegExp(
+      `(?:Analog_Bridge|MMDVM_Bridge|DVSwitch|YSFGateway|P25Gateway|md380-emu)[_-]${removedSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
+      'i'
+    );
+    state.logs = state.logs.filter(
+      (entry) => !deletedUnits.has(entry.unit) && !slugMarkerRe.test(entry.message)
+    );
+    state.heard = state.heard.filter((entry) => entry.bridgeId !== removed.id);
 
     // Refresh shared config files on live Debian so deleted instance is removed from them too
     if (hostEnv.mode === 'live-debian' && hostEnv.configWritable) {
@@ -6984,11 +7121,7 @@ async function startServer() {
     }
 
     syncAnalogBridgeServices();
-    appendLog(
-      'mmdvm_bridge.service',
-      'WARN',
-      `Deleted Analog_Bridge-${removedSlug} (stopped/removed: ${stoppedServices.join(', ') || 'none'}; deleted ${removedFiles.length} file(s))`
-    );
+    refreshLiveMmdvmLastHeard();
     persistState();
     res.json({ deleted: removed.id, slug: removedSlug, stoppedServices, removedFiles });
   });

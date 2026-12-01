@@ -82,7 +82,7 @@ export function getMmdvmBridgeFileName(bridge: BridgeConfig): string {
 }
 
 export function getDvswitchInstanceFileName(bridge: BridgeConfig): string {
-  return `${getBridgeInstanceSlug(bridge)}.ini`;
+  return `DVSwitch_${getBridgeInstanceSlug(bridge)}.ini`;
 }
 
 export function getMmdvmBridgeUnitName(bridge: BridgeConfig): string {
@@ -195,7 +195,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/MMDVM_Bridge
-Environment=DVSWITCH_INI=/opt/MMDVM_Bridge/%i.ini
+Environment=DVSWITCH=/opt/MMDVM_Bridge/DVSwitch_%i.ini
 ExecStart=/opt/MMDVM_Bridge/MMDVM_Bridge /opt/MMDVM_Bridge/mmdvm_bridge-%i.ini
 Restart=on-failure
 RestartSec=3
@@ -715,7 +715,7 @@ export function generateMmdvmBridgeInstanceIni(
   return `; ${fileName} — Dedicated Per-Mode MMDVM_Bridge Instance for Debian 13 (Trixie)
 ; Bridge Profile : ${bridge.name} (${bridge.mode} <-> ${bridge.endpointType})
 ; Target Path    : /opt/MMDVM_Bridge/${fileName}
-; Paired DVSwitch: /opt/MMDVM_Bridge/${dvswitchFile} (DVSWITCH_INI)
+; Paired DVSwitch: /opt/MMDVM_Bridge/${dvswitchFile} (DVSWITCH)
 ; Paired Analog  : /opt/Analog_Bridge/${getAnalogBridgeFileName(bridge)}${
     isYsf
       ? `\n; Paired Gateway : /opt/YSFGateway/${getYsfGatewayFileName(bridge)} (${getYsfGatewayUnitName(bridge)})`
@@ -839,7 +839,7 @@ export function generateDvswitchInstanceIni(
   const p25 = sectionPorts('P25', 34103, 34100);
   const nxdn = sectionPorts('NXDN', 33103, 33100);
 
-  return `; ${fileName} — Per-Instance DVSwitch TLV Map (DVSWITCH_INI)
+  return `; ${fileName} — Per-Instance DVSwitch TLV Map (DVSWITCH)
 ; Bridge Profile : ${bridge.name} (${bridge.mode})
 ; Target Path    : /opt/MMDVM_Bridge/${fileName}
 ; Used By        : /opt/MMDVM_Bridge/${mmdvmFile} (${getMmdvmBridgeUnitName(bridge)})
