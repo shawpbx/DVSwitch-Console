@@ -63,6 +63,7 @@ function BridgeAudioMonitorPanel({
     'off' | 'connecting' | 'listening' | 'receiving' | 'error'
   >('off');
   const [monitorError, setMonitorError] = useState<string | null>(null);
+  const [rxVoiceFrames, setRxVoiceFrames] = useState(0);
   const [localRxGain, setLocalRxGain] = useState(bridge.rxAudioGain);
   const [localTxGain, setLocalTxGain] = useState(bridge.txAudioGain);
 
@@ -90,7 +91,7 @@ function BridgeAudioMonitorPanel({
       gain.connect(ctx.destination);
       audioCtxRef.current = ctx;
       gainNodeRef.current = gain;
-      nextPlayTimeRef.current = ctx.currentTime + 0.05;
+      nextPlayTimeRef.current = ctx.currentTime + 0.06;
     }
     if (audioCtxRef.current.state === 'suspended') {
       audioCtxRef.current.resume().catch(() => {});
@@ -103,6 +104,7 @@ function BridgeAudioMonitorPanel({
       setMonitorAudioOn(false);
       setMonitorStatus('off');
       setMonitorError(null);
+      setRxVoiceFrames(0);
       return;
     }
     const ctx = ensureAudioContext();
@@ -111,7 +113,18 @@ function BridgeAudioMonitorPanel({
       setMonitorError('Web Audio API is not supported in this browser.');
       return;
     }
+    // Play a 1-sample silent buffer inside the click gesture to reliably unlock browser audio
+    try {
+      const unlockBuf = ctx.createBuffer(1, 1, ctx.sampleRate);
+      const unlockSrc = ctx.createBufferSource();
+      unlockSrc.buffer = unlockBuf;
+      unlockSrc.connect(ctx.destination);
+      unlockSrc.start(0);
+    } catch {
+      // Non-fatal
+    }
     setMonitorError(null);
+    setRxVoiceFrames(0);
     setMonitorAudioOn(true);
   };
 
@@ -184,11 +197,20 @@ function BridgeAudioMonitorPanel({
 
         const reader = res.body.getReader();
         let carryByte: number | null = null;
-        nextPlayTimeRef.current = ctx.currentTime + 0.05;
+        nextPlayTimeRef.current = ctx.currentTime + 0.06;
 
         while (!cancelled) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            if (!cancelled) {
+              setMonitorStatus('error');
+              setMonitorError(
+                'Live USRP audio tap stream closed unexpectedly. Verify python3 is installed and dvswitch-webgui.service is running as root.'
+              );
+              setMonitorAudioOn(false);
+            }
+            break;
+          }
           if (!value || value.byteLength === 0) continue;
 
           let bytes: Uint8Array;
@@ -209,11 +231,38 @@ function BridgeAudioMonitorPanel({
           const sampleCount = usableLen / 2;
           if (sampleCount === 0) continue;
 
-          const audioBuffer = ctx.createBuffer(1, sampleCount, 8000);
-          const channel = audioBuffer.getChannelData(0);
+          const samples = new Float32Array(sampleCount);
           const view = new DataView(bytes.buffer, bytes.byteOffset, usableLen);
+          let sumSq = 0;
           for (let i = 0; i < sampleCount; i++) {
-            channel[i] = view.getInt16(i * 2, true) / 32768;
+            const s = view.getInt16(i * 2, true) / 32768;
+            samples[i] = s;
+            sumSq += s * s;
+          }
+          const rms = Math.sqrt(sumSq / sampleCount);
+
+          // Ignore completely silent sync/keepalive frames without triggering playback glitching
+          if (rms < 1e-6) {
+            continue;
+          }
+
+          let audioBuffer: AudioBuffer;
+          try {
+            audioBuffer = ctx.createBuffer(1, sampleCount, 8000);
+            audioBuffer.getChannelData(0).set(samples);
+          } catch {
+            // Fallback linear resample to native AudioContext sample rate if 8kHz createBuffer is unsupported
+            const ratio = ctx.sampleRate / 8000;
+            const outLen = Math.max(1, Math.round(sampleCount * ratio));
+            audioBuffer = ctx.createBuffer(1, outLen, ctx.sampleRate);
+            const outCh = audioBuffer.getChannelData(0);
+            for (let i = 0; i < outLen; i++) {
+              const srcPos = i / ratio;
+              const idx0 = Math.min(sampleCount - 1, Math.floor(srcPos));
+              const idx1 = Math.min(sampleCount - 1, idx0 + 1);
+              const frac = srcPos - idx0;
+              outCh[i] = samples[idx0] * (1 - frac) + samples[idx1] * frac;
+            }
           }
 
           if (ctx.state === 'suspended') {
@@ -221,8 +270,8 @@ function BridgeAudioMonitorPanel({
           }
 
           const now = ctx.currentTime;
-          if (nextPlayTimeRef.current < now + 0.015 || nextPlayTimeRef.current > now + 0.35) {
-            nextPlayTimeRef.current = now + 0.04;
+          if (nextPlayTimeRef.current < now + 0.005 || nextPlayTimeRef.current > now + 0.45) {
+            nextPlayTimeRef.current = now + 0.06;
           }
 
           const source = ctx.createBufferSource();
@@ -231,6 +280,7 @@ function BridgeAudioMonitorPanel({
           source.start(nextPlayTimeRef.current);
           nextPlayTimeRef.current += audioBuffer.duration;
 
+          setRxVoiceFrames((prev) => prev + 1);
           setMonitorStatus('receiving');
           if (receivingTimerRef.current !== null) {
             window.clearTimeout(receivingTimerRef.current);
@@ -334,11 +384,11 @@ function BridgeAudioMonitorPanel({
           <div className="flex items-center justify-between gap-2 rounded border border-[#1E2734] bg-[#0B0F14] px-3 py-1.5">
             <span className="font-mono text-[11px] text-[#94A3B8]">
               {monitorStatus === 'receiving' ? (
-                <span className="text-[#22C55E]">Live PCM</span>
+                <span className="text-[#22C55E]">Live PCM ({rxVoiceFrames})</span>
               ) : monitorStatus === 'connecting' ? (
                 'Connecting...'
               ) : (
-                `Tap UDP ${bridge.usrpRxPort}/${bridge.usrpTxPort}`
+                `Tap UDP ${bridge.usrpRxPort}/${bridge.usrpTxPort}${rxVoiceFrames > 0 ? ` · ${rxVoiceFrames} pkts` : ''}`
               )}
             </span>
             <div className="flex items-center gap-2">
@@ -482,11 +532,11 @@ function BridgeAudioMonitorPanel({
             <div className="flex items-center gap-2 rounded-md border border-[#222B38] bg-[#11161D] px-2.5 py-1.5">
               <span className="font-mono text-[11px] text-[#94A3B8]">
                 {monitorStatus === 'receiving' ? (
-                  <span className="text-[#22C55E]">Live PCM</span>
+                  <span className="text-[#22C55E]">Live PCM ({rxVoiceFrames})</span>
                 ) : monitorStatus === 'connecting' ? (
                   'Connecting...'
                 ) : (
-                  `Listening UDP ${bridge.usrpRxPort}/${bridge.usrpTxPort}`
+                  `Listening UDP ${bridge.usrpRxPort}/${bridge.usrpTxPort}${rxVoiceFrames > 0 ? ` · ${rxVoiceFrames} pkts` : ''}`
                 )}
               </span>
               <input

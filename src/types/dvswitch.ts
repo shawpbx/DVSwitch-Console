@@ -162,6 +162,7 @@ export interface InstallerOptions {
   enableQemuArmhfCompat: boolean;
   backupExistingConfigs: boolean;
   vocoderDevicePath: string;
+  initialInstallCompleted?: boolean;
 }
 
 export interface InstallerPackageStatus {

@@ -107,7 +107,7 @@ export function getYsfInstancePorts(
   return {
     rptPort: 3200 + offset,
     localPort: 4200 + offset,
-    networkPort: 42000 + offset,
+    networkPort: 42001 + offset,
     remotePort: 6073 + offset,
   };
 }
@@ -361,11 +361,11 @@ emulatorAddress = 127.0.0.1:${bridge.vocoderPort}
 address = 127.0.0.1
 txPort = ${bridge.tlvTxPort}
 rxPort = ${bridge.tlvRxPort}
-ambeMode = ${bridge.ambeMode}
+ambeMode = ${bridge.mode === 'YSF' && !/^YSF[NW]$/i.test(bridge.ambeMode) ? 'YSFN' : bridge.ambeMode}
 minTxTimeMS = ${bridge.minTxTimeMs}
 gatewayDmrId = ${resolved.dmrId}
 repeaterID = ${resolved.repeaterId}
-txTg = ${bridge.talkgroup}
+txTg = ${bridge.mode === 'YSF' ? '9' : bridge.talkgroup}
 txTs = ${bridge.timeslot}
 colorCode = ${bridge.colorCode}
 
@@ -446,14 +446,15 @@ context = radio
 callerid = "${station.callsign} DVSwitch" <${node}>
 idrecording = |i${station.callsign}
 accountcode = RADIO
-hangtime = 100
-althangtime = 100
+hangtime = 0
+althangtime = 0
 totime = 170000
 idtime = 0
 politeid = 30000
 nounkeyct = 1
 holdofftelem = 1
 telemdefault = 0
+unlinkedct =
 
 ${footer}
 `;
@@ -501,14 +502,15 @@ context = radio
 callerid = "${station.callsign} ${bridge.mode}" <${node}>
 idrecording = |i${station.callsign}
 accountcode = RADIO
-hangtime = 100
-althangtime = 100
+hangtime = 0
+althangtime = 0
 totime = 170000
 idtime = 0
 politeid = 30000
 nounkeyct = 1
 holdofftelem = 1
-telemdefault = 0`;
+telemdefault = 0
+unlinkedct =`;
   });
 
   return `; ==============================================================================
@@ -804,7 +806,7 @@ export function generateDvswitchInstanceIni(
       return {
         tx: bridge.tlvRxPort,
         rx: bridge.tlvTxPort,
-        tg: bridge.talkgroup?.trim() || '9',
+        tg: mode === 'YSF' ? '9' : bridge.talkgroup?.trim() || '9',
       };
     }
     return { tx: defaultTx, rx: defaultRx, tg: '9' };
@@ -846,6 +848,7 @@ txPort = ${ysf.tx}
 rxPort = ${ysf.rx}
 fallbackID = ${fallbackId}
 exportTG = ${ysf.tg}
+hangTimerInFrames = 0
 slot = 2
 
 [P25]
@@ -907,7 +910,8 @@ address = 127.0.0.1
 txPort = ${ysf.tx}
 rxPort = ${ysf.rx}
 fallbackID = 1234567
-exportTG = ${ysf.tg}
+exportTG = 9
+hangTimerInFrames = 0
 slot = 2
 
 [P25]
@@ -1194,7 +1198,7 @@ Debug=0
 
 [YSF Network]
 Enable=1
-Port=42000
+Port=42001
 Hosts=/var/lib/mmdvm/YSFHosts.txt
 ReloadTime=60
 ParrotAddress=127.0.0.1
@@ -1526,6 +1530,14 @@ export function generateSingleAslNodeRptConf(
 
   const labelSuffix = n.label?.trim() ? ` — ${n.label.trim()}` : '';
 
+  const isUsrpNode = n.rxChannel === 'usrp';
+  const effectiveDuplex = isUsrpNode ? 0 : n.duplex;
+  const effectiveIdTimeMs = isUsrpNode ? 0 : idTimeMs;
+  const effectiveHangTimeMs = isUsrpNode ? 0 : n.hangTimeMs;
+  const usrpSilentLines = isUsrpNode
+    ? `althangtime = 0\nnounkeyct = 1\nholdofftelem = 1\ntelemdefault = 0\nunlinkedct =`
+    : `nounkeyct = 0\nholdofftelem = 0\ntelemdefault = 1`;
+
   return `; ==============================================================================
 ; /etc/asterisk/rpt.d/${fileName} — AllStarLink 3 (ASL3) Node ${node}${labelSuffix}
 ; Station: ${station.callsign} (${station.location})
@@ -1535,15 +1547,13 @@ export function generateSingleAslNodeRptConf(
 
 [${node}](node-main)
 ${simpleUsbComment}${rxChannelLine}
-duplex = ${n.duplex}
+duplex = ${effectiveDuplex}
 idrecording = ${idRec}
-idtime = ${idTimeMs}
+idtime = ${effectiveIdTimeMs}
 politeid = ${n.politeIdMs}
-hangtime = ${n.hangTimeMs}
+hangtime = ${effectiveHangTimeMs}
 totime = ${toTimeMs}
-nounkeyct = 0
-holdofftelem = 0
-telemdefault = 1
+${usrpSilentLines}
 ${startupMacroLine}
 ${statpostLines}${echolinkLines}
 
@@ -2209,7 +2219,7 @@ echo "==> Step 1/7: Installing Debian 13 prerequisites..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y --no-install-recommends \\
-  ca-certificates curl gnupg lsb-release jq procps iproute2 ufw${installYsfReflector ? ' git build-essential' : ''}
+  ca-certificates curl gnupg lsb-release jq procps iproute2 ufw python3${installYsfReflector ? ' git build-essential' : ''}
 
 ${
   needsArmhfCompat

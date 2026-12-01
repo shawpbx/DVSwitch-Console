@@ -2,7 +2,7 @@
 
 A web-based configuration console, live USRP audio stream monitor, and automated **Debian 13 (Trixie)** installer for **DVSwitch** digital voice bridges (`MMDVM_Bridge`, multi-instance `Analog_Bridge`, `md380-emu`, `YSFGateway`, `P25Gateway`, `NXDNGateway`, `Analog_Reflector`, optional `P25Reflector` and `YSFReflector`) with optional local **AllStarLink 3 (ASL3)** service installation and **Remote AllStarLink** USRP support.
 
-Default WebGUI port: **`8081`**
+Default WebGUI port: **`10080`**
 
 ---
 
@@ -90,7 +90,7 @@ sudo npm install
 sudo npm run build
 ```
 
-### 4. Create the Systemd Service (Port 8081)
+### 4. Create the Systemd Service (Port 10080)
 
 Create `/etc/systemd/system/dvswitch-webgui.service`:
 
@@ -105,7 +105,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/dvswitch-webgui
 Environment=NODE_ENV=production
-Environment=PORT=8081
+Environment=PORT=10080
 Environment=DVSWITCH_LIVE_MODE=true
 ExecStart=/opt/dvswitch-webgui/node_modules/.bin/tsx /opt/dvswitch-webgui/server.ts
 Restart=on-failure
@@ -125,10 +125,10 @@ sudo systemctl enable --now dvswitch-webgui.service
 sudo systemctl status dvswitch-webgui.service
 ```
 
-### 5. Allow Port 8081 in UFW (If Firewall Is Active)
+### 5. Allow Port 10080 in UFW (If Firewall Is Active)
 
 ```bash
-sudo ufw allow 8081/tcp comment "DVSwitch WebGUI Console"
+sudo ufw allow 10080/tcp comment "DVSwitch WebGUI Console"
 ```
 
 ### 6. First-Run Setup in the WebGUI
@@ -136,11 +136,12 @@ sudo ufw allow 8081/tcp comment "DVSwitch WebGUI Console"
 Navigate to:
 
 ```text
-http://<YOUR_DEBIAN13_IP>:8081
+http://<YOUR_DEBIAN13_IP>:10080
 ```
 
 1. **Create Admin Account**: On first visit (unless `DVSWITCH_ADMIN_PASSWORD` is configured in `.env` or systemd), create your console administrator username and password.
 2. **Station ID Setup**: Complete your station Callsign, DMR ID, NXDN ID, YSF Suffix, and Grid Square (use the built-in callsign and Zip Code lookup buttons to auto-fill).
+3. **System Installer**: Pick the DVSwitch & AllStarLink modules to install and click **Run Full Installer** to initialize the host before creating your `Analog_Bridge` instances.
 
 ---
 
@@ -221,7 +222,7 @@ sudo ./install-dvswitch-debian13.sh
 
 | Service | Protocol / Port | Notes |
 | --- | --- | --- |
-| DVSwitch Console WebGUI | `TCP 8081` | Configurable via `PORT` env var or Systems Installer |
+| DVSwitch Console WebGUI | `TCP 10080` | Configurable via `PORT` env var or Systems Installer |
 | AllStarLink 3 IAX2 (Local ASL3) | `UDP 4569` | Configurable in ASL Configuration / Systems Installer |
 | BrandMeister / DMR Master | `UDP 62031 / 62032` | Master / local DMR network sockets |
 | YSF / P25 / NXDN Gateways | `UDP 42000 / 42020 / 42021` | Digital mode reflector gateways |
@@ -290,4 +291,4 @@ npm install
 npm run dev
 ```
 
-By default, `npm run dev` runs on port `3000` (override with `PORT=8081 npm run dev`). Production mode (`NODE_ENV=production`) defaults to port `8081`.
+By default, `npm run dev` runs on port `3000` (override with `PORT=10080 npm run dev`). Production mode (`NODE_ENV=production`) defaults to port `10080`.

@@ -173,6 +173,7 @@ export default function App() {
   const [selectedBridgeId, setSelectedBridgeId] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [onboardingInstallerStep, setOnboardingInstallerStep] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [deployingConfigs, setDeployingConfigs] = useState(false);
   const [addAslNodeTrigger, setAddAslNodeTrigger] = useState(0);
@@ -412,9 +413,13 @@ export default function App() {
       showNotice(body.error ?? 'Failed to save station identity');
       return;
     }
+    const wasUnconfigured = !snapshot?.station.configured;
     const updated = (await res.json()) as StationIdentity;
     setSnapshot((prev) => (prev ? { ...prev, station: updated } : prev));
     setAuthStatus((prev) => (prev ? { ...prev, stationConfigured: true } : prev));
+    if (wasUnconfigured) {
+      setOnboardingInstallerStep(true);
+    }
     await fetchSnapshot();
     showNotice(`Saved station ${updated.callsign} (DMR ${updated.dmrId})`);
   };
@@ -1087,7 +1092,7 @@ export default function App() {
     );
   }
 
-  // Mandatory Station ID setup gate when Station ID has not been configured yet
+  // Mandatory Step 1 of 2: Station ID setup gate when Station ID has not been configured yet
   if (snapshot && !snapshot.station.configured) {
     return (
       <div className="min-h-screen bg-[#0B0F14] text-[#EEF2F6] flex flex-col">
@@ -1098,7 +1103,7 @@ export default function App() {
             </span>
             <span className="text-[#475569]">/</span>
             <span className="font-medium text-[#38BDF8] truncate">
-              Required Station ID Setup
+              Step 1 of 2: Station ID Setup
             </span>
           </div>
           <div className="flex items-center gap-3 shrink-0">
@@ -1123,6 +1128,62 @@ export default function App() {
               station={snapshot.station}
               onSaveStation={handleSaveStation}
               onboardingMode
+            />
+          </div>
+        </main>
+      </div>
+    );
+  }
+
+  // Mandatory Step 2 of 2: Force user to System Installer after Station ID until Run Full Installer completes
+  if (snapshot && (!snapshot.installer.initialInstallCompleted || onboardingInstallerStep)) {
+    return (
+      <div className="min-h-screen bg-[#0B0F14] text-[#EEF2F6] flex flex-col">
+        <header className="flex h-14 items-center justify-between gap-4 border-b border-[#222B38] bg-[#0E131A] px-6 shrink-0">
+          <div className="flex items-center gap-2 text-sm min-w-0">
+            <span className="font-display font-bold text-[#EEF2F6] whitespace-nowrap">
+              DVSwitch Console
+            </span>
+            <span className="text-[#475569]">/</span>
+            <span className="font-medium text-[#38BDF8] truncate">
+              Step 2 of 2: System Installer
+            </span>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <span className="hidden sm:inline font-mono text-xs text-[#94A3B8]">
+              {snapshot.station.callsign}
+            </span>
+            {authStatus.username && (
+              <span className="hidden md:inline font-mono text-xs text-[#64748B]">
+                {authStatus.username}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        </header>
+        <main className="flex-1 overflow-y-auto px-6 py-8">
+          <div className="mx-auto max-w-[1280px]">
+            <InstallerView
+              host={snapshot.host}
+              station={snapshot.station}
+              bridges={snapshot.bridges}
+              options={snapshot.installer}
+              analogReflectorEnableAtBoot={Boolean(snapshot.analogReflector.enableAtBoot)}
+              onUpdateOptions={handleUpdateInstaller}
+              onDeployConfigs={handleDeployConfigs}
+              onRefreshSnapshot={fetchSnapshot}
+              onboardingMode
+              onCompleteOnboarding={() => {
+                setOnboardingInstallerStep(false);
+                setActiveTab('analog-bridge');
+              }}
             />
           </div>
         </main>

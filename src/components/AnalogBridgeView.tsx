@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
+  Eye,
+  EyeOff,
   Globe,
   Plus,
   Power,
@@ -72,6 +74,26 @@ const STATIC_MODE_REFLECTORS: Partial<Record<DigitalMode, ReflectorOption[]>> = 
     { id: 'DCS006C', name: 'DCS006C', description: 'DCS006 USA Module C', startupValue: 'DCS006C' },
   ],
 };
+
+interface BrandMeisterServerOption {
+  id: string;
+  name: string;
+  address: string;
+  port: number;
+}
+
+const FALLBACK_BM_SERVERS: BrandMeisterServerOption[] = [
+  { id: '3102', name: 'BM_3102_United_States', address: '3102.master.brandmeister.network', port: 62031 },
+  { id: '3103', name: 'BM_3103_United_States', address: '3103.master.brandmeister.network', port: 62031 },
+  { id: '3104', name: 'BM_3104_United_States', address: '3104.master.brandmeister.network', port: 62031 },
+  { id: '3101', name: 'BM_3101_United_States', address: '3101.master.brandmeister.network', port: 62031 },
+  { id: '3021', name: 'BM_3021_Canada', address: '3021.master.brandmeister.network', port: 62031 },
+  { id: '2341', name: 'BM_2341_United_Kingdom', address: '2341.master.brandmeister.network', port: 62031 },
+  { id: '2621', name: 'BM_2621_Germany', address: '2621.master.brandmeister.network', port: 62031 },
+  { id: '2622', name: 'BM_2622_Germany', address: '2622.master.brandmeister.network', port: 62031 },
+  { id: '2081', name: 'BM_2081_France', address: '2081.master.brandmeister.network', port: 62031 },
+  { id: '5051', name: 'BM_5051_Australia', address: '5051.master.brandmeister.network', port: 62031 },
+];
 
 interface AnalogBridgeViewProps {
   station: StationIdentity;
@@ -158,11 +180,17 @@ export function AnalogBridgeView({
   >({});
   const [loadingReflectors, setLoadingReflectors] = useState(false);
   const [reflectorFilter, setReflectorFilter] = useState('');
+  const [bmServers, setBmServers] = useState<BrandMeisterServerOption[]>(FALLBACK_BM_SERVERS);
+  const [loadingBmServers, setLoadingBmServers] = useState(false);
+  const [bmServersLoaded, setBmServersLoaded] = useState(false);
+  const [showBmPassword, setShowBmPassword] = useState(false);
+  const [customBmMode, setCustomBmMode] = useState(false);
 
   useEffect(() => {
     if (selectedBridge) {
       setDraft(selectedBridge);
       setConfirmDeleteId(null);
+      setCustomBmMode(false);
     }
   }, [selectedBridge]);
 
@@ -170,6 +198,33 @@ export function AnalogBridgeView({
     draft && draft.id === selectedBridge?.id ? draft : selectedBridge ?? null;
 
   const activeMode = effectiveDraft?.mode;
+
+  const loadBmServers = async (refresh = false) => {
+    setLoadingBmServers(true);
+    try {
+      const res = await authFetch(`/api/hosts/DMR${refresh ? '?refresh=1' : ''}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        entries?: { id: string; name: string; address?: string; port?: number }[];
+      };
+      const entries = (data.entries ?? [])
+        .filter((e) => Boolean(e.address))
+        .map((e) => ({
+          id: e.id,
+          name: e.name,
+          address: e.address!.trim(),
+          port: e.port || 62031,
+        }));
+      if (entries.length > 0) {
+        setBmServers(entries);
+      }
+      setBmServersLoaded(true);
+    } catch {
+      // Keep fallback list
+    } finally {
+      setLoadingBmServers(false);
+    }
+  };
 
   const loadModeReflectors = async (mode: DigitalMode, refresh = false) => {
     if (mode === 'DMR' || mode === 'DSTAR') return;
@@ -201,11 +256,18 @@ export function AnalogBridgeView({
   };
 
   useEffect(() => {
-    if (!activeMode || activeMode === 'DMR' || activeMode === 'DSTAR') return;
+    if (!activeMode) return;
+    if (activeMode === 'DMR') {
+      if (!bmServersLoaded) {
+        void loadBmServers(false);
+      }
+      return;
+    }
+    if (activeMode === 'DSTAR') return;
     if (!reflectorsByMode[activeMode]) {
       void loadModeReflectors(activeMode, false);
     }
-  }, [activeMode, reflectorsByMode]);
+  }, [activeMode, reflectorsByMode, bmServersLoaded]);
 
   const modeReflectorList = useMemo<ReflectorOption[]>(() => {
     if (!activeMode) return [];
@@ -554,13 +616,46 @@ export function AnalogBridgeView({
       <div className="rounded-md border border-[#222B38] bg-[#11161D] p-8 text-center">
         <h2 className="text-base font-semibold text-[#EEF2F6]">No Analog_Bridge Instances</h2>
         <p className="mt-2 text-sm text-[#94A3B8]">
-          Create an Analog_Bridge instance to bridge a digital mode to a local or remote AllStarLink node.
+          Pick a digital mode and AllStarLink target below to create your first Analog_Bridge instance.
         </p>
-        {blockedNoFreeNode ? (
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+          <select
+            value={newInstanceMode}
+            onChange={(e) => setNewInstanceMode(e.target.value as DigitalMode)}
+            aria-label="Digital mode for first Analog_Bridge instance"
+            className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+          >
+            <option value="DMR">DMR</option>
+            <option value="YSF">YSF</option>
+            <option value="P25">P25</option>
+            <option value="NXDN">NXDN</option>
+            <option value="DSTAR">D-STAR</option>
+          </select>
+          <select
+            value={newInstanceTarget}
+            onChange={(e) => setNewInstanceTarget(e.target.value as AslTargetMode)}
+            aria-label="AllStarLink target type for first instance"
+            className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+          >
+            <option value="local">Local ASL3</option>
+            <option value="remote">Remote ASL</option>
+          </select>
+          {!blockedNoFreeNode && (
+            <button
+              type="button"
+              onClick={handleCreateInstance}
+              className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>Create First Analog_Bridge Instance</span>
+            </button>
+          )}
+        </div>
+        {blockedNoFreeNode && (
           <div className="mx-auto mt-4 max-w-lg rounded-md border border-[#F59E0B]/50 bg-[#231A0B] p-4 text-left text-xs text-[#FDE68A]">
             <div className="font-semibold text-[#FEF3C7]">No Free Local ASL3 Node Available</div>
             <p className="mt-1">
-              Add and save a new local ASL3 node (0001–1999 private or verified 2000+ public) in ASL Configuration before creating a Local ASL3 bridge.
+              Add and save a new local ASL3 node (0001–1999 private or verified 2000+ public) in ASL Configuration before creating a Local ASL3 bridge, or switch the target above to Remote ASL.
             </p>
             {onNavigateToAddAslNode && (
               <button
@@ -573,15 +668,6 @@ export function AnalogBridgeView({
               </button>
             )}
           </div>
-        ) : (
-          <button
-            type="button"
-            onClick={handleCreateInstance}
-            className="mt-4 inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>Create First Analog_Bridge Instance</span>
-          </button>
         )}
       </div>
     );
@@ -1166,11 +1252,20 @@ export function AnalogBridgeView({
                         ? `${mode.toLowerCase()}_${currSlug.slice(prevPrefix.length)}`
                         : effectiveDraft.instanceSlug;
                     setReflectorFilter('');
+                    setCustomBmMode(false);
+                    const nextMasterAddress =
+                      mode === 'DMR'
+                        ? !effectiveDraft.masterAddress?.trim() ||
+                          effectiveDraft.masterAddress.trim() === '127.0.0.1'
+                          ? '3102.master.brandmeister.network'
+                          : effectiveDraft.masterAddress
+                        : '127.0.0.1';
                     setDraft({
                       ...effectiveDraft,
                       mode,
                       instanceSlug: nextSlug,
                       ambeMode: mode === 'YSF' ? 'YSFN' : mode,
+                      masterAddress: nextMasterAddress,
                       masterPort: modeDefaults.masterPort,
                       talkgroup: modeDefaults.tg,
                       talkgroupLabel: modeDefaults.label,
@@ -1188,6 +1283,149 @@ export function AnalogBridgeView({
                 </select>
               </div>
             </div>
+
+            {/* BrandMeister DMR Server & Password (Shown ONLY when Digital Mode === DMR) */}
+            {effectiveDraft.mode === 'DMR' && (() => {
+              const currentAddr = (effectiveDraft.masterAddress ?? '').trim();
+              const matchedBm = bmServers.find(
+                (s) => s.address.toLowerCase() === currentAddr.toLowerCase()
+              );
+              const showCustomInputs = customBmMode || (!matchedBm && Boolean(currentAddr));
+              const bmSelectValue = showCustomInputs
+                ? '__custom__'
+                : matchedBm?.address ?? '3102.master.brandmeister.network';
+
+              return (
+                <div className="rounded-md border border-[#38BDF8]/30 bg-[#0D141D] p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold text-[#EEF2F6]">
+                        BrandMeister DMR Network (<span className="font-mono text-[#38BDF8]">MMDVM_Bridge.ini [DMR Network]</span>)
+                      </div>
+                      <div className="text-[11px] text-[#94A3B8]">
+                        Select your BrandMeister master server and enter your SelfCare Hotspot Security password for this DMR bridge
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={loadingBmServers}
+                      onClick={() => void loadBmServers(true)}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${loadingBmServers ? 'animate-spin' : ''}`} />
+                      <span>
+                        {loadingBmServers
+                          ? 'Refreshing...'
+                          : `Refresh BM Servers (${bmServers.length})`}
+                      </span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <div>
+                      <label htmlFor="bm-server-select" className="block text-xs text-[#94A3B8]">
+                        BrandMeister Server (<span className="font-mono text-[#CBD5E1]">Address=</span>)
+                      </label>
+                      <select
+                        id="bm-server-select"
+                        value={bmSelectValue}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === '__custom__') {
+                            setCustomBmMode(true);
+                            return;
+                          }
+                          setCustomBmMode(false);
+                          const picked = bmServers.find((s) => s.address === val);
+                          setDraft({
+                            ...effectiveDraft,
+                            masterAddress: val,
+                            masterPort: picked?.port ?? 62031,
+                          });
+                        }}
+                        className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      >
+                        {bmServers.map((s) => (
+                          <option key={`${s.id}-${s.address}`} value={s.address}>
+                            {s.name} — {s.address}:{s.port}
+                          </option>
+                        ))}
+                        <option value="__custom__">Custom DMR Master Server...</option>
+                      </select>
+
+                      {showCustomInputs && (
+                        <div className="mt-2 grid grid-cols-3 gap-2">
+                          <div className="col-span-2">
+                            <input
+                              type="text"
+                              value={effectiveDraft.masterAddress}
+                              onChange={(e) =>
+                                setDraft({
+                                  ...effectiveDraft,
+                                  masterAddress: e.target.value.replace(/[\r\n\s]/g, ''),
+                                })
+                              }
+                              placeholder="3102.master.brandmeister.network"
+                              className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                            />
+                          </div>
+                          <div>
+                            <input
+                              type="number"
+                              min={1}
+                              max={65535}
+                              value={effectiveDraft.masterPort}
+                              onChange={(e) =>
+                                setDraft({
+                                  ...effectiveDraft,
+                                  masterPort: Number(e.target.value) || 62031,
+                                })
+                              }
+                              placeholder="62031"
+                              className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div>
+                      <label htmlFor="bridge-bm-password" className="block text-xs text-[#94A3B8]">
+                        BrandMeister Password (<span className="font-mono text-[#CBD5E1]">MMDVM_Bridge.ini [DMR Network] Password=</span>)
+                      </label>
+                      <div className="relative mt-1.5">
+                        <input
+                          id="bridge-bm-password"
+                          type={showBmPassword ? 'text' : 'password'}
+                          autoComplete="new-password"
+                          value={effectiveDraft.masterPassword ?? ''}
+                          onChange={(e) =>
+                            setDraft({
+                              ...effectiveDraft,
+                              masterPassword: e.target.value.replace(/[\r\n]/g, '').slice(0, 128),
+                            })
+                          }
+                          placeholder="BrandMeister SelfCare Hotspot Security password"
+                          className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] py-2 pl-3 pr-9 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowBmPassword((prev) => !prev)}
+                          aria-label={showBmPassword ? 'Hide BrandMeister password' : 'Show BrandMeister password'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
+                        >
+                          {showBmPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                        </button>
+                      </div>
+                      <p className="mt-1 text-[11px] text-[#64748B]">
+                        Written to <span className="font-mono text-[#94A3B8]">[DMR Network] Password=</span> in this bridge&apos;s{' '}
+                        <span className="font-mono text-[#94A3B8]">MMDVM_Bridge.ini</span>. Leave blank to use default <span className="font-mono">passw0rd</span>.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* Mode Reflector / Startup Target Selector */}
             <div className="rounded-md border border-[#1E2734] bg-[#0D1219] p-4 space-y-3">

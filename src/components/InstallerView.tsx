@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowRight,
   ArrowUpCircle,
   Check,
+  CheckCircle2,
   Copy,
   Cpu,
   Download,
@@ -43,6 +45,8 @@ interface InstallerViewProps {
   onUpdateOptions: (patch: Partial<InstallerOptions>) => Promise<void>;
   onDeployConfigs: () => Promise<DeployConfigResult | null>;
   onRefreshSnapshot: () => Promise<void>;
+  onboardingMode?: boolean;
+  onCompleteOnboarding?: () => void;
 }
 
 const ARCH_OPTIONS: { value: DebianArch; label: string; detail: string }[] = [
@@ -146,6 +150,8 @@ export function InstallerView({
   onUpdateOptions,
   onDeployConfigs,
   onRefreshSnapshot,
+  onboardingMode = false,
+  onCompleteOnboarding,
 }: InstallerViewProps) {
   const [copiedScript, setCopiedScript] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -505,8 +511,62 @@ export function InstallerView({
     );
   };
 
+  const onboardingComplete =
+    Boolean(options.initialInstallCompleted) || installJob?.status === 'completed';
+
   return (
     <div className="space-y-6">
+      {onboardingMode && (
+        <div
+          className={`rounded-md border px-5 py-4 flex flex-wrap items-center justify-between gap-4 ${
+            onboardingComplete
+              ? 'border-[#22C55E]/40 bg-[#0D2116]'
+              : 'border-[#38BDF8]/40 bg-[#0F1B26]'
+          }`}
+        >
+          <div className="flex items-start gap-3 max-w-2xl">
+            {onboardingComplete ? (
+              <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-[#22C55E]" />
+            ) : (
+              <Terminal className="mt-0.5 h-5 w-5 shrink-0 text-[#38BDF8]" />
+            )}
+            <div>
+              <h2 className="text-sm font-semibold text-[#EEF2F6]">
+                {onboardingComplete
+                  ? 'Step 2 of 2 Complete — System Installation Finished'
+                  : 'Step 2 of 2 — Pick Modules & Run Full Installer'}
+              </h2>
+              <p className="mt-1 text-xs text-[#CBD5E1]">
+                {onboardingComplete
+                  ? 'Your selected DVSwitch & AllStarLink packages have been installed. Click Continue to enter the DVSwitch Console and add your first Analog_Bridge instance.'
+                  : 'Select the DVSwitch and AllStarLink modules you want installed below, verify the WebGUI listen port (default 10080), then click "Run Full Installer" to finish first-time setup.'}
+              </p>
+            </div>
+          </div>
+
+          {onboardingComplete && onCompleteOnboarding ? (
+            <button
+              type="button"
+              onClick={onCompleteOnboarding}
+              className="inline-flex items-center gap-2 rounded-md bg-[#16A34A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#15803D] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <span>Continue to DVSwitch Console</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={startingInstall || isRunning}
+              onClick={handleRunInstallerFromWebUi}
+              className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Play className="h-3.5 w-3.5" />
+              <span>{isRunning ? 'Installing Modules...' : 'Run Full Installer'}</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Direct WebUI Install, Package Update Checker & Zero-Reinstall Config Deploy Panel */}
       <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-4">
@@ -592,9 +652,7 @@ export function InstallerView({
               <span>
                 {isRunning
                   ? 'Running Task...'
-                  : host.mode === 'live-debian'
-                  ? 'Run Full Installer'
-                  : 'Run WebUI Installer'}
+                  : 'Run Full Installer'}
               </span>
             </button>
           </div>
@@ -957,7 +1015,7 @@ export function InstallerView({
                         e.currentTarget.blur();
                       }
                     }}
-                    placeholder="8081"
+                    placeholder="10080"
                     className="mt-1 w-32 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
                   />
                 </div>

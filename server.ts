@@ -152,7 +152,7 @@ const STATE_FILE = path.join(__dirname, 'dvswitch-console-state.json');
 const USERS_FILE = getUsersFilePath(__dirname);
 const DEPLOYED_CONFIG_DIR = path.join(__dirname, 'deployed-configs');
 const MMDVM_LOG_DIR = (process.env.DVSWITCH_MMDVM_LOG_DIR ?? '/var/log/mmdvm').trim() || '/var/log/mmdvm';
-const DEFAULT_PORT = process.env.NODE_ENV === 'production' ? 8081 : 3000;
+const DEFAULT_PORT = process.env.NODE_ENV === 'production' ? 10080 : 3000;
 const PORT = Number(process.env.PORT ?? DEFAULT_PORT);
 
 const ALLOWED_SYSTEMD_UNITS = new Set([
@@ -566,102 +566,7 @@ function createInitialState(): {
       brandmeisterPassword: '',
       configured: false,
     },
-    bridges: [
-      {
-        id: 'bridge-dmr-asl',
-        instanceSlug: 'dmr_50001',
-        name: 'BrandMeister DMR to Local ASL3',
-        enabled: true,
-        mode: 'DMR',
-        endpointType: 'AllStar USRP',
-        aslTargetMode: 'local',
-        masterAddress: '3102.master.brandmeister.network',
-        masterPort: 62031,
-        masterPassword: 'passw0rd',
-        talkgroup: '3100',
-        talkgroupLabel: 'USA Nationwide',
-        timeslot: 2,
-        colorCode: 1,
-        tlvRxPort: 31100,
-        tlvTxPort: 31103,
-        usrpRxPort: 34001,
-        usrpTxPort: 32001,
-        usrpHost: '127.0.0.1',
-        aslNodeNumber: '50001',
-        vocoderEngine: 'md380-emu',
-        vocoderPort: 2470,
-        vocoderDevice: '/dev/ttyUSB0',
-        ambeMode: 'DMR',
-        txAudioGain: 1.5,
-        rxAudioGain: 0.0,
-        agcEnabled: true,
-        jitterBufferMs: 360,
-        minTxTimeMs: 2500,
-      },
-      {
-        id: 'bridge-ysf-cross',
-        instanceSlug: 'ysf_50002',
-        name: 'YSF AmericaLink to Local ASL3',
-        enabled: true,
-        mode: 'YSF',
-        endpointType: 'Analog_Reflector',
-        aslTargetMode: 'local',
-        masterAddress: '127.0.0.1',
-        masterPort: 42000,
-        masterPassword: '',
-        talkgroup: '21080',
-        talkgroupLabel: 'US-AmericaLink',
-        timeslot: 2,
-        colorCode: 1,
-        tlvRxPort: 35100,
-        tlvTxPort: 35103,
-        usrpRxPort: 34011,
-        usrpTxPort: 32011,
-        usrpHost: '127.0.0.1',
-        aslNodeNumber: '50002',
-        vocoderEngine: 'md380-emu',
-        vocoderPort: 2471,
-        vocoderDevice: '/dev/ttyUSB0',
-        ambeMode: 'YSFN',
-        txAudioGain: 0.5,
-        rxAudioGain: -1.0,
-        agcEnabled: true,
-        jitterBufferMs: 280,
-        minTxTimeMs: 2000,
-      },
-      {
-        id: 'bridge-p25-link',
-        instanceSlug: 'p25_54321',
-        name: 'P25 Reflector 10200 (Remote ASL)',
-        enabled: true,
-        mode: 'P25',
-        endpointType: 'AllStar USRP',
-        aslTargetMode: 'remote',
-        masterAddress: '127.0.0.1',
-        masterPort: 42020,
-        masterPassword: '',
-        talkgroup: '10200',
-        talkgroupLabel: 'P25 Worldwide',
-        timeslot: 2,
-        colorCode: 1,
-        tlvRxPort: 34100,
-        tlvTxPort: 34103,
-        usrpRxPort: 34021,
-        usrpTxPort: 32021,
-        usrpHost: '192.168.1.50',
-        aslNodeNumber: '54321',
-        dvswitchPublicIp: '192.168.1.25',
-        vocoderEngine: 'ambe3000-usb',
-        vocoderPort: 2460,
-        vocoderDevice: '/dev/ttyUSB0',
-        ambeMode: 'P25',
-        txAudioGain: 0.0,
-        rxAudioGain: 0.5,
-        agcEnabled: false,
-        jitterBufferMs: 320,
-        minTxTimeMs: 2500,
-      },
-    ],
+    bridges: [],
     allstar: {
       nodeNumber: '1999',
       nodePassword: '',
@@ -865,11 +770,12 @@ function createInitialState(): {
       installAllmon3: false,
       aslIaxPort: 4569,
       installWebGuiService: true,
-      webGuiPort: 8081,
+      webGuiPort: 10080,
       configureUfwFirewall: true,
       enableQemuArmhfCompat: true,
       backupExistingConfigs: true,
       vocoderDevicePath: '/dev/ttyUSB0',
+      initialInstallCompleted: false,
     },
     services: [
       {
@@ -957,106 +863,14 @@ function createInitialState(): {
         configPath: '/opt/Analog_Reflector/Analog_Reflector.json',
       },
     ],
-    heard: [
-      {
-        id: 'qso-1',
-        timestamp: fmt(42_000),
-        bridgeId: 'bridge-dmr-asl',
-        bridgeName: 'BrandMeister DMR to AllStar',
-        mode: 'DMR',
-        callsign: 'K2NVO',
-        dmrId: '3136402',
-        operator: 'David M.',
-        talkgroup: 'TG 3100',
-        durationSec: 18.4,
-        lossPct: 0.1,
-        berPct: 0.4,
-      },
-      {
-        id: 'qso-2',
-        timestamp: fmt(148_000),
-        bridgeId: 'bridge-ysf-cross',
-        bridgeName: 'YSF AmericaLink Bridge',
-        mode: 'YSF',
-        callsign: 'N7TKR',
-        dmrId: '3153118',
-        operator: 'Sarah K.',
-        talkgroup: 'US-AmericaLink',
-        durationSec: 27.2,
-        lossPct: 0.0,
-        berPct: 0.2,
-      },
-      {
-        id: 'qso-3',
-        timestamp: fmt(310_000),
-        bridgeId: 'bridge-dmr-asl',
-        bridgeName: 'BrandMeister DMR to AllStar',
-        mode: 'DMR',
-        callsign: 'VE3RHG',
-        dmrId: '3023914',
-        operator: 'Martin P.',
-        talkgroup: 'TG 3100',
-        durationSec: 11.8,
-        lossPct: 0.2,
-        berPct: 0.6,
-      },
-      {
-        id: 'qso-4',
-        timestamp: fmt(520_000),
-        bridgeId: 'bridge-p25-link',
-        bridgeName: 'P25 Reflector 10200 Link',
-        mode: 'P25',
-        callsign: 'W9BXT',
-        dmrId: '3117845',
-        operator: 'Chris L.',
-        talkgroup: 'TG 10200',
-        durationSec: 14.5,
-        lossPct: 0.0,
-        berPct: 0.3,
-      },
-      {
-        id: 'qso-5',
-        timestamp: fmt(890_000),
-        bridgeId: 'bridge-dmr-asl',
-        bridgeName: 'BrandMeister DMR to AllStar',
-        mode: 'DMR',
-        callsign: 'KD8QZL',
-        dmrId: '3126490',
-        operator: 'Rachel B.',
-        talkgroup: 'TG 3100',
-        durationSec: 34.1,
-        lossPct: 0.3,
-        berPct: 0.5,
-      },
-    ],
+    heard: [],
     logs: [
       {
         id: 'log-1',
-        timestamp: fmt(180_000),
-        unit: 'mmdvm_bridge.service',
+        timestamp: fmt(5_000),
+        unit: 'dvswitch-webgui.service',
         level: 'INFO',
-        message: 'Connected to BrandMeister master 3102.master.brandmeister.network:62031 as 310000111',
-      },
-      {
-        id: 'log-2',
-        timestamp: fmt(175_000),
-        unit: 'md380-emu.service',
-        level: 'INFO',
-        message: 'Listening on UDP 127.0.0.1:2470 (AMBE+2 vocoder ready)',
-      },
-      {
-        id: 'log-3',
-        timestamp: fmt(170_000),
-        unit: 'analog_bridge.service',
-        level: 'INFO',
-        message: 'TLV bound RX:31100 TX:31103 <-> USRP RX:34001 TX:32001 (AGC enabled)',
-      },
-      {
-        id: 'log-4',
-        timestamp: fmt(42_000),
-        unit: 'mmdvm_bridge.service',
-        level: 'INFO',
-        message: 'DMR Slot 2 end of voice transmission from K2NVO (3136402) to TG 3100, 18.4s, 0.1% loss',
+        message: 'DVSwitch Console initialized. Complete Station ID and System Installer to deploy services.',
       },
     ],
   };
@@ -1298,6 +1112,10 @@ function loadState() {
           installer: {
             ...defaults.installer,
             ...(parsed.installer ?? {}),
+            initialInstallCompleted:
+              typeof parsed.installer?.initialInstallCompleted === 'boolean'
+                ? parsed.installer.initialInstallCompleted
+                : mergedStation.configured,
           },
         } as ReturnType<typeof createInitialState>;
       }
@@ -3477,67 +3295,90 @@ interface LiveTapTelemetry {
 
 const liveTapTelemetry = new Map<string, LiveTapTelemetry>();
 
-// Passive Linux AF_PACKET USRP voice tap (zero extra packages, zero UDP port conflicts with Asterisk/Analog_Bridge)
+// Passive Linux AF_PACKET USRP voice tap (SOCK_DGRAM ETH_P_IP: works across lo, eth0, wlan0, wg0, tun0 with zero port conflicts)
 const USRP_AUDIO_TAP_PYTHON = `
 import socket, struct, sys
 
 ports = {int(p) for p in sys.argv[1:] if p.isdigit()}
 if not ports:
+    sys.stderr.write("No valid USRP UDP ports supplied\\n")
+    sys.stderr.flush()
     sys.exit(2)
 
-sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+# Build G.711 u-law -> 16-bit signed PCM lookup table for USRP_TYPE_VOICE_ULAW (type 6)
+ULAW_TABLE = []
+for _b in range(256):
+    _u = (~_b) & 0xFF
+    _sign = _u & 0x80
+    _exp = (_u >> 4) & 0x07
+    _mant = _u & 0x0F
+    _sample = ((_mant << 3) + 0x84) << _exp
+    _sample -= 0x84
+    ULAW_TABLE.append(-_sample if _sign else _sample)
+
+# AF_PACKET + SOCK_DGRAM + ETH_P_IP (0x0800): kernel strips Ethernet/VLAN/L2 headers automatically
+sock = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x0800))
+try:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+except OSError:
+    pass
+
+sys.stderr.write("READY\\n")
+sys.stderr.flush()
+
 out = sys.stdout.buffer
 seen = []
 seen_set = set()
 
 while True:
-    frame, addr = sock.recvfrom(2048)
-    ifname = addr[0]
-    pkttype = addr[2]
-    # On Linux loopback, each packet appears twice (PACKET_OUTGOING and PACKET_HOST); keep PACKET_HOST only.
-    if ifname == 'lo' and pkttype == socket.PACKET_OUTGOING:
+    pkt, _addr = sock.recvfrom(65535)
+    if len(pkt) < 28:
         continue
-    if len(frame) < 42:
-        continue
-    eth_type = struct.unpack('!H', frame[12:14])[0]
-    ip_off = 14
-    if eth_type == 0x8100 and len(frame) >= 46:
-        eth_type = struct.unpack('!H', frame[16:18])[0]
-        ip_off = 18
-    if eth_type != 0x0800:
-        continue
-    ver_ihl = frame[ip_off]
+    ver_ihl = pkt[0]
     if (ver_ihl >> 4) != 4:
         continue
     ihl = (ver_ihl & 0x0F) * 4
-    if frame[ip_off + 9] != 17:
+    if ihl < 20 or len(pkt) < ihl + 8:
         continue
-    udp_off = ip_off + ihl
-    if len(frame) < udp_off + 8:
+    if pkt[9] != 17:
         continue
-    src_port, dst_port, udp_len = struct.unpack('!HHH', frame[udp_off:udp_off + 6])
+    udp_off = ihl
+    src_port, dst_port, udp_len = struct.unpack('!HHH', pkt[udp_off:udp_off + 6])
     if dst_port not in ports and src_port not in ports:
         continue
     payload_off = udp_off + 8
-    payload_end = min(len(frame), udp_off + udp_len)
-    if payload_end - payload_off < 352:
+    payload_end = len(pkt) if udp_len == 0 else min(len(pkt), udp_off + udp_len)
+    payload_len = payload_end - payload_off
+    if payload_len < 32:
         continue
-    if frame[payload_off:payload_off + 4] != b'USRP':
+    if pkt[payload_off:payload_off + 4] != b'USRP':
         continue
-    seq, _mem, _keyup, _tg, ptype = struct.unpack('!IIIII', frame[payload_off + 4:payload_off + 24])
-    # USRP_TYPE_VOICE == 0 (320 bytes = 160 samples of 8kHz 16-bit signed little-endian PCM)
-    if ptype != 0:
-        continue
-    if seq != 0:
-        key = (dst_port, seq)
-        if key in seen_set:
+    seq, _mem, _keyup, _tg, ptype = struct.unpack('!IIIII', pkt[payload_off + 4:payload_off + 24])
+    if ptype == 0:
+        # USRP_TYPE_VOICE: 320 bytes = 160 samples of 8kHz 16-bit signed little-endian PCM
+        if payload_len < 352:
             continue
-        seen.append(key)
-        seen_set.add(key)
-        if len(seen) > 32:
-            seen_set.discard(seen.pop(0))
+        pcm = pkt[payload_off + 32:payload_off + 352]
+    elif ptype == 6:
+        # USRP_TYPE_VOICE_ULAW: 160 bytes G.711 u-law -> 320 bytes s16le PCM
+        if payload_len < 192:
+            continue
+        ulaw_bytes = pkt[payload_off + 32:payload_off + 192]
+        pcm = struct.pack('<160h', *(ULAW_TABLE[b] for b in ulaw_bytes))
+    else:
+        continue
+
+    # Deduplicate loopback TX/RX duplicate captures without dropping single-direction packets
+    key = (src_port, dst_port, seq, pcm[:16])
+    if key in seen_set:
+        continue
+    seen.append(key)
+    seen_set.add(key)
+    if len(seen) > 64:
+        seen_set.discard(seen.pop(0))
+
     try:
-        out.write(frame[payload_off + 32:payload_off + 352])
+        out.write(pcm)
         out.flush()
     except BrokenPipeError:
         break
@@ -6784,7 +6625,8 @@ async function startServer() {
       existing.usrpTxPort !== updated.usrpTxPort ||
       existing.talkgroup !== updated.talkgroup ||
       existing.masterAddress !== updated.masterAddress ||
-      existing.masterPort !== updated.masterPort;
+      existing.masterPort !== updated.masterPort ||
+      existing.masterPassword !== updated.masterPassword;
 
     if (!updated.enabled) {
       const stoppedUnits = await stopBridgeInstanceServices(updated);
@@ -6947,15 +6789,10 @@ async function startServer() {
       return;
     }
 
-    const canTapLive =
-      process.platform === 'linux' &&
-      typeof process.getuid === 'function' &&
-      process.getuid() === 0;
-
-    if (!canTapLive) {
+    if (process.platform !== 'linux') {
       res.status(503).json({
         error:
-          'Live USRP audio monitoring requires running as root on your Debian 13 host (dvswitch-webgui.service).',
+          'Live USRP audio monitoring requires running on your Linux Debian 13 host (dvswitch-webgui.service).',
       });
       return;
     }
@@ -6969,20 +6806,52 @@ async function startServer() {
       return;
     }
 
-    res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('X-Accel-Buffering', 'no');
-    res.setHeader('X-Audio-Format', 'pcm_s16le');
-    res.setHeader('X-Audio-Sample-Rate', '8000');
-    res.setHeader('X-Audio-Source', 'live-usrp-tap');
-    res.flushHeaders();
-
     const child = spawn('python3', ['-u', '-c', USRP_AUDIO_TAP_PYTHON, ...ports], {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
+    let headersSent = false;
+    let settled = false;
     let stderrBuf = '';
+
+    const beginStream = () => {
+      if (headersSent || res.writableEnded) return;
+      headersSent = true;
+      settled = true;
+      req.socket?.setNoDelay(true);
+      res.socket?.setNoDelay(true);
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.setHeader('X-Audio-Format', 'pcm_s16le');
+      res.setHeader('X-Audio-Sample-Rate', '8000');
+      res.setHeader('X-Audio-Source', 'live-usrp-tap');
+      res.flushHeaders();
+      // Send a single 20ms silent sync frame so browser/proxy streaming fetch resolves immediately
+      res.write(Buffer.alloc(320));
+    };
+
+    const failBeforeStream = (message: string) => {
+      if (settled || res.writableEnded) return;
+      settled = true;
+      if (!headersSent) {
+        res.status(503).json({ error: message });
+      } else {
+        res.end();
+      }
+    };
+
+    const readyTimer = setTimeout(() => {
+      if (!settled && !child.killed) {
+        beginStream();
+      }
+    }, 1500);
+
     child.stdout.on('data', (chunk: Buffer) => {
+      if (!headersSent) {
+        clearTimeout(readyTimer);
+        beginStream();
+      }
       updateLiveTapTelemetryFromPcm(bridge.id, chunk);
       if (!res.writableEnded) {
         res.write(chunk);
@@ -6990,30 +6859,53 @@ async function startServer() {
     });
 
     child.stderr.on('data', (chunk: Buffer) => {
-      stderrBuf += chunk.toString('utf8');
+      const text = chunk.toString('utf8');
+      if (!headersSent && text.includes('READY')) {
+        clearTimeout(readyTimer);
+        beginStream();
+        const extra = text.replace(/READY\r?\n?/g, '');
+        if (extra.trim()) stderrBuf += extra;
+        return;
+      }
+      stderrBuf += text;
     });
 
     child.on('error', (err) => {
-      appendLog(
-        getAnalogBridgeUnitName(bridge),
-        'WARN',
-        `USRP audio tap failed to start: ${err.message}`
-      );
-      if (!res.writableEnded) res.end();
+      clearTimeout(readyTimer);
+      const msg =
+        (err as NodeJS.ErrnoException).code === 'ENOENT'
+          ? 'python3 is not installed on the host. Run: sudo apt-get install -y python3'
+          : `USRP audio tap failed to start: ${err.message}`;
+      appendLog(getAnalogBridgeUnitName(bridge), 'WARN', msg);
+      failBeforeStream(msg);
     });
 
     child.on('close', (code) => {
-      if (code && code !== 0 && stderrBuf.trim()) {
+      clearTimeout(readyTimer);
+      const errText = stderrBuf.trim();
+      if (code && code !== 0 && errText) {
         appendLog(
           getAnalogBridgeUnitName(bridge),
           'WARN',
-          `USRP audio tap exited (${code}): ${stderrBuf.trim().slice(0, 180)}`
+          `USRP audio tap exited (${code}): ${errText.slice(0, 220)}`
         );
       }
-      if (!res.writableEnded) res.end();
+      if (!headersSent) {
+        const isPermError = /PermissionError|Operation not permitted/i.test(errText);
+        failBeforeStream(
+          isPermError
+            ? 'Live USRP audio monitoring requires root (CAP_NET_RAW) on Debian 13 (dvswitch-webgui.service).'
+            : errText
+            ? `USRP audio tap exited (${code ?? 1}): ${errText.slice(0, 180)}`
+            : `USRP audio tap exited unexpectedly (code ${code ?? 1}).`
+        );
+      } else if (!res.writableEnded) {
+        res.end();
+      }
     });
 
     req.on('close', () => {
+      clearTimeout(readyTimer);
       if (!child.killed) {
         child.kill('SIGTERM');
       }
@@ -7118,6 +7010,7 @@ async function startServer() {
       ...patch,
       webGuiPort: validPort,
       aslIaxPort: validIaxPort,
+      initialInstallCompleted: state.installer.initialInstallCompleted,
     };
     syncAnalogBridgeServices();
     persistState();
@@ -7899,6 +7792,8 @@ WantedBy=multi-user.target
           hostEnv.dvswitchInstalled = true;
           hostEnv.mode = 'live-debian';
           hostEnv.configWritable = true;
+          state.installer.initialInstallCompleted = true;
+          persistState();
           appendLog('mmdvm_bridge.service', 'INFO', 'Debian 13 DVSwitch installation completed successfully');
         } else {
           appendLog('mmdvm_bridge.service', 'ERROR', `Debian 13 DVSwitch installer exited with code ${code ?? 1}`);
@@ -7997,6 +7892,8 @@ WantedBy=multi-user.target
           installerJob.exitCode = 0;
           installerJob.finishedAt = new Date().toISOString();
           installerJob.currentStep = 'Installation staging complete';
+          state.installer.initialInstallCompleted = true;
+          persistState();
           appendLog('mmdvm_bridge.service', 'INFO', `WebUI installer finished (${enabledBridges.length} Analog_Bridge instances staged)`);
         }
       }, (idx + 1) * 420);
