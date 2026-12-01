@@ -500,7 +500,7 @@ ambeMode = ${
   }
 minTxTimeMS = ${bridge.minTxTimeMs}
 gatewayDmrId = ${resolved.dmrId}
-repeaterID = ${bridge.mode === 'STFU' ? resolved.dmrId : resolved.repeaterId}
+repeaterID = ${resolved.repeaterId}
 txTg = ${bridge.mode === 'YSF' ? '9' : bridge.talkgroup}
 txTs = ${bridge.timeslot}
 colorCode = ${bridge.colorCode}

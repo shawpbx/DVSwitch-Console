@@ -637,3 +637,150 @@ export function parseMmdvmLogDirectory(
 
   return result;
 }
+
+// Match STFU log lines from either journalctl (with or without syslog prefix) or log files:
+// e.g. "I: 2026-12-01 22:54:46.384 DMR, ODMR Begin Tx: src = 2680222, dst = 91 (GROUP)"
+const STFU_LOG_LINE_RE =
+  /(?:^|\s)[MIWED]:\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?\s+(.*)$/;
+const STFU_ODMR_BEGIN_RE =
+  /^DMR,\s*ODMR\s+Begin\s+Tx:\s*src\s*=\s*([^\s,]+)\s*,\s*dst\s*=\s*(\d+)/i;
+const STFU_ODMR_END_RE =
+  /^DMR,\s*ODMR\s+End\s+Tx:(?:\s*DMR\s+frame\s+count\s+was\s+(\d+)\s+frames)?/i;
+const STFU_LOCAL_BEGIN_RE =
+  /^DMR,\s*Begin\s+TX:\s*src\s*=\s*([^\s,]+).*?\bdst\s*=\s*(\d+)/i;
+const STFU_LOCAL_END_RE =
+  /^DMR,\s*TX\s+state\s*=\s*OFF(?:,\s*DMR\s+frame\s+count\s+was\s+(\d+)\s+frames)?/i;
+
+export interface StfuLogParseResult {
+  heard: HeardEntry[];
+  activeStream?: LiveLogActiveStream;
+}
+
+/**
+ * Parses STFU (BrandMeister ODMRTP) output lines captured from `journalctl -u stfu@<slug>.service`
+ * or `/var/log/dvswitch/STFU*.log` into Last Heard entries and an optional active live stream.
+ */
+export function parseStfuLogLines(
+  rawText: string,
+  bridge: BridgeConfig,
+  station: StationIdentity
+): StfuLogParseResult {
+  const heard: HeardEntry[] = [];
+  if (!rawText) return { heard };
+
+  const dmrDir = loadDmrIdsDirectory();
+  const slug = getBridgeInstanceSlug(bridge);
+  const localDmrId = station.dmrId.trim();
+  const seenIds = new Set<string>();
+  const nowMs = Date.now();
+
+  let activeSession: ActiveSession | null = null;
+
+  const finalizeSession = (tsMs: number, frameCount?: number) => {
+    if (!activeSession) return;
+    const prev = activeSession;
+    activeSession = null;
+
+    const resolved = resolveStationDetails(prev.rawSource, station, dmrDir);
+    const talkgroup = formatTargetLabel('STFU', prev.rawTarget, bridge);
+    const elapsedSec =
+      tsMs >= prev.startedAtMs && tsMs - prev.startedAtMs < 600_000
+        ? (tsMs - prev.startedAtMs) / 1000
+        : 0;
+    const frameSec = frameCount && Number.isFinite(frameCount) ? frameCount * 0.06 : 0;
+    const durationSec = elapsedSec > 0 ? elapsedSec : frameSec;
+
+    const id = `stfu-${slug}-${tsMs}-${resolved.callsign}-${talkgroup}`;
+    if (seenIds.has(id)) return;
+    seenIds.add(id);
+
+    heard.push({
+      id,
+      timestamp: new Date(tsMs).toISOString(),
+      bridgeId: bridge.id,
+      bridgeName: bridge.name,
+      mode: 'STFU',
+      callsign: resolved.callsign,
+      dmrId: resolved.dmrId,
+      operator: resolved.operator,
+      talkgroup,
+      durationSec: Number(Math.max(0.1, durationSec).toFixed(1)),
+      lossPct: 0,
+      berPct: 0,
+    });
+  };
+
+  for (const line of rawText.split(/\r?\n/)) {
+    if (!line) continue;
+    const headerMatch = STFU_LOG_LINE_RE.exec(line);
+    if (!headerMatch) continue;
+    const tsMs = parseMmdvmTimestampMs(headerMatch[1], headerMatch[2], headerMatch[3]);
+    const msg = headerMatch[4].trim();
+
+    let m = STFU_ODMR_BEGIN_RE.exec(msg);
+    if (m) {
+      const rawSource = m[1].trim();
+      const rawTarget = m[2].trim();
+      activeSession = {
+        mode: 'STFU',
+        slot: 2,
+        direction: localDmrId && rawSource === localDmrId ? 'tx' : 'rx',
+        rawSource,
+        rawTarget,
+        startedAtMs: tsMs,
+      };
+      continue;
+    }
+
+    m = STFU_ODMR_END_RE.exec(msg);
+    if (m) {
+      finalizeSession(tsMs, m[1] ? Number.parseInt(m[1], 10) : undefined);
+      continue;
+    }
+
+    m = STFU_LOCAL_BEGIN_RE.exec(msg);
+    if (m) {
+      activeSession = {
+        mode: 'STFU',
+        slot: 2,
+        direction: 'tx',
+        rawSource: m[1].trim(),
+        rawTarget: m[2].trim(),
+        startedAtMs: tsMs,
+      };
+      continue;
+    }
+
+    m = STFU_LOCAL_END_RE.exec(msg);
+    if (m) {
+      finalizeSession(tsMs, m[1] ? Number.parseInt(m[1], 10) : undefined);
+      continue;
+    }
+  }
+
+  heard.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+
+  let activeStream: LiveLogActiveStream | undefined;
+  if (
+    activeSession &&
+    bridge.enabled &&
+    nowMs - activeSession.startedAtMs <= ACTIVE_SESSION_MAX_AGE_MS &&
+    activeSession.startedAtMs <= nowMs + 60_000
+  ) {
+    const resolved = resolveStationDetails(activeSession.rawSource, station, dmrDir);
+    activeStream = {
+      bridgeId: bridge.id,
+      mode: 'STFU',
+      direction: activeSession.direction,
+      callsign: resolved.callsign,
+      dmrId: resolved.dmrId,
+      operator: resolved.operator,
+      talkgroup: formatTargetLabel('STFU', activeSession.rawTarget, bridge),
+      slot: activeSession.slot,
+      startedAtMs: activeSession.startedAtMs,
+    };
+  }
+
+  return { heard: heard.slice(0, 100), activeStream };
+}
+

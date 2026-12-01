@@ -982,7 +982,11 @@ export function AudioMonitorView({
             </h3>
             <p className="text-xs text-[#94A3B8] font-mono">
               {viewMode === 'single'
-                ? `/var/log/mmdvm/MMDVM_Bridge_${getBridgeInstanceSlug(activeBridge)}-*.log`
+                ? activeBridge.mode === 'STFU'
+                  ? `journalctl -u stfu@${getBridgeInstanceSlug(activeBridge)}.service`
+                  : `/var/log/mmdvm/MMDVM_Bridge_${getBridgeInstanceSlug(activeBridge)}-*.log`
+                : bridges.some((b) => b.mode === 'STFU')
+                ? '/var/log/mmdvm/MMDVM_Bridge*.log · journalctl -u stfu@*'
                 : '/var/log/mmdvm/MMDVM_Bridge*.log'}{' '}
               · Last 10 lines
             </p>

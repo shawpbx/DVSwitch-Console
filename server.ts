@@ -137,6 +137,7 @@ import {
 } from './src/lib/hostFiles.ts';
 import {
   parseMmdvmLogDirectory,
+  parseStfuLogLines,
   type LiveLogActiveStream,
 } from './src/lib/mmdvmLogParser.ts';
 import { parseP25ReflectorConnectedNodes } from './src/lib/p25ReflectorParser.ts';
@@ -1499,6 +1500,9 @@ if (hostEnv.mode === 'live-debian') {
 }
 
 let liveLogActiveStreams = new Map<string, LiveLogActiveStream>();
+let stfuLogHeardCache: HeardEntry[] = [];
+let stfuLogActiveStreamsCache = new Map<string, LiveLogActiveStream>();
+let stfuLogPollInFlight = false;
 
 function shouldUseLiveMmdvmLogs(): boolean {
   return (
@@ -1508,17 +1512,72 @@ function shouldUseLiveMmdvmLogs(): boolean {
   );
 }
 
+async function refreshLiveStfuLogsAsync(): Promise<void> {
+  if (stfuLogPollInFlight || hostEnv.mode !== 'live-debian') return;
+  const stfuBridges = state.bridges.filter((b) => b.mode === 'STFU' && b.enabled);
+  if (stfuBridges.length === 0) {
+    stfuLogHeardCache = [];
+    stfuLogActiveStreamsCache = new Map();
+    return;
+  }
+
+  stfuLogPollInFlight = true;
+  try {
+    const combinedHeard: HeardEntry[] = [];
+    const nextActive = new Map<string, LiveLogActiveStream>();
+
+    await Promise.all(
+      stfuBridges.map(async (bridge) => {
+        const unit = getStfuUnitName(bridge);
+        try {
+          const { stdout } = await execFileAsync(
+            'journalctl',
+            ['-u', unit, '-n', '150', '--no-pager', '-o', 'cat'],
+            { timeout: 3000, maxBuffer: 512 * 1024 }
+          );
+          if (!stdout) return;
+          const parsed = parseStfuLogLines(stdout, bridge, state.station);
+          combinedHeard.push(...parsed.heard);
+          if (parsed.activeStream) {
+            nextActive.set(bridge.id, parsed.activeStream);
+          }
+        } catch {
+          // Non-fatal if journalctl is unavailable or unit has no logs yet
+        }
+      })
+    );
+
+    combinedHeard.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+    stfuLogHeardCache = combinedHeard.slice(0, 100);
+    stfuLogActiveStreamsCache = nextActive;
+  } finally {
+    stfuLogPollInFlight = false;
+  }
+}
+
 function refreshLiveMmdvmLastHeard(): void {
   if (!shouldUseLiveMmdvmLogs()) return;
+  if (hostEnv.mode === 'live-debian') {
+    void refreshLiveStfuLogsAsync();
+  }
   try {
     const parsed = parseMmdvmLogDirectory(MMDVM_LOG_DIR, state.bridges, state.station);
+    const hasStfuData = stfuLogHeardCache.length > 0 || stfuLogActiveStreamsCache.size > 0;
     if (
       hostEnv.mode === 'live-debian' ||
       Boolean(process.env.DVSWITCH_MMDVM_LOG_DIR) ||
-      parsed.filesScanned.length > 0
+      parsed.filesScanned.length > 0 ||
+      hasStfuData
     ) {
-      state.heard = parsed.heard;
-      liveLogActiveStreams = parsed.activeStreams;
+      const mergedHeard = [...parsed.heard, ...stfuLogHeardCache];
+      mergedHeard.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+      state.heard = mergedHeard.slice(0, 100);
+
+      const mergedActive = new Map<string, LiveLogActiveStream>(parsed.activeStreams);
+      for (const [bridgeId, stream] of stfuLogActiveStreamsCache.entries()) {
+        mergedActive.set(bridgeId, stream);
+      }
+      liveLogActiveStreams = mergedActive;
     }
   } catch {
     // Non-fatal if /var/log/mmdvm is temporarily unreadable
