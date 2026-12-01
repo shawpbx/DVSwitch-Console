@@ -153,7 +153,22 @@ export function getP25InstancePorts(
   };
 }
 
-export function generateP25GatewayTemplateUnit(): string {
+export function getDmrLocalPort(
+  bridge: BridgeConfig,
+  allBridges?: BridgeConfig[]
+): number {
+  const dmrList = (allBridges ?? []).filter((b) => b.mode === 'DMR');
+  const idx = Math.max(0, dmrList.findIndex((b) => b.id === bridge.id));
+  return 62032 + idx * 2;
+}
+
+export function generateP25GatewayTemplateUnit(
+  binaryPath = '/opt/P25Gateway/P25Gateway'
+): string {
+  const safeBin =
+    binaryPath === '/usr/local/bin/P25Gateway' || binaryPath === '/usr/bin/P25Gateway'
+      ? binaryPath
+      : '/opt/P25Gateway/P25Gateway';
   return `[Unit]
 Description=DVSwitch P25Gateway Multi-Instance (%i)
 After=network-online.target
@@ -162,7 +177,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/P25Gateway
-ExecStart=/opt/P25Gateway/P25Gateway /opt/P25Gateway/P25Gateway-%i.ini
+ExecStart=${safeBin} /opt/P25Gateway/P25Gateway-%i.ini
 Restart=on-failure
 RestartSec=3
 
@@ -291,13 +306,16 @@ export function resolveBridgeStation(
   location: string;
 } {
   const callsign = (bridge?.callsignOverride?.trim() || station.callsign || 'N0CALL').toUpperCase();
-  const dmrId =
+  const rawDmrId =
     bridge?.dmrIdOverride?.replace(/\D/g, '') ||
     station.dmrId?.replace(/\D/g, '') ||
     '1234567';
+  const dmrId = rawDmrId.length >= 9 ? rawDmrId.slice(0, 7) : rawDmrId;
+  const embeddedSuffix = rawDmrId.length >= 9 ? rawDmrId.slice(7, 9) : '';
   const nxdnId = (station.nxdnId ?? '').replace(/\D/g, '').slice(0, 7);
   const rawSuffix =
     bridge?.repeaterSuffixOverride?.replace(/\D/g, '') ||
+    embeddedSuffix ||
     station.repeaterSuffix?.replace(/\D/g, '') ||
     '01';
   const repeaterSuffix = rawSuffix.padStart(2, '0').slice(0, 2);
@@ -652,6 +670,7 @@ NAC=293
 Enable=${p25Bridge ? 1 : 0}
 GatewayAddress=127.0.0.1
 GatewayPort=42020
+LocalAddress=127.0.0.1
 LocalPort=32010
 Debug=0
 
@@ -680,6 +699,7 @@ export function generateMmdvmBridgeInstanceIni(
   const resolved = resolveBridgeStation(station, bridge);
   const ysfPorts = getYsfInstancePorts(bridge, allBridges);
   const p25Ports = getP25InstancePorts(bridge, allBridges);
+  const dmrLocalPort = getDmrLocalPort(bridge, allBridges);
 
   const isDmr = bridge.mode === 'DMR';
   const isYsf = bridge.mode === 'YSF';
@@ -739,7 +759,7 @@ Enable=${isDmr ? 1 : 0}
 Address=${isDmr ? bridge.masterAddress : '3102.master.brandmeister.network'}
 Port=${isDmr ? bridge.masterPort : 62031}
 Jitter=${bridge.jitterBufferMs || 360}
-Local=62032
+Local=${isDmr ? dmrLocalPort : 62032}
 Password=${isDmr ? resolveDmrNetworkPassword(station, bridge) : resolveDmrNetworkPassword(station)}
 Slot1=0
 Slot2=1
@@ -775,6 +795,7 @@ NAC=293
 Enable=${isP25 ? 1 : 0}
 GatewayAddress=127.0.0.1
 GatewayPort=${isP25 ? p25Ports.localPort : 42020}
+LocalAddress=127.0.0.1
 LocalPort=${isP25 ? p25Ports.rptPort : 32010}
 Debug=0
 
@@ -990,6 +1011,7 @@ export function generateP25GatewayInstanceIni(
 Callsign=${resolved.callsign}
 RptAddress=127.0.0.1
 RptPort=${ports.rptPort}
+LocalAddress=127.0.0.1
 LocalPort=${ports.localPort}
 Daemon=0
 
@@ -1015,7 +1037,7 @@ HostsFile2=/var/lib/mmdvm/private_P25Hosts.txt
 ReloadTime=60
 ParrotAddress=127.0.0.1
 ParrotPort=42011
-${tgLabel ? `; Reflector: ${tgLabel}\n` : ''}${startupTg ? `Startup=${startupTg}` : '# Startup=10200'}
+${tgLabel ? `; Reflector: ${tgLabel}\n` : ''}${startupTg ? `Startup=${startupTg}\nStatic=${startupTg}` : '# Startup=10200\n# Static=10200'}
 InactivityTimeout=0
 Debug=0
 
@@ -1042,6 +1064,7 @@ export function generateP25GatewayIni(
 Callsign=${resolved.callsign}
 RptAddress=127.0.0.1
 RptPort=32010
+LocalAddress=127.0.0.1
 LocalPort=42020
 Daemon=0
 
@@ -1067,7 +1090,7 @@ HostsFile2=/var/lib/mmdvm/private_P25Hosts.txt
 ReloadTime=60
 ParrotAddress=127.0.0.1
 ParrotPort=42011
-${startupTg ? `Startup=${startupTg}` : '# Startup=10200'}
+${startupTg ? `Startup=${startupTg}\nStatic=${startupTg}` : '# Startup=10200\n# Static=10200'}
 InactivityTimeout=0
 Debug=0
 

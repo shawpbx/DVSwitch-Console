@@ -197,11 +197,67 @@ function BridgeAudioMonitorPanel({
 
         const reader = res.body.getReader();
         let carryByte: number | null = null;
-        nextPlayTimeRef.current = ctx.currentTime + 0.06;
+        let pendingChunks: Float32Array[] = [];
+        let pendingSamples = 0;
+        let flushTimer: number | null = null;
+        nextPlayTimeRef.current = ctx.currentTime + 0.05;
+
+        const schedulePcmSamples = (merged: Float32Array) => {
+          if (cancelled || !gainNodeRef.current || merged.length === 0) return;
+          if (ctx.state === 'suspended') {
+            void ctx.resume().catch(() => {});
+          }
+
+          // Always resample 8kHz PCM to the browser's native AudioContext sampleRate for universal compatibility
+          const ratio = ctx.sampleRate / 8000;
+          const outLen = Math.max(1, Math.round(merged.length * ratio));
+          const audioBuffer = ctx.createBuffer(1, outLen, ctx.sampleRate);
+          const outCh = audioBuffer.getChannelData(0);
+          if (Math.abs(ratio - 1) < 0.001) {
+            outCh.set(merged);
+          } else {
+            for (let i = 0; i < outLen; i++) {
+              const srcPos = i / ratio;
+              const idx0 = Math.min(merged.length - 1, Math.floor(srcPos));
+              const idx1 = Math.min(merged.length - 1, idx0 + 1);
+              const frac = srcPos - idx0;
+              outCh[i] = merged[idx0] * (1 - frac) + merged[idx1] * frac;
+            }
+          }
+
+          const now = ctx.currentTime;
+          if (nextPlayTimeRef.current < now + 0.005 || nextPlayTimeRef.current > now + 0.5) {
+            nextPlayTimeRef.current = now + 0.05;
+          }
+
+          const source = ctx.createBufferSource();
+          source.buffer = audioBuffer;
+          source.connect(gainNodeRef.current);
+          source.start(nextPlayTimeRef.current);
+          nextPlayTimeRef.current += audioBuffer.duration;
+        };
+
+        const flushPending = () => {
+          if (flushTimer !== null) {
+            window.clearTimeout(flushTimer);
+            flushTimer = null;
+          }
+          if (pendingSamples === 0) return;
+          const merged = new Float32Array(pendingSamples);
+          let offset = 0;
+          for (const chunk of pendingChunks) {
+            merged.set(chunk, offset);
+            offset += chunk.length;
+          }
+          pendingChunks = [];
+          pendingSamples = 0;
+          schedulePcmSamples(merged);
+        };
 
         while (!cancelled) {
           const { done, value } = await reader.read();
           if (done) {
+            flushPending();
             if (!cancelled) {
               setMonitorStatus('error');
               setMonitorError(
@@ -241,44 +297,23 @@ function BridgeAudioMonitorPanel({
           }
           const rms = Math.sqrt(sumSq / sampleCount);
 
-          // Ignore completely silent sync/keepalive frames without triggering playback glitching
+          // Ignore completely silent initial sync frame without triggering playback glitching
           if (rms < 1e-6) {
             continue;
           }
 
-          let audioBuffer: AudioBuffer;
-          try {
-            audioBuffer = ctx.createBuffer(1, sampleCount, 8000);
-            audioBuffer.getChannelData(0).set(samples);
-          } catch {
-            // Fallback linear resample to native AudioContext sample rate if 8kHz createBuffer is unsupported
-            const ratio = ctx.sampleRate / 8000;
-            const outLen = Math.max(1, Math.round(sampleCount * ratio));
-            audioBuffer = ctx.createBuffer(1, outLen, ctx.sampleRate);
-            const outCh = audioBuffer.getChannelData(0);
-            for (let i = 0; i < outLen; i++) {
-              const srcPos = i / ratio;
-              const idx0 = Math.min(sampleCount - 1, Math.floor(srcPos));
-              const idx1 = Math.min(sampleCount - 1, idx0 + 1);
-              const frac = srcPos - idx0;
-              outCh[i] = samples[idx0] * (1 - frac) + samples[idx1] * frac;
-            }
-          }
+          pendingChunks.push(samples);
+          pendingSamples += sampleCount;
 
-          if (ctx.state === 'suspended') {
-            await ctx.resume().catch(() => {});
+          // Play every >= 320 samples (40ms @ 8kHz), or flush after 45ms so tail syllables play cleanly
+          if (pendingSamples >= 320) {
+            flushPending();
+          } else if (flushTimer === null) {
+            flushTimer = window.setTimeout(() => {
+              flushTimer = null;
+              flushPending();
+            }, 45);
           }
-
-          const now = ctx.currentTime;
-          if (nextPlayTimeRef.current < now + 0.005 || nextPlayTimeRef.current > now + 0.45) {
-            nextPlayTimeRef.current = now + 0.06;
-          }
-
-          const source = ctx.createBufferSource();
-          source.buffer = audioBuffer;
-          source.connect(gainNodeRef.current);
-          source.start(nextPlayTimeRef.current);
-          nextPlayTimeRef.current += audioBuffer.duration;
 
           setRxVoiceFrames((prev) => prev + 1);
           setMonitorStatus('receiving');
@@ -288,6 +323,10 @@ function BridgeAudioMonitorPanel({
           receivingTimerRef.current = window.setTimeout(() => {
             if (!cancelled) setMonitorStatus('listening');
           }, 500);
+        }
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer);
+          flushTimer = null;
         }
       } catch (err) {
         if (!cancelled && (err as Error).name !== 'AbortError') {

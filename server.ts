@@ -179,6 +179,143 @@ function resolveMd380EmuBinaryPath(): string {
   return '/usr/bin/md380-emu';
 }
 
+function resolveP25GatewayBinaryPath(): string {
+  if (fs.existsSync('/opt/P25Gateway/P25Gateway')) return '/opt/P25Gateway/P25Gateway';
+  if (fs.existsSync('/usr/local/bin/P25Gateway')) return '/usr/local/bin/P25Gateway';
+  if (fs.existsSync('/usr/bin/P25Gateway')) return '/usr/bin/P25Gateway';
+  return '/opt/P25Gateway/P25Gateway';
+}
+
+function findDvswitchScript(): string | null {
+  const candidates = [
+    '/opt/MMDVM_Bridge/dvswitch.sh',
+    '/opt/Analog_Bridge/dvswitch.sh',
+    '/usr/local/sbin/dvswitch.sh',
+    '/usr/bin/dvswitch.sh',
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function findAbInfoFileForBridge(bridge: BridgeConfig): string | null {
+  const directCandidates = [
+    `/tmp/ABInfo_${bridge.usrpRxPort}.json`,
+    `/tmp/ABInfo_${bridge.usrpTxPort}.json`,
+    `/tmp/ABInfo_${bridge.tlvRxPort}.json`,
+  ];
+  for (const candidate of directCandidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  try {
+    const tmpFiles = fs
+      .readdirSync('/tmp')
+      .filter((f) => /^ABInfo_.*\.json$/i.test(f));
+    for (const file of tmpFiles) {
+      const fullPath = path.join('/tmp', file);
+      try {
+        const parsed = JSON.parse(fs.readFileSync(fullPath, 'utf8')) as {
+          tlv?: { tx_port?: number | string; rx_port?: number | string };
+          usrp?: { tx_port?: number | string; rx_port?: number | string };
+        };
+        const tlvRx = Number(parsed?.tlv?.rx_port);
+        const tlvTx = Number(parsed?.tlv?.tx_port);
+        const usrpRx = Number(parsed?.usrp?.rx_port);
+        const usrpTx = Number(parsed?.usrp?.tx_port);
+        if (
+          tlvRx === bridge.tlvRxPort ||
+          tlvTx === bridge.tlvTxPort ||
+          usrpRx === bridge.usrpRxPort ||
+          usrpTx === bridge.usrpTxPort
+        ) {
+          return fullPath;
+        }
+      } catch {
+        // Ignore malformed or transient ABInfo file
+      }
+    }
+  } catch {
+    // Non-fatal if /tmp cannot be scanned
+  }
+  return null;
+}
+
+function readLiveAnalogBridgeUsrpPorts(bridge: BridgeConfig): number[] {
+  const ports: number[] = [];
+  const candidates = [
+    `/opt/Analog_Bridge/${getAnalogBridgeFileName(bridge)}`,
+    '/opt/Analog_Bridge/Analog_Bridge.ini',
+  ];
+  for (const iniPath of candidates) {
+    try {
+      if (!fs.existsSync(iniPath)) continue;
+      const content = fs.readFileSync(iniPath, 'utf8');
+      const usrpSection = content.match(/\[USRP\]([\s\S]*?)(?:\n\[|$)/i);
+      if (!usrpSection) continue;
+      const txMatch = usrpSection[1].match(/^\s*txPort\s*=\s*(\d+)/im);
+      const rxMatch = usrpSection[1].match(/^\s*rxPort\s*=\s*(\d+)/im);
+      if (txMatch) {
+        const p = Number(txMatch[1]);
+        if (Number.isInteger(p) && p > 0 && p <= 65535) ports.push(p);
+      }
+      if (rxMatch) {
+        const p = Number(rxMatch[1]);
+        if (Number.isInteger(p) && p > 0 && p <= 65535) ports.push(p);
+      }
+      // Prefer the bridge-specific INI if it yielded ports
+      if (ports.length > 0) break;
+    } catch {
+      // Non-fatal
+    }
+  }
+  return ports;
+}
+
+async function ensureModeHostFilesReady(mode: BridgeConfig['mode']): Promise<void> {
+  if (hostEnv.mode !== 'live-debian' || !hostEnv.configWritable) return;
+  try {
+    fs.mkdirSync('/var/log/mmdvm', { recursive: true });
+    fs.mkdirSync('/var/lib/mmdvm', { recursive: true });
+    fs.mkdirSync('/var/lib/dvswitch', { recursive: true });
+  } catch {
+    // Non-fatal
+  }
+
+  const ensureHostFile = async (
+    dirMode: 'DMR' | 'YSF' | 'P25' | 'NXDN',
+    livePath: string,
+    privatePath?: string
+  ) => {
+    try {
+      const needsHostFile =
+        !fs.existsSync(livePath) || fs.statSync(livePath).size < 50;
+      if (needsHostFile) {
+        await getHostDirectory(dirMode, false);
+      }
+      if (privatePath && !fs.existsSync(privatePath)) {
+        fs.writeFileSync(privatePath, `# Private ${dirMode} Hosts\n`, 'utf8');
+      }
+    } catch (err) {
+      appendLog(
+        'mmdvm_bridge.service',
+        'WARN',
+        `Host file readiness check for ${dirMode} (${livePath}): ${(err as Error).message}`
+      );
+    }
+  };
+
+  if (mode === 'P25') {
+    await ensureHostFile('P25', '/var/lib/mmdvm/P25Hosts.txt', '/var/lib/mmdvm/private_P25Hosts.txt');
+  } else if (mode === 'YSF') {
+    await ensureHostFile('YSF', '/var/lib/mmdvm/YSFHosts.txt', '/var/lib/mmdvm/private_YSFHosts.txt');
+  } else if (mode === 'DMR') {
+    await ensureHostFile('DMR', '/var/lib/mmdvm/DMR_Hosts.txt');
+  } else if (mode === 'NXDN') {
+    await ensureHostFile('NXDN', '/var/lib/mmdvm/NXDNHosts.txt', '/var/lib/mmdvm/private_NXDNHosts.txt');
+  }
+}
+
 function isAllowedSystemdUnit(unit: string): boolean {
   if (ALLOWED_SYSTEMD_UNITS.has(unit)) return true;
   return /^(?:analog_bridge|mmdvm_bridge|ysfgateway|p25gateway|md380-emu)@[a-z0-9_-]{1,32}\.service$/.test(unit);
@@ -1595,6 +1732,13 @@ function provisionBridgeInstanceFiles(
   const writeShared = options?.writeSharedConfigs !== false;
 
   if (isLive) {
+    try {
+      fs.mkdirSync('/var/log/mmdvm', { recursive: true });
+      fs.mkdirSync('/var/lib/mmdvm', { recursive: true });
+      fs.mkdirSync('/var/lib/dvswitch', { recursive: true });
+    } catch {
+      // Non-fatal
+    }
     safeWriteFileInDir('/opt/Analog_Bridge', abFile, abContent, writtenFiles, warnings);
     if (options?.writePrimaryAnalogIni) {
       safeWriteFileInDir('/opt/Analog_Bridge', 'Analog_Bridge.ini', abContent, writtenFiles, warnings);
@@ -1667,7 +1811,7 @@ function provisionBridgeInstanceFiles(
       safeWriteFileInDir(
         '/etc/systemd/system',
         'p25gateway@.service',
-        generateP25GatewayTemplateUnit(),
+        generateP25GatewayTemplateUnit(resolveP25GatewayBinaryPath()),
         writtenFiles,
         warnings
       );
@@ -1754,7 +1898,7 @@ function provisionBridgeInstanceFiles(
       safeWriteFileInDir(
         DEPLOYED_CONFIG_DIR,
         'p25gateway@.service',
-        generateP25GatewayTemplateUnit(),
+        generateP25GatewayTemplateUnit(resolveP25GatewayBinaryPath()),
         writtenFiles,
         warnings
       );
@@ -1824,6 +1968,7 @@ async function startBridgeInstanceServices(bridge: BridgeConfig): Promise<string
   const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
 
   if (isLive) {
+    await ensureModeHostFilesReady(bridge.mode);
     try {
       await execFileAsync('systemctl', ['daemon-reload']);
     } catch {
@@ -1979,6 +2124,84 @@ function sendUdpCommand(port: number, payload: string, host = '127.0.0.1'): Prom
   });
 }
 
+async function runDvswitchTuneForBridge(
+  bridge: BridgeConfig,
+  cleanTg: string,
+  attempt = 1
+): Promise<boolean> {
+  if (hostEnv.mode !== 'live-debian') return false;
+  const unit = getAnalogBridgeUnitName(bridge);
+  const dvswitchBin = findDvswitchScript();
+  if (!dvswitchBin) {
+    appendLog(
+      unit,
+      'WARN',
+      `dvswitch.sh not found in /opt/MMDVM_Bridge, /opt/Analog_Bridge, or /usr/local/sbin — cannot send live tune "${cleanTg}"`
+    );
+    return false;
+  }
+
+  const abInfoPath = findAbInfoFileForBridge(bridge);
+  if (!abInfoPath && attempt < 2) {
+    // Analog_Bridge may still be initializing and writing /tmp/ABInfo_<port>.json; retry once
+    setTimeout(() => {
+      void runDvswitchTuneForBridge(bridge, cleanTg, attempt + 1);
+    }, 3000);
+    return false;
+  }
+
+  const env = abInfoPath ? { ...process.env, ABINFO: abInfoPath } : process.env;
+  try {
+    const { stdout, stderr } = await execFileAsync(dvswitchBin, ['tune', cleanTg], {
+      env,
+      timeout: 8000,
+    });
+    const detail = [stdout.trim(), stderr.trim()].filter(Boolean).join(' | ');
+    appendLog(
+      unit,
+      'INFO',
+      `Executed ${path.basename(dvswitchBin)} tune ${cleanTg} (${abInfoPath ? path.basename(abInfoPath) : 'default ABInfo'})${detail ? ` — ${detail.slice(0, 180)}` : ''}`
+    );
+    return true;
+  } catch (err) {
+    const e = err as Error & { stderr?: string; stdout?: string };
+    const detail = (e.stderr || e.stdout || e.message || '').trim().slice(0, 200);
+    appendLog(
+      unit,
+      'WARN',
+      `dvswitch.sh tune ${cleanTg} failed (${abInfoPath ? path.basename(abInfoPath) : 'no ABInfo'}): ${detail}`
+    );
+    if (attempt < 2) {
+      setTimeout(() => {
+        void runDvswitchTuneForBridge(bridge, cleanTg, attempt + 1);
+      }, 3000);
+    }
+    return false;
+  }
+}
+
+function scheduleBridgeAutoTune(bridge: BridgeConfig): void {
+  if (hostEnv.mode !== 'live-debian' || !bridge.enabled) return;
+  const tg = bridge.talkgroup?.trim();
+  if (!tg) return;
+
+  if (bridge.mode === 'YSF') {
+    setTimeout(() => {
+      void tuneLiveBridgeTarget(bridge, tg);
+    }, 700);
+  } else if (bridge.mode === 'DMR') {
+    // Wait ~3s so MMDVM_Bridge completes BrandMeister login and Analog_Bridge writes /tmp/ABInfo_<port>.json
+    setTimeout(() => {
+      void runDvswitchTuneForBridge(bridge, tg, 1);
+    }, 3000);
+  } else if (bridge.mode === 'P25') {
+    // P25Gateway already links via Startup= & Static=; sync Analog_Bridge txTg after services settle
+    setTimeout(() => {
+      void runDvswitchTuneForBridge(bridge, tg, 1);
+    }, 2000);
+  }
+}
+
 async function tuneLiveBridgeTarget(bridge: BridgeConfig, cleanTg: string): Promise<void> {
   if (hostEnv.mode !== 'live-debian') return;
 
@@ -2011,10 +2234,8 @@ async function tuneLiveBridgeTarget(bridge: BridgeConfig, cleanTg: string): Prom
       }
       return;
     }
-    if (fallbackTuneArg && fs.existsSync('/opt/MMDVM_Bridge/dvswitch.sh')) {
-      execFile('/opt/MMDVM_Bridge/dvswitch.sh', ['tune', fallbackTuneArg], () => {
-        // Best effort async tune
-      });
+    if (fallbackTuneArg) {
+      await runDvswitchTuneForBridge(bridge, fallbackTuneArg, 1);
     }
     return;
   }
@@ -2022,6 +2243,7 @@ async function tuneLiveBridgeTarget(bridge: BridgeConfig, cleanTg: string): Prom
   if (bridge.mode === 'P25') {
     const p25Unit = getP25GatewayUnitName(bridge);
     const p25InstanceIniPath = `/opt/P25Gateway/${getP25GatewayFileName(bridge)}`;
+    await ensureModeHostFilesReady('P25');
     if (hostEnv.configWritable) {
       try {
         fs.mkdirSync('/opt/P25Gateway', { recursive: true });
@@ -2032,7 +2254,7 @@ async function tuneLiveBridgeTarget(bridge: BridgeConfig, cleanTg: string): Prom
         );
         fs.writeFileSync(
           '/etc/systemd/system/p25gateway@.service',
-          generateP25GatewayTemplateUnit(),
+          generateP25GatewayTemplateUnit(resolveP25GatewayBinaryPath()),
           'utf8'
         );
         fs.writeFileSync(
@@ -2050,18 +2272,7 @@ async function tuneLiveBridgeTarget(bridge: BridgeConfig, cleanTg: string): Prom
       }
     }
 
-    // Also update Analog_Bridge live txTg via dvswitch.sh if available
-    if (fs.existsSync('/opt/MMDVM_Bridge/dvswitch.sh')) {
-      const abInfoCandidate = `/tmp/ABInfo_${bridge.usrpTxPort}.json`;
-      const env = fs.existsSync(abInfoCandidate)
-        ? { ...process.env, ABINFO: abInfoCandidate }
-        : process.env;
-      execFile('/opt/MMDVM_Bridge/dvswitch.sh', ['tune', cleanTg], { env }, () => {
-        // Best effort async tune
-      });
-    }
-
-    // Restart per-instance p25gateway@<slug>.service so P25Gateway links cleanly to the new Startup TG
+    // Restart per-instance p25gateway@<slug>.service so P25Gateway links cleanly to the new Startup/Static TG
     const targetUnit = fs.existsSync(p25InstanceIniPath) ? p25Unit : 'p25gateway.service';
     try {
       await execFileAsync('systemctl', ['daemon-reload']);
@@ -2074,22 +2285,34 @@ async function tuneLiveBridgeTarget(bridge: BridgeConfig, cleanTg: string): Prom
       }
       await execFileAsync('systemctl', ['enable', '--now', targetUnit]);
       await execFileAsync('systemctl', ['restart', targetUnit]);
-      appendLog(targetUnit, 'INFO', `Reloaded ${targetUnit} for P25 reflector/TG ${cleanTg}`);
+      appendLog(targetUnit, 'INFO', `Reloaded ${targetUnit} for P25 reflector/TG ${cleanTg} (Startup+Static)`);
     } catch (err) {
       appendLog(targetUnit, 'WARN', `Failed to reload ${targetUnit}: ${(err as Error).message}`);
     }
+
+    // Update Analog_Bridge live txTg via dvswitch.sh with exact matched ABInfo file
+    await runDvswitchTuneForBridge(bridge, cleanTg, 1);
     return;
   }
 
-  if (fs.existsSync('/opt/MMDVM_Bridge/dvswitch.sh')) {
-    const abInfoCandidate = `/tmp/ABInfo_${bridge.usrpTxPort}.json`;
-    const env = fs.existsSync(abInfoCandidate)
-      ? { ...process.env, ABINFO: abInfoCandidate }
-      : process.env;
-    execFile('/opt/MMDVM_Bridge/dvswitch.sh', ['tune', cleanTg], { env }, () => {
-      // Best effort async tune
-    });
+  // DMR / NXDN / D-STAR: sync txTg/exportTG in INI files and send live tune via dvswitch.sh with matched ABInfo
+  if (hostEnv.configWritable) {
+    try {
+      fs.writeFileSync(
+        `/opt/Analog_Bridge/${getAnalogBridgeFileName(bridge)}`,
+        generateAnalogBridgeIni(state.station, bridge),
+        'utf8'
+      );
+      fs.writeFileSync(
+        `/opt/MMDVM_Bridge/${getDvswitchInstanceFileName(bridge)}`,
+        generateDvswitchInstanceIni(state.station, bridge),
+        'utf8'
+      );
+    } catch {
+      // Non-fatal
+    }
   }
+  await runDvswitchTuneForBridge(bridge, cleanTg, 1);
 }
 
 async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<DeployConfigResult> {
@@ -2827,7 +3050,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
   const md380TemplateUnitContent = generateMd380EmuTemplateUnit(resolveMd380EmuBinaryPath());
   const mmdvmTemplateUnitContent = generateMmdvmBridgeTemplateUnit();
   const ysfTemplateUnitContent = generateYsfGatewayTemplateUnit();
-  const p25TemplateUnitContent = generateP25GatewayTemplateUnit();
+  const p25TemplateUnitContent = generateP25GatewayTemplateUnit(resolveP25GatewayBinaryPath());
   const managedAslNodeNumbers = getAllStarNodes(state.allstar).map((n) => n.nodeNumber);
   const localAslContent = generateLocalAslRptConf(
     state.station,
@@ -3148,12 +3371,19 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         }
       }
       if (enabledP25Bridges.length > 0) {
+        await ensureModeHostFilesReady('P25');
         // Stop legacy single-instance p25gateway.service so per-instance p25gateway@<slug>.service owns UDP 42010/42020/32010
         try {
           await execFileAsync('systemctl', ['disable', '--now', 'p25gateway.service']);
         } catch {
           // Already stopped/disabled
         }
+      }
+      if (enabledYsfBridges.length > 0) {
+        await ensureModeHostFilesReady('YSF');
+      }
+      if (enabledBridges.some((b) => b.mode === 'DMR')) {
+        await ensureModeHostFilesReady('DMR');
       }
       for (const unit of unitsToRestart) {
         try {
@@ -3171,13 +3401,9 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         }
       }
 
-      // Auto-link any enabled YSF bridges via each instance's UDP remote command port
-      for (const enabledYsfBridge of enabledYsfBridges) {
-        if (enabledYsfBridge.talkgroup?.trim()) {
-          setTimeout(() => {
-            void tuneLiveBridgeTarget(enabledYsfBridge, enabledYsfBridge.talkgroup.trim());
-          }, 700);
-        }
+      // Auto-link enabled YSF, DMR, and P25 bridges after services start
+      for (const enabledBridge of enabledBridges) {
+        scheduleBridgeAutoTune(enabledBridge);
       }
     } else {
       for (const unit of unitsToRestart) {
@@ -3295,7 +3521,7 @@ interface LiveTapTelemetry {
 
 const liveTapTelemetry = new Map<string, LiveTapTelemetry>();
 
-// Passive Linux AF_PACKET USRP voice tap (SOCK_DGRAM ETH_P_IP: works across lo, eth0, wlan0, wg0, tun0 with zero port conflicts)
+// Passive Linux AF_PACKET USRP voice tap (SOCK_DGRAM ETH_P_ALL: captures BOTH TX and RX across lo, eth0, wlan0, wg0, tun0 with zero port conflicts)
 const USRP_AUDIO_TAP_PYTHON = `
 import socket, struct, sys
 
@@ -3316,8 +3542,8 @@ for _b in range(256):
     _sample -= 0x84
     ULAW_TABLE.append(-_sample if _sign else _sample)
 
-# AF_PACKET + SOCK_DGRAM + ETH_P_IP (0x0800): kernel strips Ethernet/VLAN/L2 headers automatically
-sock = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x0800))
+# AF_PACKET + SOCK_DGRAM + ETH_P_ALL (0x0003): kernel strips L2 headers AND delivers both TX (PACKET_OUTGOING) and RX (PACKET_HOST)
+sock = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x0003))
 try:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
 except OSError:
@@ -3327,39 +3553,55 @@ sys.stderr.write("READY\\n")
 sys.stderr.flush()
 
 out = sys.stdout.buffer
+logged_first = False
 seen = []
 seen_set = set()
 
 while True:
-    pkt, _addr = sock.recvfrom(65535)
+    pkt, addr = sock.recvfrom(65535)
     if len(pkt) < 28:
         continue
-    ver_ihl = pkt[0]
-    if (ver_ihl >> 4) != 4:
+    # On Linux loopback (lo), every packet appears twice (PACKET_OUTGOING=4 and PACKET_HOST=0); skip outgoing copy on lo
+    if addr and len(addr) >= 3 and addr[0] == 'lo' and addr[2] == 4:
         continue
-    ihl = (ver_ihl & 0x0F) * 4
-    if ihl < 20 or len(pkt) < ihl + 8:
+
+    ver = pkt[0] >> 4
+    if ver == 4:
+        ihl = (pkt[0] & 0x0F) * 4
+        if ihl < 20 or len(pkt) < ihl + 8:
+            continue
+        if pkt[9] != 17:
+            continue
+        udp_off = ihl
+    elif ver == 6:
+        if len(pkt) < 48 or pkt[6] != 17:
+            continue
+        udp_off = 40
+    else:
         continue
-    if pkt[9] != 17:
-        continue
-    udp_off = ihl
+
     src_port, dst_port, udp_len = struct.unpack('!HHH', pkt[udp_off:udp_off + 6])
     if dst_port not in ports and src_port not in ports:
         continue
     payload_off = udp_off + 8
     payload_end = len(pkt) if udp_len == 0 else min(len(pkt), udp_off + udp_len)
     payload_len = payload_end - payload_off
-    if payload_len < 32:
+    if payload_len < 34:
         continue
     if pkt[payload_off:payload_off + 4] != b'USRP':
         continue
-    seq, _mem, _keyup, _tg, ptype = struct.unpack('!IIIII', pkt[payload_off + 4:payload_off + 24])
-    if ptype == 0:
-        # USRP_TYPE_VOICE: 320 bytes = 160 samples of 8kHz 16-bit signed little-endian PCM
-        if payload_len < 352:
+
+    seq = struct.unpack('!I', pkt[payload_off + 4:payload_off + 8])[0]
+    ptype_be = struct.unpack('!I', pkt[payload_off + 20:payload_off + 24])[0]
+    ptype_le = struct.unpack('<I', pkt[payload_off + 20:payload_off + 24])[0]
+
+    if ptype_be == 0 or ptype_le == 0:
+        # USRP_TYPE_VOICE: 8kHz 16-bit signed little-endian PCM (normally 320 bytes = 160 samples)
+        pcm_len = min(320, ((payload_len - 32) // 2) * 2)
+        if pcm_len < 2:
             continue
-        pcm = pkt[payload_off + 32:payload_off + 352]
-    elif ptype == 6:
+        pcm = pkt[payload_off + 32:payload_off + 32 + pcm_len]
+    elif ptype_be == 6 or ptype_le == 6:
         # USRP_TYPE_VOICE_ULAW: 160 bytes G.711 u-law -> 320 bytes s16le PCM
         if payload_len < 192:
             continue
@@ -3368,14 +3610,21 @@ while True:
     else:
         continue
 
-    # Deduplicate loopback TX/RX duplicate captures without dropping single-direction packets
-    key = (src_port, dst_port, seq, pcm[:16])
-    if key in seen_set:
-        continue
-    seen.append(key)
-    seen_set.add(key)
-    if len(seen) > 64:
-        seen_set.discard(seen.pop(0))
+    # Lightweight dedupe for bridged/bonded interfaces without ever dropping consecutive unique frames
+    if addr and addr[0] != 'lo':
+        key = (src_port, dst_port, seq, pcm[:12])
+        if key in seen_set:
+            continue
+        seen.append(key)
+        seen_set.add(key)
+        if len(seen) > 32:
+            seen_set.discard(seen.pop(0))
+
+    if not logged_first:
+        logged_first = True
+        iface = addr[0] if addr else 'unknown'
+        sys.stderr.write(f"FIRST_PKT iface={iface} {src_port}->{dst_port} ptype={ptype_le if ptype_le in (0, 6) else ptype_be} pcm={len(pcm)}\\n")
+        sys.stderr.flush()
 
     try:
         out.write(pcm)
@@ -6482,10 +6731,8 @@ async function startServer() {
           // Non-fatal if Asterisk is not currently running
         }
       }
-      if (provision.isLive && newBridge.mode === 'YSF' && newBridge.talkgroup?.trim()) {
-        setTimeout(() => {
-          void tuneLiveBridgeTarget(newBridge, newBridge.talkgroup.trim());
-        }, 700);
+      if (provision.isLive) {
+        scheduleBridgeAutoTune(newBridge);
       }
     }
 
@@ -6642,6 +6889,9 @@ async function startServer() {
         'INFO',
         `${!existing.enabled ? 'Enabled' : 'Reloaded'} Analog_Bridge-${newSlug} services: ${startedUnits.join(', ')}`
       );
+      if (provision.isLive) {
+        scheduleBridgeAutoTune(updated);
+      }
     }
 
     syncAnalogBridgeServices();
@@ -6797,7 +7047,8 @@ async function startServer() {
       return;
     }
 
-    const ports = Array.from(new Set([bridge.usrpRxPort, bridge.usrpTxPort]))
+    const diskUsrpPorts = readLiveAnalogBridgeUsrpPorts(bridge);
+    const ports = Array.from(new Set([bridge.usrpRxPort, bridge.usrpTxPort, ...diskUsrpPorts]))
       .filter((p) => Number.isInteger(p) && p > 0 && p <= 65535)
       .map(String);
 
@@ -6805,6 +7056,9 @@ async function startServer() {
       res.status(400).json({ error: 'Bridge has no valid USRP UDP ports configured' });
       return;
     }
+
+    req.setTimeout(0);
+    res.setTimeout(0);
 
     const child = spawn('python3', ['-u', '-c', USRP_AUDIO_TAP_PYTHON, ...ports], {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -6826,6 +7080,7 @@ async function startServer() {
       res.setHeader('X-Audio-Format', 'pcm_s16le');
       res.setHeader('X-Audio-Sample-Rate', '8000');
       res.setHeader('X-Audio-Source', 'live-usrp-tap');
+      res.setHeader('X-Audio-Ports', ports.join(','));
       res.flushHeaders();
       // Send a single 20ms silent sync frame so browser/proxy streaming fetch resolves immediately
       res.write(Buffer.alloc(320));
@@ -6860,14 +7115,26 @@ async function startServer() {
 
     child.stderr.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8');
-      if (!headersSent && text.includes('READY')) {
-        clearTimeout(readyTimer);
-        beginStream();
-        const extra = text.replace(/READY\r?\n?/g, '');
-        if (extra.trim()) stderrBuf += extra;
-        return;
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (line === 'READY') {
+          if (!headersSent) {
+            clearTimeout(readyTimer);
+            beginStream();
+          }
+          continue;
+        }
+        if (line.startsWith('FIRST_PKT ')) {
+          appendLog(
+            getAnalogBridgeUnitName(bridge),
+            'INFO',
+            `Audio Monitor captured USRP voice stream (${line.slice(10)})`
+          );
+          continue;
+        }
+        stderrBuf += `${line}\n`;
       }
-      stderrBuf += text;
     });
 
     child.on('error', (err) => {
@@ -7976,7 +8243,7 @@ WantedBy=multi-user.target
       case 'p25gateway@.service': {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.setHeader('Content-Disposition', 'attachment; filename="p25gateway@.service"');
-        res.send(generateP25GatewayTemplateUnit());
+        res.send(generateP25GatewayTemplateUnit(resolveP25GatewayBinaryPath()));
         return;
       }
       case 'p25gateway-instance.ini': {
