@@ -2282,55 +2282,110 @@ async function runDvswitchTuneForBridge(
   }
 }
 
-async function waitForDmrMasterLogin(
-  bridge: BridgeConfig,
-  maxWaitMs = 15000
-): Promise<boolean> {
-  if (hostEnv.mode !== 'live-debian') return false;
+let usrpKerchunkSeq = (Math.floor(Date.now() / 1000) & 0xffff) + 100;
+
+function readMmdvmInstanceLogTail(bridge: BridgeConfig, maxBytes = 16384): string {
   const slug = getBridgeInstanceSlug(bridge);
   const prefix = `MMDVM_Bridge_${slug}-`;
-  const startedAt = Date.now();
   const logDirs = Array.from(new Set([MMDVM_LOG_DIR, '/var/log/mmdvm']));
-
-  const findLatestLogTail = (): string => {
-    for (const dir of logDirs) {
+  for (const dir of logDirs) {
+    try {
+      if (!fs.existsSync(dir)) continue;
+      const files = fs
+        .readdirSync(dir)
+        .filter((f) => f.startsWith(prefix) && f.endsWith('.log'))
+        .sort()
+        .reverse();
+      if (files.length === 0) continue;
+      const full = path.join(dir, files[0]);
+      const stat = fs.statSync(full);
+      const readLen = Math.min(stat.size, maxBytes);
+      const fd = fs.openSync(full, 'r');
       try {
-        if (!fs.existsSync(dir)) continue;
-        const files = fs
-          .readdirSync(dir)
-          .filter((f) => f.startsWith(prefix) && f.endsWith('.log'))
-          .sort()
-          .reverse();
-        if (files.length === 0) continue;
-        const full = path.join(dir, files[0]);
-        const stat = fs.statSync(full);
-        if (stat.mtimeMs < startedAt - 12000) continue;
-        const readLen = Math.min(stat.size, 8192);
-        const fd = fs.openSync(full, 'r');
-        try {
-          const buf = Buffer.alloc(readLen);
-          fs.readSync(fd, buf, 0, readLen, Math.max(0, stat.size - readLen));
-          return buf.toString('utf8');
-        } finally {
-          fs.closeSync(fd);
-        }
-      } catch {
-        // Ignore transient log read error
+        const buf = Buffer.alloc(readLen);
+        fs.readSync(fd, buf, 0, readLen, Math.max(0, stat.size - readLen));
+        return buf.toString('utf8');
+      } finally {
+        fs.closeSync(fd);
       }
+    } catch {
+      // Ignore transient log read error
     }
-    return '';
-  };
+  }
+  return '';
+}
+
+function parseMmdvmLogLineTimestampMs(line: string): number | null {
+  // MMDVM_Bridge logs UTC timestamps: "M: 2026-12-01 21:20:05.123 ..."
+  const match = line.match(/^[A-Z]:\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)/);
+  if (!match) return null;
+  const parsed = Date.parse(`${match[1]}T${match[2]}Z`);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function getMmdvmLinesSince(bridge: BridgeConfig, sinceMs: number): string[] {
+  const tail = readMmdvmInstanceLogTail(bridge);
+  if (!tail) return [];
+  const threshold = sinceMs - 3000;
+  return tail.split(/\r?\n/).filter((line) => {
+    const ts = parseMmdvmLogLineTimestampMs(line);
+    return ts !== null && ts >= threshold;
+  });
+}
+
+async function waitForDmrMasterLogin(
+  bridge: BridgeConfig,
+  maxWaitMs = 18000,
+  sinceMs = Date.now() - 4000
+): Promise<{ loggedIn: boolean; authFailed: boolean }> {
+  if (hostEnv.mode !== 'live-debian') return { loggedIn: false, authFailed: false };
+  const startedAt = Date.now();
+  const mmdvmUnit = getMmdvmBridgeUnitName(bridge);
 
   while (Date.now() - startedAt < maxWaitMs) {
-    const tail = findLatestLogTail();
-    if (/Logged into the master successfully/i.test(tail)) {
-      // Allow BrandMeister ~1.2s after RPTC ACK before sending the initial TG Group Call keyup
-      await new Promise((r) => setTimeout(r, 1200));
-      return true;
+    const recentLines = getMmdvmLinesSince(bridge, sinceMs);
+    for (let i = recentLines.length - 1; i >= 0; i--) {
+      const line = recentLines[i];
+      if (/Logged into the master successfully/i.test(line)) {
+        // Allow BrandMeister ~1.5s after RPTC ACK before sending the initial TG Group Call keyup
+        await new Promise((r) => setTimeout(r, 1500));
+        return { loggedIn: true, authFailed: false };
+      }
+      if (/Login to the master has failed/i.test(line)) {
+        appendLog(
+          mmdvmUnit,
+          'ERROR',
+          `BrandMeister master login failed (${bridge.masterAddress}) — verify your SelfCare Hotspot Security password and unique Node Suffix`
+        );
+        return { loggedIn: false, authFailed: true };
+      }
     }
     await new Promise((r) => setTimeout(r, 750));
   }
-  return false;
+  return { loggedIn: false, authFailed: false };
+}
+
+function hasDmrRfVoiceHeaderSince(
+  bridge: BridgeConfig,
+  sinceMs: number,
+  targetTg: string
+): boolean {
+  const numericTg = targetTg.replace(/\D/g, '');
+  const recentLines = getMmdvmLinesSince(bridge, sinceMs);
+  return recentLines.some((line) => {
+    if (!/received RF voice header/i.test(line)) return false;
+    return !numericTg || line.includes(`TG ${numericTg}`);
+  });
+}
+
+async function waitForAbInfoReady(bridge: BridgeConfig, maxWaitMs = 6000): Promise<string | null> {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < maxWaitMs) {
+    const found = findAbInfoFileForBridge(bridge);
+    if (found) return found;
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  return findAbInfoFileForBridge(bridge);
 }
 
 async function sendUsrpPttKerchunk(bridge: BridgeConfig, targetTg: string): Promise<void> {
@@ -2341,11 +2396,11 @@ async function sendUsrpPttKerchunk(bridge: BridgeConfig, targetTg: string): Prom
   const rxPort = bridge.usrpRxPort;
   if (!Number.isInteger(rxPort) || rxPort <= 0 || rxPort > 65535) return;
 
-  // Send a 1000ms (50 frames x 20ms) low-level (-54 dBFS) USRP voice burst + 5 unkey frames to Analog_Bridge [USRP] rxPort.
-  // Using talkgroup=0 matches real chan_usrp packets so Analog_Bridge transmits using its configured/tuned txTg on TS2,
-  // causing MMDVM_Bridge to send a full DMR Group Call voice header + frames + terminator so BrandMeister activates the TG.
+  // Send a 1200ms (60 frames x 20ms) low-level (-60 dBFS, 400 Hz in-band) USRP voice burst + 5 unkey frames
+  // to Analog_Bridge [USRP] rxPort. talkgroup=0 matches real chan_usrp so Analog_Bridge transmits on its
+  // active txTg/txTs, causing MMDVM_Bridge to send a full DMR Group Call header + frames + terminator.
   const socket = dgram.createSocket('udp4');
-  const sendFrame = (seq: number, keyup: number) =>
+  const sendFrame = (seq: number, keyup: number, frameIdx: number) =>
     new Promise<void>((resolve) => {
       const pkt = Buffer.alloc(352);
       pkt.write('USRP', 0, 4, 'ascii');
@@ -2357,9 +2412,10 @@ async function sendUsrpPttKerchunk(bridge: BridgeConfig, targetTg: string): Prom
       pkt.writeUInt32BE(0, 24);
       pkt.writeUInt32BE(0, 28);
       if (keyup) {
-        // Subtle -54 dBFS comfort dither so AGC/vocoder always produces valid AMBE frames
+        // Subtle -60 dBFS 400 Hz in-band comfort tone so voice bandpass + md380-emu always encode valid AMBE frames
+        const baseSample = frameIdx * 160;
         for (let s = 0; s < 160; s++) {
-          const sample = ((seq + s) & 1) === 0 ? 48 : -48;
+          const sample = Math.round(Math.sin((2 * Math.PI * 400 * (baseSample + s)) / 8000) * 32);
           pkt.writeInt16LE(sample, 32 + s * 2);
         }
       }
@@ -2367,18 +2423,20 @@ async function sendUsrpPttKerchunk(bridge: BridgeConfig, targetTg: string): Prom
     });
 
   try {
-    for (let i = 1; i <= 50; i++) {
-      await sendFrame(i, 1);
+    for (let i = 0; i < 60; i++) {
+      usrpKerchunkSeq = (usrpKerchunkSeq + 1) >>> 0;
+      await sendFrame(usrpKerchunkSeq, 1, i);
       await new Promise((r) => setTimeout(r, 20));
     }
-    for (let i = 51; i <= 55; i++) {
-      await sendFrame(i, 0);
+    for (let i = 0; i < 5; i++) {
+      usrpKerchunkSeq = (usrpKerchunkSeq + 1) >>> 0;
+      await sendFrame(usrpKerchunkSeq, 0, 0);
       await new Promise((r) => setTimeout(r, 20));
     }
     appendLog(
       getAnalogBridgeUnitName(bridge),
       'INFO',
-      `Sent 1.0s USRP PTT keyup to 127.0.0.1:${rxPort} to activate ${bridge.mode} TG ${numericTg} on master`
+      `Sent 1.2s USRP PTT keyup to 127.0.0.1:${rxPort} to activate ${bridge.mode} TG ${numericTg} on master`
     );
   } catch (err) {
     appendLog(
@@ -2395,7 +2453,66 @@ async function sendUsrpPttKerchunk(bridge: BridgeConfig, targetTg: string): Prom
   }
 }
 
-function scheduleBridgeAutoTune(bridge: BridgeConfig): void {
+async function activateDmrTalkgroupWithVerify(
+  bridge: BridgeConfig,
+  tg: string,
+  options?: { waitForLogin?: boolean; sinceMs?: number }
+): Promise<void> {
+  if (hostEnv.mode !== 'live-debian') return;
+  const abUnit = getAnalogBridgeUnitName(bridge);
+  const mmdvmUnit = getMmdvmBridgeUnitName(bridge);
+  const sinceMs = options?.sinceMs ?? Date.now() - 4000;
+
+  if (options?.waitForLogin) {
+    const login = await waitForDmrMasterLogin(bridge, 18000, sinceMs);
+    if (login.authFailed) return;
+    if (!login.loggedIn) {
+      appendLog(
+        mmdvmUnit,
+        'WARN',
+        `MMDVM_Bridge did not log BrandMeister master login within 18s (${bridge.masterAddress}) — attempting TG ${tg} activation anyway`
+      );
+    }
+  }
+
+  await waitForAbInfoReady(bridge, 6000);
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const tuned = await runDvswitchTuneForBridge(bridge, tg, attempt);
+    if (!tuned && attempt === 1) {
+      await new Promise((r) => setTimeout(r, 2500));
+      await runDvswitchTuneForBridge(bridge, tg, 2);
+    }
+    await new Promise((r) => setTimeout(r, 400));
+    const kerchunkStart = Date.now();
+    await sendUsrpPttKerchunk(bridge, tg);
+    await new Promise((r) => setTimeout(r, 2500));
+    if (hasDmrRfVoiceHeaderSince(bridge, kerchunkStart, tg)) {
+      appendLog(
+        mmdvmUnit,
+        'INFO',
+        `Verified DMR RF voice header to TG ${tg} in MMDVM_Bridge log (BrandMeister talkgroup activated)`
+      );
+      return;
+    }
+    if (attempt === 1) {
+      appendLog(
+        abUnit,
+        'WARN',
+        `MMDVM_Bridge did not log DMR RF voice header for TG ${tg} after attempt 1 — retrying tune & keyup`
+      );
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  }
+
+  appendLog(
+    abUnit,
+    'WARN',
+    `No DMR RF voice header for TG ${tg} observed in MMDVM_Bridge log after 2 keyups — check systemctl status ${getMd380EmuUnitName(bridge)} ${abUnit} ${mmdvmUnit}`
+  );
+}
+
+function scheduleBridgeAutoTune(bridge: BridgeConfig, sinceMs = Date.now() - 4000): void {
   if (hostEnv.mode !== 'live-debian' || !bridge.enabled) return;
   const tg = bridge.talkgroup?.trim();
   if (!tg) return;
@@ -2405,17 +2522,7 @@ function scheduleBridgeAutoTune(bridge: BridgeConfig): void {
       void tuneLiveBridgeTarget(bridge, tg);
     }, 700);
   } else if (bridge.mode === 'DMR') {
-    // Wait until MMDVM_Bridge logs BrandMeister login (up to 15s) and Analog_Bridge writes /tmp/ABInfo_<port>.json
-    void (async () => {
-      await waitForDmrMasterLogin(bridge, 15000);
-      const tuned = await runDvswitchTuneForBridge(bridge, tg, 1);
-      if (!tuned) {
-        await new Promise((r) => setTimeout(r, 3200));
-        await runDvswitchTuneForBridge(bridge, tg, 2);
-      }
-      await new Promise((r) => setTimeout(r, 350));
-      await sendUsrpPttKerchunk(bridge, tg);
-    })();
+    void activateDmrTalkgroupWithVerify(bridge, tg, { waitForLogin: true, sinceMs });
   } else if (bridge.mode === 'P25') {
     // P25Gateway already links via Startup= & Static=; sync Analog_Bridge txTg after services settle
     setTimeout(() => {
@@ -2534,10 +2641,10 @@ async function tuneLiveBridgeTarget(bridge: BridgeConfig, cleanTg: string): Prom
       // Non-fatal
     }
   }
-  await runDvswitchTuneForBridge(bridge, cleanTg, 1);
   if (bridge.mode === 'DMR') {
-    await new Promise((r) => setTimeout(r, 350));
-    await sendUsrpPttKerchunk(bridge, cleanTg);
+    await activateDmrTalkgroupWithVerify(bridge, cleanTg, { waitForLogin: false });
+  } else {
+    await runDvswitchTuneForBridge(bridge, cleanTg, 1);
   }
 }
 
@@ -3621,6 +3728,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
       if (enabledBridges.some((b) => b.mode === 'DMR')) {
         await ensureModeHostFilesReady('DMR');
       }
+      const restartStartedAt = Date.now();
       for (const unit of unitsToRestart) {
         try {
           if (unit === 'asterisk.service') {
@@ -3639,7 +3747,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
 
       // Auto-link enabled YSF, DMR, and P25 bridges after services start
       for (const enabledBridge of enabledBridges) {
-        scheduleBridgeAutoTune(enabledBridge);
+        scheduleBridgeAutoTune(enabledBridge, restartStartedAt);
       }
     } else {
       for (const unit of unitsToRestart) {
@@ -7008,6 +7116,7 @@ async function startServer() {
 
     let startedUnits: string[] = [];
     if (newBridge.enabled) {
+      const startTs = Date.now();
       startedUnits = await startBridgeInstanceServices(newBridge);
       if (provision.isLive && state.installer.installLocalAllStarLink && isLocalAslBridge(newBridge)) {
         try {
@@ -7017,7 +7126,7 @@ async function startServer() {
         }
       }
       if (provision.isLive) {
-        scheduleBridgeAutoTune(newBridge);
+        scheduleBridgeAutoTune(newBridge, startTs);
       }
     }
 
@@ -7149,16 +7258,25 @@ async function startServer() {
       !existing.enabled ||
       oldSlug !== newSlug ||
       existing.mode !== updated.mode ||
+      existing.ambeMode !== updated.ambeMode ||
       existing.vocoderEngine !== updated.vocoderEngine ||
       existing.vocoderPort !== updated.vocoderPort ||
       existing.tlvRxPort !== updated.tlvRxPort ||
       existing.tlvTxPort !== updated.tlvTxPort ||
       existing.usrpRxPort !== updated.usrpRxPort ||
       existing.usrpTxPort !== updated.usrpTxPort ||
+      existing.usrpHost !== updated.usrpHost ||
+      existing.aslTargetMode !== updated.aslTargetMode ||
       existing.talkgroup !== updated.talkgroup ||
+      existing.timeslot !== updated.timeslot ||
+      existing.colorCode !== updated.colorCode ||
       existing.masterAddress !== updated.masterAddress ||
       existing.masterPort !== updated.masterPort ||
-      existing.masterPassword !== updated.masterPassword;
+      existing.masterPassword !== updated.masterPassword ||
+      existing.jitterBufferMs !== updated.jitterBufferMs ||
+      existing.repeaterSuffixOverride !== updated.repeaterSuffixOverride ||
+      existing.dmrIdOverride !== updated.dmrIdOverride ||
+      existing.callsignOverride !== updated.callsignOverride;
 
     if (!updated.enabled) {
       const stoppedUnits = await stopBridgeInstanceServices(updated);
@@ -7168,6 +7286,7 @@ async function startServer() {
         `Disabled Analog_Bridge-${newSlug} and stopped services: ${stoppedUnits.join(', ')}`
       );
     } else if (serviceConfigChanged) {
+      const restartTs = Date.now();
       const startedUnits = await startBridgeInstanceServices(updated);
       appendLog(
         getAnalogBridgeUnitName(updated),
@@ -7175,7 +7294,7 @@ async function startServer() {
         `${!existing.enabled ? 'Enabled' : 'Reloaded'} Analog_Bridge-${newSlug} services: ${startedUnits.join(', ')}`
       );
       if (provision.isLive) {
-        scheduleBridgeAutoTune(updated);
+        scheduleBridgeAutoTune(updated, restartTs);
       }
     }
 

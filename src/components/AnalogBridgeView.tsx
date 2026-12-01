@@ -1321,7 +1321,7 @@ export function AnalogBridgeView({
                     </button>
                   </div>
 
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                     <div>
                       <label htmlFor="bm-server-select" className="block text-xs text-[#94A3B8]">
                         BrandMeister Server (<span className="font-mono text-[#CBD5E1]">Address=</span>)
@@ -1391,7 +1391,7 @@ export function AnalogBridgeView({
 
                     <div>
                       <label htmlFor="bridge-bm-password" className="block text-xs text-[#94A3B8]">
-                        BrandMeister Password (<span className="font-mono text-[#CBD5E1]">MMDVM_Bridge.ini [DMR Network] Password=</span>)
+                        BrandMeister Password (<span className="font-mono text-[#CBD5E1]">Password=</span>)
                       </label>
                       <div className="relative mt-1.5">
                         <input
@@ -1405,7 +1405,7 @@ export function AnalogBridgeView({
                               masterPassword: e.target.value.replace(/[\r\n]/g, '').slice(0, 128),
                             })
                           }
-                          placeholder="BrandMeister SelfCare Hotspot Security password"
+                          placeholder="SelfCare Hotspot Security password"
                           className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] py-2 pl-3 pr-9 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
                         />
                         <button
@@ -1418,8 +1418,38 @@ export function AnalogBridgeView({
                         </button>
                       </div>
                       <p className="mt-1 text-[11px] text-[#64748B]">
-                        Written to <span className="font-mono text-[#94A3B8]">[DMR Network] Password=</span> in this bridge&apos;s{' '}
-                        <span className="font-mono text-[#94A3B8]">MMDVM_Bridge.ini</span>. Leave blank to use default <span className="font-mono">passw0rd</span>.
+                        Written to <span className="font-mono text-[#94A3B8]">[DMR Network] Password=</span>. Leave blank for <span className="font-mono">passw0rd</span>.
+                      </p>
+                    </div>
+
+                    <div>
+                      <label htmlFor="bridge-bm-node-suffix" className="block text-xs text-[#94A3B8]">
+                        Node Suffix (<span className="font-mono text-[#CBD5E1]">ESSID 01–99</span>)
+                      </label>
+                      <div className="mt-1.5 flex items-center gap-2">
+                        <input
+                          id="bridge-bm-node-suffix"
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={2}
+                          value={effectiveDraft.repeaterSuffixOverride ?? ''}
+                          placeholder={station.repeaterSuffix || '01'}
+                          onChange={(e) =>
+                            setDraft({
+                              ...effectiveDraft,
+                              repeaterSuffixOverride:
+                                e.target.value.replace(/\D/g, '').slice(0, 2) || undefined,
+                            })
+                          }
+                          className="w-20 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                        />
+                        <div className="flex-1 rounded-md border border-[#1E2734] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#38BDF8] tabular-nums">
+                          Id={(effectiveDraft.dmrIdOverride || station.dmrId || '1234567').replace(/\D/g, '').slice(0, 7)}
+                          {(effectiveDraft.repeaterSuffixOverride || station.repeaterSuffix || '01').padStart(2, '0')}
+                        </div>
+                      </div>
+                      <p className="mt-1 text-[11px] text-[#64748B]">
+                        Must be unique per BrandMeister connection (blank uses Station ID suffix <span className="font-mono text-[#94A3B8]">{station.repeaterSuffix || '01'}</span>).
                       </p>
                     </div>
                   </div>
@@ -2097,7 +2127,7 @@ export function AnalogBridgeView({
               <div>
                 <label className="block text-xs text-[#94A3B8]">Effective repeaterID</label>
                 <div className="mt-1.5 rounded-md border border-[#1E2734] bg-[#0D1219] px-3 py-2 font-mono text-xs text-[#38BDF8] tabular-nums">
-                  {effectiveDraft.dmrIdOverride || station.dmrId}
+                  {(effectiveDraft.dmrIdOverride || station.dmrId || '1234567').replace(/\D/g, '').slice(0, 7)}
                   {(effectiveDraft.repeaterSuffixOverride || station.repeaterSuffix || '01').padStart(2, '0')}
                 </div>
               </div>

@@ -628,19 +628,23 @@ FileRoot=MMDVM_Bridge
 
 [DMR]
 Enable=${dmrBridge ? 1 : 0}
-ColorCode=${dmrBridge ? dmrBridge.colorCode : 1}
+ColorCode=${dmrBridge ? dmrBridge.colorCode || 1 : 1}
 EmbeddedLCOnly=1
 DumpTAData=0
+CallHang=10
+ModeHang=3
 
 [DMR Network]
 Enable=${dmrBridge ? 1 : 0}
+Type=Direct
 Address=${dmrBridge ? dmrBridge.masterAddress : '3102.master.brandmeister.network'}
 Port=${dmrBridge ? dmrBridge.masterPort : 62031}
 Jitter=${dmrBridge ? dmrBridge.jitterBufferMs : 360}
 Local=62032
 Password=${resolveDmrNetworkPassword(station, dmrBridge)}
-Slot1=0
-Slot2=1
+Slot1=${dmrBridge?.timeslot === 1 ? 1 : 0}
+Slot2=${dmrBridge?.timeslot === 1 ? 0 : 1}
+ModeHang=3
 Debug=0
 
 [System Fusion]
@@ -753,19 +757,23 @@ FileRoot=MMDVM_Bridge_${slug}
 
 [DMR]
 Enable=${isDmr ? 1 : 0}
-ColorCode=1
+ColorCode=${isDmr ? bridge.colorCode || 1 : 1}
 EmbeddedLCOnly=1
 DumpTAData=0
+CallHang=10
+ModeHang=3
 
 [DMR Network]
 Enable=${isDmr ? 1 : 0}
+Type=Direct
 Address=${isDmr ? bridge.masterAddress : '3102.master.brandmeister.network'}
 Port=${isDmr ? bridge.masterPort : 62031}
 Jitter=${bridge.jitterBufferMs || 360}
 Local=${isDmr ? dmrLocalPort : 62032}
 Password=${isDmr ? resolveDmrNetworkPassword(station, bridge) : resolveDmrNetworkPassword(station)}
-Slot1=0
-Slot2=1
+Slot1=${isDmr && bridge.timeslot === 1 ? 1 : 0}
+Slot2=${isDmr && bridge.timeslot === 1 ? 0 : 1}
+ModeHang=3
 Debug=0
 
 [System Fusion]
