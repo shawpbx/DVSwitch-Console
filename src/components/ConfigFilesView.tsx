@@ -379,7 +379,10 @@ export function ConfigFilesView({
         targetPath: '/etc/systemd/system/md380-emu@.service',
         description: 'Systemd template unit launching a dedicated md380-emu vocoder port per Analog_Bridge instance',
         downloadHref: '/api/config/md380-emu@.service',
-        content: generateMd380EmuTemplateUnit(),
+        content: generateMd380EmuTemplateUnit(
+          '/opt/md380-emu/md380-emu',
+          installer.architecture === 'armhf' ? '' : '/opt/md380-emu/qemu-arm-static'
+        ),
       },
       {
         id: 'ysfgateway-unit',

@@ -248,9 +248,22 @@ MD380_EMU_PORT=${port}
 `;
 }
 
-export function generateMd380EmuTemplateUnit(binaryPath = '/usr/bin/md380-emu'): string {
+export function generateMd380EmuTemplateUnit(
+  binaryPath = '/opt/md380-emu/md380-emu',
+  qemuWrapper = '/opt/md380-emu/qemu-arm-static'
+): string {
   const safeBin =
-    binaryPath === '/opt/md380-emu/md380-emu' ? '/opt/md380-emu/md380-emu' : '/usr/bin/md380-emu';
+    binaryPath === '/usr/bin/md380-emu' ? '/usr/bin/md380-emu' : '/opt/md380-emu/md380-emu';
+  const safeQemu =
+    qemuWrapper === '/opt/md380-emu/qemu-arm-static' ||
+    qemuWrapper === '/usr/bin/qemu-arm-static' ||
+    qemuWrapper === '/usr/bin/qemu-arm'
+      ? qemuWrapper
+      : '';
+  const workDirLine =
+    safeBin === '/opt/md380-emu/md380-emu' ? 'WorkingDirectory=/opt/md380-emu\n' : '';
+  const execCmd = safeQemu ? `${safeQemu} ${safeBin}` : safeBin;
+
   return `[Unit]
 Description=DVSwitch md380-emu Software Vocoder Multi-Instance (%i)
 After=network-online.target
@@ -258,9 +271,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-Environment=MD380_EMU_PORT=2470
+${workDirLine}Environment=MD380_EMU_PORT=2470
 EnvironmentFile=-/etc/default/md380-emu-%i
-ExecStart=${safeBin} -S \${MD380_EMU_PORT}
+ExecStart=${execCmd} -S \${MD380_EMU_PORT}
 Restart=on-failure
 RestartSec=3
 
@@ -2490,9 +2503,20 @@ cat > /etc/systemd/system/p25gateway@.service << 'EOF'
 ${p25GatewayTemplateUnit.trimEnd()}
 EOF
 
-MD380_BIN="/usr/bin/md380-emu"
-if [[ ! -x "\${MD380_BIN}" && -x /opt/md380-emu/md380-emu ]]; then
-  MD380_BIN="/opt/md380-emu/md380-emu"
+MD380_BIN="/opt/md380-emu/md380-emu"
+if [[ ! -x "\${MD380_BIN}" && -x /usr/bin/md380-emu ]]; then
+  MD380_BIN="/usr/bin/md380-emu"
+fi
+MD380_QEMU=""
+HOST_MACH="$(uname -m)"
+if [[ "\${HOST_MACH}" != arm* ]]; then
+  if [[ -x /opt/md380-emu/qemu-arm-static ]]; then
+    MD380_QEMU="/opt/md380-emu/qemu-arm-static "
+  elif [[ -x /usr/bin/qemu-arm-static ]]; then
+    MD380_QEMU="/usr/bin/qemu-arm-static "
+  elif [[ -x /usr/bin/qemu-arm ]]; then
+    MD380_QEMU="/usr/bin/qemu-arm "
+  fi
 fi
 cat > /etc/systemd/system/md380-emu@.service << EOF
 [Unit]
@@ -2502,9 +2526,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+WorkingDirectory=/opt/md380-emu
 Environment=MD380_EMU_PORT=2470
 EnvironmentFile=-/etc/default/md380-emu-%i
-ExecStart=\${MD380_BIN} -S \\\${MD380_EMU_PORT}
+ExecStart=\${MD380_QEMU}\${MD380_BIN} -S \\\${MD380_EMU_PORT}
 Restart=on-failure
 RestartSec=3
 

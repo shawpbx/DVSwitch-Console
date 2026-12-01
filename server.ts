@@ -175,10 +175,26 @@ function isSafeSlug(slug: string): boolean {
   return /^[a-z0-9_-]{1,32}$/.test(slug);
 }
 
-function resolveMd380EmuBinaryPath(): string {
-  if (fs.existsSync('/usr/bin/md380-emu')) return '/usr/bin/md380-emu';
-  if (fs.existsSync('/opt/md380-emu/md380-emu')) return '/opt/md380-emu/md380-emu';
-  return '/usr/bin/md380-emu';
+function resolveMd380EmuCommand(): { binaryPath: string; qemuWrapper: string } {
+  const binaryPath = fs.existsSync('/opt/md380-emu/md380-emu')
+    ? '/opt/md380-emu/md380-emu'
+    : fs.existsSync('/usr/bin/md380-emu')
+    ? '/usr/bin/md380-emu'
+    : '/opt/md380-emu/md380-emu';
+
+  // On 32-bit ARM (armhf), md380-emu executes natively without QEMU.
+  // On amd64 / arm64 (Debian 13 Trixie), invoke it explicitly via qemu-arm-static so it never fails with Exec format error.
+  if (process.arch === 'arm') {
+    return { binaryPath, qemuWrapper: '' };
+  }
+  const qemuWrapper = fs.existsSync('/opt/md380-emu/qemu-arm-static')
+    ? '/opt/md380-emu/qemu-arm-static'
+    : fs.existsSync('/usr/bin/qemu-arm-static')
+    ? '/usr/bin/qemu-arm-static'
+    : fs.existsSync('/usr/bin/qemu-arm')
+    ? '/usr/bin/qemu-arm'
+    : '/opt/md380-emu/qemu-arm-static';
+  return { binaryPath, qemuWrapper };
 }
 
 function resolveP25GatewayBinaryPath(): string {
@@ -1863,11 +1879,12 @@ function provisionBridgeInstanceFiles(
     );
 
     if (bridge.vocoderEngine === 'md380-emu') {
+      const md380Cmd = resolveMd380EmuCommand();
       safeWriteFileInDir('/etc/default', md380EnvFile, md380EnvContent, writtenFiles, warnings);
       safeWriteFileInDir(
         '/etc/systemd/system',
         'md380-emu@.service',
-        generateMd380EmuTemplateUnit(resolveMd380EmuBinaryPath()),
+        generateMd380EmuTemplateUnit(md380Cmd.binaryPath, md380Cmd.qemuWrapper),
         writtenFiles,
         warnings
       );
@@ -1964,11 +1981,12 @@ function provisionBridgeInstanceFiles(
       warnings
     );
     if (bridge.vocoderEngine === 'md380-emu') {
+      const md380Cmd = resolveMd380EmuCommand();
       safeWriteFileInDir(DEPLOYED_CONFIG_DIR, md380EnvFile, md380EnvContent, writtenFiles, warnings);
       safeWriteFileInDir(
         DEPLOYED_CONFIG_DIR,
         'md380-emu@.service',
-        generateMd380EmuTemplateUnit(resolveMd380EmuBinaryPath()),
+        generateMd380EmuTemplateUnit(md380Cmd.binaryPath, md380Cmd.qemuWrapper),
         writtenFiles,
         warnings
       );
@@ -2316,18 +2334,34 @@ function readMmdvmInstanceLogTail(bridge: BridgeConfig, maxBytes = 16384): strin
 }
 
 function parseMmdvmLogLineTimestampMs(line: string): number | null {
-  // MMDVM_Bridge logs UTC timestamps: "M: 2026-12-01 21:20:05.123 ..."
-  const match = line.match(/^[A-Z]:\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)/);
+  // Matches both direct log file lines ("M: 2026-12-01 21:20:05.123 ...")
+  // and journalctl lines ("Dec 01 ... MMDVM_Bridge[2566]: M: 2026-12-01 21:20:05.123 ...")
+  const match = line.match(/(?:^|\s)[A-Z]:\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)/);
   if (!match) return null;
   const parsed = Date.parse(`${match[1]}T${match[2]}Z`);
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function getMmdvmLinesSince(bridge: BridgeConfig, sinceMs: number): string[] {
-  const tail = readMmdvmInstanceLogTail(bridge);
-  if (!tail) return [];
+async function getMmdvmLinesSince(bridge: BridgeConfig, sinceMs: number): Promise<string[]> {
+  let raw = readMmdvmInstanceLogTail(bridge);
+  if (hostEnv.mode === 'live-debian') {
+    try {
+      const unit = getMmdvmBridgeUnitName(bridge);
+      const { stdout } = await execFileAsync(
+        'journalctl',
+        ['-u', unit, '-n', '50', '--no-pager'],
+        { timeout: 3000 }
+      );
+      if (stdout) {
+        raw = raw ? `${raw}\n${stdout}` : stdout;
+      }
+    } catch {
+      // Fall back to file log tail only
+    }
+  }
+  if (!raw) return [];
   const threshold = sinceMs - 3000;
-  return tail.split(/\r?\n/).filter((line) => {
+  return raw.split(/\r?\n/).filter((line) => {
     const ts = parseMmdvmLogLineTimestampMs(line);
     return ts !== null && ts >= threshold;
   });
@@ -2343,7 +2377,7 @@ async function waitForDmrMasterLogin(
   const mmdvmUnit = getMmdvmBridgeUnitName(bridge);
 
   while (Date.now() - startedAt < maxWaitMs) {
-    const recentLines = getMmdvmLinesSince(bridge, sinceMs);
+    const recentLines = await getMmdvmLinesSince(bridge, sinceMs);
     for (let i = recentLines.length - 1; i >= 0; i--) {
       const line = recentLines[i];
       if (/Logged into the master successfully/i.test(line)) {
@@ -2365,17 +2399,50 @@ async function waitForDmrMasterLogin(
   return { loggedIn: false, authFailed: false };
 }
 
-function hasDmrRfVoiceHeaderSince(
+async function hasDmrTxCompletedSince(
   bridge: BridgeConfig,
   sinceMs: number,
   targetTg: string
-): boolean {
+): Promise<{ completed: boolean; txStuckOn: boolean }> {
   const numericTg = targetTg.replace(/\D/g, '');
-  const recentLines = getMmdvmLinesSince(bridge, sinceMs);
-  return recentLines.some((line) => {
-    if (!/received RF voice header/i.test(line)) return false;
-    return !numericTg || line.includes(`TG ${numericTg}`);
-  });
+  const recentLines = await getMmdvmLinesSince(bridge, sinceMs);
+  let sawBeginForTg = false;
+  let sawTxOff = false;
+  let sawTxOn = false;
+  let sawRfHeader = false;
+  let sawTune = false;
+
+  for (const line of recentLines) {
+    if (/DMR,\s+TX state = ON/i.test(line)) {
+      sawTxOn = true;
+      sawTxOff = false;
+    }
+    if (/DMR,\s+TX state = OFF/i.test(line)) {
+      sawTxOff = true;
+    }
+    if (
+      /DMR,\s+Begin TX:/i.test(line) &&
+      (!numericTg || new RegExp(`\\bdst=${numericTg}\\b`).test(line))
+    ) {
+      sawBeginForTg = true;
+    }
+    if (
+      /received RF voice header/i.test(line) &&
+      (!numericTg || line.includes(`TG ${numericTg}`))
+    ) {
+      sawRfHeader = true;
+    }
+    if (
+      /DMR,\s+Tune:/i.test(line) &&
+      (!numericTg || new RegExp(`\\btg=${numericTg}\\b`).test(line))
+    ) {
+      sawTune = true;
+    }
+  }
+
+  const txStuckOn = sawTxOn && !sawTxOff;
+  const completed = (sawBeginForTg && sawTxOff) || sawRfHeader || (sawTune && !txStuckOn && sawTxOff);
+  return { completed, txStuckOn };
 }
 
 async function waitForAbInfoReady(bridge: BridgeConfig, maxWaitMs = 6000): Promise<string | null> {
@@ -2487,11 +2554,12 @@ async function activateDmrTalkgroupWithVerify(
     const kerchunkStart = Date.now();
     await sendUsrpPttKerchunk(bridge, tg);
     await new Promise((r) => setTimeout(r, 2500));
-    if (hasDmrRfVoiceHeaderSince(bridge, kerchunkStart, tg)) {
+    const status = await hasDmrTxCompletedSince(bridge, kerchunkStart, tg);
+    if (status.completed) {
       appendLog(
         mmdvmUnit,
         'INFO',
-        `Verified DMR RF voice header to TG ${tg} in MMDVM_Bridge log (BrandMeister talkgroup activated)`
+        `Verified completed DMR TX (Begin TX -> TX state = OFF) to TG ${tg} in MMDVM_Bridge log (BrandMeister talkgroup activated)`
       );
       return;
     }
@@ -2499,7 +2567,9 @@ async function activateDmrTalkgroupWithVerify(
       appendLog(
         abUnit,
         'WARN',
-        `MMDVM_Bridge did not log DMR RF voice header for TG ${tg} after attempt 1 — retrying tune & keyup`
+        status.txStuckOn
+          ? `MMDVM_Bridge entered TX state = ON without TX state = OFF for TG ${tg} (md380-emu vocoder may be stalled) — retrying tune & keyup`
+          : `MMDVM_Bridge did not complete DMR TX for TG ${tg} after attempt 1 — retrying tune & keyup`
       );
       await new Promise((r) => setTimeout(r, 2000));
     }
@@ -2508,7 +2578,7 @@ async function activateDmrTalkgroupWithVerify(
   appendLog(
     abUnit,
     'WARN',
-    `No DMR RF voice header for TG ${tg} observed in MMDVM_Bridge log after 2 keyups — check systemctl status ${getMd380EmuUnitName(bridge)} ${abUnit} ${mmdvmUnit}`
+    `No completed DMR TX for TG ${tg} observed in MMDVM_Bridge log after 2 keyups — check systemctl status ${getMd380EmuUnitName(bridge)} ${abUnit} ${mmdvmUnit}`
   );
 }
 
@@ -3385,7 +3455,11 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
   const mmdvmContent = generateMmdvmBridgeIni(state.station, state.bridges);
   const dvswitchContent = generateDvswitchIni(state.bridges);
   const templateUnitContent = generateAnalogBridgeTemplateUnit();
-  const md380TemplateUnitContent = generateMd380EmuTemplateUnit(resolveMd380EmuBinaryPath());
+  const md380Cmd = resolveMd380EmuCommand();
+  const md380TemplateUnitContent = generateMd380EmuTemplateUnit(
+    md380Cmd.binaryPath,
+    md380Cmd.qemuWrapper
+  );
   const mmdvmTemplateUnitContent = generateMmdvmBridgeTemplateUnit();
   const ysfTemplateUnitContent = generateYsfGatewayTemplateUnit();
   const p25TemplateUnitContent = generateP25GatewayTemplateUnit(resolveP25GatewayBinaryPath());
@@ -8621,9 +8695,10 @@ WantedBy=multi-user.target
         return;
       }
       case 'md380-emu@.service': {
+        const md380Cmd = resolveMd380EmuCommand();
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.setHeader('Content-Disposition', 'attachment; filename="md380-emu@.service"');
-        res.send(generateMd380EmuTemplateUnit(resolveMd380EmuBinaryPath()));
+        res.send(generateMd380EmuTemplateUnit(md380Cmd.binaryPath, md380Cmd.qemuWrapper));
         return;
       }
       case 'md380-emu-instance.env': {
