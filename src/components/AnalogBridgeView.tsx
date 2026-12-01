@@ -66,6 +66,14 @@ const STATIC_MODE_REFLECTORS: Partial<Record<DigitalMode, ReflectorOption[]>> = 
     { id: '31665', name: 'TGIF Main', description: 'TGIF Network TG 31665', startupValue: '31665' },
     { id: '9990', name: 'Parrot Echo Test', description: 'Private/Echo Test TG 9990', startupValue: '9990' },
   ],
+  STFU: [
+    { id: '91', name: 'Worldwide', description: 'BrandMeister TG 91 (ODMRTP)', startupValue: '91' },
+    { id: '3100', name: 'USA Nationwide', description: 'BrandMeister TG 3100', startupValue: '3100' },
+    { id: '93', name: 'North America', description: 'BrandMeister TG 93', startupValue: '93' },
+    { id: '310', name: 'TAC 310', description: 'BrandMeister TG 310', startupValue: '310' },
+    { id: '3106', name: 'California', description: 'BrandMeister TG 3106', startupValue: '3106' },
+    { id: '9990', name: 'Parrot Echo Test', description: 'BrandMeister Echo Test TG 9990', startupValue: '9990' },
+  ],
   DSTAR: [
     { id: 'REF001C', name: 'REF001C', description: 'Worldwide Mega-Reflector Module C', startupValue: 'REF001C' },
     { id: 'REF030C', name: 'REF030C', description: 'USA Nationwide Module C', startupValue: 'REF030C' },
@@ -97,6 +105,19 @@ const FALLBACK_BM_SERVERS: BrandMeisterServerOption[] = [
   { id: '5051', name: 'BM_5051_Australia', address: '5051.master.brandmeister.network', port: 62031 },
 ];
 
+const STFU_BM_SERVERS: BrandMeisterServerOption[] = [
+  { id: '3102', name: 'BM 3102 United States (West/Central)', address: '3102.repeater.net', port: 54006 },
+  { id: '3103', name: 'BM 3103 United States', address: '3103.repeater.net', port: 54006 },
+  { id: '3104', name: 'BM 3104 United States', address: '3104.repeater.net', port: 54006 },
+  { id: '3101', name: 'BM 3101 United States', address: '3101.repeater.net', port: 54006 },
+  { id: '3021', name: 'BM 3021 Canada', address: '3021.repeater.net', port: 54006 },
+  { id: '2341', name: 'BM 2341 United Kingdom', address: '2341.repeater.net', port: 54006 },
+  { id: '2621', name: 'BM 2621 Germany', address: '2621.repeater.net', port: 54006 },
+  { id: '2622', name: 'BM 2622 Germany', address: '2622.repeater.net', port: 54006 },
+  { id: '2081', name: 'BM 2081 France', address: '2081.repeater.net', port: 54006 },
+  { id: '5051', name: 'BM 5051 Australia', address: '5051.repeater.net', port: 54006 },
+];
+
 interface AnalogBridgeViewProps {
   station: StationIdentity;
   bridges: BridgeConfig[];
@@ -124,10 +145,11 @@ const TLV_AUDIO_MODES: AnalogAudioMode[] = [
   'AUDIO_BPF',
 ];
 
-const AMBE_MODES = ['DMR', 'DMR_IPSC', 'YSFN', 'YSFW', 'DSTAR', 'P25', 'NXDN'];
+const AMBE_MODES = ['DMR', 'STFU', 'DMR_IPSC', 'YSFN', 'YSFW', 'DSTAR', 'P25', 'NXDN'];
 
 const MODE_PORT_DEFAULTS: Record<DigitalMode, { tlvBase: number; masterPort: number; tg: string; label: string }> = {
   DMR: { tlvBase: 31100, masterPort: 62031, tg: '3100', label: 'USA Nationwide' },
+  STFU: { tlvBase: 36100, masterPort: 54006, tg: '91', label: 'Worldwide' },
   YSF: { tlvBase: 35100, masterPort: 42000, tg: '21080', label: 'US-AmericaLink' },
   P25: { tlvBase: 34100, masterPort: 42020, tg: '10200', label: 'P25 Worldwide' },
   DSTAR: { tlvBase: 32100, masterPort: 20010, tg: 'REF001C', label: 'REF001 C' },
@@ -229,7 +251,7 @@ export function AnalogBridgeView({
   };
 
   const loadModeReflectors = async (mode: DigitalMode, refresh = false) => {
-    if (mode === 'DMR' || mode === 'DSTAR') return;
+    if (mode === 'DMR' || mode === 'STFU' || mode === 'DSTAR') return;
     setLoadingReflectors(true);
     try {
       const res = await authFetch(`/api/hosts/${mode}${refresh ? '?refresh=1' : ''}`);
@@ -265,7 +287,7 @@ export function AnalogBridgeView({
       }
       return;
     }
-    if (activeMode === 'DSTAR') return;
+    if (activeMode === 'STFU' || activeMode === 'DSTAR') return;
     if (!reflectorsByMode[activeMode]) {
       void loadModeReflectors(activeMode, false);
     }
@@ -273,7 +295,7 @@ export function AnalogBridgeView({
 
   const modeReflectorList = useMemo<ReflectorOption[]>(() => {
     if (!activeMode) return [];
-    if (activeMode === 'DMR' || activeMode === 'DSTAR') {
+    if (activeMode === 'DMR' || activeMode === 'STFU' || activeMode === 'DSTAR') {
       return STATIC_MODE_REFLECTORS[activeMode] ?? [];
     }
     return reflectorsByMode[activeMode]?.entries ?? [];
@@ -576,10 +598,14 @@ export function AnalogBridgeView({
       endpointType: 'AllStar USRP',
       aslTargetMode: newInstanceTarget,
       masterAddress:
-        newInstanceMode === 'DMR' ? '3102.master.brandmeister.network' : '127.0.0.1',
+        newInstanceMode === 'STFU'
+          ? '3102.repeater.net'
+          : newInstanceMode === 'DMR'
+          ? '3102.master.brandmeister.network'
+          : '127.0.0.1',
       masterPort: defaults.masterPort,
       masterPassword:
-        newInstanceMode === 'DMR'
+        newInstanceMode === 'DMR' || newInstanceMode === 'STFU'
           ? station.brandmeisterPassword?.trim() || 'passw0rd'
           : 'passw0rd',
       talkgroup: defaults.tg,
@@ -594,7 +620,7 @@ export function AnalogBridgeView({
       usrpAudioMode: 'AUDIO_USE_AGC',
       tlvAudioMode: 'AUDIO_USE_GAIN',
       usrpAgc: '-20,10,100',
-      logLevel: 2,
+      logLevel: newInstanceMode === 'STFU' ? 3 : 2,
       exportMetadata: true,
       vocoderEngine: 'md380-emu',
       vocoderPort: findNextFreeVocoderPort(bridges),
@@ -627,7 +653,8 @@ export function AnalogBridgeView({
             aria-label="Digital mode for first Analog_Bridge instance"
             className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
           >
-            <option value="DMR">DMR</option>
+            <option value="STFU">STFU (BrandMeister ODMRTP)</option>
+            <option value="DMR">DMR (MMDVM_Bridge)</option>
             <option value="YSF">YSF</option>
             <option value="P25">P25</option>
             <option value="NXDN">NXDN</option>
@@ -731,7 +758,8 @@ export function AnalogBridgeView({
               aria-label="Digital mode for new Analog_Bridge instance"
               className="rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
             >
-              <option value="DMR">DMR</option>
+              <option value="STFU">STFU (BrandMeister)</option>
+              <option value="DMR">DMR (MMDVM)</option>
               <option value="YSF">YSF</option>
               <option value="P25">P25</option>
               <option value="NXDN">NXDN</option>
@@ -1256,11 +1284,20 @@ export function AnalogBridgeView({
                     setReflectorFilter('');
                     setCustomBmMode(false);
                     const nextMasterAddress =
-                      mode === 'DMR'
+                      mode === 'STFU'
+                        ? !effectiveDraft.masterAddress?.trim() ||
+                          effectiveDraft.masterAddress.trim() === '127.0.0.1'
+                          ? '3102.repeater.net'
+                          : effectiveDraft.masterAddress
+                              .trim()
+                              .replace(/\.master\.brandmeister\.network$/i, '.repeater.net')
+                        : mode === 'DMR'
                         ? !effectiveDraft.masterAddress?.trim() ||
                           effectiveDraft.masterAddress.trim() === '127.0.0.1'
                           ? '3102.master.brandmeister.network'
                           : effectiveDraft.masterAddress
+                              .trim()
+                              .replace(/\.repeater\.net$/i, '.master.brandmeister.network')
                         : '127.0.0.1';
                     setDraft({
                       ...effectiveDraft,
@@ -1269,15 +1306,24 @@ export function AnalogBridgeView({
                       ambeMode: mode === 'YSF' ? 'YSFN' : mode,
                       masterAddress: nextMasterAddress,
                       masterPort: modeDefaults.masterPort,
-                      talkgroup: modeDefaults.tg,
-                      talkgroupLabel: modeDefaults.label,
+                      talkgroup:
+                        (effectiveDraft.mode === 'DMR' && mode === 'STFU') ||
+                        (effectiveDraft.mode === 'STFU' && mode === 'DMR')
+                          ? effectiveDraft.talkgroup || modeDefaults.tg
+                          : modeDefaults.tg,
+                      talkgroupLabel:
+                        (effectiveDraft.mode === 'DMR' && mode === 'STFU') ||
+                        (effectiveDraft.mode === 'STFU' && mode === 'DMR')
+                          ? effectiveDraft.talkgroupLabel || modeDefaults.label
+                          : modeDefaults.label,
                       tlvRxPort,
                       tlvTxPort,
                     });
                   }}
                   className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                 >
-                  <option value="DMR">DMR</option>
+                  <option value="STFU">STFU (BrandMeister ODMRTP)</option>
+                  <option value="DMR">DMR (MMDVM_Bridge)</option>
                   <option value="YSF">YSF</option>
                   <option value="P25">P25</option>
                   <option value="NXDN">NXDN</option>
@@ -1492,6 +1538,202 @@ export function AnalogBridgeView({
                       </div>
                     );
                   })()}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#10B981]/30 bg-[#0A1914] px-3 py-2">
+                    <div className="text-[11px] text-[#A7F3D0]">
+                      Connecting to BrandMeister worldwide TGs (like TG 91)? BrandMeister restricts high-traffic TGs on <span className="font-mono">MMDVM_Bridge</span> — use <span className="font-semibold text-[#EEF2F6]">STFU (ODMRTP · Port 54006)</span> for silent TG subscription, mid-QSO switching, and no ESSID.
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const { tlvRxPort, tlvTxPort } = generateFreeTlvPorts('STFU', effectiveDraft.id);
+                        const currSlug = effectiveDraft.instanceSlug?.trim() || '';
+                        const nextSlug = currSlug.toLowerCase().startsWith('dmr_')
+                          ? `stfu_${currSlug.slice(4)}`
+                          : effectiveDraft.instanceSlug;
+                        const nextAddr = (effectiveDraft.masterAddress || '3102.repeater.net')
+                          .trim()
+                          .replace(/\.master\.brandmeister\.network$/i, '.repeater.net');
+                        setCustomBmMode(false);
+                        setDraft({
+                          ...effectiveDraft,
+                          mode: 'STFU',
+                          ambeMode: 'STFU',
+                          instanceSlug: nextSlug,
+                          masterAddress: nextAddr || '3102.repeater.net',
+                          masterPort: 54006,
+                          tlvRxPort,
+                          tlvTxPort,
+                          logLevel: 3,
+                        });
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#10B981]/50 bg-[#064E3B] px-2.5 py-1 text-[11px] font-medium text-[#ECFDF5] hover:bg-[#047857] cursor-pointer"
+                    >
+                      <span>Switch to STFU (ODMRTP)</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* BrandMeister STFU ODMRTP Network (Shown ONLY when Digital Mode === STFU) */}
+            {effectiveDraft.mode === 'STFU' && (() => {
+              const currentAddr = (effectiveDraft.masterAddress ?? '').trim();
+              const matchedStfu = STFU_BM_SERVERS.find(
+                (s) => s.address.toLowerCase() === currentAddr.toLowerCase()
+              );
+              const showCustomInputs = customBmMode || (!matchedStfu && Boolean(currentAddr));
+              const stfuSelectValue = showCustomInputs
+                ? '__custom__'
+                : matchedStfu?.address ?? '3102.repeater.net';
+              const cleanUserId = (effectiveDraft.dmrIdOverride || station.dmrId || '1234567')
+                .replace(/\D/g, '')
+                .slice(0, 7);
+              const defaultAlias = `${(effectiveDraft.callsignOverride || station.callsign || 'N0CALL').toUpperCase()}${
+                station.location ? ` ${station.location}` : ''
+              }`.slice(0, 27);
+
+              return (
+                <div className="rounded-md border border-[#10B981]/35 bg-[#0A1714] p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold text-[#EEF2F6]">
+                        BrandMeister STFU — Open DMR Terminal Protocol (
+                        <span className="font-mono text-[#34D399]">DVSwitch.ini [STFU]</span>)
+                      </div>
+                      <div className="text-[11px] text-[#94A3B8]">
+                        Connects directly via BrandMeister ODMRTP (port 54006) — silent TG subscription, instant mid-QSO switching, no TG 4000 unlink, and no ESSID required.
+                      </div>
+                    </div>
+                    <span className="rounded border border-[#10B981]/40 bg-[#064E3B]/60 px-2 py-0.5 font-mono text-[10px] text-[#6EE7B7]">
+                      stfu@{getBridgeInstanceSlug(effectiveDraft)}.service · TLV {effectiveDraft.tlvRxPort}/{effectiveDraft.tlvTxPort}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                    <div>
+                      <label htmlFor="stfu-server-select" className="block text-xs text-[#94A3B8]">
+                        BrandMeister Master (<span className="font-mono text-[#CBD5E1]">BMAddress=</span>)
+                      </label>
+                      <select
+                        id="stfu-server-select"
+                        value={stfuSelectValue}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === '__custom__') {
+                            setCustomBmMode(true);
+                            return;
+                          }
+                          setCustomBmMode(false);
+                          const picked = STFU_BM_SERVERS.find((s) => s.address === val);
+                          setDraft({
+                            ...effectiveDraft,
+                            masterAddress: val,
+                            masterPort: picked?.port ?? 54006,
+                          });
+                        }}
+                        className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#10B981] focus:outline-none"
+                      >
+                        {STFU_BM_SERVERS.map((s) => (
+                          <option key={s.address} value={s.address}>
+                            {s.name} — {s.address}:{s.port}
+                          </option>
+                        ))}
+                        <option value="__custom__">Custom BrandMeister ODMRTP Host...</option>
+                      </select>
+
+                      {showCustomInputs && (
+                        <div className="mt-2 grid grid-cols-3 gap-2">
+                          <div className="col-span-2">
+                            <input
+                              type="text"
+                              value={effectiveDraft.masterAddress}
+                              onChange={(e) =>
+                                setDraft({
+                                  ...effectiveDraft,
+                                  masterAddress: e.target.value.replace(/[\r\n\s]/g, ''),
+                                })
+                              }
+                              placeholder="3102.repeater.net"
+                              className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#10B981] focus:outline-none"
+                            />
+                          </div>
+                          <div>
+                            <input
+                              type="number"
+                              min={1}
+                              max={65535}
+                              value={effectiveDraft.masterPort || 54006}
+                              onChange={(e) =>
+                                setDraft({
+                                  ...effectiveDraft,
+                                  masterPort: Number(e.target.value) || 54006,
+                                })
+                              }
+                              placeholder="54006"
+                              className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#10B981] focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div>
+                      <label htmlFor="stfu-bm-password" className="block text-xs text-[#94A3B8]">
+                        BrandMeister Password (<span className="font-mono text-[#CBD5E1]">BMPassword=</span>)
+                      </label>
+                      <div className="relative mt-1.5">
+                        <input
+                          id="stfu-bm-password"
+                          type={showBmPassword ? 'text' : 'password'}
+                          autoComplete="new-password"
+                          value={effectiveDraft.masterPassword ?? ''}
+                          onChange={(e) =>
+                            setDraft({
+                              ...effectiveDraft,
+                              masterPassword: e.target.value.replace(/[\r\n]/g, '').slice(0, 128),
+                            })
+                          }
+                          placeholder="SelfCare Hotspot Security password"
+                          className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] py-2 pl-3 pr-9 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#10B981] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowBmPassword((prev) => !prev)}
+                          aria-label={showBmPassword ? 'Hide BrandMeister password' : 'Show BrandMeister password'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
+                        >
+                          {showBmPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                        </button>
+                      </div>
+                      <p className="mt-1 text-[11px] text-[#64748B]">
+                        Your BrandMeister SelfCare Hotspot Security password.
+                      </p>
+                    </div>
+
+                    <div>
+                      <label htmlFor="stfu-talker-alias" className="block text-xs text-[#94A3B8]">
+                        Talker Alias (<span className="font-mono text-[#CBD5E1]">TalkerAlias=</span> · max 27 chars)
+                      </label>
+                      <input
+                        id="stfu-talker-alias"
+                        type="text"
+                        maxLength={27}
+                        value={effectiveDraft.stfuTalkerAlias ?? ''}
+                        placeholder={defaultAlias}
+                        onChange={(e) =>
+                          setDraft({
+                            ...effectiveDraft,
+                            stfuTalkerAlias: e.target.value.replace(/[\r\n]/g, '').slice(0, 27) || undefined,
+                          })
+                        }
+                        className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#10B981] focus:outline-none"
+                      />
+                      <p className="mt-1 text-[11px] text-[#64748B]">
+                        Authenticates as 7-digit <span className="font-mono text-[#34D399]">UserID={cleanUserId}</span> (no ESSID needed).
+                      </p>
+                    </div>
+                  </div>
                 </div>
               );
             })()}
@@ -1503,6 +1745,8 @@ export function AnalogBridgeView({
                   <div className="text-xs font-semibold text-[#EEF2F6]">
                     {effectiveDraft.mode === 'YSF'
                       ? 'YSF Reflector (YSFGateway Startup=)'
+                      : effectiveDraft.mode === 'STFU'
+                      ? 'BrandMeister STFU Startup Talkgroup (StartTG=)'
                       : effectiveDraft.mode === 'DMR'
                       ? 'DMR Default Talkgroup'
                       : `${effectiveDraft.mode} Reflector / Room`}
@@ -1635,7 +1879,7 @@ export function AnalogBridgeView({
                           ...effectiveDraft,
                           talkgroup: raw.trim(),
                           talkgroupLabel: raw.trim()
-                            ? effectiveDraft.mode === 'DMR'
+                            ? effectiveDraft.mode === 'DMR' || effectiveDraft.mode === 'STFU'
                               ? `TG ${raw.trim()}`
                               : raw.trim()
                             : '',

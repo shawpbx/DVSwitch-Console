@@ -90,6 +90,10 @@ export function getMmdvmBridgeUnitName(bridge: BridgeConfig): string {
   return `mmdvm_bridge@${getBridgeInstanceSlug(bridge)}.service`;
 }
 
+export function getStfuUnitName(bridge: BridgeConfig): string {
+  return `stfu@${getBridgeInstanceSlug(bridge)}.service`;
+}
+
 export function getYsfGatewayFileName(bridge: BridgeConfig): string {
   return `YSFGateway-${getBridgeInstanceSlug(bridge)}.ini`;
 }
@@ -271,6 +275,34 @@ WantedBy=multi-user.target
 `;
 }
 
+export function generateStfuTemplateUnit(binaryPath = '/opt/STFU/STFU'): string {
+  const safeBin =
+    binaryPath === '/opt/MMDVM_Bridge/STFU' ||
+    binaryPath === '/usr/bin/STFU' ||
+    binaryPath === '/usr/local/bin/STFU'
+      ? binaryPath
+      : '/opt/STFU/STFU';
+  return `[Unit]
+Description=DVSwitch STFU BrandMeister ODMRTP Multi-Instance (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=STFU_LOG=/var/log/dvswitch
+ExecStartPre=/bin/mkdir -p /var/log/dvswitch
+ExecStart=/bin/sh -c 'BIN="${safeBin}"; if [ ! -x "$BIN" ]; then BIN=$(command -v STFU || ls /opt/STFU/STFU /opt/MMDVM_Bridge/STFU /usr/bin/STFU /usr/local/bin/STFU 2>/dev/null | head -n 1); fi; exec "$BIN" "/opt/MMDVM_Bridge/DVSwitch_%i.ini"'
+ExecReload=/bin/kill -2 $MAINPID
+KillMode=process
+Restart=on-failure
+RestartSec=3
+RestartPreventExitStatus=254
+
+[Install]
+WantedBy=multi-user.target
+`;
+}
+
 export function getMd380EmuUnitName(bridge: BridgeConfig): string {
   return `md380-emu@${getBridgeInstanceSlug(bridge)}.service`;
 }
@@ -349,7 +381,7 @@ WantedBy=multi-user.target
 export function generateAnalogBridgeTemplateUnit(): string {
   return `[Unit]
 Description=DVSwitch Analog_Bridge Multi-Instance (%i)
-After=network-online.target mmdvm_bridge.service mmdvm_bridge@%i.service md380-emu.service md380-emu@%i.service
+After=network-online.target mmdvm_bridge.service mmdvm_bridge@%i.service stfu.service stfu@%i.service md380-emu.service md380-emu@%i.service
 Wants=network-online.target
 
 [Service]
@@ -459,10 +491,16 @@ emulatorAddress = 127.0.0.1:${bridge.vocoderPort}
 address = 127.0.0.1
 txPort = ${bridge.tlvTxPort}
 rxPort = ${bridge.tlvRxPort}
-ambeMode = ${bridge.mode === 'YSF' && !/^YSF[NW]$/i.test(bridge.ambeMode) ? 'YSFN' : bridge.ambeMode}
+ambeMode = ${
+    bridge.mode === 'STFU'
+      ? 'STFU'
+      : bridge.mode === 'YSF' && !/^YSF[NW]$/i.test(bridge.ambeMode)
+      ? 'YSFN'
+      : bridge.ambeMode
+  }
 minTxTimeMS = ${bridge.minTxTimeMs}
 gatewayDmrId = ${resolved.dmrId}
-repeaterID = ${resolved.repeaterId}
+repeaterID = ${bridge.mode === 'STFU' ? resolved.dmrId : resolved.repeaterId}
 txTg = ${bridge.mode === 'YSF' ? '9' : bridge.talkgroup}
 txTs = ${bridge.timeslot}
 colorCode = ${bridge.colorCode}
@@ -942,20 +980,42 @@ export function generateDvswitchInstanceIni(
   const ysf = sectionPorts('YSF');
   const p25 = sectionPorts('P25');
   const nxdn = sectionPorts('NXDN');
+  const isStfu = bridge.mode === 'STFU';
+  const stfuTxPort = isStfu ? bridge.tlvRxPort : 0;
+  const stfuRxPort = isStfu ? bridge.tlvTxPort : 0;
+  const stfuBmAddress =
+    bridge.masterAddress?.trim() && bridge.masterAddress.trim() !== '127.0.0.1'
+      ? sanitizeIniValue(bridge.masterAddress)
+      : '3102.repeater.net';
+  const stfuBmPort =
+    Number.isInteger(bridge.masterPort) && bridge.masterPort > 0 && bridge.masterPort <= 65535
+      ? bridge.masterPort
+      : 54006;
+  const stfuPassword = resolveDmrNetworkPassword(station, bridge);
+  const rawAlias =
+    bridge.stfuTalkerAlias?.trim() ||
+    `${resolved.callsign}${resolved.location ? ` ${resolved.location}` : ''}`;
+  const stfuTalkerAlias = sanitizeIniValue(rawAlias).slice(0, 27) || resolved.callsign;
+  const stfuStartTg = bridge.talkgroup?.trim().replace(/\D/g, '') || '91';
+  const stfuLogLevel =
+    Number.isInteger(bridge.logLevel) && Number(bridge.logLevel) >= 0 && Number(bridge.logLevel) <= 5
+      ? Number(bridge.logLevel)
+      : 3;
 
   return `; ${fileName} — Per-Instance DVSwitch TLV Map (DVSWITCH / instances/<slug>/DVSwitch.ini)
 ; Bridge Profile : ${bridge.name} (${bridge.mode})
 ; Target Path    : /opt/MMDVM_Bridge/${fileName}
-; Used By        : /opt/MMDVM_Bridge/${mmdvmFile} (${getMmdvmBridgeUnitName(bridge)})
+; Used By        : ${isStfu ? `${getStfuUnitName(bridge)} (BrandMeister STFU ODMRTP)` : `/opt/MMDVM_Bridge/${mmdvmFile} (${getMmdvmBridgeUnitName(bridge)})`}
 ; Crossed To     : /opt/Analog_Bridge/${abFile} (AB rxPort=${bridge.tlvRxPort}, txPort=${bridge.tlvTxPort})
 ; Active Section : [${bridge.mode}] (txPort=${bridge.tlvRxPort} -> AB rxPort, rxPort=${bridge.tlvTxPort} <- AB txPort)
-; Inactive modes use txPort/rxPort = 0 so concurrent MMDVM_Bridge instances never collide on UDP ports.
+; Inactive modes use txPort/rxPort = 0 so concurrent instances never collide on UDP ports.
 
 [DMR]
 address = 127.0.0.1
 txPort = ${dmr.tx}
 rxPort = ${dmr.rx}
-slot = 2
+slot = ${bridge.timeslot === 1 ? 1 : 2}
+fallbackID = ${fallbackId}
 exportTG = ${dmr.tg}
 hangTimerInFrames = 0
 talkerAlias = %callsign %location
@@ -992,10 +1052,23 @@ rxPort = ${nxdn.rx}
 fallbackID = ${resolved.nxdnId || fallbackId}
 exportTG = ${nxdn.tg}
 slot = 2
+
+[STFU]
+; BrandMeister Open DMR Terminal Protocol (ODMRTP) — No ESSID required, silent TG subscription
+BMAddress = ${stfuBmAddress}
+BMPort = ${stfuBmPort}
+BMPassword = ${stfuPassword}
+Address = 127.0.0.1
+txPort = ${stfuTxPort}
+rxPort = ${stfuRxPort}
+UserID = ${fallbackId}
+TalkerAlias = ${stfuTalkerAlias}
+StartTG = ${stfuStartTg}
+LogLevel = ${stfuLogLevel}
 `;
 }
 
-export function generateDvswitchIni(bridges: BridgeConfig[]): string {
+export function generateDvswitchIni(bridges: BridgeConfig[], station?: StationIdentity): string {
   const byMode = (mode: BridgeConfig['mode'], fallbackRx: number, fallbackTx: number) => {
     const match = bridges.find((b) => b.mode === mode);
     return {
@@ -1010,8 +1083,25 @@ export function generateDvswitchIni(bridges: BridgeConfig[]): string {
   const dstar = byMode('DSTAR', 32103, 32100);
   const p25 = byMode('P25', 34103, 34100);
   const nxdn = byMode('NXDN', 33103, 33100);
+  const stfuBridge = bridges.find((b) => b.mode === 'STFU');
+  const stfu = byMode('STFU', 36103, 36100);
+  const resolvedStfu = station ? resolveBridgeStation(station, stfuBridge) : null;
+  const stfuBmAddress =
+    stfuBridge?.masterAddress?.trim() && stfuBridge.masterAddress.trim() !== '127.0.0.1'
+      ? sanitizeIniValue(stfuBridge.masterAddress)
+      : '3102.repeater.net';
+  const stfuBmPort = stfuBridge?.masterPort || 54006;
+  const stfuPassword = station
+    ? resolveDmrNetworkPassword(station, stfuBridge)
+    : sanitizeIniValue(stfuBridge?.masterPassword) || 'passw0rd';
+  const stfuUserId = resolvedStfu?.dmrId || stfuBridge?.dmrIdOverride?.replace(/\D/g, '').slice(0, 7) || '1234567';
+  const stfuAlias = sanitizeIniValue(
+    stfuBridge?.stfuTalkerAlias?.trim() ||
+      (resolvedStfu ? `${resolvedStfu.callsign} ${resolvedStfu.location}` : 'N0CALL')
+  ).slice(0, 27);
+  const stfuStartTg = stfuBridge?.talkgroup?.trim().replace(/\D/g, '') || '91';
 
-  return `; DVSwitch.ini — TLV Interconnect Map for MMDVM_Bridge
+  return `; DVSwitch.ini — TLV Interconnect Map for MMDVM_Bridge & STFU
 ; Target Path: /opt/MMDVM_Bridge/DVSwitch.ini
 
 [DMR]
@@ -1019,7 +1109,8 @@ address = 127.0.0.1
 txPort = ${dmr.tx}
 rxPort = ${dmr.rx}
 slot = 2
-exportTG = ${dmr.tg}
+fallbackID = ${stfuUserId}
+exportTG = 0
 hangTimerInFrames = 0
 talkerAlias = %callsign %location
 
@@ -1027,7 +1118,7 @@ talkerAlias = %callsign %location
 address = 127.0.0.1
 txPort = ${dstar.tx}
 rxPort = ${dstar.rx}
-fallbackID = 1234567
+fallbackID = ${stfuUserId}
 exportTG = ${dstar.tg}
 slot = 2
 
@@ -1035,7 +1126,7 @@ slot = 2
 address = 127.0.0.1
 txPort = ${ysf.tx}
 rxPort = ${ysf.rx}
-fallbackID = 1234567
+fallbackID = ${stfuUserId}
 exportTG = 9
 hangTimerInFrames = 0
 slot = 2
@@ -1044,7 +1135,7 @@ slot = 2
 address = 127.0.0.1
 txPort = ${p25.tx}
 rxPort = ${p25.rx}
-fallbackID = 1234567
+fallbackID = ${stfuUserId}
 exportTG = ${p25.tg}
 slot = 2
 
@@ -1052,9 +1143,21 @@ slot = 2
 address = 127.0.0.1
 txPort = ${nxdn.tx}
 rxPort = ${nxdn.rx}
-fallbackID = 1234567
+fallbackID = ${stfuUserId}
 exportTG = ${nxdn.tg}
 slot = 2
+
+[STFU]
+BMAddress = ${stfuBmAddress}
+BMPort = ${stfuBmPort}
+BMPassword = ${stfuPassword}
+Address = 127.0.0.1
+txPort = ${stfu.tx}
+rxPort = ${stfu.rx}
+UserID = ${stfuUserId}
+TalkerAlias = ${stfuAlias}
+StartTG = ${stfuStartTg}
+LogLevel = ${stfuBridge?.logLevel ?? 3}
 `;
 }
 
@@ -2232,10 +2335,11 @@ export function generateDebian13InstallerScript(
     : '; No bridges configured';
   const analogBridgeTemplateUnit = generateAnalogBridgeTemplateUnit();
   const mmdvmBridgeTemplateUnit = generateMmdvmBridgeTemplateUnit();
+  const stfuTemplateUnit = generateStfuTemplateUnit();
   const ysfGatewayTemplateUnit = generateYsfGatewayTemplateUnit();
   const p25GatewayTemplateUnit = generateP25GatewayTemplateUnit();
   const mmdvmBridgeIni = generateMmdvmBridgeIni(station, bridges);
-  const dvswitchIni = generateDvswitchIni(bridges);
+  const dvswitchIni = generateDvswitchIni(bridges, station);
   const localAslRptConf = generateLocalAslRptConf(station, bridges);
   const webGuiUnit = generateWebGuiServiceUnit(options);
 
@@ -2255,6 +2359,8 @@ export function generateDebian13InstallerScript(
   if (installP25Reflector) selectedPackages.push('p25reflector');
   if (options.installAnalogReflector) selectedPackages.push('analog-reflector');
 
+  const enabledStfuBridges = enabledBridges.filter((b) => b.mode === 'STFU');
+  const enabledMmdvmBridges = enabledBridges.filter((b) => b.mode !== 'STFU');
   const enabledYsfBridges = enabledBridges.filter((b) => b.mode === 'YSF');
   const enabledP25Bridges = enabledBridges.filter((b) => b.mode === 'P25');
   const enabledMd380Bridges = enabledBridges.filter((b) => b.vocoderEngine === 'md380-emu');
@@ -2270,13 +2376,16 @@ export function generateDebian13InstallerScript(
     }
   }
   if (options.installMmdvmBridge) {
-    if (enabledBridges.length > 0) {
-      for (const b of enabledBridges) {
+    if (enabledMmdvmBridges.length > 0) {
+      for (const b of enabledMmdvmBridges) {
         enabledUnits.push(getMmdvmBridgeUnitName(b));
       }
-    } else {
+    } else if (enabledBridges.length === 0) {
       enabledUnits.push('mmdvm_bridge.service');
     }
+  }
+  for (const b of enabledStfuBridges) {
+    enabledUnits.push(getStfuUnitName(b));
   }
   if (installAsl3) enabledUnits.push('asterisk.service');
   if (installAllmon) enabledUnits.push('allmon3.service');
@@ -2366,6 +2475,9 @@ export function generateDebian13InstallerScript(
     if (b.mode === 'DMR') {
       udpPorts.add(b.masterPort);
       udpPorts.add(62032);
+    }
+    if (b.mode === 'STFU') {
+      udpPorts.add(b.masterPort || 54006);
     }
     if (b.mode === 'YSF') udpPorts.add(getYsfInstancePorts(b, bridges).networkPort);
     if (b.mode === 'P25') udpPorts.add(getP25InstancePorts(b, bridges).networkPort);
@@ -2480,6 +2592,8 @@ if [[ "\${#PACKAGES[@]}" -gt 0 ]]; then
     apt-get install -y dvswitch-server
   }
 fi
+# Install BrandMeister STFU (Open DMR Terminal Protocol) client if available in repository
+apt-get install -y --no-install-recommends stfu 2>/dev/null || echo "[INFO] Optional 'stfu' package not yet installed (can be installed later via: apt-get install -y stfu)"
 ${
   installAsl3
     ? `
@@ -2568,6 +2682,10 @@ cat > /etc/systemd/system/mmdvm_bridge@.service << 'EOF'
 ${mmdvmBridgeTemplateUnit.trimEnd()}
 EOF
 
+cat > /etc/systemd/system/stfu@.service << 'EOF'
+${stfuTemplateUnit.trimEnd()}
+EOF
+
 cat > /etc/systemd/system/ysfgateway@.service << 'EOF'
 ${ysfGatewayTemplateUnit.trimEnd()}
 EOF
@@ -2623,6 +2741,9 @@ if [[ "${enabledYsfBridges.length}" -gt 0 ]]; then
 fi
 if [[ "${enabledP25Bridges.length}" -gt 0 ]]; then
   systemctl disable --now p25gateway.service 2>/dev/null || true
+fi
+if [[ "${enabledStfuBridges.length}" -gt 0 ]]; then
+  systemctl disable --now stfu.service 2>/dev/null || true
 fi
 
 cat > /opt/MMDVM_Bridge/MMDVM_Bridge.ini << 'EOF'

@@ -1,4 +1,4 @@
-export type DigitalMode = 'DMR' | 'YSF' | 'DSTAR' | 'P25' | 'NXDN';
+export type DigitalMode = 'DMR' | 'STFU' | 'YSF' | 'DSTAR' | 'P25' | 'NXDN';
 
 export type VocoderEngine = 'md380-emu' | 'ambe3000-usb' | 'ambe3000-server';
 
@@ -97,6 +97,7 @@ export interface BridgeConfig {
   locationOverride?: string;
   rxFrequency?: number; // Hz (per-instance unique amateur simplex frequency)
   txFrequency?: number; // Hz
+  stfuTalkerAlias?: string; // Max 27 chars for BrandMeister STFU ODMRTP
   timeslot: 1 | 2;
   colorCode: number;
   tlvRxPort: number;

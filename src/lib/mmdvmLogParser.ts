@@ -259,7 +259,7 @@ function formatTargetLabel(
     }
     return cleaned;
   }
-  if ((mode === 'DMR' || mode === 'P25' || mode === 'NXDN') && /^\d+$/.test(cleaned)) {
+  if ((mode === 'DMR' || mode === 'STFU' || mode === 'P25' || mode === 'NXDN') && /^\d+$/.test(cleaned)) {
     return `TG ${cleaned}`;
   }
   if (!cleaned) {

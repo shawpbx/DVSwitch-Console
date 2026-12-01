@@ -82,6 +82,7 @@ import {
   generateRemoteAslRptConfSnippet,
   generateSimpleUsbConf,
   generateSingleAslNodeRptConf,
+  generateStfuTemplateUnit,
   generateWebGuiServiceUnit,
   generateYsfGatewayIni,
   generateYsfGatewayInstanceIni,
@@ -100,6 +101,7 @@ import {
   getP25GatewayFileName,
   getP25GatewayUnitName,
   getP25InstancePorts,
+  getStfuUnitName,
   getYsfCallsignParts,
   getYsfGatewayFileName,
   getYsfGatewayUnitName,
@@ -162,6 +164,7 @@ const PORT = Number(process.env.PORT ?? DEFAULT_PORT);
 
 const ALLOWED_SYSTEMD_UNITS = new Set([
   'mmdvm_bridge.service',
+  'stfu.service',
   'analog_bridge.service',
   'md380-emu.service',
   'ysfgateway.service',
@@ -205,6 +208,39 @@ function resolveP25GatewayBinaryPath(): string {
   if (fs.existsSync('/usr/local/bin/P25Gateway')) return '/usr/local/bin/P25Gateway';
   if (fs.existsSync('/usr/bin/P25Gateway')) return '/usr/bin/P25Gateway';
   return '/opt/P25Gateway/P25Gateway';
+}
+
+function resolveStfuBinaryPath(): string | null {
+  const candidates = ['/opt/STFU/STFU', '/opt/MMDVM_Bridge/STFU', '/usr/bin/STFU', '/usr/local/bin/STFU'];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+async function ensureStfuBinaryAvailable(unitLabel: string): Promise<string | null> {
+  const existing = resolveStfuBinaryPath();
+  if (existing) return existing;
+  if (hostEnv.mode !== 'live-debian') return null;
+  try {
+    appendLog(unitLabel, 'INFO', 'STFU binary not found on disk — attempting automatic install via apt-get install -y stfu');
+    await execFileAsync('apt-get', ['install', '-y', '--no-install-recommends', 'stfu'], {
+      env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
+      timeout: 60000,
+    });
+    const installed = resolveStfuBinaryPath();
+    if (installed) {
+      appendLog(unitLabel, 'INFO', `Installed STFU binary at ${installed}`);
+      return installed;
+    }
+  } catch (err) {
+    appendLog(
+      unitLabel,
+      'WARN',
+      `STFU binary not installed (${(err as Error).message}). Install with: sudo apt-get update && sudo apt-get install -y stfu`
+    );
+  }
+  return resolveStfuBinaryPath();
 }
 
 function findDvswitchScript(): string | null {
@@ -339,7 +375,7 @@ async function ensureModeHostFilesReady(mode: BridgeConfig['mode']): Promise<voi
 
 function isAllowedSystemdUnit(unit: string): boolean {
   if (ALLOWED_SYSTEMD_UNITS.has(unit)) return true;
-  return /^(?:analog_bridge|mmdvm_bridge|ysfgateway|p25gateway|md380-emu)@[a-z0-9_-]{1,32}\.service$/.test(unit);
+  return /^(?:analog_bridge|mmdvm_bridge|stfu|ysfgateway|p25gateway|md380-emu)@[a-z0-9_-]{1,32}\.service$/.test(unit);
 }
 
 function safeUnlinkInDir(baseDir: string, fileName: string): string | null {
@@ -418,7 +454,14 @@ function removeBridgeLogFilesForSlug(
 
 async function stopAndRemoveBridgeArtifacts(
   slug: string,
-  options?: { ysfOnly?: boolean; p25Only?: boolean; md380Only?: boolean; bridge?: BridgeConfig }
+  options?: {
+    ysfOnly?: boolean;
+    p25Only?: boolean;
+    md380Only?: boolean;
+    stfuOnly?: boolean;
+    mmdvmOnly?: boolean;
+    bridge?: BridgeConfig;
+  }
 ): Promise<{ stoppedServices: string[]; removedFiles: string[] }> {
   const stoppedServices: string[] = [];
   const removedFiles: string[] = [];
@@ -434,10 +477,15 @@ async function stopAndRemoveBridgeArtifacts(
     ? [`p25gateway@${slug}.service`]
     : options?.md380Only
     ? [`md380-emu@${slug}.service`]
+    : options?.stfuOnly
+    ? [`stfu@${slug}.service`]
+    : options?.mmdvmOnly
+    ? [`mmdvm_bridge@${slug}.service`]
     : [
         `analog_bridge@${slug}.service`,
         `md380-emu@${slug}.service`,
         `mmdvm_bridge@${slug}.service`,
+        `stfu@${slug}.service`,
         `ysfgateway@${slug}.service`,
         `p25gateway@${slug}.service`,
       ];
@@ -458,6 +506,10 @@ async function stopAndRemoveBridgeArtifacts(
       ? [['/opt/P25Gateway', `P25Gateway-${slug}.ini`]]
       : options?.md380Only
       ? [['/etc/default', `md380-emu-${slug}`]]
+      : options?.stfuOnly
+      ? []
+      : options?.mmdvmOnly
+      ? [['/opt/MMDVM_Bridge', `mmdvm_bridge-${slug}.ini`]]
       : [
           ['/opt/Analog_Bridge', `Analog_Bridge_${slug}.ini`],
           ['/etc/default', `md380-emu-${slug}`],
@@ -473,10 +525,12 @@ async function stopAndRemoveBridgeArtifacts(
     }
 
     // Delete on-disk per-slug logs (/var/log/mmdvm & /var/log/dvswitch)
-    removedFiles.push(...removeBridgeLogFilesForSlug(slug, options));
+    if (!options?.stfuOnly && !options?.mmdvmOnly) {
+      removedFiles.push(...removeBridgeLogFilesForSlug(slug, options));
+    }
 
     // Delete matching /tmp/ABInfo_*.json and /opt/MMDVM_Bridge/instances/<slug> workdir if removing the full bridge
-    if (!options?.ysfOnly && !options?.p25Only && !options?.md380Only) {
+    if (!options?.ysfOnly && !options?.p25Only && !options?.md380Only && !options?.stfuOnly && !options?.mmdvmOnly) {
       const instanceDir = path.resolve('/opt/MMDVM_Bridge/instances', slug);
       if (instanceDir.startsWith('/opt/MMDVM_Bridge/instances' + path.sep) && fs.existsSync(instanceDir)) {
         try {
@@ -1515,6 +1569,7 @@ function syncAnalogBridgeServices() {
       !s.unit.startsWith('md380-emu@') &&
       !(hasPerInstanceMd380 && s.unit === 'md380-emu.service') &&
       !s.unit.startsWith('mmdvm_bridge@') &&
+      !s.unit.startsWith('stfu@') &&
       !s.unit.startsWith('ysfgateway@') &&
       !s.unit.startsWith('p25gateway@') &&
       s.unit !== 'asterisk.service' &&
@@ -1523,36 +1578,61 @@ function syncAnalogBridgeServices() {
       s.unit !== 'ysfreflector.service'
   );
 
-  const mmdvmInstanceUnits: ServiceUnit[] = state.bridges.map((bridge, idx) => {
-    const unit = getMmdvmBridgeUnitName(bridge);
-    const mmdvmFile = getMmdvmBridgeFileName(bridge);
-    const dvsFile = getDvswitchInstanceFileName(bridge);
-    const prev = existingByUnit.get(unit);
-    const ysfPorts = getYsfInstancePorts(bridge, state.bridges);
-    const p25Ports = getP25InstancePorts(bridge, state.bridges);
-    const modeNetworkPort =
-      bridge.mode === 'DMR'
-        ? `UDP ${bridge.masterPort || 62031}`
-        : bridge.mode === 'YSF'
-        ? `UDP ${ysfPorts.rptPort}/${ysfPorts.localPort}`
-        : bridge.mode === 'P25'
-        ? `UDP ${p25Ports.rptPort}/${p25Ports.localPort}`
-        : bridge.mode === 'NXDN'
-        ? 'UDP 32021/42021'
-        : 'UDP 20010/20011';
-    return {
-      unit,
-      label: `MMDVM_Bridge (${getBridgeInstanceSlug(bridge)})`,
-      description: `${bridge.mode} dedicated instance (${mmdvmFile} · DVSWITCH=${dvsFile})`,
-      status: !bridge.enabled ? 'stopped' : prev ? prev.status : 'running',
-      pid: !bridge.enabled ? null : prev ? prev.pid : 1380 + idx * 17,
-      memoryMb: !bridge.enabled ? 0 : prev ? prev.memoryMb : Number((16.2 + idx * 0.9).toFixed(1)),
-      cpuPct: !bridge.enabled ? 0 : prev ? prev.cpuPct : Number((0.9 + idx * 0.1).toFixed(1)),
-      uptimeSec: !bridge.enabled ? 0 : prev ? prev.uptimeSec : 184310,
-      ports: [`TLV ${bridge.tlvTxPort}/${bridge.tlvRxPort}`, modeNetworkPort],
-      configPath: `/opt/MMDVM_Bridge/${mmdvmFile}`,
-    };
-  });
+  const mmdvmInstanceUnits: ServiceUnit[] = state.bridges
+    .filter((bridge) => bridge.mode !== 'STFU')
+    .map((bridge, idx) => {
+      const unit = getMmdvmBridgeUnitName(bridge);
+      const mmdvmFile = getMmdvmBridgeFileName(bridge);
+      const dvsFile = getDvswitchInstanceFileName(bridge);
+      const prev = existingByUnit.get(unit);
+      const ysfPorts = getYsfInstancePorts(bridge, state.bridges);
+      const p25Ports = getP25InstancePorts(bridge, state.bridges);
+      const modeNetworkPort =
+        bridge.mode === 'DMR'
+          ? `UDP ${bridge.masterPort || 62031}`
+          : bridge.mode === 'YSF'
+          ? `UDP ${ysfPorts.rptPort}/${ysfPorts.localPort}`
+          : bridge.mode === 'P25'
+          ? `UDP ${p25Ports.rptPort}/${p25Ports.localPort}`
+          : bridge.mode === 'NXDN'
+          ? 'UDP 32021/42021'
+          : 'UDP 20010/20011';
+      return {
+        unit,
+        label: `MMDVM_Bridge (${getBridgeInstanceSlug(bridge)})`,
+        description: `${bridge.mode} dedicated instance (${mmdvmFile} · DVSWITCH=${dvsFile})`,
+        status: !bridge.enabled ? 'stopped' : prev ? prev.status : 'running',
+        pid: !bridge.enabled ? null : prev ? prev.pid : 1380 + idx * 17,
+        memoryMb: !bridge.enabled ? 0 : prev ? prev.memoryMb : Number((16.2 + idx * 0.9).toFixed(1)),
+        cpuPct: !bridge.enabled ? 0 : prev ? prev.cpuPct : Number((0.9 + idx * 0.1).toFixed(1)),
+        uptimeSec: !bridge.enabled ? 0 : prev ? prev.uptimeSec : 184310,
+        ports: [`TLV ${bridge.tlvTxPort}/${bridge.tlvRxPort}`, modeNetworkPort],
+        configPath: `/opt/MMDVM_Bridge/${mmdvmFile}`,
+      };
+    });
+
+  const stfuInstanceUnits: ServiceUnit[] = state.bridges
+    .filter((bridge) => bridge.mode === 'STFU')
+    .map((bridge, idx) => {
+      const slug = getBridgeInstanceSlug(bridge);
+      const unit = getStfuUnitName(bridge);
+      const dvsFile = getDvswitchInstanceFileName(bridge);
+      const prev = existingByUnit.get(unit);
+      const bmHost = bridge.masterAddress?.trim() || '3102.repeater.net';
+      const bmPort = bridge.masterPort || 54006;
+      return {
+        unit,
+        label: `STFU (${slug})`,
+        description: `BrandMeister ODMRTP (${dvsFile} [STFU] · ${bmHost}:${bmPort})`,
+        status: !bridge.enabled ? 'stopped' : prev ? prev.status : 'running',
+        pid: !bridge.enabled ? null : prev ? prev.pid : 1420 + idx * 17,
+        memoryMb: !bridge.enabled ? 0 : prev ? prev.memoryMb : Number((10.4 + idx * 0.5).toFixed(1)),
+        cpuPct: !bridge.enabled ? 0 : prev ? prev.cpuPct : Number((0.5 + idx * 0.1).toFixed(1)),
+        uptimeSec: !bridge.enabled ? 0 : prev ? prev.uptimeSec : 184308,
+        ports: [`TLV ${bridge.tlvTxPort}/${bridge.tlvRxPort}`, `UDP ${bmPort} (ODMRTP)`],
+        configPath: `/opt/MMDVM_Bridge/${dvsFile}`,
+      };
+    });
 
   const ysfGatewayInstanceUnits: ServiceUnit[] = state.bridges
     .filter((bridge) => bridge.mode === 'YSF')
@@ -1754,6 +1834,7 @@ function syncAnalogBridgeServices() {
   const rest = nonManaged.filter((s) => s.unit !== 'mmdvm_bridge.service');
   state.services = [
     ...mmdvmInstanceUnits,
+    ...stfuInstanceUnits,
     ...instanceUnits,
     ...md380InstanceUnits,
     ...ysfGatewayInstanceUnits,
@@ -1771,6 +1852,10 @@ function getBridgeManagedUnits(bridge: BridgeConfig): string[] {
   const units: string[] = [];
   if (bridge.vocoderEngine === 'md380-emu') {
     units.push(getMd380EmuUnitName(bridge));
+  }
+  if (bridge.mode === 'STFU') {
+    units.push(getStfuUnitName(bridge), getAnalogBridgeUnitName(bridge));
+    return units;
   }
   if (bridge.mode === 'YSF') {
     units.push(getYsfGatewayUnitName(bridge));
@@ -1895,6 +1980,15 @@ function provisionBridgeInstanceFiles(
       writtenFiles,
       warnings
     );
+    if (bridge.mode === 'STFU') {
+      safeWriteFileInDir(
+        '/etc/systemd/system',
+        'stfu@.service',
+        generateStfuTemplateUnit(resolveStfuBinaryPath() ?? '/opt/STFU/STFU'),
+        writtenFiles,
+        warnings
+      );
+    }
 
     if (bridge.vocoderEngine === 'md380-emu') {
       const md380Cmd = resolveMd380EmuCommand();
@@ -1965,7 +2059,7 @@ function provisionBridgeInstanceFiles(
       safeWriteFileInDir(
         '/opt/MMDVM_Bridge',
         'DVSwitch.ini',
-        generateDvswitchIni(state.bridges),
+        generateDvswitchIni(state.bridges, state.station),
         writtenFiles,
         warnings
       );
@@ -1998,6 +2092,15 @@ function provisionBridgeInstanceFiles(
       writtenFiles,
       warnings
     );
+    if (bridge.mode === 'STFU') {
+      safeWriteFileInDir(
+        DEPLOYED_CONFIG_DIR,
+        'stfu@.service',
+        generateStfuTemplateUnit(resolveStfuBinaryPath() ?? '/opt/STFU/STFU'),
+        writtenFiles,
+        warnings
+      );
+    }
     if (bridge.vocoderEngine === 'md380-emu') {
       const md380Cmd = resolveMd380EmuCommand();
       safeWriteFileInDir(DEPLOYED_CONFIG_DIR, md380EnvFile, md380EnvContent, writtenFiles, warnings);
@@ -2052,7 +2155,7 @@ function provisionBridgeInstanceFiles(
       safeWriteFileInDir(
         DEPLOYED_CONFIG_DIR,
         'DVSwitch.ini',
-        generateDvswitchIni(state.bridges),
+        generateDvswitchIni(state.bridges, state.station),
         writtenFiles,
         warnings
       );
@@ -2107,6 +2210,9 @@ async function startBridgeInstanceServices(bridge: BridgeConfig): Promise<string
 
   if (isLive) {
     await ensureModeHostFilesReady(bridge.mode);
+    if (bridge.mode === 'STFU') {
+      await ensureStfuBinaryAvailable(getStfuUnitName(bridge));
+    }
     try {
       await execFileAsync('systemctl', ['daemon-reload']);
     } catch {
@@ -2116,7 +2222,9 @@ async function startBridgeInstanceServices(bridge: BridgeConfig): Promise<string
     if (bridge.vocoderEngine === 'md380-emu' && bridge.vocoderPort === 2470) {
       legacyUnitsToDisable.push('md380-emu.service');
     }
-    if (bridge.mode === 'YSF') {
+    if (bridge.mode === 'STFU') {
+      legacyUnitsToDisable.push('stfu.service');
+    } else if (bridge.mode === 'YSF') {
       legacyUnitsToDisable.push('ysfgateway.service');
     } else if (bridge.mode === 'P25') {
       legacyUnitsToDisable.push('p25gateway.service');
@@ -2428,7 +2536,6 @@ async function hasDmrTxCompletedSince(
   let sawTxOff = false;
   let sawTxOn = false;
   let sawRfHeader = false;
-  let sawTune = false;
 
   for (const line of recentLines) {
     if (/DMR,\s+TX state = ON/i.test(line)) {
@@ -2450,16 +2557,10 @@ async function hasDmrTxCompletedSince(
     ) {
       sawRfHeader = true;
     }
-    if (
-      /DMR,\s+Tune:/i.test(line) &&
-      (!numericTg || new RegExp(`\\btg=${numericTg}\\b`).test(line))
-    ) {
-      sawTune = true;
-    }
   }
 
   const txStuckOn = sawTxOn && !sawTxOff;
-  const completed = (sawBeginForTg && sawTxOff) || sawRfHeader || (sawTune && !txStuckOn && sawTxOff);
+  const completed = (sawBeginForTg && sawTxOff) || sawRfHeader;
   return { completed, txStuckOn };
 }
 
@@ -2547,8 +2648,9 @@ async function activateDmrTalkgroupWithVerify(
   const abUnit = getAnalogBridgeUnitName(bridge);
   const mmdvmUnit = getMmdvmBridgeUnitName(bridge);
   const sinceMs = options?.sinceMs ?? Date.now() - 4000;
+  const isStartup = Boolean(options?.waitForLogin);
 
-  if (options?.waitForLogin) {
+  if (isStartup) {
     const login = await waitForDmrMasterLogin(bridge, 18000, sinceMs);
     if (login.authFailed) return;
     if (!login.loggedIn) {
@@ -2562,18 +2664,38 @@ async function activateDmrTalkgroupWithVerify(
 
   await waitForAbInfoReady(bridge, 6000);
 
+  // IMPORTANT: MMDVM_Bridge initializes its DMR Tune srcId from [General] Id (9-digit repeater ID)
+  // until Analog_Bridge sends a Begin TX carrying the valid 7-digit gatewayDmrId. Truncating a 9-digit
+  // repeater ID to DMR's 24-bit src_id field produces an unregistered ID that BrandMeister silently drops.
+  // Furthermore, MMDVM_Bridge enforces a 3s Call Hang / TX Hang on Slot 2.
+  // Therefore:
+  // - On startup (where Analog_Bridge_<slug>.ini already has txTg=<tg>), run USRP PTT keyup FIRST so
+  //   Analog_Bridge transmits a valid 7-digit srcId and caches it in MMDVM_Bridge, then wait 4s past
+  //   TX Hang before syncing dvswitch.sh tune.
+  // - On live TG switch (without restart), send dvswitch.sh tune <tg> to update Analog_Bridge's txTg,
+  //   wait 4s past MMDVM_Bridge's 3s TX/Call Hang window, then send the USRP PTT keyup with valid 7-digit srcId.
   for (let attempt = 1; attempt <= 2; attempt++) {
-    const tuned = await runDvswitchTuneForBridge(bridge, tg, attempt);
-    if (!tuned && attempt === 1) {
-      await new Promise((r) => setTimeout(r, 2500));
-      await runDvswitchTuneForBridge(bridge, tg, 2);
+    if (!isStartup || attempt > 1) {
+      const tuned = await runDvswitchTuneForBridge(bridge, tg, attempt);
+      if (!tuned && attempt === 1) {
+        await new Promise((r) => setTimeout(r, 2500));
+        await runDvswitchTuneForBridge(bridge, tg, 2);
+      }
+      // Wait 4s so MMDVM_Bridge's 3s Call Hang / TX Hang clears completely before PTT keyup
+      await new Promise((r) => setTimeout(r, 4000));
     }
-    await new Promise((r) => setTimeout(r, 400));
+
     const kerchunkStart = Date.now();
     await sendUsrpPttKerchunk(bridge, tg);
-    await new Promise((r) => setTimeout(r, 2500));
+    // Allow Analog_Bridge minTxTimeMS (~2.5s) + TX state = OFF to finish cleanly
+    await new Promise((r) => setTimeout(r, 3200));
     const status = await hasDmrTxCompletedSince(bridge, kerchunkStart, tg);
     if (status.completed) {
+      if (isStartup && attempt === 1) {
+        // Wait 4s past TX Hang so follow-up dvswitch.sh tune syncs ABInfo using the cached valid 7-digit srcId
+        await new Promise((r) => setTimeout(r, 4000));
+        await runDvswitchTuneForBridge(bridge, tg, 1);
+      }
       appendLog(
         mmdvmUnit,
         'INFO',
@@ -2611,6 +2733,12 @@ function scheduleBridgeAutoTune(bridge: BridgeConfig, sinceMs = Date.now() - 400
     }, 700);
   } else if (bridge.mode === 'DMR') {
     void activateDmrTalkgroupWithVerify(bridge, tg, { waitForLogin: true, sinceMs });
+  } else if (bridge.mode === 'STFU') {
+    // STFU subscribes silently to StartTG in DVSwitch_<slug>.ini [STFU] on startup;
+    // sync Analog_Bridge ABInfo once the daemon settles (no PTT kerchunk required).
+    setTimeout(() => {
+      void runDvswitchTuneForBridge(bridge, tg, 1);
+    }, 2500);
   } else if (bridge.mode === 'P25') {
     // P25Gateway already links via Startup= & Static=; sync Analog_Bridge txTg after services settle
     setTimeout(() => {
@@ -3471,7 +3599,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
   const enabledBridges = state.bridges.filter((b) => b.enabled);
   const primaryBridge = enabledBridges[0] ?? state.bridges[0];
   const mmdvmContent = generateMmdvmBridgeIni(state.station, state.bridges);
-  const dvswitchContent = generateDvswitchIni(state.bridges);
+  const dvswitchContent = generateDvswitchIni(state.bridges, state.station);
   const templateUnitContent = generateAnalogBridgeTemplateUnit();
   const md380Cmd = resolveMd380EmuCommand();
   const md380TemplateUnitContent = generateMd380EmuTemplateUnit(
@@ -3479,6 +3607,9 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
     md380Cmd.qemuWrapper
   );
   const mmdvmTemplateUnitContent = generateMmdvmBridgeTemplateUnit();
+  const stfuTemplateUnitContent = generateStfuTemplateUnit(
+    resolveStfuBinaryPath() ?? '/opt/STFU/STFU'
+  );
   const ysfTemplateUnitContent = generateYsfGatewayTemplateUnit();
   const p25TemplateUnitContent = generateP25GatewayTemplateUnit(resolveP25GatewayBinaryPath());
   const managedAslNodeNumbers = getAllStarNodes(state.allstar).map((n) => n.nodeNumber);
@@ -3504,6 +3635,9 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
     writeFileSafe('/opt/MMDVM_Bridge/DVSwitch.ini', dvswitchContent);
     writeFileSafe('/etc/systemd/system/analog_bridge@.service', templateUnitContent);
     writeFileSafe('/etc/systemd/system/mmdvm_bridge@.service', mmdvmTemplateUnitContent);
+    if (state.bridges.some((b) => b.mode === 'STFU')) {
+      writeFileSafe('/etc/systemd/system/stfu@.service', stfuTemplateUnitContent);
+    }
     if (state.bridges.some((b) => b.vocoderEngine === 'md380-emu')) {
       writeFileSafe('/etc/systemd/system/md380-emu@.service', md380TemplateUnitContent);
     }
@@ -3700,6 +3834,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
     writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'analog_bridge@.service'), templateUnitContent);
     writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'md380-emu@.service'), md380TemplateUnitContent);
     writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'mmdvm_bridge@.service'), mmdvmTemplateUnitContent);
+    writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'stfu@.service'), stfuTemplateUnitContent);
     writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'ysfgateway@.service'), ysfTemplateUnitContent);
     writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'p25gateway@.service'), p25TemplateUnitContent);
     writeFileSafe(
@@ -3752,13 +3887,18 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
 
   if (restartServices) {
     const enabledMd380Bridges = enabledBridges.filter((b) => b.vocoderEngine === 'md380-emu');
+    const enabledMmdvmBridges = enabledBridges.filter((b) => b.mode !== 'STFU');
+    const enabledStfuBridges = enabledBridges.filter((b) => b.mode === 'STFU');
     const enabledYsfBridges = enabledBridges.filter((b) => b.mode === 'YSF');
     const enabledP25Bridges = enabledBridges.filter((b) => b.mode === 'P25');
     const unitsToRestart = [
       ...enabledMd380Bridges.map((b) => getMd380EmuUnitName(b)),
-      ...(enabledBridges.length > 0
-        ? enabledBridges.map((b) => getMmdvmBridgeUnitName(b))
-        : ['mmdvm_bridge.service']),
+      ...(enabledMmdvmBridges.length > 0
+        ? enabledMmdvmBridges.map((b) => getMmdvmBridgeUnitName(b))
+        : enabledBridges.length === 0
+        ? ['mmdvm_bridge.service']
+        : []),
+      ...enabledStfuBridges.map((b) => getStfuUnitName(b)),
       ...enabledBridges.map((b) => getAnalogBridgeUnitName(b)),
       ...enabledYsfBridges.map((b) => getYsfGatewayUnitName(b)),
       ...enabledP25Bridges.map((b) => getP25GatewayUnitName(b)),
@@ -3771,6 +3911,9 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
     await stopAllDisabledInstances();
 
     if (isLive) {
+      if (enabledStfuBridges.length > 0) {
+        await ensureStfuBinaryAvailable(getStfuUnitName(enabledStfuBridges[0]));
+      }
       try {
         await execFileAsync('systemctl', ['daemon-reload']);
       } catch (err) {
@@ -3780,6 +3923,14 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         // Stop legacy single-instance md380-emu.service so per-instance md380-emu@<slug>.service owns its UDP port
         try {
           await execFileAsync('systemctl', ['disable', '--now', 'md380-emu.service']);
+        } catch {
+          // Already stopped/disabled
+        }
+      }
+      if (enabledStfuBridges.length > 0) {
+        // Stop legacy single-instance stfu.service so per-instance stfu@<slug>.service owns its TLV ports
+        try {
+          await execFileAsync('systemctl', ['disable', '--now', 'stfu.service']);
         } catch {
           // Already stopped/disabled
         }
@@ -4096,6 +4247,7 @@ function updateLiveTapTelemetryFromPcm(bridgeId: string, pcm: Buffer) {
 
 function codecLabelForBridge(bridge: BridgeConfig): string {
   if (bridge.mode === 'DMR') return 'AMBE+2 (2450+1150 FEC) ↔ PCM 8kHz 16-bit';
+  if (bridge.mode === 'STFU') return 'AMBE+2 (BrandMeister ODMRTP) ↔ PCM 8kHz 16-bit';
   if (bridge.mode === 'YSF') return 'AMBE+2 YSFN (2450 bps) ↔ PCM 8kHz 16-bit';
   if (bridge.mode === 'P25') return 'IMBE (4400+2800 FEC) ↔ PCM 8kHz 16-bit';
   if (bridge.mode === 'DSTAR') return 'AMBE 2020 (3600 bps) ↔ PCM 8kHz 16-bit';
@@ -4109,10 +4261,13 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
 
   return state.bridges.map((bridge) => {
     const rt = ensureRuntimeStream(bridge.id);
-    const mmdvmInstanceUnit = getMmdvmBridgeUnitName(bridge);
+    const transportInstanceUnit =
+      bridge.mode === 'STFU' ? getStfuUnitName(bridge) : getMmdvmBridgeUnitName(bridge);
     const mmdvmSvc =
-      state.services.find((s) => s.unit === mmdvmInstanceUnit) ??
-      state.services.find((s) => s.unit === 'mmdvm_bridge.service');
+      state.services.find((s) => s.unit === transportInstanceUnit) ??
+      (bridge.mode === 'STFU'
+        ? state.services.find((s) => s.unit === 'stfu.service')
+        : state.services.find((s) => s.unit === 'mmdvm_bridge.service'));
     const mmdvmRunning = mmdvmSvc ? mmdvmSvc.status === 'running' : defaultMmdvmRunning;
 
     const instanceUnit = getAnalogBridgeUnitName(bridge);
@@ -4154,7 +4309,10 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
             callsign: rt.activeCallsign,
             dmrId: rt.activeDmrId,
             operator: rt.activeOperator ?? 'Operator',
-            talkgroup: bridge.mode === 'DMR' || bridge.mode === 'P25' ? `TG ${bridge.talkgroup}` : bridge.talkgroupLabel,
+            talkgroup:
+              bridge.mode === 'DMR' || bridge.mode === 'STFU' || bridge.mode === 'P25'
+                ? `TG ${bridge.talkgroup}`
+                : bridge.talkgroupLabel,
             durationSec: dur,
             lossPct: Number((Math.random() * 0.3).toFixed(1)),
             berPct: Number((0.1 + Math.random() * 0.5).toFixed(1)),
@@ -7080,7 +7238,7 @@ async function startServer() {
 
     const mode = input.mode ?? 'DMR';
     const defaultMasterPassword =
-      mode === 'DMR'
+      mode === 'DMR' || mode === 'STFU'
         ? (typeof input.masterPassword === 'string' && input.masterPassword.trim()
             ? input.masterPassword.trim()
             : state.station.brandmeisterPassword?.trim() || 'passw0rd')
@@ -7148,11 +7306,17 @@ async function startServer() {
       mode,
       endpointType: input.endpointType ?? 'AllStar USRP',
       aslTargetMode: targetMode,
-      masterAddress: input.masterAddress ?? (mode === 'DMR' ? '3102.master.brandmeister.network' : '127.0.0.1'),
-      masterPort: Number(input.masterPort ?? 62031),
+      masterAddress:
+        input.masterAddress ??
+        (mode === 'STFU'
+          ? '3102.repeater.net'
+          : mode === 'DMR'
+          ? '3102.master.brandmeister.network'
+          : '127.0.0.1'),
+      masterPort: Number(input.masterPort ?? (mode === 'STFU' ? 54006 : 62031)),
       masterPassword: defaultMasterPassword,
-      talkgroup: String(input.talkgroup ?? '3100'),
-      talkgroupLabel: input.talkgroupLabel ?? 'Talkgroup 3100',
+      talkgroup: String(input.talkgroup ?? (mode === 'STFU' ? '91' : '3100')),
+      talkgroupLabel: input.talkgroupLabel ?? (mode === 'STFU' ? 'Worldwide' : 'Talkgroup 3100'),
       ysfCallsign:
         typeof input.ysfCallsign === 'string'
           ? input.ysfCallsign.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10) || undefined
@@ -7183,8 +7347,12 @@ async function startServer() {
           : undefined,
       rxFrequency: assignedFreq,
       txFrequency: assignedTxFreq,
-      timeslot: mode === 'DMR' ? 2 : input.timeslot === 1 ? 1 : 2,
-      colorCode: mode === 'DMR' ? 1 : Number(input.colorCode ?? 1),
+      stfuTalkerAlias:
+        typeof input.stfuTalkerAlias === 'string'
+          ? input.stfuTalkerAlias.replace(/[\r\n]/g, '').trim().slice(0, 27) || undefined
+          : undefined,
+      timeslot: mode === 'DMR' || mode === 'STFU' ? 2 : input.timeslot === 1 ? 1 : 2,
+      colorCode: mode === 'DMR' || mode === 'STFU' ? 1 : Number(input.colorCode ?? 1),
       tlvRxPort: Number(input.tlvRxPort ?? 36100),
       tlvTxPort: Number(input.tlvTxPort ?? 36103),
       usrpRxPort: Number(input.usrpRxPort ?? 34031),
@@ -7331,9 +7499,15 @@ async function startServer() {
           : patch.rxFrequency !== undefined && isValidBridgeFrequencyHz(Number(patch.rxFrequency))
           ? Math.round(Number(patch.rxFrequency))
           : existing.txFrequency ?? existing.rxFrequency ?? resolveBridgeFrequencies(existing, state.station).txFrequency,
+      stfuTalkerAlias:
+        patch.stfuTalkerAlias !== undefined
+          ? patch.stfuTalkerAlias.replace(/[\r\n]/g, '').trim().slice(0, 27) || undefined
+          : existing.stfuTalkerAlias,
       txAudioGain: Math.max(-12, Math.min(12, Number(patch.txAudioGain ?? existing.txAudioGain))),
       rxAudioGain: Math.max(-12, Math.min(12, Number(patch.rxAudioGain ?? existing.rxAudioGain))),
-      ...((patch.mode ?? existing.mode) === 'DMR' ? { timeslot: 2 as const, colorCode: 1 } : {}),
+      ...((patch.mode ?? existing.mode) === 'DMR' || (patch.mode ?? existing.mode) === 'STFU'
+        ? { timeslot: 2 as const, colorCode: 1 }
+        : {}),
     };
 
     const newSlug = getBridgeInstanceSlug(updated);
@@ -7350,6 +7524,12 @@ async function startServer() {
     if (oldSlug !== newSlug) {
       await stopAndRemoveBridgeArtifacts(oldSlug);
     } else {
+      if (existing.mode === 'STFU' && updated.mode !== 'STFU') {
+        await stopAndRemoveBridgeArtifacts(oldSlug, { stfuOnly: true });
+      }
+      if (existing.mode !== 'STFU' && updated.mode === 'STFU') {
+        await stopAndRemoveBridgeArtifacts(oldSlug, { mmdvmOnly: true });
+      }
       if (existing.mode === 'YSF' && updated.mode !== 'YSF') {
         await stopAndRemoveBridgeArtifacts(oldSlug, { ysfOnly: true });
       }
@@ -7395,7 +7575,8 @@ async function startServer() {
       existing.dmrIdOverride !== updated.dmrIdOverride ||
       existing.callsignOverride !== updated.callsignOverride ||
       existing.rxFrequency !== updated.rxFrequency ||
-      existing.txFrequency !== updated.txFrequency;
+      existing.txFrequency !== updated.txFrequency ||
+      existing.stfuTalkerAlias !== updated.stfuTalkerAlias;
 
     if (!updated.enabled) {
       const stoppedUnits = await stopBridgeInstanceServices(updated);
@@ -7473,12 +7654,13 @@ async function startServer() {
     const deletedUnits = new Set([
       `analog_bridge@${removedSlug}.service`,
       `mmdvm_bridge@${removedSlug}.service`,
+      `stfu@${removedSlug}.service`,
       `md380-emu@${removedSlug}.service`,
       `ysfgateway@${removedSlug}.service`,
       `p25gateway@${removedSlug}.service`,
     ]);
     const slugMarkerRe = new RegExp(
-      `(?:Analog_Bridge|MMDVM_Bridge|DVSwitch|YSFGateway|P25Gateway|md380-emu)[_-]${removedSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
+      `(?:Analog_Bridge|MMDVM_Bridge|STFU|DVSwitch|YSFGateway|P25Gateway|md380-emu)[_-]${removedSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
       'i'
     );
     state.logs = state.logs.filter(
@@ -7496,7 +7678,7 @@ async function startServer() {
         );
         fs.writeFileSync(
           '/opt/MMDVM_Bridge/DVSwitch.ini',
-          generateDvswitchIni(state.bridges),
+          generateDvswitchIni(state.bridges, state.station),
           'utf8'
         );
         if (state.installer.installLocalAllStarLink && fs.existsSync('/etc/asterisk/rpt.d')) {
@@ -7546,7 +7728,9 @@ async function startServer() {
     }
 
     bridge.talkgroup = cleanTg;
-    bridge.talkgroupLabel = (talkgroupLabel && talkgroupLabel.trim()) || (bridge.mode === 'DMR' ? `TG ${cleanTg}` : cleanTg);
+    bridge.talkgroupLabel =
+      (talkgroupLabel && talkgroupLabel.trim()) ||
+      (bridge.mode === 'DMR' || bridge.mode === 'STFU' ? `TG ${cleanTg}` : cleanTg);
 
     // Keep YSFGateway-<slug>.ini / P25Gateway-<slug>.ini Startup= synced with the tuned reflector on live Debian
     if (bridge.mode === 'YSF' && hostEnv.mode === 'live-debian' && hostEnv.configWritable) {
@@ -8761,6 +8945,12 @@ WantedBy=multi-user.target
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.setHeader('Content-Disposition', 'attachment; filename="mmdvm_bridge@.service"');
         res.send(generateMmdvmBridgeTemplateUnit());
+        return;
+      }
+      case 'stfu@.service': {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="stfu@.service"');
+        res.send(generateStfuTemplateUnit(resolveStfuBinaryPath() ?? '/opt/STFU/STFU'));
         return;
       }
       case 'ysfgateway@.service': {

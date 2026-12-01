@@ -990,7 +990,7 @@ export function AudioMonitorView({
           <div className="flex flex-wrap items-center gap-2">
             {viewMode === 'all' && (
               <div className="flex items-center gap-1 rounded-md border border-[#222B38] bg-[#0B0F14] p-0.5">
-                {['ALL', 'DMR', 'YSF', 'P25', 'DSTAR', 'NXDN'].map((mode) => (
+                {['ALL', 'STFU', 'DMR', 'YSF', 'P25', 'DSTAR', 'NXDN'].map((mode) => (
                   <button
                     key={mode}
                     type="button"
