@@ -7,6 +7,7 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  Network,
   PhoneCall,
   Plus,
   Radio,
@@ -27,6 +28,7 @@ import type {
   BridgeConfig,
   DeployConfigResult,
   EchoLinkAnnounceMode,
+  RemoteAslNodeEntry,
   SimpleUsbNodeSettings,
   StationIdentity,
 } from '../types/dvswitch';
@@ -34,6 +36,7 @@ import {
   DEFAULT_ALLSCAN_UCI_SIMPLEUSB,
   DEFAULT_SHARI_SIMPLEUSB,
   detectAslUsrpPortConflicts,
+  generateAslRemoteNodesConf,
   generateSimpleUsbConf,
   getAllStarNodes,
   getAslNodeFileName,
@@ -131,6 +134,7 @@ function normalizeDraft(config: AllStarConfig): AllStarConfig {
     startupMacro: primary.startupMacro ?? '',
     managerAdminSecret: config.managerAdminSecret ?? 'llcgi',
     nodes,
+    remoteNodes: Array.isArray(config.remoteNodes) ? config.remoteNodes : [],
   };
 }
 
@@ -362,6 +366,50 @@ export function AslConfigView({
       (curr) => curr.map((n) => (n.id === selectedNode.id ? { ...n, ...patch } : n)),
       echoSync
     );
+  };
+
+  const remoteNodes: RemoteAslNodeEntry[] = Array.isArray(draft.remoteNodes)
+    ? draft.remoteNodes
+    : [];
+
+  const handleAddRemoteNode = () => {
+    setSavedFeedback(false);
+    setSaveError(null);
+    const nextEntry: RemoteAslNodeEntry = {
+      id: `remote-node-${Date.now().toString(36)}`,
+      nodeNumber: '',
+      host: '',
+      port: 4569,
+      remoteNodeNumber: '',
+      context: 'radio',
+      password: '',
+      comment: '',
+      enabled: true,
+    };
+    setDraft((prev) => ({
+      ...prev,
+      remoteNodes: [...(prev.remoteNodes ?? []), nextEntry],
+    }));
+  };
+
+  const handleUpdateRemoteNode = (id: string, patch: Partial<RemoteAslNodeEntry>) => {
+    setSavedFeedback(false);
+    setSaveError(null);
+    setDraft((prev) => ({
+      ...prev,
+      remoteNodes: (prev.remoteNodes ?? []).map((entry) =>
+        entry.id === id ? { ...entry, ...patch } : entry
+      ),
+    }));
+  };
+
+  const handleRemoveRemoteNode = (id: string) => {
+    setSavedFeedback(false);
+    setSaveError(null);
+    setDraft((prev) => ({
+      ...prev,
+      remoteNodes: (prev.remoteNodes ?? []).filter((entry) => entry.id !== id),
+    }));
   };
 
   const selectedVerifyKey = `${selectedNode.id}|${selectedNode.nodeNumber.trim()}|${selectedNode.nodePassword}|${selectedNode.registrationServer.trim()}|${draft.iaxPort}`;
@@ -1764,6 +1812,160 @@ export function AslConfigView({
               onChange={(e) => updateSelectedNode({ statpostUrl: e.target.value })}
               className="w-full sm:w-72 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-[11px] text-[#CBD5E1] disabled:opacity-40 focus:border-[#38BDF8] focus:outline-none"
             />
+          </div>
+        </section>
+
+        {/* Card 1B: Remote / LAN AllStarLink [nodes] (/etc/asterisk/rpt.d/nodes.conf) */}
+        <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2734] pb-3.5">
+            <div className="flex items-center gap-2">
+              <Network className="h-4 w-4 text-[#38BDF8]" />
+              <div>
+                <h3 className="text-sm font-semibold text-[#EEF2F6]">
+                  Remote / LAN <span className="font-mono text-[#38BDF8]">[nodes]</span> (
+                  <span className="font-mono text-[#CBD5E1]">/etc/asterisk/rpt.d/nodes.conf</span>)
+                </h3>
+                <p className="text-xs text-[#94A3B8]">
+                  Map remote or LAN AllStarLink servers using Asterisk{' '}
+                  <span className="font-mono text-[#CBD5E1]">[nodes](+)</span> so this ASL3 host can connect directly to private or local LAN nodes.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleAddRemoteNode}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#0284C7] bg-[#0284C7]/15 px-3 py-1.5 text-xs font-medium text-[#38BDF8] hover:bg-[#0284C7]/25 cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add Remote Node
+            </button>
+          </div>
+
+          {remoteNodes.length === 0 ? (
+            <div className="rounded-md border border-dashed border-[#222B38] bg-[#0B0F14]/60 px-4 py-5 text-center text-xs text-[#94A3B8]">
+              No remote <span className="font-mono text-[#CBD5E1]">[nodes]</span> entries configured yet. Click{' '}
+              <span className="font-medium text-[#EEF2F6]">Add Remote Node</span> to route a private or LAN node (e.g.{' '}
+              <span className="font-mono text-[#CBD5E1]">1995 = radio@192.168.1.50:4569/1995,NONE</span>) into{' '}
+              <span className="font-mono text-[#CBD5E1]">/etc/asterisk/rpt.d/nodes.conf</span>.
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {remoteNodes.map((entry) => (
+                <div
+                  key={entry.id}
+                  className={`rounded-md border border-[#1E2734] bg-[#0B0F14] p-3 space-y-2.5 ${
+                    entry.enabled === false ? 'opacity-60' : ''
+                  }`}
+                >
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12 items-end">
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] text-[#94A3B8]">Node #</label>
+                      <input
+                        type="text"
+                        value={entry.nodeNumber}
+                        onChange={(e) =>
+                          handleUpdateRemoteNode(entry.id, {
+                            nodeNumber: e.target.value.replace(/\D/g, '').slice(0, 7),
+                          })
+                        }
+                        placeholder="1995"
+                        className="mt-1 w-full rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                      />
+                    </div>
+                    <div className="sm:col-span-3">
+                      <label className="block text-[11px] text-[#94A3B8]">Remote Host / LAN IP</label>
+                      <input
+                        type="text"
+                        value={entry.host}
+                        onChange={(e) =>
+                          handleUpdateRemoteNode(entry.id, {
+                            host: e.target.value.replace(/[\r\n;[\]@:/,\s]+/g, '').slice(0, 128),
+                          })
+                        }
+                        placeholder="192.168.1.50"
+                        className="mt-1 w-full rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] text-[#94A3B8]">IAX2 Port</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={entry.port}
+                        onChange={(e) =>
+                          handleUpdateRemoteNode(entry.id, {
+                            port: Number(e.target.value) || 4569,
+                          })
+                        }
+                        className="mt-1 w-full rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] text-[#94A3B8]">Password (optional)</label>
+                      <input
+                        type="text"
+                        value={entry.password ?? ''}
+                        onChange={(e) =>
+                          handleUpdateRemoteNode(entry.id, {
+                            password: e.target.value.replace(/[\r\n;[\]@:/,\s]+/g, '').slice(0, 64),
+                          })
+                        }
+                        placeholder="None"
+                        className="mt-1 w-full rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] text-[#94A3B8]">Label / Note</label>
+                      <input
+                        type="text"
+                        value={entry.comment ?? ''}
+                        onChange={(e) =>
+                          handleUpdateRemoteNode(entry.id, {
+                            comment: e.target.value.replace(/[\r\n]+/g, ' ').slice(0, 80),
+                          })
+                        }
+                        placeholder="Shack ASL Hub"
+                        className="mt-1 w-full rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      />
+                    </div>
+                    <div className="sm:col-span-1 flex items-center justify-end gap-2 pb-0.5">
+                      <label
+                        title={entry.enabled === false ? 'Enable entry' : 'Disable entry'}
+                        className="inline-flex items-center cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={entry.enabled !== false}
+                          onChange={(e) =>
+                            handleUpdateRemoteNode(entry.id, { enabled: e.target.checked })
+                          }
+                          className="h-3.5 w-3.5 accent-[#22C55E]"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveRemoteNode(entry.id)}
+                        aria-label={`Delete remote node ${entry.nodeNumber || 'entry'}`}
+                        className="rounded border border-[#222B38] bg-[#11161D] p-1.5 text-[#94A3B8] hover:border-[#EF4444] hover:text-[#EF4444] cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] p-3">
+            <div className="mb-1.5 flex items-center justify-between text-[11px] font-mono text-[#94A3B8]">
+              <span>Preview: /etc/asterisk/rpt.d/nodes.conf</span>
+              <span>{remoteNodes.filter((r) => r.enabled !== false && r.nodeNumber && r.host).length} active</span>
+            </div>
+            <pre className="overflow-x-auto font-mono text-[11px] text-[#CBD5E1] leading-relaxed">
+              {generateAslRemoteNodesConf(draft).trimEnd()}
+            </pre>
           </div>
         </section>
 

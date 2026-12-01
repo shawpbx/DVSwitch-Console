@@ -37,6 +37,7 @@ import type {
   LogEntry,
   P25ReflectorClientsResponse,
   P25ReflectorConfig,
+  RemoteAslNodeEntry,
   Sa818CommandResult,
   Sa818Config,
   Sa818RadioConfig,
@@ -60,6 +61,7 @@ import {
   generateAnalogReflectorJson,
   generateAslHttpRegistrationsConf,
   generateAslNodeRptConf,
+  generateAslRemoteNodesConf,
   generateDebian13InstallerScript,
   generateDvswitchIni,
   generateDvswitchInstanceIni,
@@ -454,12 +456,23 @@ async function stopAndRemoveBridgeArtifacts(
     // Delete on-disk per-slug logs (/var/log/mmdvm & /var/log/dvswitch)
     removedFiles.push(...removeBridgeLogFilesForSlug(slug, options));
 
-    // Delete matching /tmp/ABInfo_*.json if removing the full bridge
-    if (!options?.ysfOnly && !options?.p25Only && !options?.md380Only && options?.bridge) {
-      const abInfoPath = findAbInfoFileForBridge(options.bridge);
-      if (abInfoPath) {
-        const unlinkedAb = safeUnlinkInDir('/tmp', path.basename(abInfoPath));
-        if (unlinkedAb) removedFiles.push(unlinkedAb);
+    // Delete matching /tmp/ABInfo_*.json and /opt/MMDVM_Bridge/instances/<slug> workdir if removing the full bridge
+    if (!options?.ysfOnly && !options?.p25Only && !options?.md380Only) {
+      const instanceDir = path.resolve('/opt/MMDVM_Bridge/instances', slug);
+      if (instanceDir.startsWith('/opt/MMDVM_Bridge/instances' + path.sep) && fs.existsSync(instanceDir)) {
+        try {
+          fs.rmSync(instanceDir, { recursive: true, force: true });
+          removedFiles.push(instanceDir);
+        } catch {
+          // Non-fatal
+        }
+      }
+      if (options?.bridge) {
+        const abInfoPath = findAbInfoFileForBridge(options.bridge);
+        if (abInfoPath) {
+          const unlinkedAb = safeUnlinkInDir('/tmp', path.basename(abInfoPath));
+          if (unlinkedAb) removedFiles.push(unlinkedAb);
+        }
       }
     }
 
@@ -1093,6 +1106,9 @@ function loadState() {
           ...defaults.allstar,
           ...(parsed.allstar ?? {}),
           nodes: hasSavedNodes ? parsed.allstar.nodes : undefined,
+          remoteNodes: Array.isArray(parsed.allstar?.remoteNodes)
+            ? parsed.allstar.remoteNodes
+            : [],
           echolink: {
             ...defaults.allstar.echolink,
             ...(parsed.allstar?.echolink ?? {}),
@@ -1755,6 +1771,34 @@ function safeWriteFileInDir(
   }
 }
 
+function ensureMmdvmInstanceWorkdir(
+  slug: string,
+  dvsFile: string,
+  dvsContent: string,
+  warnings?: string[]
+): void {
+  if (!isSafeSlug(slug)) return;
+  const instanceDir = path.resolve('/opt/MMDVM_Bridge/instances', slug);
+  if (!instanceDir.startsWith('/opt/MMDVM_Bridge/instances' + path.sep)) return;
+  const linkPath = path.join(instanceDir, 'DVSwitch.ini');
+  const targetPath = `/opt/MMDVM_Bridge/${dvsFile}`;
+  try {
+    fs.mkdirSync(instanceDir, { recursive: true });
+    try {
+      fs.unlinkSync(linkPath);
+    } catch {
+      // Link/file may not exist yet
+    }
+    try {
+      fs.symlinkSync(targetPath, linkPath);
+    } catch {
+      fs.writeFileSync(linkPath, dvsContent, 'utf8');
+    }
+  } catch (err) {
+    warnings?.push(`Could not prepare ${instanceDir}/DVSwitch.ini: ${(err as Error).message}`);
+  }
+}
+
 function provisionBridgeInstanceFiles(
   bridge: BridgeConfig,
   options?: { writePrimaryAnalogIni?: boolean; writeSharedConfigs?: boolean }
@@ -1794,6 +1838,7 @@ function provisionBridgeInstanceFiles(
     }
     safeWriteFileInDir('/opt/MMDVM_Bridge', mmdvmFile, mmdvmContent, writtenFiles, warnings);
     safeWriteFileInDir('/opt/MMDVM_Bridge', dvsFile, dvsContent, writtenFiles, warnings);
+    ensureMmdvmInstanceWorkdir(slug, dvsFile, dvsContent, warnings);
     // Clean up legacy <slug>.ini if it exists alongside the new DVSwitch_<slug>.ini
     if (dvsFile !== `${slug}.ini`) {
       safeUnlinkInDir('/opt/MMDVM_Bridge', `${slug}.ini`);
@@ -2233,6 +2278,57 @@ async function runDvswitchTuneForBridge(
   }
 }
 
+async function waitForDmrMasterLogin(
+  bridge: BridgeConfig,
+  maxWaitMs = 15000
+): Promise<boolean> {
+  if (hostEnv.mode !== 'live-debian') return false;
+  const slug = getBridgeInstanceSlug(bridge);
+  const prefix = `MMDVM_Bridge_${slug}-`;
+  const startedAt = Date.now();
+  const logDirs = Array.from(new Set([MMDVM_LOG_DIR, '/var/log/mmdvm']));
+
+  const findLatestLogTail = (): string => {
+    for (const dir of logDirs) {
+      try {
+        if (!fs.existsSync(dir)) continue;
+        const files = fs
+          .readdirSync(dir)
+          .filter((f) => f.startsWith(prefix) && f.endsWith('.log'))
+          .sort()
+          .reverse();
+        if (files.length === 0) continue;
+        const full = path.join(dir, files[0]);
+        const stat = fs.statSync(full);
+        if (stat.mtimeMs < startedAt - 12000) continue;
+        const readLen = Math.min(stat.size, 8192);
+        const fd = fs.openSync(full, 'r');
+        try {
+          const buf = Buffer.alloc(readLen);
+          fs.readSync(fd, buf, 0, readLen, Math.max(0, stat.size - readLen));
+          return buf.toString('utf8');
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch {
+        // Ignore transient log read error
+      }
+    }
+    return '';
+  };
+
+  while (Date.now() - startedAt < maxWaitMs) {
+    const tail = findLatestLogTail();
+    if (/Logged into the master successfully/i.test(tail)) {
+      // Allow BrandMeister ~1.2s after RPTC ACK before sending the initial TG Group Call keyup
+      await new Promise((r) => setTimeout(r, 1200));
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 750));
+  }
+  return false;
+}
+
 async function sendUsrpPttKerchunk(bridge: BridgeConfig, targetTg: string): Promise<void> {
   if (hostEnv.mode !== 'live-debian') return;
   const numericTg = Number(targetTg.replace(/\D/g, ''));
@@ -2241,8 +2337,9 @@ async function sendUsrpPttKerchunk(bridge: BridgeConfig, targetTg: string): Prom
   const rxPort = bridge.usrpRxPort;
   if (!Number.isInteger(rxPort) || rxPort <= 0 || rxPort > 65535) return;
 
-  // Send a brief 400ms silent USRP voice burst (20 frames x 20ms) + unkey frames directly to Analog_Bridge [USRP] rxPort.
-  // This causes Analog_Bridge -> MMDVM_Bridge to transmit a genuine DMR Group Call voice header on TS2 so BrandMeister activates the TG.
+  // Send a 1000ms (50 frames x 20ms) low-level (-54 dBFS) USRP voice burst + 5 unkey frames to Analog_Bridge [USRP] rxPort.
+  // Using talkgroup=0 matches real chan_usrp packets so Analog_Bridge transmits using its configured/tuned txTg on TS2,
+  // causing MMDVM_Bridge to send a full DMR Group Call voice header + frames + terminator so BrandMeister activates the TG.
   const socket = dgram.createSocket('udp4');
   const sendFrame = (seq: number, keyup: number) =>
     new Promise<void>((resolve) => {
@@ -2251,26 +2348,33 @@ async function sendUsrpPttKerchunk(bridge: BridgeConfig, targetTg: string): Prom
       pkt.writeUInt32BE(seq >>> 0, 4);
       pkt.writeUInt32BE(0, 8);
       pkt.writeUInt32BE(keyup ? 1 : 0, 12);
-      pkt.writeUInt32BE(numericTg >>> 0, 16);
+      pkt.writeUInt32BE(0, 16); // match chan_usrp: let Analog_Bridge apply its active txTg
       pkt.writeUInt32BE(0, 20); // USRP_TYPE_VOICE
       pkt.writeUInt32BE(0, 24);
       pkt.writeUInt32BE(0, 28);
+      if (keyup) {
+        // Subtle -54 dBFS comfort dither so AGC/vocoder always produces valid AMBE frames
+        for (let s = 0; s < 160; s++) {
+          const sample = ((seq + s) & 1) === 0 ? 48 : -48;
+          pkt.writeInt16LE(sample, 32 + s * 2);
+        }
+      }
       socket.send(pkt, 0, pkt.length, rxPort, '127.0.0.1', () => resolve());
     });
 
   try {
-    for (let i = 1; i <= 20; i++) {
+    for (let i = 1; i <= 50; i++) {
       await sendFrame(i, 1);
       await new Promise((r) => setTimeout(r, 20));
     }
-    for (let i = 21; i <= 23; i++) {
+    for (let i = 51; i <= 55; i++) {
       await sendFrame(i, 0);
       await new Promise((r) => setTimeout(r, 20));
     }
     appendLog(
       getAnalogBridgeUnitName(bridge),
       'INFO',
-      `Sent 400ms USRP PTT keyup to 127.0.0.1:${rxPort} to activate ${bridge.mode} TG ${numericTg} on master`
+      `Sent 1.0s USRP PTT keyup to 127.0.0.1:${rxPort} to activate ${bridge.mode} TG ${numericTg} on master`
     );
   } catch (err) {
     appendLog(
@@ -2297,13 +2401,17 @@ function scheduleBridgeAutoTune(bridge: BridgeConfig): void {
       void tuneLiveBridgeTarget(bridge, tg);
     }, 700);
   } else if (bridge.mode === 'DMR') {
-    // Wait ~3.5s so MMDVM_Bridge completes BrandMeister login and Analog_Bridge writes /tmp/ABInfo_<port>.json
-    setTimeout(() => {
-      void (async () => {
-        await runDvswitchTuneForBridge(bridge, tg, 1);
-        await sendUsrpPttKerchunk(bridge, tg);
-      })();
-    }, 3500);
+    // Wait until MMDVM_Bridge logs BrandMeister login (up to 15s) and Analog_Bridge writes /tmp/ABInfo_<port>.json
+    void (async () => {
+      await waitForDmrMasterLogin(bridge, 15000);
+      const tuned = await runDvswitchTuneForBridge(bridge, tg, 1);
+      if (!tuned) {
+        await new Promise((r) => setTimeout(r, 3200));
+        await runDvswitchTuneForBridge(bridge, tg, 2);
+      }
+      await new Promise((r) => setTimeout(r, 350));
+      await sendUsrpPttKerchunk(bridge, tg);
+    })();
   } else if (bridge.mode === 'P25') {
     // P25Gateway already links via Startup= & Static=; sync Analog_Bridge txTg after services settle
     setTimeout(() => {
@@ -2405,25 +2513,26 @@ async function tuneLiveBridgeTarget(bridge: BridgeConfig, cleanTg: string): Prom
     return;
   }
 
-  // DMR / NXDN / D-STAR: sync txTg/exportTG in INI files and send live tune via dvswitch.sh with matched ABInfo
+  // DMR / NXDN / D-STAR: sync txTg/DVSwitch_<slug>.ini and send live tune via dvswitch.sh with matched ABInfo
   if (hostEnv.configWritable) {
     try {
+      const slug = getBridgeInstanceSlug(bridge);
+      const dvsFile = getDvswitchInstanceFileName(bridge);
+      const dvsContent = generateDvswitchInstanceIni(state.station, bridge);
       fs.writeFileSync(
         `/opt/Analog_Bridge/${getAnalogBridgeFileName(bridge)}`,
         generateAnalogBridgeIni(state.station, bridge),
         'utf8'
       );
-      fs.writeFileSync(
-        `/opt/MMDVM_Bridge/${getDvswitchInstanceFileName(bridge)}`,
-        generateDvswitchInstanceIni(state.station, bridge),
-        'utf8'
-      );
+      fs.writeFileSync(`/opt/MMDVM_Bridge/${dvsFile}`, dvsContent, 'utf8');
+      ensureMmdvmInstanceWorkdir(slug, dvsFile, dvsContent);
     } catch {
       // Non-fatal
     }
   }
   await runDvswitchTuneForBridge(bridge, cleanTg, 1);
   if (bridge.mode === 'DMR') {
+    await new Promise((r) => setTimeout(r, 350));
     await sendUsrpPttKerchunk(bridge, cleanTg);
   }
 }
@@ -2463,6 +2572,7 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
     });
   }
   const httpRegContent = generateAslHttpRegistrationsConf(state.allstar);
+  const remoteNodesContent = generateAslRemoteNodesConf(state.allstar);
   const echolinkContent = generateEchoLinkConf(state.station, state.allstar);
   const modulesSnippet = generateEchoLinkModulesSnippet(state.allstar);
   const hasSimpleUsbNode = aslNodes.some((n) => isSimpleUsbChannel(n.rxChannel));
@@ -2504,6 +2614,9 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
       for (const f of perNodeFiles) {
         writeFileSafe(path.join(rptDir, f.fileName), f.content);
       }
+
+      // Write remote / LAN [nodes](+) entries to /etc/asterisk/rpt.d/nodes.conf
+      writeFileSafe(path.join(rptDir, 'nodes.conf'), remoteNodesContent);
 
       // Keep dvswitch-usrp.conf free of duplicate stanzas for nodes already managed in dvswitch-asl-<node>.conf
       if (state.installer.installLocalAllStarLink || fs.existsSync(path.join(rptDir, 'dvswitch-usrp.conf'))) {
@@ -2665,6 +2778,7 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
       for (const f of perNodeFiles) {
         writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, f.fileName), f.content);
       }
+      writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'nodes.conf'), remoteNodesContent);
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'rpt_http_registrations.conf'), httpRegContent);
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'echolink.conf'), echolinkContent);
       writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'modules-echolink.conf'), modulesSnippet);
@@ -3221,11 +3335,11 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         `/opt/MMDVM_Bridge/${mmdvmFile}`,
         generateMmdvmBridgeInstanceIni(state.station, bridge, state.bridges)
       );
-      writeFileSafe(
-        `/opt/MMDVM_Bridge/${dvsFile}`,
-        generateDvswitchInstanceIni(state.station, bridge)
-      );
-      const legacySlugIni = `${getBridgeInstanceSlug(bridge)}.ini`;
+      const dvsContent = generateDvswitchInstanceIni(state.station, bridge);
+      writeFileSafe(`/opt/MMDVM_Bridge/${dvsFile}`, dvsContent);
+      const slug = getBridgeInstanceSlug(bridge);
+      ensureMmdvmInstanceWorkdir(slug, dvsFile, dvsContent, warnings);
+      const legacySlugIni = `${slug}.ini`;
       if (legacySlugIni !== dvsFile) {
         safeUnlinkInDir('/opt/MMDVM_Bridge', legacySlugIni);
       }
@@ -3298,6 +3412,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
           writeFileSafe(path.join(rptDir, f.fileName), f.content);
         }
 
+        writeFileSafe(path.join(rptDir, 'nodes.conf'), generateAslRemoteNodesConf(state.allstar));
         writeFileSafe(path.join(rptDir, 'dvswitch-usrp.conf'), localAslContent);
 
         if (fs.existsSync('/etc/asterisk/rpt.conf')) {
@@ -4916,6 +5031,55 @@ async function startServer() {
       statpostUrl: primary.statpostUrl,
       startupMacro: primary.startupMacro ?? '',
       nodes: sanitizedNodes,
+      remoteNodes: Array.isArray(patch.remoteNodes)
+        ? patch.remoteNodes
+            .slice(0, 64)
+            .map((entry, idx): RemoteAslNodeEntry | null => {
+              if (!entry || typeof entry !== 'object') return null;
+              const nodeNumber = String(entry.nodeNumber ?? '').replace(/\D/g, '').slice(0, 7);
+              const host = String(entry.host ?? '')
+                .replace(/[\r\n\0;[\]@:/,\s]+/g, '')
+                .trim()
+                .slice(0, 128);
+              if (!nodeNumber || !host) return null;
+              const rawPort = Number(entry.port ?? 4569);
+              const port =
+                Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 4569;
+              const remoteNodeNumber =
+                String(entry.remoteNodeNumber ?? '').replace(/\D/g, '').slice(0, 7) || undefined;
+              const context =
+                String(entry.context ?? '')
+                  .replace(/[\r\n\0;[\]@:/,\s]+/g, '')
+                  .trim()
+                  .slice(0, 32) || undefined;
+              const password =
+                String(entry.password ?? '')
+                  .replace(/[\r\n\0;[\]@:/,\s]+/g, '')
+                  .trim()
+                  .slice(0, 64) || undefined;
+              const comment =
+                String(entry.comment ?? '')
+                  .replace(/[\r\n\0]+/g, ' ')
+                  .trim()
+                  .slice(0, 80) || undefined;
+              const cleanId =
+                typeof entry.id === 'string' && entry.id.trim()
+                  ? entry.id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)
+                  : `remote-node-${idx + 1}-${Date.now().toString(36)}`;
+              return {
+                id: cleanId || `remote-node-${idx + 1}`,
+                nodeNumber,
+                host,
+                port,
+                remoteNodeNumber,
+                context,
+                password,
+                comment,
+                enabled: entry.enabled !== false,
+              };
+            })
+            .filter((item): item is RemoteAslNodeEntry => item !== null)
+        : state.allstar.remoteNodes ?? [],
       echolink: {
         ...state.allstar.echolink,
         enabled:
@@ -8469,6 +8633,12 @@ WantedBy=multi-user.target
         res.setHeader('Content-Disposition', 'attachment; filename="dvswitch-usrp.conf"');
         const managedAslNums = getAllStarNodes(state.allstar).map((n) => n.nodeNumber);
         res.send(generateLocalAslRptConf(state.station, state.bridges, managedAslNums));
+        return;
+      }
+      case 'nodes.conf': {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="nodes.conf"');
+        res.send(generateAslRemoteNodesConf(state.allstar));
         return;
       }
       case 'dvswitch-asl-node.conf': {

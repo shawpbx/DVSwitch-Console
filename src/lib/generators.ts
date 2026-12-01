@@ -15,6 +15,7 @@ import type {
   InstallerOptions,
   P25ReflectorConfig,
   PortConflict,
+  RemoteAslNodeEntry,
   Sa818Config,
   SimpleUsbNodeSettings,
   StationIdentity,
@@ -194,8 +195,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/MMDVM_Bridge
+WorkingDirectory=/opt/MMDVM_Bridge/instances/%i
 Environment=DVSWITCH=/opt/MMDVM_Bridge/DVSwitch_%i.ini
+Environment=DVSwitch=/opt/MMDVM_Bridge/DVSwitch_%i.ini
 ExecStart=/opt/MMDVM_Bridge/MMDVM_Bridge /opt/MMDVM_Bridge/mmdvm_bridge-%i.ini
 Restart=on-failure
 RestartSec=3
@@ -356,9 +358,10 @@ export function generateAnalogBridgeIni(
   const fileName = getAnalogBridgeFileName(bridge);
   const unitName = getAnalogBridgeUnitName(bridge);
 
+  const dv3000Port = useEmulator ? 2460 : bridge.vocoderPort;
   const dv3000Block = useSerial
     ? `address = ${vocoderDevice}\nbaud = ${vocoderBaud}\nserial = true`
-    : `address = 127.0.0.1\nrxPort = ${bridge.vocoderPort}\nserial = false`;
+    : `address = 127.0.0.1\nrxPort = ${dv3000Port}\nserial = false`;
 
   return `; ${fileName} — Generated for Debian 13 (Trixie)
 ; Bridge Profile: ${bridge.name} (${bridge.mode} <-> ${bridge.endpointType})
@@ -822,29 +825,37 @@ export function generateDvswitchInstanceIni(
   const resolved = resolveBridgeStation(station, bridge);
   const fallbackId = resolved.dmrId;
 
-  const sectionPorts = (mode: BridgeConfig['mode'], defaultRx: number, defaultTx: number) => {
+  // Only the active mode binds UDP TLV ports; zeroing inactive modes prevents cross-instance port collisions
+  // between concurrent mmdvm_bridge@<slug> services (e.g. DMR + YSF + P25 running simultaneously).
+  const sectionPorts = (mode: BridgeConfig['mode']) => {
     if (bridge.mode === mode) {
       return {
         tx: bridge.tlvRxPort,
         rx: bridge.tlvTxPort,
-        tg: mode === 'YSF' ? '9' : bridge.talkgroup?.trim() || '9',
+        tg:
+          mode === 'DMR'
+            ? '0'
+            : mode === 'YSF'
+            ? '9'
+            : bridge.talkgroup?.trim() || '9',
       };
     }
-    return { tx: defaultTx, rx: defaultRx, tg: '9' };
+    return { tx: 0, rx: 0, tg: '0' };
   };
 
-  const dmr = sectionPorts('DMR', 31103, 31100);
-  const dstar = sectionPorts('DSTAR', 32103, 32100);
-  const ysf = sectionPorts('YSF', 35103, 35100);
-  const p25 = sectionPorts('P25', 34103, 34100);
-  const nxdn = sectionPorts('NXDN', 33103, 33100);
+  const dmr = sectionPorts('DMR');
+  const dstar = sectionPorts('DSTAR');
+  const ysf = sectionPorts('YSF');
+  const p25 = sectionPorts('P25');
+  const nxdn = sectionPorts('NXDN');
 
-  return `; ${fileName} — Per-Instance DVSwitch TLV Map (DVSWITCH)
+  return `; ${fileName} — Per-Instance DVSwitch TLV Map (DVSWITCH / instances/<slug>/DVSwitch.ini)
 ; Bridge Profile : ${bridge.name} (${bridge.mode})
 ; Target Path    : /opt/MMDVM_Bridge/${fileName}
 ; Used By        : /opt/MMDVM_Bridge/${mmdvmFile} (${getMmdvmBridgeUnitName(bridge)})
 ; Crossed To     : /opt/Analog_Bridge/${abFile} (AB rxPort=${bridge.tlvRxPort}, txPort=${bridge.tlvTxPort})
 ; Active Section : [${bridge.mode}] (txPort=${bridge.tlvRxPort} -> AB rxPort, rxPort=${bridge.tlvTxPort} <- AB txPort)
+; Inactive modes use txPort/rxPort = 0 so concurrent MMDVM_Bridge instances never collide on UDP ports.
 
 [DMR]
 address = 127.0.0.1
@@ -1734,6 +1745,70 @@ export function generateAslNodeRptConf(
     .concat('\n');
 }
 
+export function generateAslRemoteNodesConf(allstar: AllStarConfig): string {
+  const remoteEntries: RemoteAslNodeEntry[] = Array.isArray(allstar.remoteNodes)
+    ? allstar.remoteNodes
+    : [];
+  const cleanPart = (val: string | undefined, maxLen: number) =>
+    (val ?? '').replace(/[\r\n\0;[\]@:/,\s]+/g, '').trim().slice(0, maxLen);
+  const cleanComment = (val: string | undefined) =>
+    (val ?? '').replace(/[\r\n\0]+/g, ' ').trim().slice(0, 80);
+
+  const activeLines: string[] = [];
+  const disabledLines: string[] = [];
+
+  for (const entry of remoteEntries) {
+    const nodeNum = (entry.nodeNumber ?? '').replace(/\D/g, '').slice(0, 7);
+    const host = (entry.host ?? '')
+      .replace(/[\r\n\0;[\]@:/,\s]+/g, '')
+      .trim()
+      .slice(0, 128);
+    if (!nodeNum || !host) continue;
+    const port =
+      Number.isInteger(entry.port) && entry.port >= 1 && entry.port <= 65535
+        ? entry.port
+        : 4569;
+    const remoteNode =
+      (entry.remoteNodeNumber ?? '').replace(/\D/g, '').slice(0, 7) || nodeNum;
+    const ctx = cleanPart(entry.context, 32) || 'radio';
+    const pwd = cleanPart(entry.password, 64);
+    const auth = pwd ? `${ctx}:${pwd}` : ctx;
+    const comment = cleanComment(entry.comment);
+    const line = `${nodeNum} = ${auth}@${host}:${port}/${remoteNode},NONE${
+      comment ? ` ; ${comment}` : ''
+    }`;
+    if (entry.enabled === false) {
+      disabledLines.push(`; ${line}`);
+    } else {
+      activeLines.push(line);
+    }
+  }
+
+  const bodyLines = [...activeLines, ...disabledLines];
+  if (bodyLines.length === 0) {
+    return `; ==============================================================================
+; /etc/asterisk/rpt.d/nodes.conf — Remote / LAN AllStarLink [nodes] Entries
+; Included automatically via "#tryinclude rpt.d/*.conf" in /etc/asterisk/rpt.conf
+; Uses Asterisk [nodes](+) syntax to append remote/LAN ASL servers to [nodes].
+; ==============================================================================
+; No remote [nodes] entries configured yet.
+; Example:
+; [nodes](+)
+; 1995 = radio@192.168.1.50:4569/1995,NONE ; Local LAN ASL3 Server
+`;
+  }
+
+  return `; ==============================================================================
+; /etc/asterisk/rpt.d/nodes.conf — Remote / LAN AllStarLink [nodes] Entries
+; Included automatically via "#tryinclude rpt.d/*.conf" in /etc/asterisk/rpt.conf
+; Uses Asterisk [nodes](+) syntax to append remote/LAN ASL servers to [nodes].
+; ==============================================================================
+
+[nodes](+)
+${bodyLines.join('\n')}
+`;
+}
+
 export function generateEchoLinkConf(
   station: StationIdentity,
   allstar: AllStarConfig
@@ -2155,11 +2230,12 @@ export function generateDebian13InstallerScript(
 
   const multiMmdvmBlocks = enabledBridges
     .map((bridge) => {
+      const slug = getBridgeInstanceSlug(bridge);
       const mmdvmFile = getMmdvmBridgeFileName(bridge);
       const dvsFile = getDvswitchInstanceFileName(bridge);
       const mmdvmContent = generateMmdvmBridgeInstanceIni(station, bridge, bridges).trimEnd();
       const dvsContent = generateDvswitchInstanceIni(station, bridge).trimEnd();
-      return `cat > /opt/MMDVM_Bridge/${mmdvmFile} << 'EOF'\n${mmdvmContent}\nEOF\n\ncat > /opt/MMDVM_Bridge/${dvsFile} << 'EOF'\n${dvsContent}\nEOF`;
+      return `cat > /opt/MMDVM_Bridge/${mmdvmFile} << 'EOF'\n${mmdvmContent}\nEOF\n\ncat > /opt/MMDVM_Bridge/${dvsFile} << 'EOF'\n${dvsContent}\nEOF\ninstall -d -m 0755 /opt/MMDVM_Bridge/instances/${slug}\nln -sf /opt/MMDVM_Bridge/${dvsFile} /opt/MMDVM_Bridge/instances/${slug}/DVSwitch.ini`;
     })
     .join('\n\n');
 

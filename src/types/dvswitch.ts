@@ -335,6 +335,18 @@ export interface AllStarNodeConfig {
   startupMacro?: string;
 }
 
+export interface RemoteAslNodeEntry {
+  id: string;
+  nodeNumber: string;
+  host: string;
+  port: number;
+  remoteNodeNumber?: string;
+  context?: string;
+  password?: string;
+  comment?: string;
+  enabled: boolean;
+}
+
 export interface AllStarConfig {
   nodeNumber: string;
   nodePassword: string;
@@ -355,6 +367,7 @@ export interface AllStarConfig {
   statpostUrl: string;
   startupMacro?: string;
   nodes?: AllStarNodeConfig[];
+  remoteNodes?: RemoteAslNodeEntry[];
   echolink: EchoLinkConfig;
 }
 
