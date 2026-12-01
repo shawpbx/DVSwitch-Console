@@ -154,7 +154,7 @@ const STATE_FILE = path.join(__dirname, 'dvswitch-console-state.json');
 const USERS_FILE = getUsersFilePath(__dirname);
 const DEPLOYED_CONFIG_DIR = path.join(__dirname, 'deployed-configs');
 const MMDVM_LOG_DIR = (process.env.DVSWITCH_MMDVM_LOG_DIR ?? '/var/log/mmdvm').trim() || '/var/log/mmdvm';
-const DEFAULT_PORT = process.env.NODE_ENV === 'production' ? 10080 : 3000;
+const DEFAULT_PORT = process.env.NODE_ENV === 'production' ? 8081 : 3000;
 const PORT = Number(process.env.PORT ?? DEFAULT_PORT);
 
 const ALLOWED_SYSTEMD_UNITS = new Set([
@@ -969,7 +969,7 @@ function createInitialState(): {
       installAllmon3: false,
       aslIaxPort: 4569,
       installWebGuiService: true,
-      webGuiPort: 10080,
+      webGuiPort: 8081,
       configureUfwFirewall: true,
       enableQemuArmhfCompat: true,
       backupExistingConfigs: true,
@@ -1314,6 +1314,10 @@ function loadState() {
           installer: {
             ...defaults.installer,
             ...(parsed.installer ?? {}),
+            webGuiPort:
+              parsed.installer?.webGuiPort === 10080
+                ? 8081
+                : (parsed.installer?.webGuiPort ?? defaults.installer.webGuiPort),
             initialInstallCompleted:
               typeof parsed.installer?.initialInstallCompleted === 'boolean'
                 ? parsed.installer.initialInstallCompleted

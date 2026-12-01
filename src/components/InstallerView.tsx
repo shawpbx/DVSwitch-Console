@@ -539,7 +539,7 @@ export function InstallerView({
               <p className="mt-1 text-xs text-[#CBD5E1]">
                 {onboardingComplete
                   ? 'Your selected DVSwitch & AllStarLink packages have been installed. Click Continue to enter the DVSwitch Console and add your first Analog_Bridge instance.'
-                  : 'Select the DVSwitch and AllStarLink modules you want installed below, verify the WebGUI listen port (default 10080), then click "Run Full Installer" to finish first-time setup.'}
+                  : 'Select the DVSwitch and AllStarLink modules you want installed below, verify the WebGUI listen port (default 8081), then click "Run Full Installer" to finish first-time setup.'}
               </p>
             </div>
           </div>
@@ -1015,7 +1015,7 @@ export function InstallerView({
                         e.currentTarget.blur();
                       }
                     }}
-                    placeholder="10080"
+                    placeholder="8081"
                     className="mt-1 w-32 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
                   />
                 </div>
