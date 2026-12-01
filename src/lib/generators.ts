@@ -1782,6 +1782,9 @@ export function patchAsteriskModulesConf(
   if (opts.usrp) {
     directives.push({ module: 'chan_usrp.so', action: 'load' });
   }
+  if (opts.simpleusb || opts.usbradio) {
+    directives.push({ module: 'res_usbradio.so', action: 'load' });
+  }
   if (opts.simpleusb) {
     directives.push({ module: 'chan_simpleusb.so', action: 'load' });
   }
@@ -1796,9 +1799,9 @@ export function patchAsteriskModulesConf(
   let lines = existingConf.split(/\r?\n/);
 
   for (const { module, action } of directives) {
-    const escaped = module.replace(/\./g, '\\.');
-    const pattern = new RegExp(`^\\s*;?\\s*(?:no)?load\\s*=>\\s*${escaped}\\b`, 'i');
-    const targetLine = `${action} => ${module}`;
+    const baseName = module.replace(/\.so$/i, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = new RegExp(`^\\s*;?\\s*(?:no)?load\\s*=>?\\s*${baseName}(?:\\.so)?\\b`, 'i');
+    const targetLine = `${action} = ${module}`;
     let replaced = false;
     const nextLines: string[] = [];
 
@@ -2452,10 +2455,10 @@ PYEOF
 fi
 
 if [[ -f /etc/asterisk/modules.conf ]]; then
-  if grep -qE '^\\s*;?\\s*(no)?load\\s*=>\\s*chan_usrp\\.so' /etc/asterisk/modules.conf; then
-    sed -i -E 's/^\\s*;?\\s*(no)?load\\s*=>\\s*chan_usrp\\.so.*/load => chan_usrp.so/' /etc/asterisk/modules.conf
+  if grep -qE '^\\s*;?\\s*(no)?load\\s*=>?\\s*chan_usrp(\\.so)?\\b' /etc/asterisk/modules.conf; then
+    sed -i -E 's/^\\s*;?\\s*(no)?load\\s*=>?\\s*chan_usrp(\\.so)?.*/load = chan_usrp.so/' /etc/asterisk/modules.conf
   else
-    printf '\\nload => chan_usrp.so\\n' >> /etc/asterisk/modules.conf
+    printf '\\nload = chan_usrp.so\\n' >> /etc/asterisk/modules.conf
   fi
   echo "    Enabled chan_usrp.so in /etc/asterisk/modules.conf"
 fi
