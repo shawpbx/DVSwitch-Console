@@ -34,6 +34,7 @@ import type {
   CallsignRadioIdEntry,
   ConsoleSnapshot,
   DeployConfigResult,
+  DigitalMode,
   HeardEntry,
   HostEnvironment,
   InstallerOptions,
@@ -1163,6 +1164,9 @@ function createInitialState(): {
         { id: 'ar-ab-4', name: 'P25', address: '127.0.0.1', rxPort: '54100', txPort: '54103', rights: 1 },
         { id: 'ar-ab-5', name: 'YSF', address: '127.0.0.1', rxPort: '55100', txPort: '55103', rights: 1 },
       ],
+      activeMode: 'DMR',
+      activeTalkgroup: '91',
+      activeTalkgroupLabel: 'Worldwide',
     },
     allmon3: {
       enableAtBoot: true,
@@ -6786,6 +6790,9 @@ async function startServer() {
       clientModes: cleanClientModes.length > 0 ? cleanClientModes : cur.clientModes,
       aslBridges: sanitizeAslBridges(body.aslBridges, cur.aslBridges),
       abBridges: sanitizeAbBridges(body.abBridges, cur.abBridges),
+      activeMode: cur.activeMode ?? 'DMR',
+      activeTalkgroup: cur.activeTalkgroup ?? '91',
+      activeTalkgroupLabel: cur.activeTalkgroupLabel ?? 'Worldwide',
     };
 
     syncAnalogBridgeServices();
@@ -6820,6 +6827,9 @@ async function startServer() {
       state.analogReflector = {
         ...parsed,
         enableAtBoot: Boolean(state.analogReflector.enableAtBoot),
+        activeMode: state.analogReflector.activeMode ?? 'DMR',
+        activeTalkgroup: state.analogReflector.activeTalkgroup ?? '91',
+        activeTalkgroupLabel: state.analogReflector.activeTalkgroupLabel ?? 'Worldwide',
       };
       syncAnalogBridgeServices();
       persistState();
@@ -6828,6 +6838,131 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({ error: `Failed to read ${hostFile}: ${(err as Error).message}` });
     }
+  });
+
+  // Live Analog_Reflector Mode & Talkgroup Tune Endpoint
+  app.post('/api/analog-reflector/tune', async (req, res) => {
+    const ALLOWED_MODES: DigitalMode[] = ['DMR', 'STFU', 'YSF', 'P25', 'NXDN', 'DSTAR'];
+    const body = req.body as {
+      mode?: string;
+      talkgroup?: string;
+      talkgroupLabel?: string;
+    };
+
+    const requestedModeRaw = typeof body?.mode === 'string' ? body.mode.trim().toUpperCase() : '';
+    const requestedMode: DigitalMode = ALLOWED_MODES.includes(requestedModeRaw as DigitalMode)
+      ? (requestedModeRaw as DigitalMode)
+      : state.analogReflector.activeMode ?? 'DMR';
+
+    const cleanTg = String(body?.talkgroup ?? '')
+      .replace(/[^a-zA-Z0-9._:@/*#-]/g, '')
+      .trim()
+      .slice(0, 64);
+    const cleanLabel =
+      typeof body?.talkgroupLabel === 'string' && body.talkgroupLabel.trim()
+        ? body.talkgroupLabel.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 80)
+        : '';
+
+    const prevMode = state.analogReflector.activeMode ?? 'DMR';
+    const nextTg = cleanTg || state.analogReflector.activeTalkgroup || '91';
+    const nextLabel =
+      cleanLabel ||
+      (cleanTg
+        ? requestedMode === 'DMR' || requestedMode === 'STFU'
+          ? `TG ${cleanTg}`
+          : cleanTg
+        : state.analogReflector.activeTalkgroupLabel || nextTg);
+
+    state.analogReflector = {
+      ...state.analogReflector,
+      activeMode: requestedMode,
+      activeTalkgroup: nextTg,
+      activeTalkgroupLabel: nextLabel,
+    };
+
+    // Match an enabled Analog_Bridge for the target mode (if one exists)
+    const matchedBridge =
+      state.bridges.find((b) => b.enabled && b.mode === requestedMode) ??
+      state.bridges.find((b) => b.mode === requestedMode) ??
+      null;
+
+    const actions: string[] = [];
+
+    if (matchedBridge && cleanTg) {
+      matchedBridge.talkgroup = cleanTg;
+      matchedBridge.talkgroupLabel = nextLabel;
+
+      if (matchedBridge.mode === 'YSF' && hostEnv.mode === 'live-debian' && hostEnv.configWritable) {
+        try {
+          fs.mkdirSync('/opt/YSFGateway', { recursive: true });
+          fs.writeFileSync(
+            `/opt/YSFGateway/${getYsfGatewayFileName(matchedBridge)}`,
+            generateYsfGatewayInstanceIni(state.station, matchedBridge, state.bridges),
+            'utf8'
+          );
+        } catch {
+          // Non-fatal
+        }
+      }
+      await tuneLiveBridgeTarget(matchedBridge, cleanTg);
+      actions.push(`tuned ${matchedBridge.name}`);
+    }
+
+    // Also run dvswitch.sh mode / tune on live Debian for Analog_Reflector's own Analog_Bridge target
+    if (hostEnv.mode === 'live-debian') {
+      const dvswitchBin = findDvswitchScript();
+      if (dvswitchBin) {
+        const abPort = Number(state.analogReflector.usrpRxPort || state.analogReflector.usrpTxPort || 31001);
+        const arAbInfo =
+          Number.isInteger(abPort) && fs.existsSync(`/tmp/ABInfo_${abPort}.json`)
+            ? `/tmp/ABInfo_${abPort}.json`
+            : matchedBridge
+            ? findAbInfoFileForBridge(matchedBridge)
+            : null;
+        const env = arAbInfo ? { ...process.env, ABINFO: arAbInfo } : process.env;
+        const dvModeArg = requestedMode === 'DSTAR' ? 'DSTAR' : requestedMode;
+
+        if (requestedModeRaw && (requestedMode !== prevMode || !matchedBridge)) {
+          try {
+            await execFileAsync(dvswitchBin, ['mode', dvModeArg], { env, timeout: 8000 });
+            actions.push(`dvswitch.sh mode ${dvModeArg}`);
+          } catch (err) {
+            appendLog(
+              'analog_reflector.service',
+              'WARN',
+              `dvswitch.sh mode ${dvModeArg} failed: ${(err as Error).message}`
+            );
+          }
+        }
+
+        if (cleanTg && !matchedBridge) {
+          try {
+            await execFileAsync(dvswitchBin, ['tune', cleanTg], { env, timeout: 8000 });
+            actions.push(`dvswitch.sh tune ${cleanTg}`);
+          } catch (err) {
+            appendLog(
+              'analog_reflector.service',
+              'WARN',
+              `dvswitch.sh tune ${cleanTg} failed: ${(err as Error).message}`
+            );
+          }
+        }
+      }
+    }
+
+    appendLog(
+      'analog_reflector.service',
+      'INFO',
+      `Analog_Reflector tuned to ${requestedMode} · ${nextLabel} (${nextTg})${actions.length > 0 ? ` [${actions.join(', ')}]` : ''}`
+    );
+    persistState();
+    res.json({
+      ok: true,
+      analogReflector: state.analogReflector,
+      tunedBridgeId: matchedBridge?.id ?? null,
+      mode: hostEnv.mode,
+      message: `Tuned Analog_Reflector to ${requestedMode} · ${nextLabel} (${nextTg})`,
+    });
   });
 
   // P25Reflector Configuration Endpoints
@@ -9401,6 +9536,284 @@ async function startServer() {
             `Host QX18B ALSA capture error (${alsaDev}): ${err.message}`
           );
           stopUsrpTxSession(bridge.id, 'arecord error');
+        });
+        proc.on('close', () => {
+          if (sess.hostProc === proc) {
+            sess.hostProc = null;
+          }
+        });
+      }
+    }
+
+    res.json({
+      ok: true,
+      keyed: true,
+      source: 'host-qx18b',
+      alsaDevice: alsaDev,
+      mode: hostEnv.mode,
+    });
+  });
+
+  // Helper to resolve the active USRP target descriptor for Analog_Reflector RX/TX audio
+  const resolveAnalogReflectorAudioTarget = (): { targetBridge: BridgeConfig; tapPorts: string[] } => {
+    const ar = state.analogReflector;
+    const activeMode: DigitalMode = ar.activeMode ?? 'DMR';
+    const matchedBridge =
+      state.bridges.find((b) => b.enabled && b.mode === activeMode) ??
+      state.bridges.find((b) => b.mode === activeMode) ??
+      null;
+
+    const matchedAb = (ar.abBridges ?? []).find((ab) => {
+      const normalized = ab.name.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+      return normalized === activeMode || (activeMode === 'DSTAR' && normalized === 'DSTAR');
+    });
+
+    const usrpRxPort =
+      matchedBridge?.usrpRxPort ||
+      Number(matchedAb?.rxPort || ar.usrpRxPort || 31001);
+    const usrpTxPort =
+      matchedBridge?.usrpTxPort ||
+      Number(matchedAb?.txPort || ar.usrpTxPort || 31001);
+
+    const syntheticBridge: BridgeConfig = matchedBridge ?? {
+      id: 'analog-reflector-virtual',
+      name: ar.nodeName || 'Analog_Reflector',
+      instanceSlug: 'analog_reflector',
+      mode: activeMode,
+      enabled: true,
+      endpointType: 'Analog_Reflector',
+      aslTargetMode: 'local',
+      aslNodeNumber: '',
+      usrpHost: '127.0.0.1',
+      usrpTxPort,
+      usrpRxPort,
+      tlvTxPort: 31100,
+      tlvRxPort: 31103,
+      masterAddress: '127.0.0.1',
+      masterPort: 62031,
+      masterPassword: '',
+      talkgroup: ar.activeTalkgroup || '91',
+      talkgroupLabel: ar.activeTalkgroupLabel || 'Worldwide',
+      timeslot: 2,
+      colorCode: 1,
+      ambeMode: activeMode,
+      vocoderEngine: 'md380-emu',
+      vocoderDevice: '/dev/ttyUSB0',
+      vocoderPort: 2470,
+      usrpAudioMode: 'AUDIO_USE_AGC',
+      tlvAudioMode: 'AUDIO_UNITY',
+      rxAudioGain: 0,
+      txAudioGain: 0,
+      agcEnabled: true,
+      jitterBufferMs: 60,
+      minTxTimeMs: 2500,
+    };
+
+    const rawPorts = [
+      Number(ar.usrpRxPort),
+      Number(ar.usrpTxPort),
+      Number(matchedAb?.rxPort),
+      Number(matchedAb?.txPort),
+      ...(matchedBridge ? [matchedBridge.usrpRxPort, matchedBridge.usrpTxPort, ...readLiveAnalogBridgeUsrpPorts(matchedBridge)] : []),
+    ];
+    const tapPorts = Array.from(new Set(rawPorts))
+      .filter((p) => Number.isInteger(p) && p > 0 && p <= 65535)
+      .map(String);
+
+    return { targetBridge: syntheticBridge, tapPorts };
+  };
+
+  // Live 8kHz s16le PCM USRP audio tap for Analog_Reflector
+  app.get('/api/analog-reflector/audio-stream', (req, res) => {
+    if (process.platform !== 'linux') {
+      res.status(503).json({
+        error:
+          'Live USRP audio monitoring requires running on your Linux Debian 13 host (dvswitch-webgui.service).',
+      });
+      return;
+    }
+
+    const { tapPorts } = resolveAnalogReflectorAudioTarget();
+    if (tapPorts.length === 0) {
+      res.status(400).json({ error: 'Analog_Reflector has no valid USRP UDP ports configured.' });
+      return;
+    }
+
+    req.setTimeout(0);
+    res.setTimeout(0);
+
+    const child = spawn('python3', ['-u', '-c', USRP_AUDIO_TAP_PYTHON, ...tapPorts], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let headersSent = false;
+    let settled = false;
+    let stderrBuf = '';
+
+    const beginStream = () => {
+      if (headersSent || res.writableEnded) return;
+      headersSent = true;
+      settled = true;
+      req.socket?.setNoDelay(true);
+      res.socket?.setNoDelay(true);
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.setHeader('X-Audio-Format', 'pcm_s16le');
+      res.setHeader('X-Audio-Sample-Rate', '8000');
+      res.setHeader('X-Audio-Source', 'analog-reflector-usrp-tap');
+      res.setHeader('X-Audio-Ports', tapPorts.join(','));
+      res.flushHeaders();
+      res.write(Buffer.alloc(320));
+    };
+
+    const failBeforeStream = (message: string) => {
+      if (settled || res.writableEnded) return;
+      settled = true;
+      if (!headersSent) {
+        res.status(503).json({ error: message });
+      } else {
+        res.end();
+      }
+    };
+
+    const readyTimer = setTimeout(() => {
+      if (!settled && !child.killed) {
+        beginStream();
+      }
+    }, 300);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (!headersSent) {
+        clearTimeout(readyTimer);
+        beginStream();
+      }
+      if (!res.writableEnded) {
+        res.write(chunk);
+      }
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrBuf += chunk.toString('utf8');
+      if (stderrBuf.includes('READY') && !headersSent) {
+        clearTimeout(readyTimer);
+        beginStream();
+      }
+    });
+
+    child.on('error', (err) => {
+      clearTimeout(readyTimer);
+      failBeforeStream(`Audio tap failed to start: ${err.message}`);
+    });
+
+    child.on('exit', (code) => {
+      clearTimeout(readyTimer);
+      if (!headersSent) {
+        const permDenied = /PermissionError|Operation not permitted/i.test(stderrBuf);
+        failBeforeStream(
+          permDenied
+            ? 'Live USRP audio monitoring requires root (CAP_NET_RAW) on Debian 13 (dvswitch-webgui.service).'
+            : `Audio tap exited (code ${code ?? 'unknown'}): ${stderrBuf.trim().slice(0, 180) || 'no details'}`
+        );
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    });
+
+    req.on('close', () => {
+      clearTimeout(readyTimer);
+      if (!child.killed) {
+        child.kill('SIGTERM');
+      }
+    });
+  });
+
+  // Live USRP PTT transmit for Analog_Reflector (Browser Mic via Spacebar or USB QX18B via F2)
+  app.post(
+    '/api/analog-reflector/usrp-tx',
+    express.raw({ type: ['application/octet-stream', 'audio/pcm'], limit: '64kb' }),
+    (req, res) => {
+      const { targetBridge } = resolveAnalogReflectorAudioTarget();
+      if (!Number.isInteger(targetBridge.usrpRxPort) || targetBridge.usrpRxPort <= 0 || targetBridge.usrpRxPort > 65535) {
+        res.status(400).json({ error: 'Analog_Reflector has no valid USRP RX port configured.' });
+        return;
+      }
+
+      const pttHeader = String(req.headers['x-usrp-ptt'] ?? '1').trim();
+      const sourceHeader =
+        String(req.headers['x-usrp-source'] ?? 'mic').trim().toLowerCase() === 'qx18b'
+          ? 'qx18b'
+          : 'mic';
+
+      if (pttHeader === '0' || pttHeader === 'false') {
+        stopUsrpTxSession(targetBridge.id);
+        res.json({ ok: true, keyed: false });
+        return;
+      }
+
+      const sess = getOrCreateUsrpTxSession(targetBridge, sourceHeader);
+      const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (rawBuf.length > 0) {
+        enqueuePcmToUsrpTxSession(sess, rawBuf);
+      }
+      armUsrpTxWatchdog(sess, 1500);
+      res.json({
+        ok: true,
+        keyed: true,
+        queuedFrames: sess.queue.length,
+        mode: hostEnv.mode,
+      });
+    }
+  );
+
+  // Live Host ALSA QX18B transmit for Analog_Reflector
+  app.post('/api/analog-reflector/usrp-tx/host-qx18b', (req, res) => {
+    const { targetBridge } = resolveAnalogReflectorAudioTarget();
+    const action = String(req.body?.action ?? '').trim().toLowerCase();
+    if (action !== 'start' && action !== 'stop') {
+      res.status(400).json({ error: 'Action must be "start" or "stop".' });
+      return;
+    }
+
+    if (action === 'stop') {
+      stopUsrpTxSession(targetBridge.id);
+      res.json({ ok: true, keyed: false });
+      return;
+    }
+
+    if (!Number.isInteger(targetBridge.usrpRxPort) || targetBridge.usrpRxPort <= 0 || targetBridge.usrpRxPort > 65535) {
+      res.status(400).json({ error: 'Analog_Reflector has no valid USRP RX port configured.' });
+      return;
+    }
+
+    const alsaDev = (state.qx18b?.alsaInputDevice || 'default').trim();
+    if (!/^[a-zA-Z0-9_:,.-]{1,64}$/.test(alsaDev)) {
+      res.status(400).json({ error: 'Invalid QX18B ALSA input device configured.' });
+      return;
+    }
+
+    refreshHostEnv();
+    const sess = getOrCreateUsrpTxSession(targetBridge, 'qx18b');
+    armUsrpTxWatchdog(sess, MAX_USRP_TX_DURATION_MS + 1000);
+
+    if (hostEnv.mode === 'live-debian') {
+      if (!sess.hostProc || sess.hostProc.killed) {
+        const proc = spawn(
+          'arecord',
+          ['-D', alsaDev, '-f', 'S16_LE', '-r', '8000', '-c', '1', '-t', 'raw', '-q'],
+          { stdio: ['ignore', 'pipe', 'pipe'] }
+        );
+        sess.hostProc = proc;
+        proc.stdout?.on('data', (chunk: Buffer) => {
+          enqueuePcmToUsrpTxSession(sess, chunk);
+        });
+        proc.on('error', (err) => {
+          appendLog(
+            'analog_reflector.service',
+            'WARN',
+            `Host QX18B ALSA capture error (${alsaDev}): ${err.message}`
+          );
+          stopUsrpTxSession(targetBridge.id, 'arecord error');
         });
         proc.on('close', () => {
           if (sess.hostProc === proc) {

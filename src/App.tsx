@@ -47,6 +47,7 @@ import { Allmon3View } from './components/Allmon3View';
 import { Sa818View } from './components/Sa818View';
 import { Qx18bView } from './components/Qx18bView';
 import { AnalogReflectorView } from './components/AnalogReflectorView';
+import { AnalogReflectorMonitorView } from './components/AnalogReflectorMonitorView';
 import { P25ReflectorView } from './components/P25ReflectorView';
 import { YsfReflectorView } from './components/YsfReflectorView';
 import { InstallerView } from './components/InstallerView';
@@ -66,7 +67,12 @@ import {
   subscribeAuthExpired,
 } from './lib/auth';
 
-type PrimaryTab = 'monitor' | 'analog-bridge' | 'asl-config' | 'asl-connections';
+type PrimaryTab =
+  | 'monitor'
+  | 'analog-reflector'
+  | 'analog-bridge'
+  | 'asl-config'
+  | 'asl-connections';
 
 type AslConfigSubTab = AslConfigSection | 'sa818' | 'qx18b';
 
@@ -93,6 +99,12 @@ const PRIMARY_NAV_ITEMS: {
     label: 'Audio Monitor',
     breadcrumb: 'Audio Stream Status',
     icon: Activity,
+  },
+  {
+    id: 'analog-reflector',
+    label: 'Analog_Reflector',
+    breadcrumb: 'Analog_Reflector Audio Monitor & Tune',
+    icon: Radio,
   },
   {
     id: 'analog-bridge',
@@ -1825,6 +1837,35 @@ export default function App() {
                     onOpenHttpsSettings={() => {
                       setActiveTab('advanced');
                       setAdvancedSubTab('installer');
+                    }}
+                  />
+                )}
+
+                {activeTab === 'analog-reflector' && (
+                  <AnalogReflectorMonitorView
+                    config={snapshot.analogReflector}
+                    station={snapshot.station}
+                    bridges={snapshot.bridges}
+                    streams={streams}
+                    heard={snapshot.heard}
+                    qx18b={snapshot.qx18b ?? DEFAULT_QX18B_CONFIG}
+                    isLiveHost={snapshot.host.mode === 'live-debian'}
+                    tls={snapshot.host.tls}
+                    onUpdateBridge={handleUpdateBridge}
+                    onTuned={(updated, message) => {
+                      setSnapshot((prev) =>
+                        prev ? { ...prev, analogReflector: updated } : prev
+                      );
+                      showNotice(message);
+                      void fetchSnapshot();
+                    }}
+                    onOpenHttpsSettings={() => {
+                      setActiveTab('advanced');
+                      setAdvancedSubTab('installer');
+                    }}
+                    onOpenReflectorConfig={() => {
+                      setActiveTab('advanced');
+                      setAdvancedSubTab('analog-reflector');
                     }}
                   />
                 )}
