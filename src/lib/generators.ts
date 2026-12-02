@@ -302,7 +302,7 @@ Wants=network-online.target
 Type=simple
 Environment=STFU_LOG=/opt/dvswitch/instances/%i/logs
 ExecStartPre=/bin/mkdir -p /opt/dvswitch/instances/%i/logs /var/log/dvswitch
-ExecStart=/bin/sh -c 'BIN="${safeBin}"; if [ ! -x "$BIN" ]; then BIN=$(command -v STFU || ls /opt/STFU/STFU /opt/MMDVM_Bridge/STFU /usr/bin/STFU /usr/local/bin/STFU 2>/dev/null | head -n 1); fi; CFG="/opt/dvswitch/instances/%i/DVSwitch_%i.ini"; [ -f "$CFG" ] || CFG="/opt/MMDVM_Bridge/DVSwitch_%i.ini"; exec "$BIN" "$CFG"'
+ExecStart=/bin/sh -c 'BIN="${safeBin}"; if [ ! -x "$BIN" ]; then BIN=$(command -v STFU || ls /opt/STFU/STFU /opt/MMDVM_Bridge/STFU /usr/bin/STFU /usr/local/bin/STFU 2>/dev/null | head -n 1); fi; DIR="/opt/dvswitch/instances/%i"; CFG="$DIR/DVSwitch_%i.ini"; if [ ! -f "$CFG" ]; then CFG="/opt/MMDVM_Bridge/DVSwitch_%i.ini"; DIR="/opt/STFU"; [ -d "$DIR" ] || DIR="/opt/MMDVM_Bridge"; fi; cd "$DIR" || exit 1; export DVSWITCH="$CFG" DVSwitch="$CFG"; exec "$BIN" "$CFG"'
 ExecReload=/bin/kill -2 $MAINPID
 KillMode=process
 Restart=on-failure
@@ -435,7 +435,7 @@ export function resolveBridgeStation(
     bridge?.dmrIdOverride?.replace(/\D/g, '') ||
     station.dmrId?.replace(/\D/g, '') ||
     '1234567';
-  const dmrId = rawDmrId.length >= 9 ? rawDmrId.slice(0, 7) : rawDmrId;
+  const dmrId = rawDmrId.length > 7 ? rawDmrId.slice(0, 7) : rawDmrId;
   const embeddedSuffix = rawDmrId.length >= 9 ? rawDmrId.slice(7, 9) : '';
   const nxdnId = (station.nxdnId ?? '').replace(/\D/g, '').slice(0, 7);
   const rawSuffix =
@@ -1070,14 +1070,14 @@ exportTG = ${nxdn.tg}
 slot = 2
 
 [STFU]
-; BrandMeister Open DMR Terminal Protocol (ODMRTP) — No ESSID required, silent TG subscription
+; BrandMeister Open DMR Terminal Protocol (ODMRTP) — Strict 7-digit UserID (no ESSID), silent TG subscription
 BMAddress = ${stfuBmAddress}
 BMPort = ${stfuBmPort}
 BMPassword = ${stfuPassword}
 Address = 127.0.0.1
 txPort = ${stfuTxPort}
 rxPort = ${stfuRxPort}
-UserID = ${fallbackId}
+UserID = ${fallbackId.slice(0, 7)}
 TalkerAlias = ${stfuTalkerAlias}
 StartTG = ${stfuStartTg}
 LogLevel = ${stfuLogLevel}
@@ -1170,7 +1170,7 @@ BMPassword = ${stfuPassword}
 Address = 127.0.0.1
 txPort = ${stfu.tx}
 rxPort = ${stfu.rx}
-UserID = ${stfuUserId}
+UserID = ${stfuUserId.slice(0, 7)}
 TalkerAlias = ${stfuAlias}
 StartTG = ${stfuStartTg}
 LogLevel = ${stfuBridge?.logLevel ?? 3}

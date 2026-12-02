@@ -469,8 +469,11 @@ function findAbInfoFileForBridge(bridge: BridgeConfig): string | null {
 
 function readLiveAnalogBridgeUsrpPorts(bridge: BridgeConfig): number[] {
   const ports: number[] = [];
+  const slug = getBridgeInstanceSlug(bridge);
+  const abFile = getAnalogBridgeFileName(bridge);
   const candidates = [
-    `/opt/Analog_Bridge/${getAnalogBridgeFileName(bridge)}`,
+    path.join(getBridgeInstanceDir(slug), abFile),
+    `/opt/Analog_Bridge/${abFile}`,
     '/opt/Analog_Bridge/Analog_Bridge.ini',
   ];
   for (const iniPath of candidates) {
@@ -2301,8 +2304,15 @@ function provisionBridgeInstanceFiles(
     if (options?.writePrimaryAnalogIni) {
       safeWriteFileInDir('/opt/Analog_Bridge', 'Analog_Bridge.ini', abContent, writtenFiles, warnings);
     }
+    // Keep any pre-existing legacy per-slug copies synchronized so older tools/fallbacks never read stale ports or UserIDs
+    if (fs.existsSync(path.join('/opt/Analog_Bridge', abFile))) {
+      safeWriteFileInDir('/opt/Analog_Bridge', abFile, abContent, writtenFiles, warnings);
+    }
     safeWriteFileInDir(instanceDir, mmdvmFile, mmdvmContent, writtenFiles, warnings);
     safeWriteFileInDir(instanceDir, dvsFile, dvsContent, writtenFiles, warnings);
+    if (fs.existsSync(path.join('/opt/MMDVM_Bridge', dvsFile))) {
+      safeWriteFileInDir('/opt/MMDVM_Bridge', dvsFile, dvsContent, writtenFiles, warnings);
+    }
     // Re-link DVSwitch.ini -> DVSwitch_<slug>.ini inside the dedicated instance folder
     ensureBridgeInstanceFolder('/opt/dvswitch/instances', slug, dvsFile, dvsContent, warnings);
     if (dvsFile !== `${slug}.ini`) {
@@ -2742,7 +2752,15 @@ async function runDvswitchTuneForBridge(
     return false;
   }
 
-  const env = abInfoPath ? { ...process.env, ABINFO: abInfoPath } : process.env;
+  const slug = getBridgeInstanceSlug(bridge);
+  const instanceDvsPath = path.join(getBridgeInstanceDir(slug), getDvswitchInstanceFileName(bridge));
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (abInfoPath) {
+    env.ABINFO = abInfoPath;
+  }
+  if (fs.existsSync(instanceDvsPath)) {
+    env.DVSWITCH = instanceDvsPath;
+  }
   try {
     const { stdout, stderr } = await execFileAsync(dvswitchBin, ['tune', cleanTg], {
       env,
@@ -6908,43 +6926,47 @@ async function startServer() {
       actions.push(`tuned ${matchedBridge.name}`);
     }
 
-    // Also run dvswitch.sh mode / tune on live Debian for Analog_Reflector's own Analog_Bridge target
+    // Also run dvswitch.sh mode / tune on live Debian ONLY for Analog_Reflector's own Analog_Bridge target
+    // (never overwrite a dedicated per-instance bridge's TLV ports via global /opt/MMDVM_Bridge/DVSwitch.ini)
     if (hostEnv.mode === 'live-debian') {
       const dvswitchBin = findDvswitchScript();
       if (dvswitchBin) {
         const abPort = Number(state.analogReflector.usrpRxPort || state.analogReflector.usrpTxPort || 31001);
-        const arAbInfo =
+        const ownArAbInfo =
           Number.isInteger(abPort) && fs.existsSync(`/tmp/ABInfo_${abPort}.json`)
             ? `/tmp/ABInfo_${abPort}.json`
-            : matchedBridge
-            ? findAbInfoFileForBridge(matchedBridge)
             : null;
-        const env = arAbInfo ? { ...process.env, ABINFO: arAbInfo } : process.env;
-        const dvModeArg = requestedMode === 'DSTAR' ? 'DSTAR' : requestedMode;
+        const matchedAbInfo = matchedBridge ? findAbInfoFileForBridge(matchedBridge) : null;
+        const targetOwnReflectorAb = Boolean(ownArAbInfo && ownArAbInfo !== matchedAbInfo);
 
-        if (requestedModeRaw && (requestedMode !== prevMode || !matchedBridge)) {
-          try {
-            await execFileAsync(dvswitchBin, ['mode', dvModeArg], { env, timeout: 8000 });
-            actions.push(`dvswitch.sh mode ${dvModeArg}`);
-          } catch (err) {
-            appendLog(
-              'analog_reflector.service',
-              'WARN',
-              `dvswitch.sh mode ${dvModeArg} failed: ${(err as Error).message}`
-            );
+        if (targetOwnReflectorAb && ownArAbInfo) {
+          const env = { ...process.env, ABINFO: ownArAbInfo };
+          const dvModeArg = requestedMode === 'DSTAR' ? 'DSTAR' : requestedMode;
+
+          if (requestedModeRaw && (requestedMode !== prevMode || !matchedBridge)) {
+            try {
+              await execFileAsync(dvswitchBin, ['mode', dvModeArg], { env, timeout: 8000 });
+              actions.push(`dvswitch.sh mode ${dvModeArg}`);
+            } catch (err) {
+              appendLog(
+                'analog_reflector.service',
+                'WARN',
+                `dvswitch.sh mode ${dvModeArg} failed: ${(err as Error).message}`
+              );
+            }
           }
-        }
 
-        if (cleanTg && !matchedBridge) {
-          try {
-            await execFileAsync(dvswitchBin, ['tune', cleanTg], { env, timeout: 8000 });
-            actions.push(`dvswitch.sh tune ${cleanTg}`);
-          } catch (err) {
-            appendLog(
-              'analog_reflector.service',
-              'WARN',
-              `dvswitch.sh tune ${cleanTg} failed: ${(err as Error).message}`
-            );
+          if (cleanTg && !matchedBridge) {
+            try {
+              await execFileAsync(dvswitchBin, ['tune', cleanTg], { env, timeout: 8000 });
+              actions.push(`dvswitch.sh tune ${cleanTg}`);
+            } catch (err) {
+              appendLog(
+                'analog_reflector.service',
+                'WARN',
+                `dvswitch.sh tune ${cleanTg} failed: ${(err as Error).message}`
+              );
+            }
           }
         }
       }
@@ -8359,8 +8381,14 @@ async function startServer() {
 
     const existingNodes = getAllStarNodes(state.allstar);
     let createdPrivateAslNode: AllStarNodeConfig | null = null;
+    let syncedExistingAslNode = false;
     let iaxPortUpdated = false;
     let resolvedAslNodeNumber = (input.aslNodeNumber ?? '').replace(/\D/g, '').slice(0, 7);
+    let resolvedUsrpTxPort = Number(input.usrpTxPort ?? 32001);
+    let resolvedUsrpRxPort = Number(input.usrpRxPort ?? 34001);
+    if (targetMode === 'local' && resolvedUsrpTxPort === resolvedUsrpRxPort) {
+      resolvedUsrpRxPort = resolvedUsrpTxPort + 2000 <= 65535 ? resolvedUsrpTxPort + 2000 : resolvedUsrpTxPort + 1;
+    }
 
     // Optional IAX2 port configuration during Analog_Bridge creation
     if (input.aslNodeSetup?.iaxPort !== undefined) {
@@ -8412,8 +8440,6 @@ async function startServer() {
             : '';
 
         // Allocate crossed USRP ports (Bridge TX -> ASL RX, Bridge RX -> ASL TX)
-        const bridgeUsrpTx = Number(input.usrpTxPort ?? 32001);
-        const bridgeUsrpRx = Number(input.usrpRxPort ?? 34001);
         const cleanLabel =
           typeof input.name === 'string' && input.name.trim()
             ? `${input.name.trim().slice(0, 36)} (USRP)`
@@ -8427,8 +8453,8 @@ async function startServer() {
           registrationServer: 'register.allstarlink.org',
           enableHttpRegistration: false,
           rxChannel: 'usrp',
-          usrpTxPort: bridgeUsrpRx,
-          usrpRxPort: bridgeUsrpTx,
+          usrpTxPort: resolvedUsrpRxPort,
+          usrpRxPort: resolvedUsrpTxPort,
           duplex: 0,
           idRecording: `|i${(state.station.callsign || 'N0CALL').toUpperCase()}`,
           idTimeSec: 540,
@@ -8466,12 +8492,35 @@ async function startServer() {
             freeLocalNodes.find((n) => n.rxChannel === 'usrp') ??
             freeLocalNodes[0];
           resolvedAslNodeNumber = chosenNode.nodeNumber.replace(/\D/g, '').trim();
+          if (chosenNode.rxChannel === 'usrp') {
+            if (input.usrpTxPort !== undefined || input.usrpRxPort !== undefined) {
+              if (
+                chosenNode.usrpTxPort !== resolvedUsrpRxPort ||
+                chosenNode.usrpRxPort !== resolvedUsrpTxPort
+              ) {
+                chosenNode.usrpTxPort = resolvedUsrpRxPort;
+                chosenNode.usrpRxPort = resolvedUsrpTxPort;
+                syncedExistingAslNode = true;
+              }
+            } else {
+              const nodeUsrpRx = chosenNode.usrpRxPort;
+              const nodeUsrpTx = chosenNode.usrpTxPort;
+              if (
+                typeof nodeUsrpRx === 'number' &&
+                typeof nodeUsrpTx === 'number' &&
+                nodeUsrpRx > 0 &&
+                nodeUsrpTx > 0 &&
+                nodeUsrpRx !== nodeUsrpTx
+              ) {
+                resolvedUsrpTxPort = nodeUsrpRx;
+                resolvedUsrpRxPort = nodeUsrpTx;
+              }
+            }
+          }
         } else {
           // Auto-provision an available private USRP node in 1001-1899
           const suggested = suggestNextPrivateAslNode(state.allstar, state.bridges, 1001, 1899);
           resolvedAslNodeNumber = suggested;
-          const bridgeUsrpTx = Number(input.usrpTxPort ?? 32001);
-          const bridgeUsrpRx = Number(input.usrpRxPort ?? 34001);
           createdPrivateAslNode = {
             id: `asl-node-${suggested}-${Date.now().toString(36)}`,
             label: `${typeof input.name === 'string' && input.name.trim() ? input.name.trim().slice(0, 36) : 'Analog_Bridge'} (USRP)`,
@@ -8480,8 +8529,8 @@ async function startServer() {
             registrationServer: 'register.allstarlink.org',
             enableHttpRegistration: false,
             rxChannel: 'usrp',
-            usrpTxPort: bridgeUsrpRx,
-            usrpRxPort: bridgeUsrpTx,
+            usrpTxPort: resolvedUsrpRxPort,
+            usrpRxPort: resolvedUsrpTxPort,
             duplex: 0,
             idRecording: `|i${(state.station.callsign || 'N0CALL').toUpperCase()}`,
             idTimeSec: 540,
@@ -8618,8 +8667,8 @@ async function startServer() {
       colorCode: mode === 'DMR' || mode === 'STFU' ? 1 : Number(input.colorCode ?? 1),
       tlvRxPort: Number(input.tlvRxPort ?? 36100),
       tlvTxPort: Number(input.tlvTxPort ?? 36103),
-      usrpRxPort: Number(input.usrpRxPort ?? 34031),
-      usrpTxPort: Number(input.usrpTxPort ?? 32031),
+      usrpRxPort: resolvedUsrpRxPort,
+      usrpTxPort: resolvedUsrpTxPort,
       usrpHost,
       aslNodeNumber: resolvedAslNodeNumber,
       dvswitchPublicIp: input.dvswitchPublicIp ?? '',
@@ -8651,6 +8700,11 @@ async function startServer() {
         'INFO',
         `Auto-created private USRP ASL node ${createdPrivateAslNode.nodeNumber} for Analog_Bridge-${uniqueSlug} (registration & statpost disabled${createdPrivateAslNode.startupMacro ? `, startup_macro=${createdPrivateAslNode.startupMacro}` : ''})`
       );
+    } else if (syncedExistingAslNode) {
+      state.allstar = {
+        ...state.allstar,
+        nodes: existingNodes,
+      };
     }
 
     state.bridges.push(newBridge);
@@ -8661,7 +8715,7 @@ async function startServer() {
       writeSharedConfigs: true,
     });
 
-    if (createdPrivateAslNode || iaxPortUpdated) {
+    if (createdPrivateAslNode || syncedExistingAslNode || iaxPortUpdated) {
       try {
         await deployAllStarConfigurations(false);
         if (provision.isLive && iaxPortUpdated) {
@@ -8796,7 +8850,54 @@ async function startServer() {
     ) {
       updated.vocoderPort = findNextFreeVocoderPort(state.bridges, existing.id);
     }
+    if (isLocalAslBridge(updated) && updated.usrpTxPort === updated.usrpRxPort) {
+      const nextRx = updated.usrpTxPort + 2000 <= 65535 ? updated.usrpTxPort + 2000 : updated.usrpTxPort + 1;
+      appendLog(
+        getAnalogBridgeUnitName(updated),
+        'WARN',
+        `Local loopback USRP txPort and rxPort cannot be identical (${updated.usrpTxPort}); adjusted rxPort to ${nextRx} to prevent self-loopback and allow ASL3 RX audio`
+      );
+      updated.usrpRxPort = nextRx;
+    }
+
     state.bridges[idx] = updated;
+
+    // Keep paired local ASL3 USRP node crossed ports synchronized (Bridge TX -> ASL RX, Bridge RX -> ASL TX)
+    let aslNodePortsSynced = false;
+    if (isLocalAslBridge(updated)) {
+      const cleanNodeNum = (updated.aslNodeNumber ?? '').replace(/\D/g, '').trim();
+      if (cleanNodeNum) {
+        const aslNodes = getAllStarNodes(state.allstar);
+        const nodeIdx = aslNodes.findIndex(
+          (n) => n.nodeNumber.replace(/\D/g, '').trim() === cleanNodeNum && n.rxChannel === 'usrp'
+        );
+        if (nodeIdx !== -1) {
+          const targetNode = aslNodes[nodeIdx];
+          if (
+            targetNode.usrpTxPort !== updated.usrpRxPort ||
+            targetNode.usrpRxPort !== updated.usrpTxPort
+          ) {
+            const nextNodes = [...aslNodes];
+            nextNodes[nodeIdx] = {
+              ...targetNode,
+              usrpTxPort: updated.usrpRxPort,
+              usrpRxPort: updated.usrpTxPort,
+            };
+            state.allstar = {
+              ...state.allstar,
+              nodes: nextNodes,
+            };
+            aslNodePortsSynced = true;
+            appendLog(
+              'asterisk.service',
+              'INFO',
+              `Synced local ASL3 USRP node ${cleanNodeNum} crossed ports to TX:${updated.usrpRxPort}/RX:${updated.usrpTxPort} for Analog_Bridge-${newSlug}`
+            );
+          }
+        }
+      }
+    }
+
     syncAnalogBridgeServices();
 
     // Clean up stale per-slug services/files if slug changed or mode/vocoder switched away
@@ -8825,6 +8926,25 @@ async function startServer() {
       writePrimaryAnalogIni: idx === 0,
       writeSharedConfigs: true,
     });
+
+    const aslConfigNeedsReload =
+      aslNodePortsSynced ||
+      existing.usrpTxPort !== updated.usrpTxPort ||
+      existing.usrpRxPort !== updated.usrpRxPort ||
+      existing.aslNodeNumber !== updated.aslNodeNumber ||
+      existing.aslTargetMode !== updated.aslTargetMode;
+
+    if (aslNodePortsSynced || (aslConfigNeedsReload && isLocalAslBridge(updated))) {
+      try {
+        await deployAllStarConfigurations(false);
+        if (provision.isLive && state.installer.installLocalAllStarLink) {
+          await execFileAsync('asterisk', ['-rx', 'rpt reload']).catch(() => undefined);
+        }
+      } catch (err) {
+        provision.warnings.push(`ASL3 USRP sync warning: ${(err as Error).message}`);
+      }
+    }
+
     for (const warn of provision.warnings) {
       appendLog(getAnalogBridgeUnitName(updated), 'WARN', warn);
     }
@@ -8832,6 +8952,8 @@ async function startServer() {
     // Stop all services when an instance is disabled; start/reload them when enabled or reconfigured
     const serviceConfigChanged =
       !existing.enabled ||
+      aslNodePortsSynced ||
+      updated.mode === 'STFU' ||
       oldSlug !== newSlug ||
       existing.mode !== updated.mode ||
       existing.ambeMode !== updated.ambeMode ||
@@ -8855,7 +8977,15 @@ async function startServer() {
       existing.callsignOverride !== updated.callsignOverride ||
       existing.rxFrequency !== updated.rxFrequency ||
       existing.txFrequency !== updated.txFrequency ||
-      existing.stfuTalkerAlias !== updated.stfuTalkerAlias;
+      existing.stfuTalkerAlias !== updated.stfuTalkerAlias ||
+      existing.txAudioGain !== updated.txAudioGain ||
+      existing.rxAudioGain !== updated.rxAudioGain ||
+      existing.usrpAudioMode !== updated.usrpAudioMode ||
+      existing.tlvAudioMode !== updated.tlvAudioMode ||
+      existing.usrpAgc !== updated.usrpAgc ||
+      existing.minTxTimeMs !== updated.minTxTimeMs ||
+      existing.logLevel !== updated.logLevel ||
+      existing.exportMetadata !== updated.exportMetadata;
 
     if (!updated.enabled) {
       if (isLocalAslBridge(updated) && updated.aslNodeNumber?.trim()) {
