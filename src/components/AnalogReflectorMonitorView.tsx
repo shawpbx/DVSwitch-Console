@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   ExternalLink,
+  Headphones,
   Keyboard,
+  Link2,
   Lock,
   Mic,
   MicOff,
@@ -12,11 +14,16 @@ import {
   Search,
   Settings,
   Sliders,
+  Unlink,
   Volume2,
   VolumeX,
+  Zap,
 } from 'lucide-react';
 import type {
+  AllStarConfig,
   AnalogReflectorConfig,
+  AnalogReflectorMode,
+  AslConnectionsResponse,
   AudioStreamTelemetry,
   BridgeConfig,
   DigitalMode,
@@ -25,7 +32,7 @@ import type {
   StationIdentity,
   TlsStatusInfo,
 } from '../types/dvswitch';
-import { getBridgeInstanceSlug } from '../lib/generators';
+import { getAllStarNodes, getBridgeInstanceSlug } from '../lib/generators';
 import { authFetch } from '../lib/auth';
 import { AudioScopeCanvas } from './AudioScopeCanvas';
 
@@ -40,6 +47,7 @@ interface HostEntry {
 interface AnalogReflectorMonitorViewProps {
   config: AnalogReflectorConfig;
   station: StationIdentity;
+  allstar: AllStarConfig;
   bridges: BridgeConfig[];
   streams: AudioStreamTelemetry[];
   heard: HeardEntry[];
@@ -48,6 +56,7 @@ interface AnalogReflectorMonitorViewProps {
   tls?: TlsStatusInfo;
   onUpdateBridge: (id: string, patch: Partial<BridgeConfig>) => Promise<void>;
   onTuned: (updated: AnalogReflectorConfig, message: string) => void;
+  onOpenAslConfig?: () => void;
   onOpenHttpsSettings?: () => void;
   onOpenReflectorConfig?: () => void;
 }
@@ -145,6 +154,7 @@ function formatTime(iso: string): string {
 export function AnalogReflectorMonitorView({
   config,
   station,
+  allstar,
   bridges,
   streams,
   heard,
@@ -153,23 +163,42 @@ export function AnalogReflectorMonitorView({
   tls,
   onUpdateBridge,
   onTuned,
+  onOpenAslConfig,
   onOpenHttpsSettings,
   onOpenReflectorConfig,
 }: AnalogReflectorMonitorViewProps) {
-  const activeMode: DigitalMode = config.activeMode ?? 'DMR';
+  const activeMode: AnalogReflectorMode = config.activeMode ?? 'DMR';
+  const isAslStandalone = activeMode === 'ASL';
   const activeTalkgroup = config.activeTalkgroup ?? '91';
   const activeTalkgroupLabel = config.activeTalkgroupLabel || activeTalkgroup;
 
-  // Match the Analog_Bridge serving the active mode (if one exists)
-  const matchedBridge = useMemo(
+  // All configured AllStarLink nodes & public ASL nodes (node >= 2000)
+  const allAslNodes = useMemo(() => getAllStarNodes(allstar), [allstar]);
+  const publicAslNodes = useMemo(
     () =>
+      allAslNodes.filter((n) => {
+        const num = Number(n.nodeNumber.replace(/\D/g, ''));
+        return Number.isInteger(num) && num >= 2000;
+      }),
+    [allAslNodes]
+  );
+
+  const defaultPublicNodeNum =
+    publicAslNodes[0]?.nodeNumber.replace(/\D/g, '') || '';
+  const activeAslNodeNum =
+    (config.activeAslNode || '').replace(/\D/g, '') || defaultPublicNodeNum;
+
+  // Match the Analog_Bridge serving the active digital mode (null in ASL Standalone mode)
+  const matchedBridge = useMemo(() => {
+    if (isAslStandalone) return null;
+    return (
       bridges.find((b) => b.enabled && b.mode === activeMode) ??
       bridges.find((b) => b.mode === activeMode) ??
       bridges.find((b) => b.enabled) ??
       bridges[0] ??
-      null,
-    [bridges, activeMode]
-  );
+      null
+    );
+  }, [bridges, activeMode, isAslStandalone]);
 
   const activeTelemetry = useMemo(
     () => (matchedBridge ? streams.find((s) => s.bridgeId === matchedBridge.id) : undefined),
@@ -177,14 +206,23 @@ export function AnalogReflectorMonitorView({
   );
 
   // --------------------------------------------------------------------------
-  // Tune Control State (Digital Mode + Talkgroup / Reflector Host Picker)
+  // Tune Control State (Digital Modes + AllStarLink Standalone Mode)
   // --------------------------------------------------------------------------
-  const [selectedMode, setSelectedMode] = useState<DigitalMode>(activeMode);
+  const [selectedMode, setSelectedMode] = useState<AnalogReflectorMode>(activeMode);
+  const [selectedAslNode, setSelectedAslNode] = useState<string>(activeAslNodeNum);
   const [tgInput, setTgInput] = useState<string>(activeTalkgroup);
   const [tgLabelInput, setTgLabelInput] = useState<string>(activeTalkgroupLabel);
   const [tuning, setTuning] = useState(false);
   const [tuneFeedback, setTuneFeedback] = useState<string | null>(null);
   const [tuneError, setTuneError] = useState<string | null>(null);
+
+  // AllStarLink Standalone Connection Controls State
+  const [aslConnections, setAslConnections] = useState<AslConnectionsResponse | null>(null);
+  const [aslConnLoading, setAslConnLoading] = useState(false);
+  const [aslTargetNode, setAslTargetNode] = useState('');
+  const [aslActionBusy, setAslActionBusy] = useState<string | null>(null);
+  const [aslActionFeedback, setAslActionFeedback] = useState<string | null>(null);
+  const [aslActionError, setAslActionError] = useState<string | null>(null);
 
   // Host Directory for YSF / P25 / NXDN
   const [hostEntries, setHostEntries] = useState<HostEntry[]>([]);
@@ -195,9 +233,114 @@ export function AnalogReflectorMonitorView({
 
   useEffect(() => {
     setSelectedMode(activeMode);
-    setTgInput(activeTalkgroup);
-    setTgLabelInput(activeTalkgroupLabel);
+    if (activeMode !== 'ASL') {
+      setTgInput(activeTalkgroup);
+      setTgLabelInput(activeTalkgroupLabel);
+    }
   }, [activeMode, activeTalkgroup, activeTalkgroupLabel]);
+
+  useEffect(() => {
+    if (activeAslNodeNum) {
+      setSelectedAslNode(activeAslNodeNum);
+    }
+  }, [activeAslNodeNum]);
+
+  const selectedAslNodeConfig = useMemo(
+    () =>
+      publicAslNodes.find((n) => n.nodeNumber.replace(/\D/g, '') === selectedAslNode) ??
+      allAslNodes.find((n) => n.nodeNumber.replace(/\D/g, '') === selectedAslNode) ??
+      null,
+    [publicAslNodes, allAslNodes, selectedAslNode]
+  );
+
+  const selectedNodeConnectionStatus = useMemo(() => {
+    if (!aslConnections?.nodes || !selectedAslNode) return null;
+    return (
+      aslConnections.nodes.find(
+        (n) => n.nodeNumber.replace(/\D/g, '') === selectedAslNode
+      ) ?? null
+    );
+  }, [aslConnections, selectedAslNode]);
+
+  const fetchAslConnections = useCallback(async () => {
+    setAslConnLoading(true);
+    try {
+      const res = await authFetch('/api/allstar/connections');
+      if (!res.ok) return;
+      const data = (await res.json()) as AslConnectionsResponse;
+      setAslConnections(data);
+    } catch {
+      // Keep last known connections
+    } finally {
+      setAslConnLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (selectedMode !== 'ASL') return;
+    void fetchAslConnections();
+    const timer = window.setInterval(() => {
+      void fetchAslConnections();
+    }, 8000);
+    return () => window.clearInterval(timer);
+  }, [selectedMode, fetchAslConnections]);
+
+  const runAslConnectionAction = useCallback(
+    async (
+      action: 'connect' | 'permanent-connect' | 'monitor' | 'disconnect' | 'disconnect-all',
+      targetOverride?: string
+    ) => {
+      const localNode = selectedAslNode.replace(/\D/g, '');
+      if (!localNode) {
+        setAslActionError('Select a configured public AllStarLink node first.');
+        return;
+      }
+      const targetNode = (targetOverride ?? aslTargetNode).replace(/\D/g, '');
+      if (action !== 'disconnect-all' && !targetNode) {
+        setAslActionError('Enter a target AllStarLink node number.');
+        return;
+      }
+
+      const busyKey = `${action}:${targetNode || 'all'}`;
+      setAslActionBusy(busyKey);
+      setAslActionError(null);
+      setAslActionFeedback(null);
+      try {
+        const res = await authFetch('/api/allstar/connections/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            localNode,
+            ...(action !== 'disconnect-all' ? { targetNode } : {}),
+            action,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          message?: string;
+          error?: string;
+        };
+        if (!res.ok || data.ok === false) {
+          setAslActionError(data.error || `ASL link command failed (HTTP ${res.status})`);
+          return;
+        }
+        setAslActionFeedback(
+          data.message ||
+            (action === 'disconnect-all'
+              ? `Disconnected all links on node ${localNode}.`
+              : `Sent ${action} command for node ${targetNode} on node ${localNode}.`)
+        );
+        window.setTimeout(() => {
+          void fetchAslConnections();
+        }, 500);
+      } catch (err) {
+        setAslActionError((err as Error).message || 'Failed to send ASL node command.');
+      } finally {
+        setAslActionBusy(null);
+      }
+    },
+    [selectedAslNode, aslTargetNode, fetchAslConnections]
+  );
 
   const supportsHostDirectory =
     selectedMode === 'YSF' || selectedMode === 'P25' || selectedMode === 'NXDN';
@@ -256,7 +399,12 @@ export function AnalogReflectorMonitorView({
   }, [hostEntries, hostFilter]);
 
   const executeTune = useCallback(
-    async (mode: DigitalMode, talkgroup: string, talkgroupLabel?: string) => {
+    async (
+      mode: AnalogReflectorMode,
+      talkgroup: string,
+      talkgroupLabel?: string,
+      aslNode?: string
+    ) => {
       const cleanTg = talkgroup.trim();
       setTuning(true);
       setTuneError(null);
@@ -269,6 +417,7 @@ export function AnalogReflectorMonitorView({
             mode,
             talkgroup: cleanTg,
             talkgroupLabel: (talkgroupLabel ?? cleanTg).trim(),
+            ...(aslNode !== undefined ? { aslNode } : {}),
           }),
         });
         const data = (await res.json().catch(() => ({}))) as {
@@ -283,7 +432,11 @@ export function AnalogReflectorMonitorView({
         }
         const msg =
           data.message ||
-          (cleanTg ? `Tuned Analog_Reflector to ${mode} · ${cleanTg}` : `Switched mode to ${mode}`);
+          (mode === 'ASL'
+            ? `Switched Analog_Reflector to AllStarLink Standalone${aslNode ? ` · Node ${aslNode}` : ''}`
+            : cleanTg
+            ? `Tuned Analog_Reflector to ${mode} · ${cleanTg}`
+            : `Switched mode to ${mode}`);
         setTuneFeedback(msg);
         onTuned(data.analogReflector, msg);
       } catch (err) {
@@ -294,6 +447,27 @@ export function AnalogReflectorMonitorView({
     },
     [onTuned]
   );
+
+  const handleSelectAslStandalone = (nodeOverride?: string) => {
+    const chosenNode =
+      (nodeOverride ?? selectedAslNode ?? defaultPublicNodeNum).replace(/\D/g, '') ||
+      defaultPublicNodeNum;
+    const nodeCfg =
+      publicAslNodes.find((n) => n.nodeNumber.replace(/\D/g, '') === chosenNode) ??
+      allAslNodes.find((n) => n.nodeNumber.replace(/\D/g, '') === chosenNode) ??
+      null;
+    const label = chosenNode
+      ? `ASL Node ${chosenNode}${nodeCfg?.label ? ` (${nodeCfg.label})` : ''}`
+      : 'AllStarLink Standalone';
+
+    setSelectedMode('ASL');
+    if (chosenNode) {
+      setSelectedAslNode(chosenNode);
+    }
+    setTuneError(null);
+    setAslActionError(null);
+    void executeTune('ASL', chosenNode, label, chosenNode);
+  };
 
   const handleModeClick = (mode: DigitalMode) => {
     setSelectedMode(mode);
@@ -316,7 +490,7 @@ export function AnalogReflectorMonitorView({
 
   const handleHostSelect = (val: string) => {
     setSelectedHostValue(val);
-    if (!val) return;
+    if (!val || selectedMode === 'ASL') return;
     const entry = hostEntries.find((e) => `${e.id}|${e.address}|${e.port}` === val);
     if (!entry) return;
     const target =
@@ -999,7 +1173,7 @@ export function AnalogReflectorMonitorView({
         receivingTimerRef.current = null;
       }
     };
-  }, [monitorAudioOn]);
+  }, [monitorAudioOn, activeMode, activeAslNodeNum]);
 
   // --------------------------------------------------------------------------
   // Last Heard Filter State
@@ -1042,9 +1216,45 @@ export function AnalogReflectorMonitorView({
       ? 'text-[#38BDF8]'
       : 'text-[#94A3B8]';
 
-  const effectiveUsrpTx = matchedBridge?.usrpTxPort ?? Number(config.usrpTxPort || 31001);
-  const effectiveUsrpRx = matchedBridge?.usrpRxPort ?? Number(config.usrpRxPort || 31001);
-  const disconnectTarget = getDisconnectTarget(selectedMode);
+  const resolvedAslUsrp = useMemo(() => {
+    const matchedArAsl =
+      (config.aslBridges ?? []).find(
+        (ab) => ab.node.replace(/\D/g, '') === activeAslNodeNum && activeAslNodeNum !== ''
+      ) ??
+      (config.aslBridges ?? [])[0] ??
+      null;
+    const anyUsrpNode = allAslNodes.find((n) => n.rxChannel === 'usrp') ?? null;
+
+    let aslListenPort = 0;
+    let aslEmitPort = 0;
+    if (selectedAslNodeConfig?.rxChannel === 'usrp') {
+      aslListenPort = Number(selectedAslNodeConfig.usrpRxPort || 0);
+      aslEmitPort = Number(selectedAslNodeConfig.usrpTxPort || 0);
+    } else if (matchedArAsl) {
+      aslListenPort = Number(matchedArAsl.txPort || 0);
+      aslEmitPort = Number(matchedArAsl.rxPort || 0);
+    } else if (anyUsrpNode) {
+      aslListenPort = Number(anyUsrpNode.usrpRxPort || 0);
+      aslEmitPort = Number(anyUsrpNode.usrpTxPort || 0);
+    }
+    if (!Number.isInteger(aslListenPort) || aslListenPort <= 0) {
+      aslListenPort = Number(config.usrpTxPort || 32001);
+    }
+    if (!Number.isInteger(aslEmitPort) || aslEmitPort <= 0) {
+      aslEmitPort = Number(config.usrpRxPort || 34001);
+    }
+    return { aslListenPort, aslEmitPort };
+  }, [allAslNodes, config.aslBridges, config.usrpRxPort, config.usrpTxPort, activeAslNodeNum, selectedAslNodeConfig]);
+
+  const effectiveUsrpTx = isAslStandalone
+    ? resolvedAslUsrp.aslEmitPort
+    : matchedBridge?.usrpTxPort ?? Number(config.usrpTxPort || 31001);
+  const effectiveUsrpRx = isAslStandalone
+    ? resolvedAslUsrp.aslListenPort
+    : matchedBridge?.usrpRxPort ?? Number(config.usrpRxPort || 31001);
+  const disconnectTarget =
+    selectedMode === 'ASL' ? null : getDisconnectTarget(selectedMode);
+  const activeModeBadge = isAslStandalone ? 'ASL Standalone' : activeMode;
 
   return (
     <div className="space-y-6">
@@ -1055,13 +1265,15 @@ export function AnalogReflectorMonitorView({
             <h2 className="font-mono text-base font-semibold text-[#EEF2F6]">
               Analog_Reflector
             </h2>
-            <span className="font-mono text-xs text-[#38BDF8]">{activeMode}</span>
+            <span className="font-mono text-xs text-[#38BDF8]">{activeModeBadge}</span>
             <span className="text-[#475569]">·</span>
             <span className="font-mono text-xs text-[#CBD5E1]">{activeTalkgroupLabel}</span>
           </div>
           <p className="mt-0.5 text-xs text-[#94A3B8] font-mono tabular-nums">
-            {config.nodeName || station.callsign} · USRP {effectiveUsrpTx}/{effectiveUsrpRx} · WS {config.wsPort || '28888'} · Mobile {config.mobilePort || '12345'}
-            {matchedBridge ? ` · Analog_Bridge-${getBridgeInstanceSlug(matchedBridge)}` : ''}
+            {config.nodeName || station.callsign} · USRP {effectiveUsrpTx}/{effectiveUsrpRx}
+            {isAslStandalone
+              ? ` · Direct AllStarLink Mode (No Digital Mode)${activeAslNodeNum ? ` · Public Node ${activeAslNodeNum}` : ''}`
+              : ` · WS ${config.wsPort || '28888'} · Mobile ${config.mobilePort || '12345'}${matchedBridge ? ` · Analog_Bridge-${getBridgeInstanceSlug(matchedBridge)}` : ''}`}
           </p>
         </div>
 
@@ -1132,25 +1344,48 @@ export function AnalogReflectorMonitorView({
         </div>
       )}
 
-      {/* Mode & Talkgroup Tune Control */}
+      {/* Mode & Talkgroup / AllStarLink Standalone Tune Control */}
       <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold text-[#EEF2F6]">
-              Tune Control · Mode &amp; Talkgroup
+              {selectedMode === 'ASL'
+                ? 'AllStarLink Standalone Mode · Node Select & Linking'
+                : 'Tune Control · Mode & Talkgroup'}
             </h3>
             <p className="mt-0.5 text-xs text-[#94A3B8]">
-              Switch digital voice modes and tune talkgroups or reflectors directly on Analog_Reflector.
+              {selectedMode === 'ASL'
+                ? 'Transmit and monitor directly on a configured public AllStarLink node without requiring a digital voice mode.'
+                : 'Switch digital voice modes, tune talkgroups/reflectors, or switch to AllStarLink Standalone mode.'}
             </p>
           </div>
           <div className="font-mono text-xs text-[#CBD5E1] tabular-nums">
-            Active: <span className="text-[#38BDF8] font-semibold">{activeMode}</span> ·{' '}
+            Active: <span className="text-[#38BDF8] font-semibold">{activeModeBadge}</span> ·{' '}
             <span className="text-[#EEF2F6]">{activeTalkgroupLabel}</span>
           </div>
         </div>
 
-        {/* Digital Mode Selector Strip */}
+        {/* Mode Selector Strip (AllStarLink Standalone + Digital Modes) */}
         <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] p-1">
+          <button
+            type="button"
+            disabled={tuning}
+            onClick={() => handleSelectAslStandalone()}
+            className={`inline-flex items-center gap-1.5 rounded px-3.5 py-2 font-mono text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+              selectedMode === 'ASL'
+                ? 'bg-[#1D2736] text-[#EEF2F6] border border-[#38BDF8]/50'
+                : 'text-[#94A3B8] hover:text-[#EEF2F6] border border-transparent'
+            }`}
+          >
+            <Link2 className="h-3.5 w-3.5 text-[#38BDF8]" />
+            <span>AllStarLink (No Digital)</span>
+            {activeMode === 'ASL' && (
+              <span className="h-1.5 w-1.5 rounded-full bg-[#22C55E]" aria-hidden="true" />
+            )}
+          </button>
+
+          <span className="mx-1 hidden h-5 w-px bg-[#222B38] sm:inline-block" aria-hidden="true" />
+
           {DIGITAL_MODES.map((mode) => {
             const isSelected = selectedMode === mode;
             const isLiveMode = activeMode === mode;
@@ -1175,187 +1410,440 @@ export function AnalogReflectorMonitorView({
           })}
         </div>
 
-        {/* Direct Talkgroup / Reflector Tune Form */}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            const label =
-              tgLabelInput.trim() && tgLabelInput.trim() !== activeTalkgroupLabel
-                ? tgLabelInput.trim()
-                : tgInput.trim();
-            void executeTune(selectedMode, tgInput, label);
-          }}
-          className="grid grid-cols-1 gap-3 md:grid-cols-12 items-end"
-        >
-          <div className="md:col-span-5">
-            <label
-              htmlFor="ar-tune-tg"
-              className="block text-xs font-medium text-[#94A3B8]"
-            >
-              {selectedMode === 'YSF'
-                ? 'YSF Reflector ID or Host:Port'
-                : selectedMode === 'DSTAR'
-                ? 'D-STAR Reflector / Module'
-                : `${selectedMode} Talkgroup ID`}
-            </label>
-            <input
-              id="ar-tune-tg"
-              type="text"
-              value={tgInput}
-              onChange={(e) => {
-                setTgInput(e.target.value);
-                setTgLabelInput(e.target.value);
+        {selectedMode === 'ASL' ? (
+          <div className="space-y-4">
+            {/* Public AllStarLink Node Selector */}
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-12 items-end">
+              <div className="md:col-span-6">
+                <label
+                  htmlFor="ar-public-asl-node"
+                  className="block text-xs font-medium text-[#94A3B8]"
+                >
+                  System Public AllStarLink Node
+                </label>
+                {publicAslNodes.length > 0 ? (
+                  <select
+                    id="ar-public-asl-node"
+                    value={selectedAslNode}
+                    disabled={tuning}
+                    onChange={(e) => {
+                      const nextNode = e.target.value;
+                      setSelectedAslNode(nextNode);
+                      handleSelectAslStandalone(nextNode);
+                    }}
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none disabled:opacity-50"
+                  >
+                    {publicAslNodes.map((node) => {
+                      const cleanNum = node.nodeNumber.replace(/\D/g, '');
+                      return (
+                        <option key={node.id} value={cleanNum}>
+                          Node {cleanNum}
+                          {node.label ? ` — ${node.label}` : ''}
+                          {` (${node.rxChannel === 'usrp' ? `USRP ${node.usrpRxPort}/${node.usrpTxPort}` : node.rxChannel})`}
+                        </option>
+                      );
+                    })}
+                  </select>
+                ) : (
+                  <div className="mt-1 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#F59E0B]/40 bg-[#1F170A] px-3 py-2 text-xs text-[#FCD34D]">
+                    <span>No public AllStarLink nodes (node # ≥ 2000) are configured on this system.</span>
+                    {onOpenAslConfig && (
+                      <button
+                        type="button"
+                        onClick={onOpenAslConfig}
+                        className="rounded border border-[#F59E0B]/50 bg-[#0B0F14] px-2.5 py-1 text-[11px] font-medium text-[#FDE68A] hover:border-[#F59E0B] cursor-pointer"
+                      >
+                        Configure ASL Nodes
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="md:col-span-6">
+                <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] px-3 py-2 font-mono text-[11px] text-[#94A3B8] tabular-nums">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      Standalone USRP Bus:{' '}
+                      <span className="text-[#EEF2F6]">
+                        TX → 127.0.0.1:{effectiveUsrpRx} · RX ← {effectiveUsrpTx}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      disabled={aslConnLoading}
+                      onClick={() => void fetchAslConnections()}
+                      className="inline-flex items-center gap-1 text-[11px] text-[#38BDF8] hover:underline disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${aslConnLoading ? 'animate-spin' : ''}`} />
+                      <span>Refresh Links</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Connect to Other AllStarLink Nodes */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void runAslConnectionAction('connect');
               }}
-              placeholder={getDefaultTgPlaceholder(selectedMode)}
-              className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
-            />
-          </div>
-
-          <div className="md:col-span-4">
-            <label
-              htmlFor="ar-tune-label"
-              className="block text-xs font-medium text-[#94A3B8]"
+              className="rounded-md border border-[#1E2734] bg-[#0B0F14] p-3.5 space-y-3"
             >
-              Display Label (Optional)
-            </label>
-            <input
-              id="ar-tune-label"
-              type="text"
-              value={tgLabelInput}
-              onChange={(e) => setTgLabelInput(e.target.value)}
-              placeholder="e.g. Worldwide, AmericaLink"
-              className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
-            />
-          </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#EEF2F6]">
+                  Connect to Other AllStarLink Nodes
+                </span>
+                <span className="font-mono text-[11px] text-[#64748B]">
+                  {selectedAslNode
+                    ? `Operating from Public Node ${selectedAslNode}`
+                    : 'Select a public node above'}
+                </span>
+              </div>
 
-          <div className="md:col-span-3 flex items-center gap-2">
-            <button
-              type="submit"
-              disabled={tuning || !tgInput.trim()}
-              className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
-            >
-              <Radio className={`h-3.5 w-3.5 ${tuning ? 'animate-spin' : ''}`} />
-              <span>{tuning ? 'Tuning...' : 'Tune'}</span>
-            </button>
-            <button
-              type="button"
-              disabled={tuning}
-              onClick={() => {
-                setTgInput(disconnectTarget.id);
-                setTgLabelInput(disconnectTarget.label);
-                void executeTune(selectedMode, disconnectTarget.id, disconnectTarget.label);
+              <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-12 items-end">
+                <div className="lg:col-span-4">
+                  <label
+                    htmlFor="ar-asl-target-node"
+                    className="block text-[11px] text-[#94A3B8]"
+                  >
+                    Target AllStarLink Node Number
+                  </label>
+                  <input
+                    id="ar-asl-target-node"
+                    type="text"
+                    inputMode="numeric"
+                    value={aslTargetNode}
+                    onChange={(e) =>
+                      setAslTargetNode(e.target.value.replace(/\D/g, '').slice(0, 7))
+                    }
+                    placeholder="e.g. 55553, 41223, 2560"
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+
+                <div className="lg:col-span-8 flex flex-wrap items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={Boolean(aslActionBusy) || !selectedAslNode || !aslTargetNode.trim()}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3 py-2 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                  >
+                    <Link2 className="h-3.5 w-3.5" />
+                    <span>Connect (*3)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(aslActionBusy) || !selectedAslNode || !aslTargetNode.trim()}
+                    onClick={() => void runAslConnectionAction('permanent-connect')}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#38BDF8]/50 bg-[#0C2438] px-3 py-2 text-xs font-medium text-[#EEF2F6] hover:bg-[#0E324D] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                  >
+                    <Zap className="h-3.5 w-3.5 text-[#38BDF8]" />
+                    <span>Perm (*73)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(aslActionBusy) || !selectedAslNode || !aslTargetNode.trim()}
+                    onClick={() => void runAslConnectionAction('monitor')}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                  >
+                    <Headphones className="h-3.5 w-3.5 text-[#94A3B8]" />
+                    <span>Monitor (*2)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(aslActionBusy) || !selectedAslNode || !aslTargetNode.trim()}
+                    onClick={() => void runAslConnectionAction('disconnect')}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#F59E0B] hover:text-[#FCD34D] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                  >
+                    <Unlink className="h-3.5 w-3.5" />
+                    <span>Disconnect (*1)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(aslActionBusy) || !selectedAslNode}
+                    onClick={() => void runAslConnectionAction('disconnect-all')}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#DC2626]/40 bg-[#1F1215] px-3 py-2 text-xs font-medium text-[#FCA5A5] hover:border-[#EF4444] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                  >
+                    <PhoneOff className="h-3.5 w-3.5" />
+                    <span>Drop All (*76)</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Saved Remote Nodes Quick-Fill (if any configured in ASL Config) */}
+              {(allstar.remoteNodes ?? []).length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[#1E2734]">
+                  <span className="text-[11px] font-medium text-[#64748B] mr-1">Saved Nodes:</span>
+                  {(allstar.remoteNodes ?? []).map((rn) => (
+                    <button
+                      key={rn.id}
+                      type="button"
+                      onClick={() => setAslTargetNode(rn.nodeNumber.replace(/\D/g, ''))}
+                      className="rounded border border-[#222B38] bg-[#11161D] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+                    >
+                      {rn.nodeNumber}
+                      {rn.comment ? ` · ${rn.comment}` : ''}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Active Connected ASL Peers for Selected Public Node */}
+              <div className="border-t border-[#1E2734] pt-3">
+                <div className="flex items-center justify-between text-[11px] text-[#94A3B8] mb-2">
+                  <span className="font-medium text-[#CBD5E1]">
+                    Connected AllStarLink Nodes ({selectedNodeConnectionStatus?.connectedNodes.length ?? 0})
+                  </span>
+                  {aslConnections && !aslConnections.available && (
+                    <span className="font-mono text-[#64748B]">
+                      {aslConnections.error || 'Asterisk rpt status unavailable'}
+                    </span>
+                  )}
+                </div>
+
+                {!selectedNodeConnectionStatus ||
+                selectedNodeConnectionStatus.connectedNodes.length === 0 ? (
+                  <div className="text-xs text-[#64748B] font-mono">
+                    {selectedAslNode
+                      ? `No remote AllStarLink nodes currently linked to node ${selectedAslNode}.`
+                      : 'Select a public AllStarLink node to view active connections.'}
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {selectedNodeConnectionStatus.connectedNodes.map((peer) => (
+                      <div
+                        key={`${selectedAslNode}-${peer.nodeNumber}`}
+                        className="inline-flex items-center gap-2 rounded-md border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-xs"
+                      >
+                        <span className="h-1.5 w-1.5 rounded-full bg-[#22C55E]" aria-hidden="true" />
+                        <span className="font-semibold text-[#EEF2F6]">{peer.nodeNumber}</span>
+                        <span className="text-[11px] text-[#94A3B8]">{peer.mode}</span>
+                        {peer.elapsed && (
+                          <span className="text-[11px] text-[#64748B] tabular-nums">
+                            {peer.elapsed}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          disabled={Boolean(aslActionBusy)}
+                          onClick={() =>
+                            void runAslConnectionAction('disconnect', peer.nodeNumber)
+                          }
+                          title={`Disconnect node ${peer.nodeNumber} (*1)`}
+                          className="ml-1 inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-1.5 py-0.5 text-[10px] text-[#CBD5E1] hover:border-[#F59E0B] hover:text-[#FCD34D] disabled:opacity-50 cursor-pointer"
+                        >
+                          <Unlink className="h-2.5 w-2.5" />
+                          <span>Drop</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {aslActionFeedback && (
+                <div className="rounded-md border border-[#22C55E]/30 bg-[#0D2116] px-3 py-2 font-mono text-xs text-[#86EFAC]">
+                  {aslActionFeedback}
+                </div>
+              )}
+              {aslActionError && (
+                <div
+                  role="alert"
+                  className="rounded-md border border-[#DC2626]/40 bg-[#261114] px-3 py-2 text-xs text-[#FCA5A5]"
+                >
+                  {aslActionError}
+                </div>
+              )}
+            </form>
+          </div>
+        ) : (
+          <>
+            {/* Direct Talkgroup / Reflector Tune Form */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const label =
+                  tgLabelInput.trim() && tgLabelInput.trim() !== activeTalkgroupLabel
+                    ? tgLabelInput.trim()
+                    : tgInput.trim();
+                void executeTune(selectedMode, tgInput, label);
               }}
-              title={`Send ${disconnectTarget.id} (${disconnectTarget.label})`}
-              className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#F59E0B] hover:text-[#FCD34D] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+              className="grid grid-cols-1 gap-3 md:grid-cols-12 items-end"
             >
-              <PhoneOff className="h-3.5 w-3.5" />
-              <span>Unlink</span>
-            </button>
-          </div>
-        </form>
-
-        {/* Quick-Tune Presets */}
-        <div className="flex flex-wrap items-center gap-1.5 pt-1">
-          <span className="text-[11px] font-medium text-[#64748B] mr-1">Quick Tune:</span>
-          {MODE_PRESETS[selectedMode].map((preset) => {
-            const isCurrent =
-              activeMode === selectedMode &&
-              activeTalkgroup.toLowerCase() === preset.id.toLowerCase();
-            return (
-              <button
-                key={preset.id}
-                type="button"
-                disabled={tuning}
-                onClick={() => {
-                  setTgInput(preset.id);
-                  setTgLabelInput(preset.label);
-                  void executeTune(selectedMode, preset.id, preset.label);
-                }}
-                className={`rounded border px-2.5 py-1 font-mono text-[11px] transition-colors cursor-pointer disabled:opacity-50 ${
-                  isCurrent
-                    ? 'border-[#38BDF8] bg-[#0C2438] text-[#EEF2F6]'
-                    : 'border-[#222B38] bg-[#0B0F14] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6]'
-                }`}
-              >
-                {preset.label}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Host Directory Selector for YSFHosts / P25Hosts / NXDNHosts */}
-        {supportsHostDirectory && (
-          <div className="grid grid-cols-1 gap-3 border-t border-[#1E2734] pt-3.5 md:grid-cols-12 items-end">
-            <div className="md:col-span-4">
-              <label
-                htmlFor="ar-host-filter"
-                className="block text-[11px] text-[#94A3B8]"
-              >
-                Search {selectedMode}Hosts ({hostEntries.length.toLocaleString()})
-              </label>
-              <div className="relative mt-1">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748B]" />
+              <div className="md:col-span-5">
+                <label
+                  htmlFor="ar-tune-tg"
+                  className="block text-xs font-medium text-[#94A3B8]"
+                >
+                  {selectedMode === 'YSF'
+                    ? 'YSF Reflector ID or Host:Port'
+                    : selectedMode === 'DSTAR'
+                    ? 'D-STAR Reflector / Module'
+                    : `${selectedMode} Talkgroup ID`}
+                </label>
                 <input
-                  id="ar-host-filter"
-                  type="search"
-                  value={hostFilter}
-                  onChange={(e) => setHostFilter(e.target.value)}
-                  placeholder={`Filter ${selectedMode} reflectors...`}
-                  className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] py-1.5 pl-8 pr-3 text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                  id="ar-tune-tg"
+                  type="text"
+                  value={tgInput}
+                  onChange={(e) => {
+                    setTgInput(e.target.value);
+                    setTgLabelInput(e.target.value);
+                  }}
+                  placeholder={getDefaultTgPlaceholder(selectedMode)}
+                  className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
                 />
               </div>
-            </div>
 
-            <div className="md:col-span-6">
-              <div className="flex items-center justify-between">
+              <div className="md:col-span-4">
                 <label
-                  htmlFor="ar-host-select"
-                  className="block text-[11px] text-[#94A3B8]"
+                  htmlFor="ar-tune-label"
+                  className="block text-xs font-medium text-[#94A3B8]"
                 >
-                  Select from {selectedMode}Hosts Directory
-                  {hostSource ? ` (${hostSource})` : ''}
+                  Display Label (Optional)
                 </label>
+                <input
+                  id="ar-tune-label"
+                  type="text"
+                  value={tgLabelInput}
+                  onChange={(e) => setTgLabelInput(e.target.value)}
+                  placeholder="e.g. Worldwide, AmericaLink"
+                  className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                />
               </div>
-              <select
-                id="ar-host-select"
-                value={selectedHostValue}
-                onChange={(e) => handleHostSelect(e.target.value)}
-                disabled={hostLoading || tuning}
-                className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none disabled:opacity-50"
-              >
-                <option value="">
-                  {hostLoading
-                    ? `Loading ${selectedMode}Hosts...`
-                    : filteredHostEntries.length === 0
-                    ? `No matching ${selectedMode} reflectors`
-                    : `Pick a ${selectedMode} reflector to tune (${filteredHostEntries.length} shown)`}
-                </option>
-                {filteredHostEntries.map((entry) => {
-                  const key = `${entry.id}|${entry.address}|${entry.port}`;
-                  const desc = entry.description || entry.name || entry.address;
-                  return (
-                    <option key={key} value={key}>
-                      {entry.id} — {desc} ({entry.address}:{entry.port})
-                    </option>
-                  );
-                })}
-              </select>
+
+              <div className="md:col-span-3 flex items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={tuning || !tgInput.trim()}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Radio className={`h-3.5 w-3.5 ${tuning ? 'animate-spin' : ''}`} />
+                  <span>{tuning ? 'Tuning...' : 'Tune'}</span>
+                </button>
+                {disconnectTarget && (
+                  <button
+                    type="button"
+                    disabled={tuning}
+                    onClick={() => {
+                      setTgInput(disconnectTarget.id);
+                      setTgLabelInput(disconnectTarget.label);
+                      void executeTune(selectedMode, disconnectTarget.id, disconnectTarget.label);
+                    }}
+                    title={`Send ${disconnectTarget.id} (${disconnectTarget.label})`}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#F59E0B] hover:text-[#FCD34D] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                  >
+                    <PhoneOff className="h-3.5 w-3.5" />
+                    <span>Unlink</span>
+                  </button>
+                )}
+              </div>
+            </form>
+
+            {/* Quick-Tune Presets */}
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              <span className="text-[11px] font-medium text-[#64748B] mr-1">Quick Tune:</span>
+              {MODE_PRESETS[selectedMode].map((preset) => {
+                const isCurrent =
+                  activeMode === selectedMode &&
+                  activeTalkgroup.toLowerCase() === preset.id.toLowerCase();
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    disabled={tuning}
+                    onClick={() => {
+                      setTgInput(preset.id);
+                      setTgLabelInput(preset.label);
+                      void executeTune(selectedMode, preset.id, preset.label);
+                    }}
+                    className={`rounded border px-2.5 py-1 font-mono text-[11px] transition-colors cursor-pointer disabled:opacity-50 ${
+                      isCurrent
+                        ? 'border-[#38BDF8] bg-[#0C2438] text-[#EEF2F6]'
+                        : 'border-[#222B38] bg-[#0B0F14] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
             </div>
 
-            <div className="md:col-span-2">
-              <button
-                type="button"
-                disabled={hostLoading}
-                onClick={() =>
-                  void loadHostDirectory(selectedMode as 'YSF' | 'P25' | 'NXDN', true)
-                }
-                className="w-full inline-flex items-center justify-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] disabled:opacity-50 cursor-pointer"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${hostLoading ? 'animate-spin' : ''}`} />
-                <span>Refresh</span>
-              </button>
-            </div>
-          </div>
+            {/* Host Directory Selector for YSFHosts / P25Hosts / NXDNHosts */}
+            {supportsHostDirectory && (
+              <div className="grid grid-cols-1 gap-3 border-t border-[#1E2734] pt-3.5 md:grid-cols-12 items-end">
+                <div className="md:col-span-4">
+                  <label
+                    htmlFor="ar-host-filter"
+                    className="block text-[11px] text-[#94A3B8]"
+                  >
+                    Search {selectedMode}Hosts ({hostEntries.length.toLocaleString()})
+                  </label>
+                  <div className="relative mt-1">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748B]" />
+                    <input
+                      id="ar-host-filter"
+                      type="search"
+                      value={hostFilter}
+                      onChange={(e) => setHostFilter(e.target.value)}
+                      placeholder={`Filter ${selectedMode} reflectors...`}
+                      className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] py-1.5 pl-8 pr-3 text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="md:col-span-6">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="ar-host-select"
+                      className="block text-[11px] text-[#94A3B8]"
+                    >
+                      Select from {selectedMode}Hosts Directory
+                      {hostSource ? ` (${hostSource})` : ''}
+                    </label>
+                  </div>
+                  <select
+                    id="ar-host-select"
+                    value={selectedHostValue}
+                    onChange={(e) => handleHostSelect(e.target.value)}
+                    disabled={hostLoading || tuning}
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none disabled:opacity-50"
+                  >
+                    <option value="">
+                      {hostLoading
+                        ? `Loading ${selectedMode}Hosts...`
+                        : filteredHostEntries.length === 0
+                        ? `No matching ${selectedMode} reflectors`
+                        : `Pick a ${selectedMode} reflector to tune (${filteredHostEntries.length} shown)`}
+                    </option>
+                    {filteredHostEntries.map((entry) => {
+                      const key = `${entry.id}|${entry.address}|${entry.port}`;
+                      const desc = entry.description || entry.name || entry.address;
+                      return (
+                        <option key={key} value={key}>
+                          {entry.id} — {desc} ({entry.address}:{entry.port})
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                <div className="md:col-span-2">
+                  <button
+                    type="button"
+                    disabled={hostLoading}
+                    onClick={() =>
+                      void loadHostDirectory(selectedMode as 'YSF' | 'P25' | 'NXDN', true)
+                    }
+                    className="w-full inline-flex items-center justify-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${hostLoading ? 'animate-spin' : ''}`} />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
         )}
 
         {tuneFeedback && (
@@ -1400,9 +1888,11 @@ export function AnalogReflectorMonitorView({
               <p className="mt-0.5 text-[11px] text-[#94A3B8]">
                 Transmits 8 kHz USRP voice directly to{' '}
                 <span className="font-mono text-[#CBD5E1]">
-                  {config.abAddress || '127.0.0.1'}:{effectiveUsrpRx}
+                  {isAslStandalone ? '127.0.0.1' : config.abAddress || '127.0.0.1'}:{effectiveUsrpRx}
                 </span>{' '}
-                (auto-mutes local RX speaker during TX).
+                {isAslStandalone
+                  ? `(AllStarLink Node ${activeAslNodeNum || 'USRP'}, auto-mutes local RX speaker during TX).`
+                  : '(auto-mutes local RX speaker during TX).'}
               </p>
             </div>
           </div>
@@ -1666,7 +2156,10 @@ export function AnalogReflectorMonitorView({
                 Real-Time USRP Audio Scope
               </h3>
               <p className="mt-0.5 text-xs text-[#94A3B8] font-mono tabular-nums">
-                {activeMode} · Analog_Reflector · {activeTelemetry?.codecPipeline ?? 'AMBE+2 ↔ PCM 8kHz'}
+                {activeModeBadge} · Analog_Reflector ·{' '}
+                {isAslStandalone
+                  ? 'Direct USRP PCM 8kHz (No Digital Mode)'
+                  : activeTelemetry?.codecPipeline ?? 'AMBE+2 ↔ PCM 8kHz'}
               </p>
             </div>
             <div className="flex items-center gap-3 font-mono text-xs tabular-nums">
@@ -1738,7 +2231,9 @@ export function AnalogReflectorMonitorView({
               <div className="mt-2">
                 <div className="font-mono text-xl font-medium text-[#64748B]">Standby</div>
                 <div className="mt-1 text-xs text-[#64748B]">
-                  Tuned to {activeMode} · {activeTalkgroupLabel}
+                  {isAslStandalone
+                    ? `AllStarLink Standalone · ${activeTalkgroupLabel}`
+                    : `Tuned to ${activeMode} · ${activeTalkgroupLabel}`}
                 </div>
               </div>
             )}
@@ -1824,11 +2319,25 @@ export function AnalogReflectorMonitorView({
               </>
             ) : (
               <div className="space-y-2 text-xs text-[#94A3B8]">
-                <div className="font-medium text-[#CBD5E1]">Reflector Runtime</div>
+                <div className="font-medium text-[#CBD5E1]">
+                  {isAslStandalone ? 'AllStarLink Standalone Runtime' : 'Reflector Runtime'}
+                </div>
                 <div className="font-mono text-[11px] tabular-nums space-y-1">
-                  <div>WebRTC WS Port: {config.wsPort || '28888'}</div>
-                  <div>DVSwitch Mobile: {config.mobilePort || '12345'}</div>
-                  <div>Auto-Mute: {config.autoMute ? 'Enabled' : 'Disabled'}</div>
+                  {isAslStandalone ? (
+                    <>
+                      <div>Public ASL Node: {activeAslNodeNum || 'None selected'}</div>
+                      <div>
+                        Connected Peers: {selectedNodeConnectionStatus?.connectedNodes.length ?? 0}
+                      </div>
+                      <div>USRP TX/RX: {effectiveUsrpRx} / {effectiveUsrpTx}</div>
+                    </>
+                  ) : (
+                    <>
+                      <div>WebRTC WS Port: {config.wsPort || '28888'}</div>
+                      <div>DVSwitch Mobile: {config.mobilePort || '12345'}</div>
+                      <div>Auto-Mute: {config.autoMute ? 'Enabled' : 'Disabled'}</div>
+                    </>
+                  )}
                 </div>
               </div>
             )}
@@ -1939,9 +2448,13 @@ export function AnalogReflectorMonitorView({
       {/* Signal Path Pipeline Strip (Audio Monitor Template) */}
       <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5">
         <div className="mb-3 flex items-baseline justify-between">
-          <h3 className="text-sm font-semibold text-[#EEF2F6]">Digital Voice Signal Path</h3>
+          <h3 className="text-sm font-semibold text-[#EEF2F6]">
+            {isAslStandalone ? 'AllStarLink Direct Audio Signal Path' : 'Digital Voice Signal Path'}
+          </h3>
           <span className="font-mono text-xs text-[#94A3B8] tabular-nums">
-            DMR ID {config.dmrID || station.dmrId} · Auto-Mute {config.autoMute ? 'On' : 'Off'}
+            {isAslStandalone
+              ? `No Digital Vocoder · ASL Node ${activeAslNodeNum || '—'}`
+              : `DMR ID ${config.dmrID || station.dmrId} · Auto-Mute ${config.autoMute ? 'On' : 'Off'}`}
           </span>
         </div>
 
@@ -1966,7 +2479,7 @@ export function AnalogReflectorMonitorView({
               TX {effectiveUsrpTx} / RX {effectiveUsrpRx}
             </div>
             <div className="mt-0.5 font-mono text-[11px] text-[#64748B]">
-              {config.abAddress || '127.0.0.1'} · 8 kHz PCM
+              {isAslStandalone ? '127.0.0.1' : config.abAddress || '127.0.0.1'} · 8 kHz PCM
             </div>
           </div>
 
@@ -1977,10 +2490,14 @@ export function AnalogReflectorMonitorView({
           <div className="md:col-span-1 border-t border-[#222B38] pt-2.5 md:border-t-0 md:pt-0">
             <div className="text-xs text-[#94A3B8]">3. Mode</div>
             <div className="mt-1 font-mono text-xs text-[#38BDF8] font-semibold">
-              {activeMode}
+              {activeModeBadge}
             </div>
             <div className="mt-0.5 font-mono text-[11px] text-[#64748B] truncate">
-              {matchedBridge ? matchedBridge.vocoderEngine : 'dvswitch.sh'}
+              {isAslStandalone
+                ? 'chan_usrp'
+                : matchedBridge
+                ? matchedBridge.vocoderEngine
+                : 'dvswitch.sh'}
             </div>
           </div>
 
@@ -1989,7 +2506,9 @@ export function AnalogReflectorMonitorView({
           </div>
 
           <div className="md:col-span-2 border-t border-[#222B38] pt-2.5 md:border-t-0 md:pt-0">
-            <div className="text-xs text-[#94A3B8]">4. Tuned Target</div>
+            <div className="text-xs text-[#94A3B8]">
+              {isAslStandalone ? '4. Public ASL Node' : '4. Tuned Target'}
+            </div>
             <div
               className="mt-1 font-mono text-xs text-[#EEF2F6] truncate"
               title={activeTalkgroupLabel}
@@ -1997,7 +2516,11 @@ export function AnalogReflectorMonitorView({
               {activeTalkgroupLabel}
             </div>
             <div className="mt-0.5 font-mono text-[11px] text-[#64748B] truncate">
-              {matchedBridge ? matchedBridge.masterAddress : activeTalkgroup}
+              {isAslStandalone
+                ? `${selectedNodeConnectionStatus?.connectedNodes.length ?? 0} linked peer(s)`
+                : matchedBridge
+                ? matchedBridge.masterAddress
+                : activeTalkgroup}
             </div>
           </div>
         </div>

@@ -23,6 +23,7 @@ import type {
   AnalogReflectorAbBridge,
   AnalogReflectorAslBridge,
   AnalogReflectorConfig,
+  AnalogReflectorMode,
   AslConnectedPeer,
   AslConnectionsResponse,
   AslNodeConnectionStatus,
@@ -6876,6 +6877,7 @@ async function startServer() {
       activeMode: cur.activeMode ?? 'DMR',
       activeTalkgroup: cur.activeTalkgroup ?? '91',
       activeTalkgroupLabel: cur.activeTalkgroupLabel ?? 'Worldwide',
+      activeAslNode: cur.activeAslNode,
     };
 
     syncAnalogBridgeServices();
@@ -6913,6 +6915,7 @@ async function startServer() {
         activeMode: state.analogReflector.activeMode ?? 'DMR',
         activeTalkgroup: state.analogReflector.activeTalkgroup ?? '91',
         activeTalkgroupLabel: state.analogReflector.activeTalkgroupLabel ?? 'Worldwide',
+        activeAslNode: state.analogReflector.activeAslNode,
       };
       syncAnalogBridgeServices();
       persistState();
@@ -6923,28 +6926,84 @@ async function startServer() {
     }
   });
 
-  // Live Analog_Reflector Mode & Talkgroup Tune Endpoint
+  // Live Analog_Reflector Mode & Talkgroup Tune Endpoint (supports Digital Modes & Standalone ASL)
   app.post('/api/analog-reflector/tune', async (req, res) => {
-    const ALLOWED_MODES: DigitalMode[] = ['DMR', 'STFU', 'YSF', 'P25', 'NXDN', 'DSTAR'];
+    const ALLOWED_DIGITAL_MODES: DigitalMode[] = ['DMR', 'STFU', 'YSF', 'P25', 'NXDN', 'DSTAR'];
+    const ALLOWED_MODES: AnalogReflectorMode[] = [...ALLOWED_DIGITAL_MODES, 'ASL'];
     const body = req.body as {
       mode?: string;
       talkgroup?: string;
       talkgroupLabel?: string;
+      aslNode?: string;
     };
 
     const requestedModeRaw = typeof body?.mode === 'string' ? body.mode.trim().toUpperCase() : '';
-    const requestedMode: DigitalMode = ALLOWED_MODES.includes(requestedModeRaw as DigitalMode)
-      ? (requestedModeRaw as DigitalMode)
+    const requestedMode: AnalogReflectorMode = ALLOWED_MODES.includes(requestedModeRaw as AnalogReflectorMode)
+      ? (requestedModeRaw as AnalogReflectorMode)
       : state.analogReflector.activeMode ?? 'DMR';
+
+    const cleanLabel =
+      typeof body?.talkgroupLabel === 'string' && body.talkgroupLabel.trim()
+        ? body.talkgroupLabel.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 80)
+        : '';
+
+    // Standalone AllStarLink mode (No Digital Mode required)
+    if (requestedMode === 'ASL') {
+      const configuredNodes = getAllStarNodes(state.allstar);
+      const publicNodes = configuredNodes.filter((n) => {
+        const num = Number(n.nodeNumber.replace(/\D/g, ''));
+        return Number.isInteger(num) && num >= 2000;
+      });
+      const requestedAslNode = String(body?.aslNode ?? body?.talkgroup ?? '')
+        .replace(/\D/g, '')
+        .slice(0, 7);
+      const matchedNode =
+        publicNodes.find((n) => n.nodeNumber.replace(/\D/g, '') === requestedAslNode) ??
+        configuredNodes.find((n) => n.nodeNumber.replace(/\D/g, '') === requestedAslNode) ??
+        publicNodes[0] ??
+        configuredNodes[0] ??
+        null;
+      const chosenAslNode =
+        requestedAslNode ||
+        matchedNode?.nodeNumber.replace(/\D/g, '') ||
+        state.analogReflector.activeAslNode ||
+        '';
+      const aslLabel =
+        cleanLabel ||
+        (chosenAslNode
+          ? `ASL Node ${chosenAslNode}${matchedNode?.label ? ` (${matchedNode.label})` : ''}`
+          : 'AllStarLink Standalone');
+
+      state.analogReflector = {
+        ...state.analogReflector,
+        activeMode: 'ASL',
+        activeAslNode: chosenAslNode,
+        activeTalkgroup: chosenAslNode || state.analogReflector.activeTalkgroup || '',
+        activeTalkgroupLabel: aslLabel,
+      };
+
+      appendLog(
+        'analog_reflector.service',
+        'INFO',
+        `Analog_Reflector switched to AllStarLink Standalone mode (${aslLabel})`
+      );
+      persistState();
+      res.json({
+        ok: true,
+        analogReflector: state.analogReflector,
+        tunedBridgeId: null,
+        mode: hostEnv.mode,
+        message: chosenAslNode
+          ? `Switched Analog_Reflector to AllStarLink Standalone · Node ${chosenAslNode}`
+          : 'Switched Analog_Reflector to AllStarLink Standalone mode',
+      });
+      return;
+    }
 
     const cleanTg = String(body?.talkgroup ?? '')
       .replace(/[^a-zA-Z0-9._:@/*#-]/g, '')
       .trim()
       .slice(0, 64);
-    const cleanLabel =
-      typeof body?.talkgroupLabel === 'string' && body.talkgroupLabel.trim()
-        ? body.talkgroupLabel.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 80)
-        : '';
 
     const prevMode = state.analogReflector.activeMode ?? 'DMR';
     const nextTg = cleanTg || state.analogReflector.activeTalkgroup || '91';
@@ -9776,7 +9835,89 @@ async function startServer() {
   // Helper to resolve the active USRP target descriptor for Analog_Reflector RX/TX audio
   const resolveAnalogReflectorAudioTarget = (): { targetBridge: BridgeConfig; tapPorts: string[] } => {
     const ar = state.analogReflector;
-    const activeMode: DigitalMode = ar.activeMode ?? 'DMR';
+    const rawMode: AnalogReflectorMode = ar.activeMode ?? 'DMR';
+
+    // Standalone AllStarLink mode (No Digital Mode) — route directly to ASL chan_usrp ports
+    if (rawMode === 'ASL') {
+      const configuredNodes = getAllStarNodes(state.allstar);
+      const selectedAslNum = (ar.activeAslNode || '').replace(/\D/g, '');
+      const selectedAslNode =
+        configuredNodes.find((n) => n.nodeNumber.replace(/\D/g, '') === selectedAslNum) ?? null;
+      const matchedArAslBridge =
+        (ar.aslBridges ?? []).find(
+          (ab) => ab.node.replace(/\D/g, '') === selectedAslNum && selectedAslNum !== ''
+        ) ??
+        (ar.aslBridges ?? [])[0] ??
+        null;
+      const anyLocalUsrpNode = configuredNodes.find((n) => n.rxChannel === 'usrp') ?? null;
+
+      // Priority:
+      // 1. Selected ASL node itself if rxChannel === 'usrp'
+      // 2. Analog_Reflector aslBridges entry (txPort = port AR transmits TO = ASL listen; rxPort = port AR listens ON = ASL emit)
+      // 3. Any configured local USRP ASL node
+      // 4. Analog_Reflector fallback USRP ports (32001 / 34001)
+      let aslListenPort = 0;
+      let aslEmitPort = 0;
+      if (selectedAslNode?.rxChannel === 'usrp') {
+        aslListenPort = Number(selectedAslNode.usrpRxPort || 0);
+        aslEmitPort = Number(selectedAslNode.usrpTxPort || 0);
+      } else if (matchedArAslBridge) {
+        aslListenPort = Number(matchedArAslBridge.txPort || 0);
+        aslEmitPort = Number(matchedArAslBridge.rxPort || 0);
+      } else if (anyLocalUsrpNode) {
+        aslListenPort = Number(anyLocalUsrpNode.usrpRxPort || 0);
+        aslEmitPort = Number(anyLocalUsrpNode.usrpTxPort || 0);
+      }
+      if (!Number.isInteger(aslListenPort) || aslListenPort <= 0 || aslListenPort > 65535) {
+        aslListenPort = Number(ar.usrpTxPort || 32001);
+      }
+      if (!Number.isInteger(aslEmitPort) || aslEmitPort <= 0 || aslEmitPort > 65535) {
+        aslEmitPort = Number(ar.usrpRxPort || 34001);
+      }
+
+      const syntheticAslBridge: BridgeConfig = {
+        id: `analog-reflector-asl-${selectedAslNum || 'default'}`,
+        name: selectedAslNum ? `AllStarLink Node ${selectedAslNum}` : 'AllStarLink Standalone',
+        instanceSlug: `analog_reflector_asl_${selectedAslNum || 'default'}`,
+        mode: 'DMR',
+        enabled: true,
+        endpointType: 'AllStar USRP',
+        // Use 'remote' so getOrCreateUsrpTxSession sends TX packets solely to 127.0.0.1:aslListenPort
+        aslTargetMode: 'remote',
+        aslNodeNumber: selectedAslNum,
+        usrpHost: '127.0.0.1',
+        usrpTxPort: aslEmitPort,
+        usrpRxPort: aslListenPort,
+        tlvTxPort: 31100,
+        tlvRxPort: 31103,
+        masterAddress: '127.0.0.1',
+        masterPort: 4569,
+        masterPassword: '',
+        talkgroup: selectedAslNum,
+        talkgroupLabel: ar.activeTalkgroupLabel || `ASL Node ${selectedAslNum}`,
+        timeslot: 2,
+        colorCode: 1,
+        ambeMode: 'DMR',
+        vocoderEngine: 'md380-emu',
+        vocoderDevice: '/dev/ttyUSB0',
+        vocoderPort: 2470,
+        usrpAudioMode: 'AUDIO_USE_AGC',
+        tlvAudioMode: 'AUDIO_UNITY',
+        rxAudioGain: 0,
+        txAudioGain: 0,
+        agcEnabled: true,
+        jitterBufferMs: 60,
+        minTxTimeMs: 2500,
+      };
+
+      const tapPorts = Array.from(new Set([aslEmitPort, aslListenPort]))
+        .filter((p) => Number.isInteger(p) && p > 0 && p <= 65535)
+        .map(String);
+
+      return { targetBridge: syntheticAslBridge, tapPorts };
+    }
+
+    const activeMode: DigitalMode = rawMode;
     const matchedBridge =
       state.bridges.find((b) => b.enabled && b.mode === activeMode) ??
       state.bridges.find((b) => b.mode === activeMode) ??

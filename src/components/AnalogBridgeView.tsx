@@ -61,6 +61,7 @@ interface ReflectorOption {
   startupValue: string;
   address?: string;
   port?: number;
+  password?: string;
 }
 
 const STATIC_MODE_REFLECTORS: Partial<Record<DigitalMode, ReflectorOption[]>> = {
@@ -215,7 +216,9 @@ export function AnalogBridgeView({
   const [createSlugTouched, setCreateSlugTouched] = useState(false);
   const [createTalkgroup, setCreateTalkgroup] = useState('');
   const [createTalkgroupLabel, setCreateTalkgroupLabel] = useState('');
-  const [createHostListMode, setCreateHostListMode] = useState<'YSF' | 'P25' | 'NXDN'>('YSF');
+  const [createMasterAddress, setCreateMasterAddress] = useState('');
+  const [createMasterPort, setCreateMasterPort] = useState<number>(54006);
+  const [createMasterPassword, setCreateMasterPassword] = useState('');
   const [createHostFilter, setCreateHostFilter] = useState('');
   const [createSelectedHostId, setCreateSelectedHostId] = useState('');
   const [createRemoteHost, setCreateRemoteHost] = useState('192.168.1.50');
@@ -280,14 +283,21 @@ export function AnalogBridgeView({
   };
 
   const loadModeReflectors = async (mode: DigitalMode, refresh = false) => {
-    if (mode === 'DMR' || mode === 'STFU' || mode === 'DSTAR') return;
+    if (mode === 'STFU' || mode === 'DSTAR') return;
     setLoadingReflectors(true);
     try {
       const res = await authFetch(`/api/hosts/${mode}${refresh ? '?refresh=1' : ''}`);
       if (!res.ok) return;
       const data = (await res.json()) as {
         source: string;
-        entries: { id: string; name: string; description: string; address?: string; port?: number }[];
+        entries: {
+          id: string;
+          name: string;
+          description: string;
+          address?: string;
+          port?: number;
+          password?: string;
+        }[];
       };
       const mapped: ReflectorOption[] = data.entries.map((e) => ({
         id: e.id,
@@ -296,6 +306,7 @@ export function AnalogBridgeView({
         startupValue: mode === 'YSF' ? e.name || e.id : e.id,
         address: e.address,
         port: e.port,
+        password: e.password,
       }));
       setReflectorsByMode((prev) => ({
         ...prev,
@@ -591,9 +602,33 @@ export function AnalogBridgeView({
     return pub?.nodeNumber.replace(/\D/g, '').trim() || '';
   }, [allstar]);
 
+  const getDefaultMasterForMode = (mode: DigitalMode) => {
+    const defaults = MODE_PORT_DEFAULTS[mode];
+    if (mode === 'STFU') {
+      return {
+        address: '3102.repeater.net',
+        port: defaults.masterPort,
+        password: station.brandmeisterPassword?.trim() || 'passw0rd',
+      };
+    }
+    if (mode === 'DMR') {
+      return {
+        address: '3102.master.brandmeister.network',
+        port: defaults.masterPort,
+        password: station.brandmeisterPassword?.trim() || 'passw0rd',
+      };
+    }
+    return {
+      address: '127.0.0.1',
+      port: defaults.masterPort,
+      password: 'passw0rd',
+    };
+  };
+
   const openCreateModal = () => {
     const suggestedNode = suggestNextPrivateAslNode(allstar, bridges, 1001, 1899);
     const defaults = MODE_PORT_DEFAULTS[newInstanceMode];
+    const masterDefaults = getDefaultMasterForMode(newInstanceMode);
     const defaultName = `${newInstanceMode} Bridge ${suggestedNode}`;
     const defaultSlug = `${newInstanceMode.toLowerCase()}_${suggestedNode}`;
     setCreateNodeNumber(suggestedNode);
@@ -605,26 +640,59 @@ export function AnalogBridgeView({
     setCreateSlugTouched(false);
     setCreateTalkgroup(defaults.tg);
     setCreateTalkgroupLabel(defaults.label);
-    const initialHostList: 'YSF' | 'P25' | 'NXDN' =
-      newInstanceMode === 'P25' ? 'P25' : newInstanceMode === 'NXDN' ? 'NXDN' : 'YSF';
-    setCreateHostListMode(initialHostList);
+    setCreateMasterAddress(masterDefaults.address);
+    setCreateMasterPort(masterDefaults.port);
+    setCreateMasterPassword(masterDefaults.password);
     setCreateHostFilter('');
     setCreateSelectedHostId('');
     setCreateError(null);
     setShowCreateModal(true);
-    // Preload YSFHosts, P25Hosts, and NXDNHosts if not yet cached
-    for (const hostMode of ['YSF', 'P25', 'NXDN'] as const) {
+    // Preload DMR_Hosts, YSFHosts, P25Hosts, and NXDNHosts if not yet cached
+    for (const hostMode of ['DMR', 'YSF', 'P25', 'NXDN'] as const) {
       if (!reflectorsByMode[hostMode]) {
         void loadModeReflectors(hostMode, false);
       }
     }
   };
 
+  const createModeHostFileLabel = useMemo(() => {
+    switch (newInstanceMode) {
+      case 'DMR':
+        return 'DMR_Hosts.txt';
+      case 'YSF':
+        return 'YSFHosts.txt';
+      case 'P25':
+        return 'P25Hosts.txt';
+      case 'NXDN':
+        return 'NXDNHosts.txt';
+      case 'STFU':
+        return 'STFU BrandMeister Servers';
+      case 'DSTAR':
+        return 'D-STAR Reflectors';
+    }
+  }, [newInstanceMode]);
+
+  const createModeAllHosts = useMemo<ReflectorOption[]>(() => {
+    if (newInstanceMode === 'STFU') {
+      return STFU_BM_SERVERS.map((s) => ({
+        id: s.id,
+        name: s.name,
+        description: `${s.address}:${s.port}`,
+        startupValue: s.address,
+        address: s.address,
+        port: s.port,
+      }));
+    }
+    if (newInstanceMode === 'DSTAR') {
+      return STATIC_MODE_REFLECTORS.DSTAR ?? [];
+    }
+    return reflectorsByMode[newInstanceMode]?.entries ?? [];
+  }, [newInstanceMode, reflectorsByMode]);
+
   const createHostEntries = useMemo<ReflectorOption[]>(() => {
-    const all = reflectorsByMode[createHostListMode]?.entries ?? [];
     const q = createHostFilter.trim().toLowerCase();
-    if (!q) return all.slice(0, 500);
-    return all
+    if (!q) return createModeAllHosts.slice(0, 500);
+    return createModeAllHosts
       .filter(
         (r) =>
           r.id.toLowerCase().includes(q) ||
@@ -633,28 +701,43 @@ export function AnalogBridgeView({
           (r.address ?? '').toLowerCase().includes(q)
       )
       .slice(0, 500);
-  }, [reflectorsByMode, createHostListMode, createHostFilter]);
+  }, [createModeAllHosts, createHostFilter]);
 
-  const handleSelectCreateHost = (hostId: string) => {
-    setCreateSelectedHostId(hostId);
-    if (!hostId) return;
-    const picked = (reflectorsByMode[createHostListMode]?.entries ?? []).find(
-      (r) => r.id === hostId
-    );
+  const getCreateHostOptionKey = (host: ReflectorOption) =>
+    `${host.id}|${host.name}|${host.address ?? ''}|${host.port ?? ''}`;
+
+  const handleSelectCreateHost = (hostKey: string) => {
+    setCreateSelectedHostId(hostKey);
+    if (!hostKey) return;
+    const picked = createModeAllHosts.find((r) => getCreateHostOptionKey(r) === hostKey);
     if (!picked) return;
-    setCreateTalkgroup(picked.id);
-    setCreateTalkgroupLabel(picked.name || picked.description || picked.id);
-    if (newInstanceMode !== createHostListMode) {
-      setNewInstanceMode(createHostListMode);
-      const cleanNode = createNodeNumber || '1001';
-      if (!createSlugTouched) {
-        setCreateSlug(`${createHostListMode.toLowerCase()}_${cleanNode}`);
+
+    if (newInstanceMode === 'DMR' || newInstanceMode === 'STFU') {
+      if (picked.address) {
+        setCreateMasterAddress(picked.address);
+      }
+      if (picked.port) {
+        setCreateMasterPort(picked.port);
+      }
+      if (newInstanceMode === 'DMR') {
+        const isBm = picked.name.toUpperCase().startsWith('BM_');
+        setCreateMasterPassword(
+          isBm
+            ? station.brandmeisterPassword?.trim() || picked.password || 'passw0rd'
+            : picked.password || 'passw0rd'
+        );
       }
       if (!createNameTouched) {
-        setCreateName(`${createHostListMode} ${picked.name || picked.id}`);
+        setCreateName(`${newInstanceMode} ${picked.name || picked.id}`);
       }
-    } else if (!createNameTouched) {
-      setCreateName(`${createHostListMode} ${picked.name || picked.id}`);
+      return;
+    }
+
+    // YSF / P25 / NXDN / DSTAR: host maps directly to talkgroup/reflector target
+    setCreateTalkgroup(picked.id);
+    setCreateTalkgroupLabel(picked.name || picked.description || picked.id);
+    if (!createNameTouched) {
+      setCreateName(`${newInstanceMode} ${picked.name || picked.id}`);
     }
   };
 
@@ -721,16 +804,21 @@ export function AnalogBridgeView({
         endpointType: 'AllStar USRP',
         aslTargetMode: newInstanceTarget,
         masterAddress:
-          newInstanceMode === 'STFU'
+          createMasterAddress.trim() ||
+          (newInstanceMode === 'STFU'
             ? '3102.repeater.net'
             : newInstanceMode === 'DMR'
             ? '3102.master.brandmeister.network'
-            : '127.0.0.1',
-        masterPort: defaults.masterPort,
+            : '127.0.0.1'),
+        masterPort:
+          Number.isInteger(createMasterPort) && createMasterPort > 0
+            ? createMasterPort
+            : defaults.masterPort,
         masterPassword:
-          newInstanceMode === 'DMR' || newInstanceMode === 'STFU'
+          createMasterPassword.trim() ||
+          (newInstanceMode === 'DMR' || newInstanceMode === 'STFU'
             ? station.brandmeisterPassword?.trim() || 'passw0rd'
-            : 'passw0rd',
+            : 'passw0rd'),
         talkgroup: createTalkgroup.trim() || defaults.tg,
         talkgroupLabel: createTalkgroupLabel.trim() || createTalkgroup.trim() || defaults.label,
         tlvRxPort,
@@ -1015,15 +1103,23 @@ export function AnalogBridgeView({
                     onChange={(e) => {
                       const nextMode = e.target.value as DigitalMode;
                       const nextDefaults = MODE_PORT_DEFAULTS[nextMode];
+                      const nextMaster = getDefaultMasterForMode(nextMode);
                       setNewInstanceMode(nextMode);
                       setCreateTalkgroup(nextDefaults.tg);
                       setCreateTalkgroupLabel(nextDefaults.label);
+                      setCreateMasterAddress(nextMaster.address);
+                      setCreateMasterPort(nextMaster.port);
+                      setCreateMasterPassword(nextMaster.password);
+                      setCreateHostFilter('');
                       setCreateSelectedHostId('');
-                      if (nextMode === 'YSF' || nextMode === 'P25' || nextMode === 'NXDN') {
-                        setCreateHostListMode(nextMode);
-                        if (!reflectorsByMode[nextMode]) {
-                          void loadModeReflectors(nextMode, false);
-                        }
+                      if (
+                        (nextMode === 'DMR' ||
+                          nextMode === 'YSF' ||
+                          nextMode === 'P25' ||
+                          nextMode === 'NXDN') &&
+                        !reflectorsByMode[nextMode]
+                      ) {
+                        void loadModeReflectors(nextMode, false);
                       }
                       if (!createSlugTouched) {
                         setCreateSlug(`${nextMode.toLowerCase()}_${createNodeNumber || '1001'}`);
@@ -1044,21 +1140,26 @@ export function AnalogBridgeView({
                 </div>
               </div>
 
-              {/* Talkgroup & YSFHosts / P25Hosts / NXDNHosts Selector */}
+              {/* Talkgroup & Mode-Filtered Host Directory (DMR_Hosts / YSFHosts / P25Hosts / NXDNHosts) */}
               <div className="rounded-md border border-[#1E2734] bg-[#11161D] p-3.5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-[#EEF2F6]">
-                    Talkgroup &amp; Host Directory (YSFHosts / P25Hosts / NXDNHosts)
+                    Talkgroup &amp; {newInstanceMode} Host Directory ({createModeHostFileLabel})
                   </span>
-                  <button
-                    type="button"
-                    disabled={loadingReflectors}
-                    onClick={() => void loadModeReflectors(createHostListMode, true)}
-                    className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1 text-[11px] text-[#94A3B8] hover:border-[#38BDF8] hover:text-[#EEF2F6] disabled:opacity-50 cursor-pointer"
-                  >
-                    <RefreshCw className={`h-3 w-3 ${loadingReflectors ? 'animate-spin' : ''}`} />
-                    <span>Refresh {createHostListMode}Hosts</span>
-                  </button>
+                  {(newInstanceMode === 'DMR' ||
+                    newInstanceMode === 'YSF' ||
+                    newInstanceMode === 'P25' ||
+                    newInstanceMode === 'NXDN') && (
+                    <button
+                      type="button"
+                      disabled={loadingReflectors}
+                      onClick={() => void loadModeReflectors(newInstanceMode, true)}
+                      className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1 text-[11px] text-[#94A3B8] hover:border-[#38BDF8] hover:text-[#EEF2F6] disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${loadingReflectors ? 'animate-spin' : ''}`} />
+                      <span>Refresh {createModeHostFileLabel}</span>
+                    </button>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1071,7 +1172,9 @@ export function AnalogBridgeView({
                       value={createTalkgroup}
                       onChange={(e) => {
                         setCreateTalkgroup(e.target.value);
-                        setCreateSelectedHostId('');
+                        if (newInstanceMode !== 'DMR' && newInstanceMode !== 'STFU') {
+                          setCreateSelectedHostId('');
+                        }
                       }}
                       placeholder={MODE_PORT_DEFAULTS[newInstanceMode].tg}
                       className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
@@ -1093,34 +1196,28 @@ export function AnalogBridgeView({
 
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
                   <div className="sm:col-span-4">
-                    <label className="block text-[11px] text-[#94A3B8]">Host File List</label>
-                    <select
-                      value={createHostListMode}
-                      onChange={(e) => {
-                        const nextList = e.target.value as 'YSF' | 'P25' | 'NXDN';
-                        setCreateHostListMode(nextList);
-                        setCreateHostFilter('');
-                        setCreateSelectedHostId('');
-                        if (!reflectorsByMode[nextList]) {
-                          void loadModeReflectors(nextList, false);
-                        }
-                      }}
-                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                    >
-                      <option value="YSF">YSFHosts.txt</option>
-                      <option value="P25">P25Hosts.txt</option>
-                      <option value="NXDN">NXDNHosts.txt</option>
-                    </select>
+                    <label className="block text-[11px] text-[#94A3B8]">
+                      Host List (Filtered by {newInstanceMode})
+                    </label>
+                    <div className="mt-1 rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#38BDF8] truncate">
+                      {createModeHostFileLabel}
+                    </div>
                   </div>
                   <div className="sm:col-span-8">
                     <label className="block text-[11px] text-[#94A3B8]">
-                      Filter {createHostListMode}Hosts ({reflectorsByMode[createHostListMode]?.entries.length ?? 0} loaded)
+                      Filter {newInstanceMode} Hosts ({createModeAllHosts.length.toLocaleString()} loaded)
                     </label>
                     <input
                       type="text"
                       value={createHostFilter}
                       onChange={(e) => setCreateHostFilter(e.target.value)}
-                      placeholder={`Search ${createHostListMode} TG, name, or hostname...`}
+                      placeholder={
+                        newInstanceMode === 'DMR'
+                          ? 'Search DMR master (e.g. BM_3102, TGIF, FreeDMR)...'
+                          : newInstanceMode === 'STFU'
+                          ? 'Search STFU BrandMeister server...'
+                          : `Search ${newInstanceMode} TG, name, or hostname...`
+                      }
                       className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
                     />
                   </div>
@@ -1128,7 +1225,11 @@ export function AnalogBridgeView({
 
                 <div>
                   <label className="block text-[11px] text-[#94A3B8]">
-                    Select from {createHostListMode}Hosts
+                    {newInstanceMode === 'DMR'
+                      ? 'Select DMR Master Host (DMR_Hosts.txt)'
+                      : newInstanceMode === 'STFU'
+                      ? 'Select STFU BrandMeister Server'
+                      : `Select from ${createModeHostFileLabel}`}
                   </label>
                   <select
                     value={createSelectedHostId}
@@ -1137,18 +1238,34 @@ export function AnalogBridgeView({
                   >
                     <option value="">
                       {loadingReflectors && createHostEntries.length === 0
-                        ? `Loading ${createHostListMode}Hosts...`
+                        ? `Loading ${createModeHostFileLabel}...`
                         : createHostEntries.length === 0
-                        ? `No ${createHostListMode}Hosts entries match filter`
-                        : `— Choose a ${createHostListMode} reflector / talkgroup (${createHostEntries.length}) —`}
+                        ? `No ${newInstanceMode} hosts match filter`
+                        : newInstanceMode === 'DMR'
+                        ? `— Choose a DMR host (${createHostEntries.length} shown · default ${createMasterAddress}:${createMasterPort}) —`
+                        : newInstanceMode === 'STFU'
+                        ? `— Choose an STFU server (${createHostEntries.length} shown · default ${createMasterAddress}:${createMasterPort}) —`
+                        : `— Choose a ${newInstanceMode} reflector / talkgroup (${createHostEntries.length} shown) —`}
                     </option>
-                    {createHostEntries.map((host) => (
-                      <option key={`${createHostListMode}-${host.id}-${host.name}`} value={host.id}>
-                        {host.id} — {host.name}
-                        {host.address ? ` (${host.address}${host.port ? `:${host.port}` : ''})` : ''}
-                      </option>
-                    ))}
+                    {createHostEntries.map((host) => {
+                      const optKey = getCreateHostOptionKey(host);
+                      return (
+                        <option key={optKey} value={optKey}>
+                          {newInstanceMode === 'DMR'
+                            ? `${host.name}${host.address ? ` — ${host.address}${host.port ? `:${host.port}` : ''}` : ''}`
+                            : `${host.id} — ${host.name}${host.address ? ` (${host.address}${host.port ? `:${host.port}` : ''})` : ''}`}
+                        </option>
+                      );
+                    })}
                   </select>
+                  {(newInstanceMode === 'DMR' || newInstanceMode === 'STFU') && (
+                    <div className="mt-1.5 font-mono text-[11px] text-[#94A3B8]">
+                      Selected Master Server:{' '}
+                      <span className="text-[#CBD5E1]">
+                        {createMasterAddress}:{createMasterPort}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
 

@@ -1845,6 +1845,7 @@ export default function App() {
                   <AnalogReflectorMonitorView
                     config={snapshot.analogReflector}
                     station={snapshot.station}
+                    allstar={snapshot.allstar}
                     bridges={snapshot.bridges}
                     streams={streams}
                     heard={snapshot.heard}
@@ -1858,6 +1859,9 @@ export default function App() {
                       );
                       showNotice(message);
                       void fetchSnapshot();
+                    }}
+                    onOpenAslConfig={() => {
+                      setActiveTab('asl-config');
                     }}
                     onOpenHttpsSettings={() => {
                       setActiveTab('advanced');

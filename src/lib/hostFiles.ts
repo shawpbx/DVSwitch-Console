@@ -76,7 +76,7 @@ const HOST_SOURCES: Record<
 };
 
 const FALLBACK_RAW: Record<HostDirectoryMode, string> = {
-  DMR: `# BrandMeister DMR Master Server List (Built-in Fallback)
+  DMR: `# DMR_Hosts.txt (Built-in Fallback)
 BM_3101_United_States\t0000\t3101.master.brandmeister.network\tpassw0rd\t62031
 BM_3102_United_States\t0000\t3102.master.brandmeister.network\tpassw0rd\t62031
 BM_3103_United_States\t0000\t3103.master.brandmeister.network\tpassw0rd\t62031
@@ -96,6 +96,11 @@ BM_5051_Australia\t0000\t5051.master.brandmeister.network\tpassw0rd\t62031
 BM_5301_New_Zealand\t0000\t5301.master.brandmeister.network\tpassw0rd\t62031
 BM_4401_Japan\t0000\t4401.master.brandmeister.network\tpassw0rd\t62031
 BM_7242_Brazil\t0000\t7242.master.brandmeister.network\tpassw0rd\t62031
+TGIF_Network\t0000\ttgif.network\tpassw0rd\t62031
+FreeDMR_US_East\t0000\tus-east.freedmr.uk\tpassw0rd\t62031
+FreeDMR_US_West\t0000\tus-west.freedmr.uk\tpassw0rd\t62031
+FreeDMR_UK\t0000\tuk.freedmr.uk\tpassw0rd\t62031
+QuadNet_Array\t0000\tdmr.openquad.net\tpassw0rd\t62031
 `,
   YSF: `# YSFHosts.txt (Built-in Fallback)
 21080;US-AmericaLink;America Link Fusion Room;americalink.xreflector.net;42000;001
@@ -126,35 +131,56 @@ BM_7242_Brazil\t0000\t7242.master.brandmeister.network\tpassw0rd\t62031
 `,
 };
 
-function parseDmrBrandMeister(raw: string): HostDirectoryEntry[] {
+function parseDmrHosts(raw: string): HostDirectoryEntry[] {
   const entries: HostDirectoryEntry[] = [];
+  const seen = new Set<string>();
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
     const cols = trimmed.split(/\s+/);
     if (cols.length < 5) continue;
-    const [name, _id, address, password, portStr] = cols;
+    const [name, hostIdCol, address, password, portStr] = cols;
+    const port = Number(portStr);
+    if (!name || !address || !Number.isInteger(port) || port <= 0 || port > 65535) continue;
+
+    const dedupeKey = `${name.toLowerCase()}|${address.toLowerCase()}|${port}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
     const isBrandMeister =
       name.toUpperCase().startsWith('BM_') ||
       address.toLowerCase().includes('brandmeister');
-    if (!isBrandMeister) continue;
-    const port = Number(portStr);
-    if (!Number.isInteger(port) || port <= 0) continue;
-
-    const idMatch = name.match(/BM_(\d+)/i) || address.match(/^(\d+)\./);
-    const id = idMatch ? idMatch[1] : name;
-    const cleanLabel = name.replace(/^BM_\d+_?/i, '').replace(/_/g, ' ').trim();
+    const idMatch = isBrandMeister
+      ? name.match(/BM_(\d+)/i) || address.match(/^(\d+)\./)
+      : null;
+    const id = idMatch
+      ? idMatch[1]
+      : hostIdCol && hostIdCol !== '0000' && hostIdCol !== '0'
+      ? hostIdCol
+      : name;
+    const cleanLabel = isBrandMeister
+      ? name.replace(/^BM_\d+_?/i, '').replace(/_/g, ' ').trim()
+      : name.replace(/_/g, ' ').trim();
     entries.push({
       id,
       name,
-      description: cleanLabel ? `BrandMeister ${id} — ${cleanLabel}` : `BrandMeister ${id}`,
+      description: isBrandMeister
+        ? cleanLabel
+          ? `BrandMeister ${id} — ${cleanLabel}`
+          : `BrandMeister ${id}`
+        : cleanLabel || name,
       address,
       port,
       password: password || 'passw0rd',
       mode: 'DMR',
     });
   }
-  return entries.sort((a, b) => a.name.localeCompare(b.name));
+  return entries.sort((a, b) => {
+    const aBm = a.name.toUpperCase().startsWith('BM_') || a.address.toLowerCase().includes('brandmeister');
+    const bBm = b.name.toUpperCase().startsWith('BM_') || b.address.toLowerCase().includes('brandmeister');
+    if (aBm !== bBm) return aBm ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
 }
 
 function parseYsfHosts(raw: string, isPrivate = false): HostDirectoryEntry[] {
@@ -238,7 +264,7 @@ function parseHostFile(
   raw: string,
   isPrivate = false
 ): HostDirectoryEntry[] {
-  if (mode === 'DMR') return parseDmrBrandMeister(raw);
+  if (mode === 'DMR') return parseDmrHosts(raw);
   if (mode === 'YSF') return parseYsfHosts(raw, isPrivate);
   return parseSimpleTgHosts(raw, mode, isPrivate);
 }

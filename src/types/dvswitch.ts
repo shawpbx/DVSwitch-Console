@@ -516,6 +516,8 @@ export interface AnalogReflectorAbBridge {
   rights: number;
 }
 
+export type AnalogReflectorMode = DigitalMode | 'ASL';
+
 export interface AnalogReflectorConfig {
   enableAtBoot?: boolean;
   nodeName: string;
@@ -537,9 +539,10 @@ export interface AnalogReflectorConfig {
   clientModes: string[];
   aslBridges: AnalogReflectorAslBridge[];
   abBridges: AnalogReflectorAbBridge[];
-  activeMode?: DigitalMode;
+  activeMode?: AnalogReflectorMode;
   activeTalkgroup?: string;
   activeTalkgroupLabel?: string;
+  activeAslNode?: string;
 }
 
 export interface P25ReflectorConfig {
