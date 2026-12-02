@@ -3230,7 +3230,7 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
     process.platform === 'linux' &&
     typeof process.getuid === 'function' &&
     process.getuid() === 0 &&
-    process.env.DVSWITCH_LIVE_MODE === 'true';
+    (process.env.DVSWITCH_LIVE_MODE === 'true' || hostEnv.mode === 'live-debian');
   const hasAsteriskDir = isRootLinux && fs.existsSync('/etc/asterisk');
   const targetDir = hasAsteriskDir ? '/etc/asterisk' : DEPLOYED_CONFIG_DIR;
 
@@ -3531,6 +3531,72 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
   };
 }
 
+async function reloadAsteriskForLocalAsl(options?: {
+  nodeNumber?: string;
+  forceRestart?: boolean;
+}): Promise<void> {
+  if (hostEnv.mode !== 'live-debian' || !fs.existsSync('/etc/asterisk')) return;
+
+  const cleanNode = (options?.nodeNumber ?? '').replace(/\D/g, '').trim();
+  let needsRestart = Boolean(options?.forceRestart);
+
+  if (!needsRestart) {
+    try {
+      const { stdout: modOut } = await execFileAsync('asterisk', ['-rx', 'module show like chan_usrp'], {
+        timeout: 5000,
+      });
+      if (!/chan_usrp\.so\b/i.test(modOut) || /\b0 modules loaded\b/i.test(modOut)) {
+        needsRestart = true;
+      }
+    } catch {
+      needsRestart = true;
+    }
+  }
+
+  if (!needsRestart && cleanNode) {
+    try {
+      const { stdout: statsOut } = await execFileAsync('asterisk', ['-rx', `rpt stats ${cleanNode}`], {
+        timeout: 5000,
+      });
+      if (!statsOut.trim() || /not found|no such|invalid|unable/i.test(statsOut)) {
+        needsRestart = true;
+      }
+    } catch {
+      needsRestart = true;
+    }
+  }
+
+  if (needsRestart) {
+    try {
+      await execFileAsync('systemctl', ['restart', 'asterisk.service'], { timeout: 20000 });
+      appendLog(
+        'asterisk.service',
+        'INFO',
+        `Restarted asterisk.service so ASL3 app_rpt loads chan_usrp.so and binds updated USRP node${cleanNode ? ` ${cleanNode}` : 's'}`
+      );
+      return;
+    } catch (err) {
+      appendLog(
+        'asterisk.service',
+        'WARN',
+        `Failed to restart asterisk.service: ${(err as Error).message}`
+      );
+    }
+  }
+
+  // ASL3 (Asterisk 20) uses `module reload app_rpt` (legacy `rpt reload` does not exist)
+  try {
+    await execFileAsync('asterisk', ['-rx', 'module reload app_rpt'], { timeout: 8000 });
+    appendLog('asterisk.service', 'INFO', 'Reloaded ASL3 app_rpt module (module reload app_rpt)');
+  } catch (err) {
+    appendLog(
+      'asterisk.service',
+      'WARN',
+      `ASL3 app_rpt reload warning: ${(err as Error).message}`
+    );
+  }
+}
+
 async function deployAnalogReflectorConfiguration(
   restartService: boolean
 ): Promise<DeployConfigResult> {
@@ -3541,7 +3607,7 @@ async function deployAnalogReflectorConfiguration(
     process.platform === 'linux' &&
     typeof process.getuid === 'function' &&
     process.getuid() === 0 &&
-    process.env.DVSWITCH_LIVE_MODE === 'true' &&
+    (process.env.DVSWITCH_LIVE_MODE === 'true' || hostEnv.mode === 'live-debian') &&
     fs.existsSync('/opt/Analog_Reflector');
 
   const targetDir = isLive ? '/opt/Analog_Reflector' : DEPLOYED_CONFIG_DIR;
@@ -4523,15 +4589,14 @@ while True:
     else:
         continue
 
-    # Lightweight dedupe for bridged/bonded interfaces without ever dropping consecutive unique frames
-    if addr and addr[0] != 'lo':
-        key = (src_port, dst_port, seq, pcm[:12])
-        if key in seen_set:
-            continue
-        seen.append(key)
-        seen_set.add(key)
-        if len(seen) > 32:
-            seen_set.discard(seen.pop(0))
+    # Lightweight dedupe for bridged interfaces and dual-targeted local WebUI PTT (Bridge + ASL3)
+    key = (seq, pcm[:12])
+    if key in seen_set:
+        continue
+    seen.append(key)
+    seen_set.add(key)
+    if len(seen) > 32:
+        seen_set.discard(seen.pop(0))
 
     if not logged_first:
         logged_first = True
@@ -8715,7 +8780,10 @@ async function startServer() {
       writeSharedConfigs: true,
     });
 
-    if (createdPrivateAslNode || syncedExistingAslNode || iaxPortUpdated) {
+    const shouldDeployAslOnCreate =
+      Boolean(createdPrivateAslNode || syncedExistingAslNode || iaxPortUpdated) ||
+      isLocalAslBridge(newBridge);
+    if (shouldDeployAslOnCreate) {
       try {
         await deployAllStarConfigurations(false);
         if (provision.isLive && iaxPortUpdated) {
@@ -8734,12 +8802,11 @@ async function startServer() {
     if (newBridge.enabled) {
       const startTs = Date.now();
       startedUnits = await startBridgeInstanceServices(newBridge);
-      if (provision.isLive && state.installer.installLocalAllStarLink && isLocalAslBridge(newBridge)) {
-        try {
-          await execFileAsync('asterisk', ['-rx', 'rpt reload']);
-        } catch {
-          // Non-fatal if Asterisk is not currently running
-        }
+      if (provision.isLive && isLocalAslBridge(newBridge)) {
+        await reloadAsteriskForLocalAsl({
+          nodeNumber: newBridge.aslNodeNumber,
+          forceRestart: Boolean(createdPrivateAslNode || syncedExistingAslNode || iaxPortUpdated),
+        });
       }
       if (provision.isLive) {
         scheduleBridgeAutoTune(newBridge, startTs);
@@ -8934,11 +9001,14 @@ async function startServer() {
       existing.aslNodeNumber !== updated.aslNodeNumber ||
       existing.aslTargetMode !== updated.aslTargetMode;
 
-    if (aslNodePortsSynced || (aslConfigNeedsReload && isLocalAslBridge(updated))) {
+    if (aslNodePortsSynced || isLocalAslBridge(updated)) {
       try {
         await deployAllStarConfigurations(false);
-        if (provision.isLive && state.installer.installLocalAllStarLink) {
-          await execFileAsync('asterisk', ['-rx', 'rpt reload']).catch(() => undefined);
+        if (provision.isLive) {
+          await reloadAsteriskForLocalAsl({
+            nodeNumber: updated.aslNodeNumber,
+            forceRestart: aslConfigNeedsReload || !existing.enabled,
+          });
         }
       } catch (err) {
         provision.warnings.push(`ASL3 USRP sync warning: ${(err as Error).message}`);
@@ -9145,7 +9215,7 @@ async function startServer() {
           generateDvswitchIni(state.bridges, state.station),
           'utf8'
         );
-        if (state.installer.installLocalAllStarLink && fs.existsSync('/etc/asterisk/rpt.d')) {
+        if (fs.existsSync('/etc/asterisk/rpt.d')) {
           const managedAslNums = getAllStarNodes(state.allstar).map((n) => n.nodeNumber.trim());
           fs.writeFileSync(
             '/etc/asterisk/rpt.d/dvswitch-usrp.conf',
@@ -9175,7 +9245,9 @@ async function startServer() {
               fs.writeFileSync('/etc/asterisk/rpt.conf', updatedRpt, 'utf8');
             }
           }
-          await execFileAsync('asterisk', ['-rx', 'rpt reload']).catch(() => undefined);
+          await reloadAsteriskForLocalAsl({
+            forceRestart: Boolean(removedAslNodeNumber || removedNode),
+          });
         }
       } catch (err) {
         appendLog('mmdvm_bridge.service', 'WARN', `Shared config cleanup warning: ${(err as Error).message}`);
@@ -9390,6 +9462,7 @@ async function startServer() {
   interface ActiveUsrpTxSession {
     bridgeId: string;
     rxPort: number;
+    aslRxPort: number | null;
     seq: number;
     keyed: boolean;
     keyedAt: number;
@@ -9452,7 +9525,7 @@ async function startServer() {
     activeUsrpTxSessions.delete(bridgeId);
 
     if (wasKeyed && sock && Number.isInteger(sess.rxPort) && sess.rxPort > 0 && sess.rxPort <= 65535) {
-      // Emit 5 unkey EOT USRP packets (20ms apart) so Analog_Bridge cleanly ends the digital TX
+      // Emit 5 unkey EOT USRP packets (20ms apart) so both Analog_Bridge and local ASL3 chan_usrp cleanly unkey
       let count = 0;
       const sendUnkey = () => {
         if (count >= 5) {
@@ -9466,6 +9539,9 @@ async function startServer() {
         sess.seq = (sess.seq + 1) >>> 0;
         const pkt = buildUsrpVoicePacket(sess.seq, false);
         sock.send(pkt, 0, pkt.length, sess.rxPort, '127.0.0.1', () => {});
+        if (sess.aslRxPort) {
+          sock.send(pkt, 0, pkt.length, sess.aslRxPort, '127.0.0.1', () => {});
+        }
         count += 1;
         setTimeout(sendUnkey, 20);
       };
@@ -9492,8 +9568,17 @@ async function startServer() {
     bridge: BridgeConfig,
     source: 'mic' | 'qx18b'
   ): ActiveUsrpTxSession => {
+    const aslRxPort =
+      isLocalAslBridge(bridge) &&
+      Number.isInteger(bridge.usrpTxPort) &&
+      bridge.usrpTxPort > 0 &&
+      bridge.usrpTxPort <= 65535 &&
+      bridge.usrpTxPort !== bridge.usrpRxPort
+        ? bridge.usrpTxPort
+        : null;
+
     let sess = activeUsrpTxSessions.get(bridge.id);
-    if (sess && sess.rxPort === bridge.usrpRxPort) {
+    if (sess && sess.rxPort === bridge.usrpRxPort && sess.aslRxPort === aslRxPort) {
       sess.source = source;
       return sess;
     }
@@ -9505,6 +9590,7 @@ async function startServer() {
     sess = {
       bridgeId: bridge.id,
       rxPort: bridge.usrpRxPort,
+      aslRxPort,
       seq: (usrpKerchunkSeq + 1) >>> 0,
       keyed: true,
       keyedAt: Date.now(),
@@ -9529,6 +9615,9 @@ async function startServer() {
       const pkt = buildUsrpVoicePacket(sess.seq, true, frame);
       if (hostEnv.mode === 'live-debian') {
         sess.socket.send(pkt, 0, pkt.length, sess.rxPort, '127.0.0.1', () => {});
+        if (sess.aslRxPort) {
+          sess.socket.send(pkt, 0, pkt.length, sess.aslRxPort, '127.0.0.1', () => {});
+        }
       }
       updateLiveTapTelemetryFromPcm(bridge.id, frame);
     }, 20);
@@ -9537,7 +9626,7 @@ async function startServer() {
     appendLog(
       getAnalogBridgeUnitName(bridge),
       'INFO',
-      `Audio Monitor PTT keyed (${source === 'qx18b' ? 'QX18B F2' : 'Workstation Mic Spacebar'}) → 127.0.0.1:${bridge.usrpRxPort}`
+      `Audio Monitor PTT keyed (${source === 'qx18b' ? 'QX18B F2' : 'Workstation Mic Spacebar'}) → 127.0.0.1:${bridge.usrpRxPort}${aslRxPort ? ` & ASL3 127.0.0.1:${aslRxPort}` : ''}`
     );
     return sess;
   };
