@@ -6950,23 +6950,20 @@ async function startServer() {
     // Standalone AllStarLink mode (No Digital Mode required)
     if (requestedMode === 'ASL') {
       const configuredNodes = getAllStarNodes(state.allstar);
-      const publicNodes = configuredNodes.filter((n) => {
+      const publicUsrpNodes = configuredNodes.filter((n) => {
         const num = Number(n.nodeNumber.replace(/\D/g, ''));
-        return Number.isInteger(num) && num >= 2000;
+        return Number.isInteger(num) && num >= 2000 && n.rxChannel === 'usrp';
       });
       const requestedAslNode = String(body?.aslNode ?? body?.talkgroup ?? '')
         .replace(/\D/g, '')
         .slice(0, 7);
       const matchedNode =
-        publicNodes.find((n) => n.nodeNumber.replace(/\D/g, '') === requestedAslNode) ??
-        configuredNodes.find((n) => n.nodeNumber.replace(/\D/g, '') === requestedAslNode) ??
-        publicNodes[0] ??
-        configuredNodes[0] ??
+        publicUsrpNodes.find((n) => n.nodeNumber.replace(/\D/g, '') === requestedAslNode) ??
+        publicUsrpNodes[0] ??
         null;
       const chosenAslNode =
-        requestedAslNode ||
         matchedNode?.nodeNumber.replace(/\D/g, '') ||
-        state.analogReflector.activeAslNode ||
+        requestedAslNode ||
         '';
       const aslLabel =
         cleanLabel ||
@@ -9849,7 +9846,13 @@ async function startServer() {
         ) ??
         (ar.aslBridges ?? [])[0] ??
         null;
-      const anyLocalUsrpNode = configuredNodes.find((n) => n.rxChannel === 'usrp') ?? null;
+      const anyLocalUsrpNode =
+        configuredNodes.find((n) => {
+          const num = Number(n.nodeNumber.replace(/\D/g, ''));
+          return Number.isInteger(num) && num >= 2000 && n.rxChannel === 'usrp';
+        }) ??
+        configuredNodes.find((n) => n.rxChannel === 'usrp') ??
+        null;
 
       // Priority:
       // 1. Selected ASL node itself if rxChannel === 'usrp'
