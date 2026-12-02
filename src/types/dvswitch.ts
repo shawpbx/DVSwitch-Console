@@ -539,6 +539,16 @@ export interface AnalogReflectorConfig {
   abBridges: AnalogReflectorAbBridge[];
 }
 
+export interface AnalogReflectorInstance extends AnalogReflectorConfig {
+  id: string;
+  name: string;
+  instanceSlug: string;
+  enabled: boolean;
+  mode?: DigitalMode;
+  talkgroup?: string;
+  talkgroupLabel?: string;
+}
+
 export interface P25ReflectorConfig {
   enableAtBoot: boolean;
   daemon: boolean;
@@ -707,6 +717,7 @@ export interface ConsoleSnapshot {
   sa818Radios: Sa818RadioConfig[];
   qx18b: Qx18bConfig;
   analogReflector: AnalogReflectorConfig;
+  analogReflectors: AnalogReflectorInstance[];
   p25Reflector: P25ReflectorConfig;
   ysfReflector: YsfReflectorConfig;
   installer: InstallerOptions;

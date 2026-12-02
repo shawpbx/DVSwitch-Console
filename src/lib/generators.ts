@@ -10,6 +10,7 @@ import type {
   AnalogReflectorAbBridge,
   AnalogReflectorAslBridge,
   AnalogReflectorConfig,
+  AnalogReflectorInstance,
   AslRxChannelType,
   BridgeConfig,
   InstallerOptions,
@@ -3020,6 +3021,51 @@ ${
       }`
     : ''
 }
+`;
+}
+
+export function getAnalogReflectorSlug(
+  instance: Pick<AnalogReflectorInstance, 'instanceSlug' | 'name' | 'nodeName' | 'id'>
+): string {
+  const raw = (instance.instanceSlug ?? '').trim();
+  const normalized = (raw || instance.name || instance.nodeName || instance.id || 'default')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32);
+  return normalized || 'default';
+}
+
+export function getAnalogReflectorFileName(
+  instance: Pick<AnalogReflectorInstance, 'instanceSlug' | 'name' | 'nodeName' | 'id'>
+): string {
+  const slug = getAnalogReflectorSlug(instance);
+  return `Analog_Reflector_${slug}.json`;
+}
+
+export function getAnalogReflectorUnitName(
+  instance: Pick<AnalogReflectorInstance, 'instanceSlug' | 'name' | 'nodeName' | 'id'>
+): string {
+  const slug = getAnalogReflectorSlug(instance);
+  return `analog_reflector@${slug}.service`;
+}
+
+export function generateAnalogReflectorTemplateUnit(): string {
+  return `[Unit]
+Description=DVSwitch Analog_Reflector Multi-Instance (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/Analog_Reflector
+ExecStartPre=/bin/mkdir -p /opt/dvswitch/instances/%i/logs
+ExecStart=/opt/Analog_Reflector/Analog_Reflector -f /opt/dvswitch/instances/%i/Analog_Reflector_%i.json
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
 `;
 }
 
