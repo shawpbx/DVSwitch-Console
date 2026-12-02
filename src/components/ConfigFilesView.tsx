@@ -13,9 +13,11 @@ import type {
   AnalogReflectorConfig,
   BridgeConfig,
   InstallerOptions,
+  Qx18bConfig,
   StationIdentity,
 } from '../types/dvswitch';
 import {
+  DEFAULT_QX18B_CONFIG,
   generateAllRemoteAslRptConf,
   generateAnalogBridgeIni,
   generateAnalogBridgeTemplateUnit,
@@ -35,6 +37,9 @@ import {
   generateP25GatewayIni,
   generateP25GatewayInstanceIni,
   generateP25GatewayTemplateUnit,
+  generateQx18bPyUcIni,
+  generateQx18bPythonScript,
+  generateQx18bSystemdUnit,
   generateRemoteAslRptConfSnippet,
   generateSingleAslNodeRptConf,
   generateStfuTemplateUnit,
@@ -45,6 +50,7 @@ import {
   getAllStarNodes,
   getAnalogBridgeFileName,
   getAslNodeFileName,
+  getBridgeInstanceDir,
   getBridgeInstanceSlug,
   getDvswitchInstanceFileName,
   getMd380EmuEnvFileName,
@@ -59,6 +65,7 @@ interface ConfigFilesViewProps {
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
   analogReflector: AnalogReflectorConfig;
+  qx18b?: Qx18bConfig;
   installer: InstallerOptions;
   selectedBridgeId: string;
   onSelectBridge: (id: string) => void;
@@ -95,10 +102,12 @@ export function ConfigFilesView({
   bridges,
   allstar,
   analogReflector,
+  qx18b,
   installer,
   selectedBridgeId,
   onSelectBridge,
 }: ConfigFilesViewProps) {
+  const effectiveQx18b = qx18b ?? DEFAULT_QX18B_CONFIG;
   const [activeFileId, setActiveFileId] = useState<ConfigFileId>('analog-bridge-ini');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -124,6 +133,7 @@ export function ConfigFilesView({
         ? getP25GatewayFileName(selectedBridge)
         : null;
     const bridgeSlug = selectedBridge ? getBridgeInstanceSlug(selectedBridge) : 'node';
+    const instanceDir = getBridgeInstanceDir(bridgeSlug);
     const bridgeQuery = selectedBridge ? `?bridgeId=${encodeURIComponent(selectedBridge.id)}` : '';
 
     return [
@@ -132,8 +142,8 @@ export function ConfigFilesView({
         category: 'dvswitch',
         label: mmdvmInstanceFileName,
         fileName: mmdvmInstanceFileName,
-        targetPath: `/opt/MMDVM_Bridge/${mmdvmInstanceFileName}`,
-        description: 'Dedicated single-mode MMDVM_Bridge INI for this bridge instance',
+        targetPath: `${instanceDir}/${mmdvmInstanceFileName}`,
+        description: `Dedicated single-mode MMDVM_Bridge INI inside ${instanceDir}/ (logs in ${instanceDir}/logs/)`,
         perBridge: true,
         downloadHref: `/api/config/mmdvm_bridge-instance.ini${bridgeQuery}`,
         content: selectedBridge
@@ -145,8 +155,8 @@ export function ConfigFilesView({
         category: 'dvswitch',
         label: dvsInstanceFileName,
         fileName: dvsInstanceFileName,
-        targetPath: `/opt/MMDVM_Bridge/${dvsInstanceFileName}`,
-        description: 'Per-instance DVSwitch TLV port map & DMR/mode exportTG (loaded via DVSWITCH env var)',
+        targetPath: `${instanceDir}/${dvsInstanceFileName}`,
+        description: 'Per-instance DVSwitch TLV port map & DMR/STFU exportTG (loaded via DVSWITCH env var)',
         perBridge: true,
         downloadHref: `/api/config/dvswitch-instance.ini${bridgeQuery}`,
         content: selectedBridge
@@ -158,8 +168,8 @@ export function ConfigFilesView({
         category: 'dvswitch',
         label: abFileName,
         fileName: abFileName,
-        targetPath: `/opt/Analog_Bridge/${abFileName}`,
-        description: 'Per-instance Analog_Bridge USRP, TLV, audio gain, and vocoder settings',
+        targetPath: `${instanceDir}/${abFileName}`,
+        description: `Per-instance Analog_Bridge USRP, TLV, audio gain, and vocoder settings inside ${instanceDir}/`,
         perBridge: true,
         downloadHref: `/api/config/Analog_Bridge.ini${bridgeQuery}`,
         content: selectedBridge
@@ -173,7 +183,7 @@ export function ConfigFilesView({
               category: 'dvswitch' as const,
               label: getMd380EmuEnvFileName(selectedBridge),
               fileName: getMd380EmuEnvFileName(selectedBridge),
-              targetPath: `/etc/default/${getMd380EmuEnvFileName(selectedBridge)}`,
+              targetPath: `${instanceDir}/${getMd380EmuEnvFileName(selectedBridge)}`,
               description: `Dedicated md380-emu UDP port (${selectedBridge.vocoderPort}) for Analog_Bridge-${bridgeSlug}`,
               perBridge: true,
               downloadHref: `/api/config/md380-emu-instance.env${bridgeQuery}`,
@@ -188,8 +198,8 @@ export function ConfigFilesView({
               category: 'dvswitch' as const,
               label: ysfInstanceFileName,
               fileName: ysfInstanceFileName,
-              targetPath: `/opt/YSFGateway/${ysfInstanceFileName}`,
-              description: 'Per-instance YSFGateway INI with Startup reflector and isolated UDP ports',
+              targetPath: `${instanceDir}/${ysfInstanceFileName}`,
+              description: `Per-instance YSFGateway INI inside ${instanceDir}/ with Startup reflector and isolated UDP ports`,
               perBridge: true,
               downloadHref: `/api/config/ysfgateway-instance.ini${bridgeQuery}`,
               content: generateYsfGatewayInstanceIni(station, selectedBridge, bridges),
@@ -203,8 +213,8 @@ export function ConfigFilesView({
               category: 'dvswitch' as const,
               label: p25InstanceFileName,
               fileName: p25InstanceFileName,
-              targetPath: `/opt/P25Gateway/${p25InstanceFileName}`,
-              description: 'Per-instance P25Gateway INI with Startup TG, public/private P25Hosts, and isolated UDP ports',
+              targetPath: `${instanceDir}/${p25InstanceFileName}`,
+              description: `Per-instance P25Gateway INI inside ${instanceDir}/ with Startup TG and isolated UDP ports`,
               perBridge: true,
               downloadHref: `/api/config/p25gateway-instance.ini${bridgeQuery}`,
               content: generateP25GatewayInstanceIni(station, selectedBridge, bridges),
@@ -416,6 +426,36 @@ export function ConfigFilesView({
         content: generateP25GatewayTemplateUnit(),
       },
       {
+        id: 'qx18b-pyuc-ini',
+        category: 'allstar',
+        label: 'pyUC.ini (QX18b)',
+        fileName: 'pyUC.ini',
+        targetPath: '/opt/qx18b-usrp/pyUC.ini',
+        description: 'QX-18B Python USRP client configuration (ALSA audio, USB HID PTT, USRP ports)',
+        downloadHref: '/api/config/pyUC.ini',
+        content: generateQx18bPyUcIni(station, effectiveQx18b),
+      },
+      {
+        id: 'qx18b-python-script',
+        category: 'allstar',
+        label: 'qx18b_usrp.py',
+        fileName: 'qx18b_usrp.py',
+        targetPath: '/opt/qx18b-usrp/qx18b_usrp.py',
+        description: 'Headless Python 3 USRP client for QX-18B USB speaker-microphone',
+        downloadHref: '/api/config/qx18b_usrp.py',
+        content: generateQx18bPythonScript(station, effectiveQx18b),
+      },
+      {
+        id: 'qx18b-usrp-unit',
+        category: 'systemd',
+        label: 'qx18b-usrp.service',
+        fileName: 'qx18b-usrp.service',
+        targetPath: '/etc/systemd/system/qx18b-usrp.service',
+        description: 'Systemd service unit for the QX-18B Python USRP client',
+        downloadHref: '/api/config/qx18b-usrp.service',
+        content: generateQx18bSystemdUnit(),
+      },
+      {
         id: 'webgui-unit',
         category: 'systemd',
         label: 'dvswitch-webgui.service',
@@ -426,7 +466,7 @@ export function ConfigFilesView({
         content: generateWebGuiServiceUnit(installer),
       },
     ];
-  }, [allstar, analogReflector, bridges, installer, selectedBridge, station]);
+  }, [allstar, analogReflector, bridges, effectiveQx18b, installer, selectedBridge, station]);
 
   const activeFile = files.find((f) => f.id === activeFileId) ?? files[0];
   const lineCount = activeFile.content.split('\n').length;

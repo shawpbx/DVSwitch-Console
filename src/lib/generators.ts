@@ -15,8 +15,10 @@ import type {
   InstallerOptions,
   P25ReflectorConfig,
   PortConflict,
+  Qx18bConfig,
   RemoteAslNodeEntry,
   Sa818Config,
+  SimpleUsbChipModel,
   SimpleUsbNodeSettings,
   StationIdentity,
   YsfReflectorConfig,
@@ -68,6 +70,15 @@ export function getBridgeInstanceSlug(bridge: BridgeConfig): string {
     .replace(/^_+|_+$/g, '')
     .slice(0, 32);
   return cleaned || bridge.mode.toLowerCase();
+}
+
+export function getBridgeInstanceDir(bridgeOrSlug: BridgeConfig | string): string {
+  const slug = typeof bridgeOrSlug === 'string' ? bridgeOrSlug : getBridgeInstanceSlug(bridgeOrSlug);
+  return `/opt/dvswitch/instances/${slug}`;
+}
+
+export function getBridgeInstanceLogDir(bridgeOrSlug: BridgeConfig | string): string {
+  return `${getBridgeInstanceDir(bridgeOrSlug)}/logs`;
 }
 
 export function getAnalogBridgeFileName(bridge: BridgeConfig): string {
@@ -126,7 +137,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/YSFGateway
-ExecStart=/opt/YSFGateway/YSFGateway /opt/YSFGateway/YSFGateway-%i.ini
+ExecStartPre=/bin/mkdir -p /opt/dvswitch/instances/%i/logs
+ExecStart=/bin/sh -c 'CFG="/opt/dvswitch/instances/%i/YSFGateway-%i.ini"; [ -f "$CFG" ] || CFG="/opt/YSFGateway/YSFGateway-%i.ini"; exec /opt/YSFGateway/YSFGateway "$CFG"'
 Restart=on-failure
 RestartSec=3
 
@@ -246,7 +258,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/P25Gateway
-ExecStart=${safeBin} /opt/P25Gateway/P25Gateway-%i.ini
+ExecStartPre=/bin/mkdir -p /opt/dvswitch/instances/%i/logs
+ExecStart=/bin/sh -c 'CFG="/opt/dvswitch/instances/%i/P25Gateway-%i.ini"; [ -f "$CFG" ] || CFG="/opt/P25Gateway/P25Gateway-%i.ini"; exec "${safeBin}" "$CFG"'
 Restart=on-failure
 RestartSec=3
 
@@ -263,10 +276,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/MMDVM_Bridge/instances/%i
-Environment=DVSWITCH=/opt/MMDVM_Bridge/DVSwitch_%i.ini
-Environment=DVSwitch=/opt/MMDVM_Bridge/DVSwitch_%i.ini
-ExecStart=/opt/MMDVM_Bridge/MMDVM_Bridge /opt/MMDVM_Bridge/mmdvm_bridge-%i.ini
+ExecStartPre=/bin/mkdir -p /opt/dvswitch/instances/%i/logs /opt/MMDVM_Bridge/instances/%i
+ExecStart=/bin/sh -c 'DIR="/opt/dvswitch/instances/%i"; CFG="$DIR/mmdvm_bridge-%i.ini"; DVS="$DIR/DVSwitch_%i.ini"; if [ ! -f "$CFG" ]; then CFG="/opt/MMDVM_Bridge/mmdvm_bridge-%i.ini"; DVS="/opt/MMDVM_Bridge/DVSwitch_%i.ini"; DIR="/opt/MMDVM_Bridge/instances/%i"; fi; cd "$DIR" || exit 1; export DVSWITCH="$DVS" DVSwitch="$DVS"; exec /opt/MMDVM_Bridge/MMDVM_Bridge "$CFG"'
 Restart=on-failure
 RestartSec=3
 
@@ -289,9 +300,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-Environment=STFU_LOG=/var/log/dvswitch
-ExecStartPre=/bin/mkdir -p /var/log/dvswitch
-ExecStart=/bin/sh -c 'BIN="${safeBin}"; if [ ! -x "$BIN" ]; then BIN=$(command -v STFU || ls /opt/STFU/STFU /opt/MMDVM_Bridge/STFU /usr/bin/STFU /usr/local/bin/STFU 2>/dev/null | head -n 1); fi; exec "$BIN" "/opt/MMDVM_Bridge/DVSwitch_%i.ini"'
+Environment=STFU_LOG=/opt/dvswitch/instances/%i/logs
+ExecStartPre=/bin/mkdir -p /opt/dvswitch/instances/%i/logs /var/log/dvswitch
+ExecStart=/bin/sh -c 'BIN="${safeBin}"; if [ ! -x "$BIN" ]; then BIN=$(command -v STFU || ls /opt/STFU/STFU /opt/MMDVM_Bridge/STFU /usr/bin/STFU /usr/local/bin/STFU 2>/dev/null | head -n 1); fi; CFG="/opt/dvswitch/instances/%i/DVSwitch_%i.ini"; [ -f "$CFG" ] || CFG="/opt/MMDVM_Bridge/DVSwitch_%i.ini"; exec "$BIN" "$CFG"'
 ExecReload=/bin/kill -2 $MAINPID
 KillMode=process
 Restart=on-failure
@@ -369,6 +380,7 @@ Wants=network-online.target
 Type=simple
 ${workDirLine}Environment=MD380_EMU_PORT=2470
 EnvironmentFile=-/etc/default/md380-emu-%i
+EnvironmentFile=-/opt/dvswitch/instances/%i/md380-emu-%i.env
 ExecStart=${execCmd} -S \${MD380_EMU_PORT}
 Restart=on-failure
 RestartSec=3
@@ -387,7 +399,9 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/Analog_Bridge
-ExecStart=/opt/Analog_Bridge/Analog_Bridge /opt/Analog_Bridge/Analog_Bridge_%i.ini
+Environment=AB_LOG_DIR=/opt/dvswitch/instances/%i/logs
+ExecStartPre=/bin/mkdir -p /opt/dvswitch/instances/%i/logs
+ExecStart=/bin/sh -c 'CFG="/opt/dvswitch/instances/%i/Analog_Bridge_%i.ini"; [ -f "$CFG" ] || CFG="/opt/Analog_Bridge/Analog_Bridge_%i.ini"; exec /opt/Analog_Bridge/Analog_Bridge "$CFG"'
 Restart=on-failure
 RestartSec=3
 
@@ -475,7 +489,9 @@ export function generateAnalogBridgeIni(
   return `; ${fileName} — Generated for Debian 13 (Trixie)
 ; Bridge Profile: ${bridge.name} (${bridge.mode} <-> ${bridge.endpointType})
 ; USRP Target   : ${usrpAddress}${aslNodeNote}${localAsl ? ' [Local AllStarLink 3 (asterisk.service)]' : ' [Remote AllStarLink Server]'}
-; Target Path   : /opt/Analog_Bridge/${fileName}
+; Instance Dir  : ${getBridgeInstanceDir(bridge)}
+; Target Path   : ${getBridgeInstanceDir(bridge)}/${fileName}
+; Log Directory : ${getBridgeInstanceLogDir(bridge)}
 ; Systemd Unit  : ${unitName}
 
 [GENERAL]
@@ -872,7 +888,7 @@ URL=https://www.qrz.com/db/${resolved.callsign}
 [Log]
 DisplayLevel=1
 FileLevel=1
-FilePath=/var/log/mmdvm
+FilePath=${getBridgeInstanceLogDir(bridge)}
 FileRoot=MMDVM_Bridge_${slug}
 
 [DMR Id Lookup]
@@ -1235,7 +1251,7 @@ Directory=/opt/P25Gateway/Audio
 [Log]
 DisplayLevel=1
 FileLevel=1
-FilePath=/var/log/mmdvm
+FilePath=${getBridgeInstanceLogDir(bridge)}
 FileRoot=P25Gateway_${slug}
 
 [Network]
@@ -1355,7 +1371,7 @@ Description=DVSwitch YSF Bridge (${slug} · ${full})
 [Log]
 DisplayLevel=1
 FileLevel=1
-FilePath=/var/log/mmdvm
+FilePath=${getBridgeInstanceLogDir(bridge)}
 FileRoot=YSFGateway_${slug}
 
 [Network]
@@ -1671,13 +1687,45 @@ export function detectAslUsrpPortConflicts(
   return conflicts;
 }
 
+export function suggestNextPrivateAslNode(
+  allstar: AllStarConfig,
+  bridges: BridgeConfig[],
+  minNode = 1001,
+  maxNode = 1899
+): string {
+  const used = new Set<number>();
+  for (const n of getAllStarNodes(allstar)) {
+    const num = Number(n.nodeNumber.replace(/\D/g, ''));
+    if (Number.isInteger(num) && num > 0) used.add(num);
+  }
+  for (const b of bridges) {
+    const num = Number((b.aslNodeNumber ?? '').replace(/\D/g, ''));
+    if (Number.isInteger(num) && num > 0) used.add(num);
+  }
+  for (const r of allstar.remoteNodes ?? []) {
+    const num = Number((r.nodeNumber ?? '').replace(/\D/g, ''));
+    if (Number.isInteger(num) && num > 0) used.add(num);
+  }
+  for (let candidate = minNode; candidate <= maxNode; candidate += 1) {
+    if (!used.has(candidate)) {
+      return String(candidate);
+    }
+  }
+  return String(minNode);
+}
+
 export function generateAslHttpRegistrationsConf(allstar: AllStarConfig): string {
   const nodes = getAllStarNodes(allstar);
   const regLines = nodes.map((n) => {
     const node = n.nodeNumber.trim() || '1999';
+    const numeric = Number(node.replace(/\D/g, ''));
+    const isPrivate = Number.isInteger(numeric) && numeric > 0 && numeric < 2000;
     const server = n.registrationServer.trim() || 'register.allstarlink.org';
     const pwd = n.nodePassword.trim();
     const labelComment = n.label?.trim() ? ` ; ${n.label.trim()}` : '';
+    if (isPrivate) {
+      return `; register => ${node} disabled (private node < 2000 — never registered with ASL servers)${labelComment}`;
+    }
     return n.enableHttpRegistration && pwd
       ? `register => ${node}:${pwd}@${server}${labelComment}`
       : `; register => ${node}:YOUR_NODE_PASSWORD@${server}${labelComment}`;
@@ -1685,6 +1733,7 @@ export function generateAslHttpRegistrationsConf(allstar: AllStarConfig): string
 
   return `; /etc/asterisk/rpt_http_registrations.conf — Generated for AllStarLink 3 (ASL3)
 ; ASL3 uses modern HTTP node registration instead of legacy iax.conf register lines.
+; Private nodes (1001-1899 / <2000) automatically suppress ASL registration server reporting.
 ; Configured Nodes: ${nodes.map((n) => n.nodeNumber.trim() || '1999').join(', ')}
 
 [General]
@@ -1722,11 +1771,21 @@ export function generateSingleAslNodeRptConf(
     const txToBridge = n.usrpTxPort ?? matchingUsrpBridge?.usrpRxPort ?? 34001 + index * 10;
     const rxFromBridge = n.usrpRxPort ?? matchingUsrpBridge?.usrpTxPort ?? 32001 + index * 10;
     rxChannelLine = `rxchannel = USRP/127.0.0.1:${txToBridge}:${rxFromBridge}`;
-  } else if (n.rxChannel === 'simpleusb' || n.rxChannel === 'simpleusb-allscan') {
+  } else if (isSimpleUsbChannel(n.rxChannel)) {
     rxChannelLine = `rxchannel = SimpleUSB/${node}`;
     const isAllScan = n.rxChannel === 'simpleusb-allscan';
-    const profileLabel = isAllScan ? 'SimpleUSB (AllScan UCI Node)' : 'SimpleUSB (SHARI Node)';
-    const usb = normalizeSimpleUsbSettings(n.simpleusb, isAllScan ? 'allscan-uci' : 'shari');
+    const isCmedia = n.rxChannel === 'simpleusb-cmedia';
+    const usb = normalizeSimpleUsbSettings(
+      n.simpleusb,
+      isAllScan ? 'allscan-uci' : isCmedia ? 'cmedia' : 'shari'
+    );
+    const chipNote = usb.chipModel ? ` [${usb.chipModel}]` : '';
+    const opMode = usb.operatingMode === 'duplex' || usb.duplex ? 'Duplex' : 'Simplex';
+    const profileLabel = isAllScan
+      ? `SimpleUSB (AllScan UCI${chipNote} · ${opMode})`
+      : isCmedia
+      ? `SimpleUSB (C-Media${chipNote || ' CM108/CM119'} · ${opMode})`
+      : `SimpleUSB (SHARI${chipNote} · ${opMode})`;
     if (usb.devstr) {
       const cardDesc = usb.soundCardLabel ? ` (${usb.soundCardLabel})` : '';
       simpleUsbComment = `; ${profileLabel} sound card in /etc/asterisk/simpleusb.conf: devstr = ${usb.devstr}${cardDesc}\n`;
@@ -1737,12 +1796,15 @@ export function generateSingleAslNodeRptConf(
     rxChannelLine = `rxchannel = USBRadio/usb_${node}`;
   }
 
+  const numericNode = Number(node.replace(/\D/g, ''));
+  const isPrivateNode = Number.isInteger(numericNode) && numericNode > 0 && numericNode < 2000;
   const idRec = n.idRecording.trim() || `|i${station.callsign}`;
   const idTimeMs = Math.max(60, n.idTimeSec) * 1000;
   const toTimeMs = Math.max(30, n.txTimeoutSec) * 1000;
-  const statpostLines = n.statpostEnabled
-    ? `statpost_url = ${n.statpostUrl.trim() || 'http://stats.allstarlink.org/uhandler'}`
-    : `; statpost_url = http://stats.allstarlink.org/uhandler`;
+  const statpostLines =
+    !isPrivateNode && n.statpostEnabled
+      ? `statpost_url = ${n.statpostUrl.trim() || 'http://stats.allstarlink.org/uhandler'}`
+      : `; statpost_url disabled${isPrivateNode ? ' (private node — status updates suppressed)' : ''}`;
 
   const cleanStartupMacro = (n.startupMacro ?? '')
     .replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '')
@@ -3620,12 +3682,83 @@ export function parseAllmon3WebIni(raw: string, current: Allmon3Config): Allmon3
 }
 
 export function isSimpleUsbChannel(rxChannel: AslRxChannelType): boolean {
-  return rxChannel === 'simpleusb' || rxChannel === 'simpleusb-allscan';
+  return (
+    rxChannel === 'simpleusb' ||
+    rxChannel === 'simpleusb-allscan' ||
+    rxChannel === 'simpleusb-cmedia'
+  );
 }
+
+export const SIMPLEUSB_CHIP_PRESETS: Record<
+  SimpleUsbChipModel,
+  {
+    label: string;
+    usbIds: string;
+    notes: string;
+    hdwtype: number;
+    carrierfrom: SimpleUsbNodeSettings['carrierfrom'];
+    invertptt: boolean;
+    rxmixerset: number;
+    txmixaset: number;
+  }
+> = {
+  CM108: {
+    label: 'C-Media CM108',
+    usbIds: '0d8c:000c',
+    notes: 'Classic USB audio fob / URIx / DRA-series interface (GPIO3 PTT, COS on Vol Down)',
+    hdwtype: 0,
+    carrierfrom: 'usbinvert',
+    invertptt: false,
+    rxmixerset: 500,
+    txmixaset: 500,
+  },
+  CM108AH: {
+    label: 'C-Media CM108AH',
+    usbIds: '0d8c:013c',
+    notes: 'Modern CM108AH USB interface (SHARI PiHat/PiZero, RIM-Lite, RA-series)',
+    hdwtype: 0,
+    carrierfrom: 'usbinvert',
+    invertptt: false,
+    rxmixerset: 500,
+    txmixaset: 500,
+  },
+  CM108B: {
+    label: 'C-Media CM108B',
+    usbIds: '0d8c:0012 / 0d8c:013c',
+    notes: 'Updated CM108B single-chip USB audio fob (simplex & duplex radio interfaces)',
+    hdwtype: 0,
+    carrierfrom: 'usbinvert',
+    invertptt: false,
+    rxmixerset: 500,
+    txmixaset: 500,
+  },
+  CM119A: {
+    label: 'C-Media CM119A',
+    usbIds: '0d8c:013a',
+    notes: 'CM119A interface (DMK URIxB, Masters Communications RA-35/40/42, AllScan UCI)',
+    hdwtype: 0,
+    carrierfrom: 'usbinvert',
+    invertptt: false,
+    rxmixerset: 500,
+    txmixaset: 500,
+  },
+  CM119B: {
+    label: 'C-Media CM119B',
+    usbIds: '0d8c:0014 / 0d8c:013a',
+    notes: 'CM119B full-featured USB radio interface (high dynamic range, simplex/duplex repeaters)',
+    hdwtype: 0,
+    carrierfrom: 'usbinvert',
+    invertptt: false,
+    rxmixerset: 500,
+    txmixaset: 500,
+  },
+};
 
 export const DEFAULT_SHARI_SIMPLEUSB: SimpleUsbNodeSettings = {
   devstr: '',
   soundCardLabel: '',
+  chipModel: 'CM108AH',
+  operatingMode: 'simplex',
   hdwtype: 0,
   rxboost: false,
   carrierfrom: 'usbinvert',
@@ -3649,6 +3782,8 @@ export const DEFAULT_SHARI_SIMPLEUSB: SimpleUsbNodeSettings = {
 export const DEFAULT_ALLSCAN_UCI_SIMPLEUSB: SimpleUsbNodeSettings = {
   devstr: '',
   soundCardLabel: '',
+  chipModel: 'CM119A',
+  operatingMode: 'simplex',
   hdwtype: 0,
   rxboost: false,
   carrierfrom: 'usbinvert',
@@ -3669,14 +3804,45 @@ export const DEFAULT_ALLSCAN_UCI_SIMPLEUSB: SimpleUsbNodeSettings = {
   legacyaudioscaling: false,
 };
 
+export const DEFAULT_CMEDIA_SIMPLEUSB: SimpleUsbNodeSettings = {
+  devstr: '',
+  soundCardLabel: '',
+  chipModel: 'CM108B',
+  operatingMode: 'simplex',
+  hdwtype: 0,
+  rxboost: false,
+  carrierfrom: 'usbinvert',
+  ctcssfrom: 'no',
+  txmixa: 'voice',
+  txmixb: 'no',
+  invertptt: false,
+  duplex: false,
+  plfilter: true,
+  deemphasis: false,
+  preemphasis: false,
+  rxondelay: 0,
+  rxaudiodelay: 0,
+  rxmixerset: 500,
+  txmixaset: 500,
+  txmixbset: 500,
+  clipledgpio: 0,
+  legacyaudioscaling: false,
+};
+
 export function normalizeSimpleUsbSettings(
   input?: Partial<SimpleUsbNodeSettings> | null,
-  profile: 'shari' | 'allscan-uci' = 'shari'
+  profile: 'shari' | 'allscan-uci' | 'cmedia' = 'shari'
 ): SimpleUsbNodeSettings {
-  const defaults = profile === 'allscan-uci' ? DEFAULT_ALLSCAN_UCI_SIMPLEUSB : DEFAULT_SHARI_SIMPLEUSB;
+  const defaults =
+    profile === 'allscan-uci'
+      ? DEFAULT_ALLSCAN_UCI_SIMPLEUSB
+      : profile === 'cmedia'
+      ? DEFAULT_CMEDIA_SIMPLEUSB
+      : DEFAULT_SHARI_SIMPLEUSB;
   const validCarrier = new Set(['no', 'usb', 'usbinvert', 'vox']);
   const validCtcss = new Set(['no', 'usb', 'usbinvert']);
   const validTxMix = new Set(['no', 'voice', 'tone', 'composite', 'auxvoice']);
+  const validChips = new Set<SimpleUsbChipModel>(['CM108', 'CM108AH', 'CM108B', 'CM119A', 'CM119B']);
 
   const devstr =
     typeof input?.devstr === 'string'
@@ -3686,15 +3852,31 @@ export function normalizeSimpleUsbSettings(
     typeof input?.soundCardLabel === 'string'
       ? input.soundCardLabel.replace(/[\r\n]+/g, ' ').trim().slice(0, 120)
       : '';
+  const chipModel: SimpleUsbChipModel =
+    typeof input?.chipModel === 'string' && validChips.has(input.chipModel as SimpleUsbChipModel)
+      ? (input.chipModel as SimpleUsbChipModel)
+      : defaults.chipModel ?? 'CM108AH';
 
   const clampInt = (val: unknown, fb: number, min: number, max: number) => {
     const n = Number(val);
     return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : fb;
   };
 
+  const resolvedDuplex =
+    input?.operatingMode === 'duplex'
+      ? true
+      : input?.operatingMode === 'simplex'
+      ? false
+      : typeof input?.duplex === 'boolean'
+      ? input.duplex
+      : defaults.duplex;
+  const resolvedOperatingMode: 'simplex' | 'duplex' = resolvedDuplex ? 'duplex' : 'simplex';
+
   return {
     devstr,
     soundCardLabel,
+    chipModel,
+    operatingMode: resolvedOperatingMode,
     hdwtype: clampInt(input?.hdwtype, defaults.hdwtype, 0, 1),
     rxboost: typeof input?.rxboost === 'boolean' ? input.rxboost : defaults.rxboost,
     carrierfrom:
@@ -3715,7 +3897,7 @@ export function normalizeSimpleUsbSettings(
         : defaults.txmixb,
     invertptt:
       typeof input?.invertptt === 'boolean' ? input.invertptt : defaults.invertptt,
-    duplex: typeof input?.duplex === 'boolean' ? input.duplex : defaults.duplex,
+    duplex: resolvedDuplex,
     plfilter:
       typeof input?.plfilter === 'boolean' ? input.plfilter : defaults.plfilter,
     deemphasis:
@@ -3743,7 +3925,8 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
   const simpleUsbNodes = getAllStarNodes(allstar).filter((n) => isSimpleUsbChannel(n.rxChannel));
   const lines: string[] = [
     '; ==============================================================================',
-    '; /etc/asterisk/simpleusb.conf — AllStarLink 3 (ASL3) SimpleUSB (SHARI / AllScan UCI)',
+    '; /etc/asterisk/simpleusb.conf — AllStarLink 3 (ASL3) SimpleUSB',
+    '; Supports C-Media CM108 / CM108AH / CM108B / CM119A / CM119B (Simplex & Duplex)',
     '; Generated by DVSwitch WebGUI',
     '; ==============================================================================',
     '',
@@ -3771,19 +3954,27 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
   ];
 
   if (simpleUsbNodes.length === 0) {
-    lines.push('; No ASL3 nodes currently use SimpleUSB (SHARI or AllScan UCI).');
+    lines.push('; No ASL3 nodes currently use SimpleUSB (CM108/CM119, SHARI, or AllScan UCI).');
     return `${lines.join('\n')}\n`;
   }
 
   for (const node of simpleUsbNodes) {
     const cleanNum = node.nodeNumber.replace(/\D/g, '').slice(0, 7) || '1999';
     const isAllScan = node.rxChannel === 'simpleusb-allscan';
-    const usb = normalizeSimpleUsbSettings(node.simpleusb, isAllScan ? 'allscan-uci' : 'shari');
+    const isCmedia = node.rxChannel === 'simpleusb-cmedia';
+    const usb = normalizeSimpleUsbSettings(
+      node.simpleusb,
+      isAllScan ? 'allscan-uci' : isCmedia ? 'cmedia' : 'shari'
+    );
+    const modeLabel = usb.duplex ? 'Duplex' : 'Simplex';
+    const chipLabel = usb.chipModel || 'CM108AH';
     lines.push(`[${cleanNum}](node-main)`);
     lines.push(
       isAllScan
-        ? '; Hardware Profile: AllScan UCI Node (CM108/CM119 USB Communications Interface)'
-        : '; Hardware Profile: SHARI Node (C-Media CM108/CM119)'
+        ? `; Hardware Profile: AllScan UCI Node (${chipLabel} · ${modeLabel})`
+        : isCmedia
+        ? `; Hardware Profile: C-Media ${chipLabel} USB Radio Interface (${modeLabel})`
+        : `; Hardware Profile: SHARI Node (${chipLabel} · ${modeLabel})`
     );
     if (usb.soundCardLabel) {
       lines.push(`; Selected USB Sound Card: ${usb.soundCardLabel}`);
@@ -3794,7 +3985,7 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
       lines.push('; devstr = (run asl-find-sound and select a USB sound card)');
     }
     lines.push(`hdwtype = ${usb.hdwtype}`);
-    lines.push(`rxboost = ${isAllScan ? (usb.rxboost ? 'yes' : 'no') : usb.rxboost ? 1 : 0}`);
+    lines.push(`rxboost = ${isAllScan || isCmedia ? (usb.rxboost ? 'yes' : 'no') : usb.rxboost ? 1 : 0}`);
     lines.push(`carrierfrom = ${usb.carrierfrom}`);
     lines.push(`ctcssfrom = ${usb.ctcssfrom}`);
     lines.push(`txmixa = ${usb.txmixa}`);
@@ -3809,7 +4000,7 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
     lines.push(`rxmixerset = ${usb.rxmixerset}`);
     lines.push(`txmixaset = ${usb.txmixaset}`);
     lines.push(`txmixbset = ${usb.txmixbset}`);
-    if (isAllScan) {
+    if (isAllScan || (usb.clipledgpio ?? 0) > 0) {
       lines.push(`clipledgpio = ${usb.clipledgpio ?? 1}`);
       lines.push(`legacyaudioscaling = ${usb.legacyaudioscaling ? 'yes' : 'no'}`);
     }
@@ -3933,6 +4124,531 @@ export function buildSa818CliArgs(config: Sa818Config): Sa818CliPlan {
     ],
   };
 }
+
+// ============================================================================
+// QX18b (Python USRP Client / pyUC) Configuration & Runtime Generators
+// ============================================================================
+
+export const DEFAULT_QX18B_CONFIG: Qx18bConfig = {
+  enabled: false,
+  enableAtBoot: false,
+  targetType: 'asl-usrp',
+  targetNodeNumber: '1001',
+  targetBridgeId: '',
+  usrpHost: '127.0.0.1',
+  usrpTxPort: 34001,
+  usrpRxPort: 32001,
+  callsign: 'N0CALL',
+  dmrId: '1234567',
+  alsaInputDevice: 'default',
+  alsaOutputDevice: 'default',
+  pyAudioInIndex: 0,
+  pyAudioOutIndex: 0,
+  sampleRate: 8000,
+  txGain: 1.0,
+  rxGain: 1.0,
+  pttMode: 'hid-evdev',
+  hidDevicePath: '/dev/input/by-id/usb-QX18B-event-kbd',
+  pttKeyCode: 'KEY_F1',
+  invertPtt: false,
+  voxThreshold: 1200,
+  txTimeoutSec: 180,
+  hangTimeMs: 250,
+  defaultMode: 'STFU',
+  defaultTalkgroup: '91',
+};
+
+export function normalizeQx18bConfig(
+  input?: Partial<Qx18bConfig> | null,
+  station?: StationIdentity
+): Qx18bConfig {
+  const safePort = (val: unknown, fb: number) => {
+    const n = Number(val);
+    return Number.isInteger(n) && n >= 1024 && n <= 65535 ? n : fb;
+  };
+  const safeHost =
+    typeof input?.usrpHost === 'string' &&
+    /^[a-zA-Z0-9.-]{1,128}$/.test(input.usrpHost.trim())
+      ? input.usrpHost.trim()
+      : DEFAULT_QX18B_CONFIG.usrpHost;
+  const safeAlsa = (val: unknown, fb: string) =>
+    typeof val === 'string' && /^[a-zA-Z0-9:,._=-]{1,96}$/.test(val.trim())
+      ? val.trim()
+      : fb;
+  const safeHidPath =
+    typeof input?.hidDevicePath === 'string' &&
+    /^\/dev\/(input|hidraw)[a-zA-Z0-9._:/-]{0,128}$/.test(input.hidDevicePath.trim())
+      ? input.hidDevicePath.trim()
+      : DEFAULT_QX18B_CONFIG.hidDevicePath;
+  const safeKeyCode =
+    typeof input?.pttKeyCode === 'string' && /^[A-Z0-9_]{2,32}$/.test(input.pttKeyCode.trim().toUpperCase())
+      ? input.pttKeyCode.trim().toUpperCase()
+      : DEFAULT_QX18B_CONFIG.pttKeyCode;
+  const pttMode =
+    input?.pttMode === 'hid-evdev' ||
+    input?.pttMode === 'hidraw' ||
+    input?.pttMode === 'cm108-gpio' ||
+    input?.pttMode === 'vox'
+      ? input.pttMode
+      : DEFAULT_QX18B_CONFIG.pttMode;
+  const targetType =
+    input?.targetType === 'asl-usrp' ||
+    input?.targetType === 'analog-bridge' ||
+    input?.targetType === 'custom'
+      ? input.targetType
+      : DEFAULT_QX18B_CONFIG.targetType;
+  const sampleRate =
+    input?.sampleRate === 8000 || input?.sampleRate === 16000 || input?.sampleRate === 48000
+      ? input.sampleRate
+      : DEFAULT_QX18B_CONFIG.sampleRate;
+  const defaultMode =
+    input?.defaultMode === 'DMR' ||
+    input?.defaultMode === 'STFU' ||
+    input?.defaultMode === 'YSF' ||
+    input?.defaultMode === 'DSTAR' ||
+    input?.defaultMode === 'P25' ||
+    input?.defaultMode === 'NXDN'
+      ? input.defaultMode
+      : DEFAULT_QX18B_CONFIG.defaultMode;
+
+  return {
+    enabled: Boolean(input?.enabled),
+    enableAtBoot: Boolean(input?.enableAtBoot),
+    targetType,
+    targetNodeNumber:
+      typeof input?.targetNodeNumber === 'string'
+        ? input.targetNodeNumber.replace(/\D/g, '').slice(0, 7) || DEFAULT_QX18B_CONFIG.targetNodeNumber
+        : DEFAULT_QX18B_CONFIG.targetNodeNumber,
+    targetBridgeId:
+      typeof input?.targetBridgeId === 'string'
+        ? input.targetBridgeId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)
+        : '',
+    usrpHost: safeHost,
+    usrpTxPort: safePort(input?.usrpTxPort, DEFAULT_QX18B_CONFIG.usrpTxPort),
+    usrpRxPort: safePort(input?.usrpRxPort, DEFAULT_QX18B_CONFIG.usrpRxPort),
+    callsign: (
+      (typeof input?.callsign === 'string' ? input.callsign.trim() : '') ||
+      station?.callsign ||
+      DEFAULT_QX18B_CONFIG.callsign
+    )
+      .toUpperCase()
+      .replace(/[^A-Z0-9/-]/g, '')
+      .slice(0, 12),
+    dmrId: (
+      (typeof input?.dmrId === 'string' ? input.dmrId.replace(/\D/g, '') : '') ||
+      station?.dmrId ||
+      DEFAULT_QX18B_CONFIG.dmrId
+    ).slice(0, 9),
+    alsaInputDevice: safeAlsa(input?.alsaInputDevice, DEFAULT_QX18B_CONFIG.alsaInputDevice),
+    alsaOutputDevice: safeAlsa(input?.alsaOutputDevice, DEFAULT_QX18B_CONFIG.alsaOutputDevice),
+    pyAudioInIndex: Number.isInteger(Number(input?.pyAudioInIndex))
+      ? Math.max(-1, Math.min(64, Number(input?.pyAudioInIndex)))
+      : DEFAULT_QX18B_CONFIG.pyAudioInIndex,
+    pyAudioOutIndex: Number.isInteger(Number(input?.pyAudioOutIndex))
+      ? Math.max(-1, Math.min(64, Number(input?.pyAudioOutIndex)))
+      : DEFAULT_QX18B_CONFIG.pyAudioOutIndex,
+    sampleRate,
+    txGain: Math.max(0.1, Math.min(3.0, Number(input?.txGain ?? DEFAULT_QX18B_CONFIG.txGain) || 1.0)),
+    rxGain: Math.max(0.1, Math.min(3.0, Number(input?.rxGain ?? DEFAULT_QX18B_CONFIG.rxGain) || 1.0)),
+    pttMode,
+    hidDevicePath: safeHidPath,
+    pttKeyCode: safeKeyCode,
+    invertPtt: Boolean(input?.invertPtt),
+    voxThreshold: Math.max(100, Math.min(16000, Math.round(Number(input?.voxThreshold ?? 1200) || 1200))),
+    txTimeoutSec: Math.max(15, Math.min(600, Math.round(Number(input?.txTimeoutSec ?? 180) || 180))),
+    hangTimeMs: Math.max(0, Math.min(2000, Math.round(Number(input?.hangTimeMs ?? 250) || 250))),
+    defaultMode,
+    defaultTalkgroup:
+      typeof input?.defaultTalkgroup === 'string'
+        ? input.defaultTalkgroup.replace(/[\r\n]/g, '').trim().slice(0, 32) || '91'
+        : '91',
+  };
+}
+
+export function generateQx18bPyUcIni(
+  station: StationIdentity,
+  rawConfig: Qx18bConfig
+): string {
+  const cfg = normalizeQx18bConfig(rawConfig, station);
+  const callsign = cfg.callsign || station.callsign || 'N0CALL';
+  const dmrId = cfg.dmrId || station.dmrId || '1234567';
+  const repeaterId = `${dmrId.slice(0, 7)}${(station.repeaterSuffix || '01').padStart(2, '0').slice(0, 2)}`;
+
+  return `; ==============================================================================
+; /opt/qx18b-usrp/pyUC.ini — QX18b Python USRP Client (pyUC / USRP_Client)
+; Generated by DVSwitch Console for ${callsign} (DMR ID ${dmrId})
+; Compatible with both /opt/qx18b-usrp/qx18b_usrp.py and DVSwitch/USRP_Client (pyUC.py)
+; ==============================================================================
+
+[DEFAULTS]
+myCall = ${callsign}
+subscriberID = ${dmrId}
+repeaterID = ${repeaterId}
+ipAddress = ${cfg.usrpHost}
+usrpTxPort = ${cfg.usrpTxPort}
+usrpRxPort = ${cfg.usrpRxPort}
+slot = 2
+defaultServer = ${cfg.defaultMode === 'STFU' ? 'DMR' : cfg.defaultMode}
+in_index = ${cfg.pyAudioInIndex}
+out_index = ${cfg.pyAudioOutIndex}
+alsaInputDevice = ${cfg.alsaInputDevice}
+alsaOutputDevice = ${cfg.alsaOutputDevice}
+sampleRate = ${cfg.sampleRate}
+txGain = ${cfg.txGain.toFixed(2)}
+rxGain = ${cfg.rxGain.toFixed(2)}
+loopback = 0
+dongleMode = 0
+aslMode = ${cfg.targetType === 'asl-usrp' ? 1 : 0}
+voxEnable = ${cfg.pttMode === 'vox' ? 1 : 0}
+voxThreshold = ${cfg.voxThreshold}
+voxDelay = ${cfg.hangTimeMs}
+
+[QX18B]
+pttMode = ${cfg.pttMode}
+hidDevicePath = ${cfg.hidDevicePath}
+pttKeyCode = ${cfg.pttKeyCode}
+invertPtt = ${cfg.invertPtt ? 1 : 0}
+txTimeoutSec = ${cfg.txTimeoutSec}
+hangTimeMs = ${cfg.hangTimeMs}
+targetNode = ${cfg.targetNodeNumber}
+
+[DMR]
+Disconnect = 4000
+Parrot = 9990
+Worldwide = 91
+USA Nationwide = 3100
+Default = ${cfg.defaultTalkgroup}
+
+[YSF]
+Disconnect = unlink
+Parrot = register.ysfreflector.de:42020
+AmericaLink = ysf.americalink.org:42000
+
+[P25]
+Disconnect = 9999
+Parrot = 10
+Worldwide = 10200
+
+[ASL]
+DisconnectAll = *76
+Status = *70
+ConnectNode = *3${cfg.targetNodeNumber}
+`;
+}
+
+export function generateQx18bPythonScript(
+  station: StationIdentity,
+  rawConfig: Qx18bConfig
+): string {
+  const cfg = normalizeQx18bConfig(rawConfig, station);
+  return `#!/usr/bin/env python3
+"""
+QX18b Python USRP Client (/opt/qx18b-usrp/qx18b_usrp.py)
+Generated by DVSwitch Console for ${cfg.callsign} (DMR ${cfg.dmrId})
+
+Streams 8kHz 16-bit PCM USRP audio frames (32-byte USRP header + 320-byte PCM)
+between a QX-18B USB Speaker-Microphone (ALSA/PyAudio + USB HID PTT) and an
+AllStarLink 3 chan_usrp node or DVSwitch Analog_Bridge instance.
+
+Dependencies (Debian 13):
+  sudo apt-get install -y python3-pyaudio python3-evdev python3-alsaaudio
+"""
+
+import configparser
+import logging
+import os
+import signal
+import socket
+import struct
+import sys
+import threading
+import time
+
+try:
+    import audioop  # Python <= 3.12
+except ImportError:
+    audioop = None  # Python 3.13+ fallback implemented below
+
+USRP_MAGIC = b"USRP"
+USRP_HEADER_FMT = ">4siiiiiii"
+USRP_HEADER_LEN = 32
+USRP_TYPE_VOICE = 0
+USRP_RATE = 8000
+USRP_FRAME_SAMPLES = 160  # 20ms @ 8kHz
+USRP_FRAME_BYTES = USRP_FRAME_SAMPLES * 2  # 320 bytes s16le
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [QX18b-USRP] %(levelname)s: %(message)s",
+)
+log = logging.getLogger("qx18b_usrp")
+
+
+def scale_pcm16(pcm: bytes, gain: float) -> bytes:
+    if abs(gain - 1.0) < 0.01:
+        return pcm
+    if audioop is not None:
+        return audioop.mul(pcm, 2, gain)
+    samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+    scaled = [max(-32768, min(32767, int(s * gain))) for s in samples]
+    return struct.pack(f"<{len(scaled)}h", *scaled)
+
+
+def pcm16_rms(pcm: bytes) -> float:
+    if not pcm:
+        return 0.0
+    if audioop is not None:
+        return float(audioop.rms(pcm, 2))
+    samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+    if not samples:
+        return 0.0
+    return (sum(s * s for s in samples) / len(samples)) ** 0.5
+
+
+def downsample_to_8k(pcm: bytes, src_rate: int) -> bytes:
+    if src_rate == USRP_RATE:
+        return pcm
+    factor = max(1, src_rate // USRP_RATE)
+    samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+    out = samples[::factor]
+    return struct.pack(f"<{len(out)}h", *out)
+
+
+def upsample_from_8k(pcm: bytes, dst_rate: int) -> bytes:
+    if dst_rate == USRP_RATE:
+        return pcm
+    factor = max(1, dst_rate // USRP_RATE)
+    samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+    out = []
+    for s in samples:
+        out.extend([s] * factor)
+    return struct.pack(f"<{len(out)}h", *out)
+
+
+class Qx18bUsrpClient:
+    def __init__(self, ini_path: str):
+        parser = configparser.ConfigParser()
+        parser.read(ini_path)
+        d = parser["DEFAULTS"]
+        q = parser["QX18B"]
+
+        self.callsign = d.get("myCall", "${cfg.callsign}")
+        self.usrp_host = d.get("ipAddress", "${cfg.usrpHost}")
+        self.tx_port = d.getint("usrpTxPort", ${cfg.usrpTxPort})
+        self.rx_port = d.getint("usrpRxPort", ${cfg.usrpRxPort})
+        self.in_index = d.getint("in_index", ${cfg.pyAudioInIndex})
+        self.out_index = d.getint("out_index", ${cfg.pyAudioOutIndex})
+        self.sample_rate = d.getint("sampleRate", ${cfg.sampleRate})
+        self.tx_gain = d.getfloat("txGain", ${cfg.txGain.toFixed(2)})
+        self.rx_gain = d.getfloat("rxGain", ${cfg.rxGain.toFixed(2)})
+
+        self.ptt_mode = q.get("pttMode", "${cfg.pttMode}")
+        self.hid_path = q.get("hidDevicePath", "${cfg.hidDevicePath}")
+        self.ptt_key_code = q.get("pttKeyCode", "${cfg.pttKeyCode}")
+        self.invert_ptt = q.getint("invertPtt", ${cfg.invertPtt ? 1 : 0}) == 1
+        self.vox_threshold = d.getint("voxThreshold", ${cfg.voxThreshold})
+        self.tx_timeout = q.getint("txTimeoutSec", ${cfg.txTimeoutSec})
+        self.hang_ms = q.getint("hangTimeMs", ${cfg.hangTimeMs})
+
+        self.stop_event = threading.Event()
+        self.ptt_lock = threading.Lock()
+        self.ptt_active = False
+        self.ptt_started_at = 0.0
+        self.last_vox_at = 0.0
+        self.tx_seq = 0
+
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("0.0.0.0", self.rx_port))
+        self.sock.settimeout(0.25)
+
+    def set_ptt(self, active: bool):
+        with self.ptt_lock:
+            if active and not self.ptt_active:
+                self.ptt_started_at = time.monotonic()
+                log.info("PTT ON (%s -> %s:%d)", self.callsign, self.usrp_host, self.tx_port)
+            elif not active and self.ptt_active:
+                log.info("PTT OFF")
+            self.ptt_active = active
+
+    def get_ptt(self) -> bool:
+        with self.ptt_lock:
+            if self.ptt_active and (time.monotonic() - self.ptt_started_at) > self.tx_timeout:
+                log.warning("TX timeout (%ds) reached — forcing PTT OFF", self.tx_timeout)
+                self.ptt_active = False
+            return self.ptt_active
+
+    def _ptt_evdev_loop(self):
+        try:
+            import evdev
+        except ImportError:
+            log.warning("python3-evdev not installed; HID PTT disabled (install python3-evdev)")
+            return
+
+        target_code = getattr(evdev.ecodes, self.ptt_key_code, None)
+        while not self.stop_event.is_set():
+            if not os.path.exists(self.hid_path):
+                log.warning("Waiting for QX18b HID device: %s", self.hid_path)
+                time.sleep(2.0)
+                continue
+            try:
+                dev = evdev.InputDevice(self.hid_path)
+                log.info("Listening for QX18b PTT (%s) on %s (%s)", self.ptt_key_code, self.hid_path, dev.name)
+                for event in dev.read_loop():
+                    if self.stop_event.is_set():
+                        break
+                    if event.type == evdev.ecodes.EV_KEY and (target_code is None or event.code == target_code):
+                        pressed = event.value in (1, 2)
+                        self.set_ptt((not pressed) if self.invert_ptt else pressed)
+            except Exception as exc:
+                log.warning("HID PTT reader reset: %s", exc)
+                self.set_ptt(False)
+                time.sleep(2.0)
+
+    def _rx_loop(self, out_stream):
+        log.info("USRP RX listening on UDP 0.0.0.0:%d", self.rx_port)
+        while not self.stop_event.is_set():
+            try:
+                data, _addr = self.sock.recvfrom(1024)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if len(data) < USRP_HEADER_LEN or data[:4] != USRP_MAGIC:
+                continue
+            _magic, _seq, _mem, _key, _talk, pkt_type, _mpx, _res = struct.unpack(
+                USRP_HEADER_FMT, data[:USRP_HEADER_LEN]
+            )
+            if pkt_type != USRP_TYPE_VOICE:
+                continue
+            pcm = data[USRP_HEADER_LEN:]
+            if len(pcm) >= USRP_FRAME_BYTES and out_stream is not None:
+                pcm_8k = scale_pcm16(pcm[:USRP_FRAME_BYTES], self.rx_gain)
+                out_stream.write(upsample_from_8k(pcm_8k, self.sample_rate))
+
+    def _tx_loop(self, in_stream):
+        log.info("USRP TX targeting %s:%d (mode=%s, rate=%dHz)", self.usrp_host, self.tx_port, self.ptt_mode, self.sample_rate)
+        chunk_frames = int(self.sample_rate * 0.02)
+        was_keyed = False
+        while not self.stop_event.is_set():
+            if in_stream is None:
+                time.sleep(0.05)
+                continue
+            raw_pcm = in_stream.read(chunk_frames, exception_on_overflow=False)
+            pcm_8k = scale_pcm16(downsample_to_8k(raw_pcm, self.sample_rate), self.tx_gain)
+            if self.ptt_mode == "vox":
+                if pcm16_rms(pcm_8k) >= self.vox_threshold:
+                    self.last_vox_at = time.monotonic()
+                    self.set_ptt(True)
+                elif self.get_ptt() and (time.monotonic() - self.last_vox_at) * 1000.0 > self.hang_ms:
+                    self.set_ptt(False)
+            keyed = self.get_ptt()
+            if keyed:
+                hdr = struct.pack(USRP_HEADER_FMT, USRP_MAGIC, self.tx_seq, 0, 1, 0, USRP_TYPE_VOICE, 0, 0)
+                self.sock.sendto(hdr + pcm_8k[:USRP_FRAME_BYTES].ljust(USRP_FRAME_BYTES, b"\\x00"), (self.usrp_host, self.tx_port))
+                self.tx_seq += 1
+                was_keyed = True
+            elif was_keyed:
+                # Send unkeyed tail packet cleanly
+                hdr = struct.pack(USRP_HEADER_FMT, USRP_MAGIC, self.tx_seq, 0, 0, 0, USRP_TYPE_VOICE, 0, 0)
+                self.sock.sendto(hdr + (b"\\x00" * USRP_FRAME_BYTES), (self.usrp_host, self.tx_port))
+                self.tx_seq += 1
+                was_keyed = False
+
+    def run(self):
+        import pyaudio
+
+        pa = pyaudio.PyAudio()
+        chunk_frames = int(self.sample_rate * 0.02)
+        in_stream = (
+            pa.open(
+                format=pyaudio.paInt16,
+                channels=1,
+                rate=self.sample_rate,
+                input=True,
+                input_device_index=None if self.in_index < 0 else self.in_index,
+                frames_per_buffer=chunk_frames,
+            )
+            if self.in_index >= 0
+            else None
+        )
+        out_stream = (
+            pa.open(
+                format=pyaudio.paInt16,
+                channels=1,
+                rate=self.sample_rate,
+                output=True,
+                output_device_index=None if self.out_index < 0 else self.out_index,
+                frames_per_buffer=chunk_frames,
+            )
+            if self.out_index >= 0
+            else None
+        )
+
+        threads = [
+            threading.Thread(target=self._rx_loop, args=(out_stream,), daemon=True),
+            threading.Thread(target=self._tx_loop, args=(in_stream,), daemon=True),
+        ]
+        if self.ptt_mode == "hid-evdev":
+            threads.append(threading.Thread(target=self._ptt_evdev_loop, daemon=True))
+
+        for t in threads:
+            t.start()
+
+        try:
+            while not self.stop_event.is_set():
+                time.sleep(0.25)
+        finally:
+            self.stop_event.set()
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+            if in_stream is not None:
+                in_stream.stop_stream()
+                in_stream.close()
+            if out_stream is not None:
+                out_stream.stop_stream()
+                out_stream.close()
+            pa.terminate()
+
+
+def main():
+    ini_path = sys.argv[1] if len(sys.argv) > 1 else "/opt/qx18b-usrp/pyUC.ini"
+    client = Qx18bUsrpClient(ini_path)
+
+    def _handle_sig(_signum, _frame):
+        log.info("Stopping QX18b Python USRP Client...")
+        client.stop_event.set()
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+    client.run()
+
+
+if __name__ == "__main__":
+    main()
+`;
+}
+
+export function generateQx18bSystemdUnit(): string {
+  return `[Unit]
+Description=QX18b Python USRP Client (pyUC / USB Audio + HID PTT)
+After=network-online.target sound.target asterisk.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/qx18b-usrp
+ExecStart=/usr/bin/python3 /opt/qx18b-usrp/qx18b_usrp.py /opt/qx18b-usrp/pyUC.ini
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+`;
+}
+
 
 
 

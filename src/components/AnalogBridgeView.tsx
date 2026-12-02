@@ -4,6 +4,7 @@ import {
   ArrowLeftRight,
   Eye,
   EyeOff,
+  FolderOpen,
   Globe,
   Plus,
   Power,
@@ -11,9 +12,11 @@ import {
   RefreshCw,
   Save,
   Server,
+  Shield,
   Shuffle,
   Square,
   Trash2,
+  X,
 } from 'lucide-react';
 import type {
   AllStarConfig,
@@ -33,6 +36,8 @@ import {
   getAnalogBridgeFileName,
   getAnalogBridgeUnitName,
   getAslNodeFileName,
+  getBridgeInstanceDir,
+  getBridgeInstanceLogDir,
   getBridgeInstanceSlug,
   getMd380EmuEnvFileName,
   getMd380EmuUnitName,
@@ -45,6 +50,7 @@ import {
   isLocalAslBridge,
   pickRandomBridgeFrequencyHz,
   resolveBridgeFrequencies,
+  suggestNextPrivateAslNode,
 } from '../lib/generators';
 import { authFetch } from '../lib/auth';
 
@@ -118,6 +124,14 @@ const STFU_BM_SERVERS: BrandMeisterServerOption[] = [
   { id: '5051', name: 'BM 5051 Australia', address: '5051.repeater.net', port: 54006 },
 ];
 
+export type AddBridgePayload = Partial<BridgeConfig> & {
+  aslNodeSetup?: {
+    nodeNumber?: string;
+    startupMacro?: string;
+    iaxPort?: number;
+  };
+};
+
 interface AnalogBridgeViewProps {
   station: StationIdentity;
   bridges: BridgeConfig[];
@@ -125,7 +139,7 @@ interface AnalogBridgeViewProps {
   selectedBridgeId: string;
   localAslEnabled?: boolean;
   onSelectBridge: (id: string) => void;
-  onAddBridge: (bridge: Partial<BridgeConfig>) => Promise<void>;
+  onAddBridge: (bridge: AddBridgePayload) => Promise<void>;
   onUpdateBridge: (id: string, patch: Partial<BridgeConfig>) => Promise<void>;
   onDeleteBridge: (id: string) => Promise<void>;
   onStopDisabledInstances?: () => Promise<void>;
@@ -187,11 +201,20 @@ export function AnalogBridgeView({
     bridges.find((b) => b.id === selectedBridgeId) ?? bridges[0];
 
   const [draft, setDraft] = useState<BridgeConfig | null>(selectedBridge ?? null);
-  const [newInstanceMode, setNewInstanceMode] = useState<DigitalMode>('YSF');
+  const [newInstanceMode, setNewInstanceMode] = useState<DigitalMode>('STFU');
   const [newInstanceTarget, setNewInstanceTarget] = useState<AslTargetMode>(
     localAslEnabled ? 'local' : 'remote'
   );
-  const [noFreeNodeAlert, setNoFreeNodeAlert] = useState(false);
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [createNodeNumber, setCreateNodeNumber] = useState('');
+  const [createStartupMacro, setCreateStartupMacro] = useState('');
+  const [createIaxPort, setCreateIaxPort] = useState<number>(allstar.iaxPort || 4569);
+  const [createName, setCreateName] = useState('');
+  const [createSlug, setCreateSlug] = useState('');
+  const [createSlugTouched, setCreateSlugTouched] = useState(false);
+  const [createRemoteHost, setCreateRemoteHost] = useState('192.168.1.50');
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [creatingBridge, setCreatingBridge] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [deployReport, setDeployReport] = useState<DeployConfigResult | null>(null);
@@ -355,12 +378,6 @@ export function AnalogBridgeView({
       }),
     [localAslNodes, assignedLocalNodeNums]
   );
-
-  useEffect(() => {
-    if (freeLocalAslNodes.length > 0 || newInstanceTarget === 'remote') {
-      setNoFreeNodeAlert(false);
-    }
-  }, [freeLocalAslNodes.length, newInstanceTarget]);
 
   const matchedLocalAslNode = useMemo<AllStarNodeConfig | undefined>(() => {
     if (!effectiveDraft) return undefined;
@@ -543,90 +560,154 @@ export function AnalogBridgeView({
     }
   };
 
-  const handleCreateInstance = async () => {
-    const defaults = MODE_PORT_DEFAULTS[newInstanceMode];
-    const { tlvRxPort, tlvTxPort } = generateFreeTlvPorts(newInstanceMode);
-    const isLocal = newInstanceTarget === 'local';
+  const allUsedNodeNumbers = useMemo(() => {
+    const used = new Set<string>();
+    for (const n of getAllStarNodes(allstar)) {
+      const clean = n.nodeNumber.replace(/\D/g, '').trim();
+      if (clean) used.add(clean);
+    }
+    for (const b of bridges) {
+      const clean = (b.aslNodeNumber ?? '').replace(/\D/g, '').trim();
+      if (clean) used.add(clean);
+    }
+    for (const r of allstar.remoteNodes ?? []) {
+      const clean = r.nodeNumber.replace(/\D/g, '').trim();
+      if (clean) used.add(clean);
+    }
+    return used;
+  }, [allstar, bridges]);
 
-    if (isLocal && freeLocalAslNodes.length === 0) {
-      setNoFreeNodeAlert(true);
+  const firstPublicAslNode = useMemo(() => {
+    const pub = getAllStarNodes(allstar).find((n) => {
+      const num = Number(n.nodeNumber.replace(/\D/g, ''));
+      return Number.isInteger(num) && num >= 2000;
+    });
+    return pub?.nodeNumber.replace(/\D/g, '').trim() || '';
+  }, [allstar]);
+
+  const openCreateModal = () => {
+    const suggestedNode = suggestNextPrivateAslNode(allstar, bridges, 1001, 1899);
+    const defaultName = `${newInstanceMode} Bridge ${suggestedNode}`;
+    const defaultSlug = `${newInstanceMode.toLowerCase()}_${suggestedNode}`;
+    setCreateNodeNumber(suggestedNode);
+    setCreateStartupMacro(firstPublicAslNode ? `*73${firstPublicAslNode}` : '');
+    setCreateIaxPort(allstar.iaxPort || 4569);
+    setCreateName(defaultName);
+    setCreateSlug(defaultSlug);
+    setCreateSlugTouched(false);
+    setCreateError(null);
+    setShowCreateModal(true);
+  };
+
+  const derivedCreateSlug = useMemo(() => {
+    const raw = createSlugTouched
+      ? createSlug
+      : `${newInstanceMode.toLowerCase()}_${createNodeNumber || '1001'}`;
+    return raw
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 32) || `${newInstanceMode.toLowerCase()}_1001`;
+  }, [createSlug, createSlugTouched, newInstanceMode, createNodeNumber]);
+
+  const handleSubmitCreateInstance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const isLocal = newInstanceTarget === 'local';
+    const cleanNode = createNodeNumber.replace(/\D/g, '').slice(0, 7);
+    const nodeNumInt = Number(cleanNode);
+
+    if (isLocal) {
+      if (!cleanNode || !Number.isInteger(nodeNumInt) || nodeNumInt < 1001 || nodeNumInt > 1899) {
+        setCreateError(
+          'Private USRP ASL node number must be between 1001 and 1899 to prevent conflicts with other ASL nodes on your network.'
+        );
+        return;
+      }
+      if (allUsedNodeNumbers.has(cleanNode)) {
+        const nextAvail = suggestNextPrivateAslNode(allstar, bridges, 1001, 1899);
+        setCreateError(`ASL node ${cleanNode} is already in use. Suggested available node: ${nextAvail}.`);
+        return;
+      }
+    } else if (!cleanNode) {
+      setCreateError('Enter a target Remote ASL node number.');
       return;
     }
 
-    const unassignedLocalNode = isLocal
-      ? freeLocalAslNodes.find((n) => n.rxChannel === 'usrp') ?? freeLocalAslNodes[0]
-      : undefined;
-
-    let usrpTxPort = 32001;
-    let usrpRxPort = 34001;
-    let nodeNum = String(50001 + bridges.length);
-
-    if (unassignedLocalNode && unassignedLocalNode.nodeNumber.trim()) {
-      nodeNum = unassignedLocalNode.nodeNumber.trim();
-      if (
-        unassignedLocalNode.rxChannel === 'usrp' &&
-        unassignedLocalNode.usrpRxPort &&
-        unassignedLocalNode.usrpTxPort
-      ) {
-        usrpTxPort = unassignedLocalNode.usrpRxPort;
-        usrpRxPort = unassignedLocalNode.usrpTxPort;
-      } else {
-        const free = generateFreeUsrpPorts(undefined, nodeNum);
-        usrpTxPort = free.usrpTxPort;
-        usrpRxPort = free.usrpRxPort;
-      }
-    } else {
-      const free = generateFreeUsrpPorts();
-      usrpTxPort = free.usrpTxPort;
-      usrpRxPort = free.usrpRxPort;
+    if (!Number.isInteger(createIaxPort) || createIaxPort < 1024 || createIaxPort > 65535) {
+      setCreateError('IAX2 port must be between 1024 and 65535.');
+      return;
     }
 
-    const baseSlug = `${newInstanceMode.toLowerCase()}_${nodeNum}`;
+    const customName = createName.trim() || `${newInstanceMode} Bridge ${cleanNode}`;
     const existingSlugs = new Set(bridges.map((b) => getBridgeInstanceSlug(b)));
-    let slug = baseSlug;
+    let slug = derivedCreateSlug;
     let suffix = 2;
     while (existingSlugs.has(slug)) {
-      slug = `${baseSlug}_${suffix}`;
+      slug = `${derivedCreateSlug.slice(0, 28)}_${suffix}`;
       suffix += 1;
     }
 
-    setNoFreeNodeAlert(false);
-    await onAddBridge({
-      name: `${newInstanceMode} to ${isLocal ? 'Local ASL3' : 'Remote ASL'} Node ${nodeNum}`,
-      instanceSlug: slug,
-      mode: newInstanceMode,
-      endpointType: 'AllStar USRP',
-      aslTargetMode: newInstanceTarget,
-      masterAddress:
-        newInstanceMode === 'STFU'
-          ? '3102.repeater.net'
-          : newInstanceMode === 'DMR'
-          ? '3102.master.brandmeister.network'
-          : '127.0.0.1',
-      masterPort: defaults.masterPort,
-      masterPassword:
-        newInstanceMode === 'DMR' || newInstanceMode === 'STFU'
-          ? station.brandmeisterPassword?.trim() || 'passw0rd'
-          : 'passw0rd',
-      talkgroup: defaults.tg,
-      talkgroupLabel: defaults.label,
-      tlvRxPort,
-      tlvTxPort,
-      usrpHost: isLocal ? '127.0.0.1' : '192.168.1.50',
-      usrpTxPort,
-      usrpRxPort,
-      aslNodeNumber: nodeNum,
-      dvswitchPublicIp: isLocal ? '' : bridges.find((b) => b.dvswitchPublicIp)?.dvswitchPublicIp || '192.168.1.25',
-      usrpAudioMode: 'AUDIO_USE_AGC',
-      tlvAudioMode: 'AUDIO_USE_GAIN',
-      usrpAgc: '-20,10,100',
-      logLevel: newInstanceMode === 'STFU' ? 3 : 2,
-      exportMetadata: true,
-      vocoderEngine: 'md380-emu',
-      vocoderPort: findNextFreeVocoderPort(bridges),
-      vocoderBaud: 460800,
-      ambeMode: newInstanceMode === 'YSF' ? 'YSFN' : newInstanceMode,
-    });
+    const defaults = MODE_PORT_DEFAULTS[newInstanceMode];
+    const { tlvRxPort, tlvTxPort } = generateFreeTlvPorts(newInstanceMode);
+    const freeUsrp = generateFreeUsrpPorts(undefined, cleanNode);
+
+    setCreateError(null);
+    setCreatingBridge(true);
+    try {
+      await onAddBridge({
+        name: customName,
+        instanceSlug: slug,
+        mode: newInstanceMode,
+        endpointType: 'AllStar USRP',
+        aslTargetMode: newInstanceTarget,
+        masterAddress:
+          newInstanceMode === 'STFU'
+            ? '3102.repeater.net'
+            : newInstanceMode === 'DMR'
+            ? '3102.master.brandmeister.network'
+            : '127.0.0.1',
+        masterPort: defaults.masterPort,
+        masterPassword:
+          newInstanceMode === 'DMR' || newInstanceMode === 'STFU'
+            ? station.brandmeisterPassword?.trim() || 'passw0rd'
+            : 'passw0rd',
+        talkgroup: defaults.tg,
+        talkgroupLabel: defaults.label,
+        tlvRxPort,
+        tlvTxPort,
+        usrpHost: isLocal ? '127.0.0.1' : createRemoteHost.trim() || '192.168.1.50',
+        usrpTxPort: freeUsrp.usrpTxPort,
+        usrpRxPort: freeUsrp.usrpRxPort,
+        aslNodeNumber: cleanNode,
+        dvswitchPublicIp: isLocal
+          ? ''
+          : bridges.find((b) => b.dvswitchPublicIp)?.dvswitchPublicIp || '192.168.1.25',
+        usrpAudioMode: 'AUDIO_USE_AGC',
+        tlvAudioMode: 'AUDIO_USE_GAIN',
+        usrpAgc: '-20,10,100',
+        logLevel: newInstanceMode === 'STFU' ? 3 : 2,
+        exportMetadata: true,
+        vocoderEngine: 'md380-emu',
+        vocoderPort: findNextFreeVocoderPort(bridges),
+        vocoderBaud: 460800,
+        ambeMode: newInstanceMode === 'YSF' ? 'YSFN' : newInstanceMode,
+        ...(isLocal
+          ? {
+              aslNodeSetup: {
+                nodeNumber: cleanNode,
+                startupMacro: createStartupMacro.trim(),
+                iaxPort: createIaxPort,
+              },
+            }
+          : {}),
+      });
+      setShowCreateModal(false);
+    } catch (err) {
+      setCreateError((err as Error).message || 'Failed to create Analog_Bridge instance.');
+    } finally {
+      setCreatingBridge(false);
+    }
   };
 
   const handleSwapPorts = () => {
@@ -638,67 +719,341 @@ export function AnalogBridgeView({
     });
   };
 
-  if (!effectiveDraft) {
-    const blockedNoFreeNode = newInstanceTarget === 'local' && freeLocalAslNodes.length === 0;
+  const renderCreateModal = () => {
+    if (!showCreateModal) return null;
+    const isLocal = newInstanceTarget === 'local';
+    const suggestedAvail = suggestNextPrivateAslNode(allstar, bridges, 1001, 1899);
+    const macroRefNode = firstPublicAslNode || '2000';
+
     return (
-      <div className="rounded-md border border-[#222B38] bg-[#11161D] p-8 text-center">
-        <h2 className="text-base font-semibold text-[#EEF2F6]">No Analog_Bridge Instances</h2>
-        <p className="mt-2 text-sm text-[#94A3B8]">
-          Pick a digital mode and AllStarLink target below to create your first Analog_Bridge instance.
-        </p>
-        <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
-          <select
-            value={newInstanceMode}
-            onChange={(e) => setNewInstanceMode(e.target.value as DigitalMode)}
-            aria-label="Digital mode for first Analog_Bridge instance"
-            className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-          >
-            <option value="STFU">STFU (BrandMeister ODMRTP)</option>
-            <option value="DMR">DMR (MMDVM_Bridge)</option>
-            <option value="YSF">YSF</option>
-            <option value="P25">P25</option>
-            <option value="NXDN">NXDN</option>
-            <option value="DSTAR">D-STAR</option>
-          </select>
-          <select
-            value={newInstanceTarget}
-            onChange={(e) => setNewInstanceTarget(e.target.value as AslTargetMode)}
-            aria-label="AllStarLink target type for first instance"
-            className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-          >
-            <option value="local">Local ASL3</option>
-            <option value="remote">Remote ASL</option>
-          </select>
-          {!blockedNoFreeNode && (
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        onClick={() => !creatingBridge && setShowCreateModal(false)}
+      >
+        <div
+          className="w-full max-w-2xl rounded-xl border border-[#222B38] bg-[#11161D] shadow-2xl overflow-hidden"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-between border-b border-[#222B38] bg-[#151C25] px-5 py-4">
+            <div>
+              <h3 className="text-sm font-semibold text-[#EEF2F6]">
+                Add New Analog_Bridge Instance
+              </h3>
+              <p className="text-xs text-[#94A3B8] mt-0.5">
+                Step 1: Configure the USRP ASL Node (1001–1899) · Step 2: Name &amp; Digital Mode
+              </p>
+            </div>
             <button
               type="button"
-              onClick={handleCreateInstance}
+              disabled={creatingBridge}
+              onClick={() => setShowCreateModal(false)}
+              className="rounded-md border border-[#222B38] bg-[#0B0F14] p-1.5 text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <form onSubmit={(e) => void handleSubmitCreateInstance(e)} className="p-5 space-y-5 max-h-[82vh] overflow-y-auto">
+            {createError && (
+              <div className="flex items-start gap-2.5 rounded-md border border-[#DC2626]/50 bg-[#261114] px-3.5 py-2.5 text-xs text-[#FCA5A5]">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-[#EF4444] mt-0.5" />
+                <span>{createError}</span>
+              </div>
+            )}
+
+            {/* Step 1: USRP ASL Node Setup */}
+            <div className="rounded-lg border border-[#1E2734] bg-[#0B0F14] p-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E2734] pb-2.5">
+                <div className="flex items-center gap-2">
+                  <Server className="h-4 w-4 text-[#38BDF8]" />
+                  <span className="text-xs font-semibold text-[#EEF2F6]">
+                    1. USRP AllStarLink Node Setup
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setNewInstanceTarget('local')}
+                    className={`px-2.5 py-1 rounded text-[11px] font-medium border cursor-pointer ${
+                      isLocal
+                        ? 'border-[#38BDF8] bg-[#17202D] text-[#38BDF8]'
+                        : 'border-[#222B38] bg-[#11161D] text-[#94A3B8]'
+                    }`}
+                  >
+                    Local ASL3 (Private 1001–1899)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewInstanceTarget('remote')}
+                    className={`px-2.5 py-1 rounded text-[11px] font-medium border cursor-pointer ${
+                      !isLocal
+                        ? 'border-[#38BDF8] bg-[#17202D] text-[#38BDF8]'
+                        : 'border-[#222B38] bg-[#11161D] text-[#94A3B8]'
+                    }`}
+                  >
+                    Remote ASL Server
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs text-[#94A3B8]">
+                      {isLocal ? 'Private USRP ASL Node # (1001–1899)' : 'Remote ASL Node #'}
+                    </label>
+                    {isLocal && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCreateNodeNumber(suggestedAvail);
+                          if (!createSlugTouched) {
+                            setCreateSlug(`${newInstanceMode.toLowerCase()}_${suggestedAvail}`);
+                          }
+                        }}
+                        className="text-[11px] font-mono text-[#38BDF8] hover:underline cursor-pointer"
+                      >
+                        Use suggested ({suggestedAvail})
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="text"
+                    value={createNodeNumber}
+                    onChange={(e) => {
+                      const val = e.target.value.replace(/\D/g, '').slice(0, isLocal ? 4 : 7);
+                      setCreateNodeNumber(val);
+                      if (!createSlugTouched && val) {
+                        setCreateSlug(`${newInstanceMode.toLowerCase()}_${val}`);
+                      }
+                    }}
+                    placeholder={suggestedAvail}
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                  />
+                  {isLocal && (
+                    <p className="mt-1 text-[11px] text-[#64748B]">
+                      Restricted to 1001–1899 to prevent conflicts with other ASL nodes on your local network.
+                    </p>
+                  )}
+                </div>
+
+                {isLocal ? (
+                  <div>
+                    <label className="block text-xs text-[#94A3B8]">
+                      Custom IAX2 Port (Asterisk iax.conf)
+                    </label>
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={createIaxPort}
+                      onChange={(e) => setCreateIaxPort(Number(e.target.value) || 4569)}
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                    />
+                    <p className="mt-1 text-[11px] text-[#64748B]">
+                      Default 4569; change if running multiple ASL hosts behind the same router.
+                    </p>
+                  </div>
+                ) : (
+                  <div>
+                    <label className="block text-xs text-[#94A3B8]">Remote ASL Host / IP</label>
+                    <input
+                      type="text"
+                      value={createRemoteHost}
+                      onChange={(e) => setCreateRemoteHost(e.target.value)}
+                      placeholder="192.168.1.50"
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {isLocal && (
+                <>
+                  <div>
+                    <label className="block text-xs text-[#94A3B8]">
+                      <span className="font-mono text-[#CBD5E1]">startup_macro =</span> (optional auto-connect on boot)
+                    </label>
+                    <input
+                      type="text"
+                      value={createStartupMacro}
+                      onChange={(e) => setCreateStartupMacro(e.target.value)}
+                      placeholder={`e.g. *73${macroRefNode} or *3${macroRefNode}`}
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder:text-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-[#64748B]">Suggested:</span>
+                      <button
+                        type="button"
+                        onClick={() => setCreateStartupMacro(`*73${macroRefNode}`)}
+                        className="px-2 py-0.5 rounded bg-[#181F29] hover:bg-[#222B38] border border-[#2D3848] font-mono text-[11px] text-[#38BDF8] cursor-pointer"
+                      >
+                        *73{macroRefNode} (Permanent Connect)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCreateStartupMacro(`*3${macroRefNode}`)}
+                        className="px-2 py-0.5 rounded bg-[#181F29] hover:bg-[#222B38] border border-[#2D3848] font-mono text-[11px] text-[#CBD5E1] cursor-pointer"
+                      >
+                        *3{macroRefNode} (Connect)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCreateStartupMacro(`*2${macroRefNode}`)}
+                        className="px-2 py-0.5 rounded bg-[#181F29] hover:bg-[#222B38] border border-[#2D3848] font-mono text-[11px] text-[#CBD5E1] cursor-pointer"
+                      >
+                        *2{macroRefNode} (Monitor)
+                      </button>
+                      {createStartupMacro && (
+                        <button
+                          type="button"
+                          onClick={() => setCreateStartupMacro('')}
+                          className="px-2 py-0.5 rounded bg-[#11161D] border border-[#222B38] text-[11px] text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-start gap-2 rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2 text-[11px] text-[#94A3B8]">
+                    <Shield className="h-3.5 w-3.5 shrink-0 text-[#22C55E] mt-0.5" />
+                    <span>
+                      Private nodes (<span className="font-mono text-[#CBD5E1]">1001–1899</span>) automatically disable ASL HTTP registration and status reporting (<span className="font-mono text-[#CBD5E1]">statpost</span>). Disabling this bridge disconnects all linked ASL nodes; deleting it removes this private ASL node automatically.
+                    </span>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* Step 2: Custom Name, Mode & Dedicated <slug> Folder */}
+            <div className="rounded-lg border border-[#1E2734] bg-[#0B0F14] p-4 space-y-3.5">
+              <div className="flex items-center gap-2 border-b border-[#1E2734] pb-2.5">
+                <FolderOpen className="h-4 w-4 text-[#38BDF8]" />
+                <span className="text-xs font-semibold text-[#EEF2F6]">
+                  2. Analog_Bridge Name, Mode &amp; Dedicated Instance Folder
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs text-[#94A3B8]">Custom Analog_Bridge Name</label>
+                  <input
+                    type="text"
+                    value={createName}
+                    onChange={(e) => setCreateName(e.target.value)}
+                    placeholder="e.g. BrandMeister Worldwide"
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[#94A3B8]">Digital Mode</label>
+                  <select
+                    value={newInstanceMode}
+                    onChange={(e) => {
+                      const nextMode = e.target.value as DigitalMode;
+                      setNewInstanceMode(nextMode);
+                      if (!createSlugTouched) {
+                        setCreateSlug(`${nextMode.toLowerCase()}_${createNodeNumber || '1001'}`);
+                      }
+                    }}
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    <option value="STFU">STFU (BrandMeister ODMRTP)</option>
+                    <option value="DMR">DMR (MMDVM_Bridge)</option>
+                    <option value="YSF">YSF</option>
+                    <option value="P25">P25</option>
+                    <option value="NXDN">NXDN</option>
+                    <option value="DSTAR">D-STAR</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                <div>
+                  <label className="block text-xs text-[#94A3B8]">
+                    Instance Folder &amp; File Slug (<span className="font-mono">&lt;slug&gt;</span>)
+                  </label>
+                  <input
+                    type="text"
+                    value={createSlug}
+                    onChange={(e) => {
+                      setCreateSlugTouched(true);
+                      setCreateSlug(e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32));
+                    }}
+                    placeholder="stfu_1001"
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+                <div className="rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2 font-mono text-[11px] text-[#94A3B8]">
+                  <div>
+                    Configs: <span className="text-[#38BDF8]">{getBridgeInstanceDir(derivedCreateSlug)}/</span>
+                  </div>
+                  <div className="mt-0.5">
+                    Logs: <span className="text-[#CBD5E1]">{getBridgeInstanceLogDir(derivedCreateSlug)}/</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#222B38]">
+              <button
+                type="button"
+                disabled={creatingBridge}
+                onClick={() => setShowCreateModal(false)}
+                className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3.5 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#334155] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={creatingBridge}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>{creatingBridge ? 'Creating Bridge & ASL Node…' : 'Create Analog_Bridge & USRP Node'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    );
+  };
+
+  if (!effectiveDraft) {
+    return (
+      <>
+        {renderCreateModal()}
+        <div className="rounded-md border border-[#222B38] bg-[#11161D] p-8 text-center">
+          <h2 className="text-base font-semibold text-[#EEF2F6]">No Analog_Bridge Instances</h2>
+          <p className="mt-2 text-sm text-[#94A3B8]">
+            Create your first Analog_Bridge instance — you will be prompted to configure its private USRP ASL node (1001–1899), startup macro, IAX port, and custom name.
+          </p>
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+            <select
+              value={newInstanceMode}
+              onChange={(e) => setNewInstanceMode(e.target.value as DigitalMode)}
+              aria-label="Digital mode for first Analog_Bridge instance"
+              className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+            >
+              <option value="STFU">STFU (BrandMeister ODMRTP)</option>
+              <option value="DMR">DMR (MMDVM_Bridge)</option>
+              <option value="YSF">YSF</option>
+              <option value="P25">P25</option>
+              <option value="NXDN">NXDN</option>
+              <option value="DSTAR">D-STAR</option>
+            </select>
+            <button
+              type="button"
+              onClick={openCreateModal}
               className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
             >
               <Plus className="h-3.5 w-3.5" />
               <span>Create First Analog_Bridge Instance</span>
             </button>
-          )}
-        </div>
-        {blockedNoFreeNode && (
-          <div className="mx-auto mt-4 max-w-lg rounded-md border border-[#F59E0B]/50 bg-[#231A0B] p-4 text-left text-xs text-[#FDE68A]">
-            <div className="font-semibold text-[#FEF3C7]">No Free Local ASL3 Node Available</div>
-            <p className="mt-1">
-              Add and save a new local ASL3 node (0001–1999 private or verified 2000+ public) in ASL Configuration before creating a Local ASL3 bridge, or switch the target above to Remote ASL.
-            </p>
-            {onNavigateToAddAslNode && (
-              <button
-                type="button"
-                onClick={onNavigateToAddAslNode}
-                className="mt-3 inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>Add New ASL3 Node</span>
-              </button>
-            )}
           </div>
-        )}
-      </div>
+        </div>
+      </>
     );
   }
 
@@ -736,6 +1091,7 @@ export function AnalogBridgeView({
 
   return (
     <div className="space-y-6">
+      {renderCreateModal()}
       {/* Multi-Instance Analog_Bridge Directory Bar */}
       <section className="rounded-md border border-[#222B38] bg-[#11161D]">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
@@ -747,7 +1103,8 @@ export function AnalogBridgeView({
               </span>
             </h2>
             <p className="text-xs text-[#94A3B8]">
-              Bridge each digital mode to either the local AllStarLink 3 service (127.0.0.1) or a remote AllStarLink server. Disabling an instance immediately stops its services.
+              Each instance stores all configs and logs under{' '}
+              <span className="font-mono text-[#CBD5E1]">/opt/dvswitch/instances/&lt;slug&gt;/</span>. Disabling disconnects linked ASL nodes &amp; stops services; deleting removes the associated private ASL node.
             </p>
           </div>
 
@@ -765,30 +1122,13 @@ export function AnalogBridgeView({
               <option value="NXDN">NXDN</option>
               <option value="DSTAR">D-STAR</option>
             </select>
-            <select
-              value={newInstanceTarget}
-              onChange={(e) => setNewInstanceTarget(e.target.value as AslTargetMode)}
-              aria-label="AllStarLink target type for new instance"
-              className="rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-            >
-              <option value="local">Local ASL3</option>
-              <option value="remote">Remote ASL</option>
-            </select>
             <button
               type="button"
-              onClick={handleCreateInstance}
-              className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
-                newInstanceTarget === 'local' && freeLocalAslNodes.length === 0
-                  ? 'border-[#F59E0B]/50 bg-[#231A0B] text-[#FDE68A] hover:border-[#F59E0B]'
-                  : 'border-[#222B38] bg-[#181F29] text-[#EEF2F6] hover:border-[#38BDF8]'
-              }`}
+              onClick={openCreateModal}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>
-                {newInstanceTarget === 'local' && freeLocalAslNodes.length === 0
-                  ? 'No Free ASL3 Node'
-                  : 'Add Analog_Bridge Instance'}
-              </span>
+              <span>Add Analog_Bridge Instance</span>
             </button>
             {disabledCount > 0 && onStopDisabledInstances && (
               <button
@@ -817,41 +1157,12 @@ export function AnalogBridgeView({
           </div>
         </div>
 
-        {(noFreeNodeAlert || (newInstanceTarget === 'local' && freeLocalAslNodes.length === 0)) && (
-          <div
-            role="alert"
-            className="flex flex-wrap items-center justify-between gap-3 border-b border-[#F59E0B]/40 bg-[#231A0B] px-5 py-3 text-xs text-[#FDE68A]"
-          >
-            <div className="flex items-start gap-2.5">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#F59E0B]" />
-              <div>
-                <div className="font-semibold text-[#FEF3C7]">
-                  No Free Local ASL3 Nodes Available
-                </div>
-                <div className="mt-0.5 text-[11px] text-[#FDE68A]/90">
-                  Every configured local ASL3 node is already assigned to a bridge (or still set to 0000). Add a new ASL3 node first before creating another Local ASL3 bridge, or switch the target to Remote ASL.
-                </div>
-              </div>
-            </div>
-            {onNavigateToAddAslNode && (
-              <button
-                type="button"
-                onClick={onNavigateToAddAslNode}
-                className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>Add New ASL3 Node</span>
-              </button>
-            )}
-          </div>
-        )}
-
         {/* High-density Instance Table */}
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
               <tr className="border-b border-[#1E2734] text-[#94A3B8]">
-                <th className="px-5 py-2.5 font-medium">INI File &amp; Service Unit</th>
+                <th className="px-5 py-2.5 font-medium">Instance &amp; Folder</th>
                 <th className="px-4 py-2.5 font-medium">Status</th>
                 <th className="px-4 py-2.5 font-medium">Mode</th>
                 <th className="px-4 py-2.5 font-medium">AllStarLink Target</th>
@@ -878,11 +1189,11 @@ export function AnalogBridgeView({
                     } ${!bridge.enabled ? 'opacity-70' : ''}`}
                   >
                     <td className="px-5 py-2.5">
-                      <div className="font-mono font-semibold text-[#EEF2F6]">
-                        Analog_Bridge-{slug}
+                      <div className="font-semibold text-[#EEF2F6]">
+                        {bridge.name || `Analog_Bridge-${slug}`}
                       </div>
                       <div className="font-mono text-[11px] text-[#64748B]">
-                        {fileName} · {unitName}
+                        {getBridgeInstanceDir(slug)}/{fileName} · {unitName}
                       </div>
                     </td>
                     <td className="px-4 py-2.5 font-mono whitespace-nowrap">

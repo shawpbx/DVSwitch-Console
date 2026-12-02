@@ -6,8 +6,11 @@ import {
   FileCode2,
   GitBranch,
   Globe,
+  Link2,
   LogOut,
   Menu,
+  Mic,
+  Network,
   PhoneCall,
   Radio,
   RefreshCw,
@@ -30,16 +33,19 @@ import type {
   InstallerOptions,
   LogEntry,
   P25ReflectorConfig,
+  Qx18bConfig,
   Sa818RadioConfig,
   ServiceUnit,
   StationIdentity,
   YsfReflectorConfig,
 } from './types/dvswitch';
 import { AudioMonitorView } from './components/AudioMonitorView';
-import { AnalogBridgeView } from './components/AnalogBridgeView';
-import { AslConfigView } from './components/AslConfigView';
+import { AnalogBridgeView, type AddBridgePayload } from './components/AnalogBridgeView';
+import { AslConfigView, type AslConfigSection } from './components/AslConfigView';
+import { AslConnectionsView } from './components/AslConnectionsView';
 import { Allmon3View } from './components/Allmon3View';
 import { Sa818View } from './components/Sa818View';
+import { Qx18bView } from './components/Qx18bView';
 import { AnalogReflectorView } from './components/AnalogReflectorView';
 import { P25ReflectorView } from './components/P25ReflectorView';
 import { YsfReflectorView } from './components/YsfReflectorView';
@@ -48,7 +54,11 @@ import { ServicesLogsView } from './components/ServicesLogsView';
 import { StationIdView } from './components/StationIdView';
 import { ConfigFilesView } from './components/ConfigFilesView';
 import { LoginView } from './components/LoginView';
-import { buildAllmon3Url, getBridgeInstanceSlug } from './lib/generators';
+import {
+  buildAllmon3Url,
+  DEFAULT_QX18B_CONFIG,
+  getBridgeInstanceSlug,
+} from './lib/generators';
 import {
   authFetch,
   clearAuthToken,
@@ -56,13 +66,13 @@ import {
   subscribeAuthExpired,
 } from './lib/auth';
 
-type PrimaryTab = 'monitor' | 'analog-bridge';
+type PrimaryTab = 'monitor' | 'analog-bridge' | 'asl-config' | 'asl-connections';
+
+type AslConfigSubTab = AslConfigSection | 'sa818' | 'qx18b';
 
 type AdvancedSubTab =
   | 'station-id'
-  | 'asl-config'
   | 'allmon3'
-  | 'sa818'
   | 'analog-reflector'
   | 'p25-reflector'
   | 'ysf-reflector'
@@ -90,6 +100,56 @@ const PRIMARY_NAV_ITEMS: {
     breadcrumb: 'Analog_Bridge & AllStarLink (Local / Remote)',
     icon: SlidersHorizontal,
   },
+  {
+    id: 'asl-config',
+    label: 'ASL Configuration',
+    breadcrumb: 'AllStarLink 3 Configuration',
+    icon: PhoneCall,
+  },
+  {
+    id: 'asl-connections',
+    label: 'ASL Connections',
+    breadcrumb: 'AllStarLink Active Node Connections',
+    icon: Link2,
+  },
+];
+
+const ASL_CONFIG_SUB_TABS: {
+  id: AslConfigSubTab;
+  label: string;
+  breadcrumb: string;
+  icon: typeof Activity;
+}[] = [
+  {
+    id: 'nodes',
+    label: 'Nodes & SimpleUSB',
+    breadcrumb: 'Public ASL3 Nodes & SimpleUSB',
+    icon: PhoneCall,
+  },
+  {
+    id: 'echolink',
+    label: 'EchoLink',
+    breadcrumb: 'EchoLink Integration (chan_echolink.so)',
+    icon: Globe,
+  },
+  {
+    id: 'remote-lan',
+    label: 'Remote/LAN',
+    breadcrumb: 'Remote / LAN [nodes] (nodes.conf)',
+    icon: Network,
+  },
+  {
+    id: 'sa818',
+    label: 'SA818',
+    breadcrumb: 'SA818 Radio Programmer',
+    icon: Radio,
+  },
+  {
+    id: 'qx18b',
+    label: 'QX18b (USRP)',
+    breadcrumb: 'QX-18B USB Speaker-Mic (Python USRP Client)',
+    icon: Mic,
+  },
 ];
 
 const ADVANCED_SUB_TABS: {
@@ -105,22 +165,10 @@ const ADVANCED_SUB_TABS: {
     icon: BadgeCheck,
   },
   {
-    id: 'asl-config',
-    label: 'ASL Configuration',
-    breadcrumb: 'AllStarLink 3 & EchoLink',
-    icon: PhoneCall,
-  },
-  {
     id: 'allmon3',
     label: 'Allmon3',
     breadcrumb: 'Allmon3 Configuration',
     icon: Globe,
-  },
-  {
-    id: 'sa818',
-    label: 'SA818 Radio',
-    breadcrumb: 'SA818 Radio Programmer',
-    icon: Radio,
   },
   {
     id: 'analog-reflector',
@@ -166,6 +214,7 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('monitor');
   const [monitorViewMode, setMonitorViewMode] = useState<'all' | 'single'>('all');
+  const [aslConfigSubTab, setAslConfigSubTab] = useState<AslConfigSubTab>('nodes');
   const [advancedSubTab, setAdvancedSubTab] = useState<AdvancedSubTab>('station-id');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [snapshot, setSnapshot] = useState<ConsoleSnapshot | null>(null);
@@ -424,7 +473,7 @@ export default function App() {
     showNotice(`Saved station ${updated.callsign} (DMR ${updated.dmrId})`);
   };
 
-  const handleAddBridge = async (bridge: Partial<BridgeConfig>) => {
+  const handleAddBridge = async (bridge: AddBridgePayload) => {
     const res = await authFetch('/api/bridges', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -432,8 +481,9 @@ export default function App() {
     });
     if (!res.ok) {
       const body = (await res.json().catch(() => ({}))) as { error?: string };
-      showNotice(body.error ?? 'Failed to add bridge');
-      return;
+      const errMsg = body.error ?? 'Failed to add bridge';
+      showNotice(errMsg);
+      throw new Error(errMsg);
     }
     const warnings = res.headers.get('X-DVSwitch-Warnings');
     const created = (await res.json()) as BridgeConfig;
@@ -446,7 +496,7 @@ export default function App() {
     showNotice(
       warnings
         ? `Added Analog_Bridge-${slug} (warnings: ${warnings})`
-        : `Added Analog_Bridge-${slug} (MMDVM_Bridge, md380-emu, gateway & monitor configured)`
+        : `Added Analog_Bridge-${slug} (private USRP node, configs & services configured)`
     );
   };
 
@@ -515,6 +565,7 @@ export default function App() {
     const payload = (await res.json().catch(() => ({}))) as {
       slug?: string;
       stoppedServices?: string[];
+      removedAslNode?: string | null;
     };
     setSnapshot((prev) => {
       if (!prev) return prev;
@@ -525,10 +576,13 @@ export default function App() {
     await fetchSnapshot();
     const label = payload.slug ? `Analog_Bridge-${payload.slug}` : 'Bridge profile';
     const svcCount = payload.stoppedServices?.length ?? 0;
+    const removedNodeNote = payload.removedAslNode
+      ? ` & removed private ASL node ${payload.removedAslNode}`
+      : '';
     showNotice(
       svcCount > 0
-        ? `Deleted ${label} & stopped/removed ${svcCount} service(s)`
-        : `Deleted ${label}`
+        ? `Deleted ${label}, stopped ${svcCount} service(s)${removedNodeNote}`
+        : `Deleted ${label}${removedNodeNote}`
     );
   };
 
@@ -987,6 +1041,42 @@ export default function App() {
     );
   }, []);
 
+  const handleSaveQx18b = async (config: Qx18bConfig) => {
+    const res = await authFetch('/api/qx18b', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(config),
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      showNotice(body.error ?? 'Failed to save QX18b configuration');
+      return;
+    }
+    const updated = (await res.json()) as Qx18bConfig;
+    setSnapshot((prev) => (prev ? { ...prev, qx18b: updated } : prev));
+    showNotice(`Saved QX18b USRP client (target ${updated.usrpHost}:${updated.usrpTxPort})`);
+  };
+
+  const handleDeployQx18b = async (): Promise<DeployConfigResult | null> => {
+    const res = await authFetch('/api/qx18b/deploy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ restartService: true }),
+    });
+    if (!res.ok) {
+      showNotice('Failed to deploy QX18b USRP client files');
+      return null;
+    }
+    const result = (await res.json()) as DeployConfigResult;
+    await fetchSnapshot();
+    showNotice(
+      result.warnings.length > 0
+        ? 'QX18b deployed with warnings'
+        : 'Deployed /opt/qx18b-usrp/ & qx18b-usrp.service'
+    );
+    return result;
+  };
+
   const handleServiceAction = async (
     unit: string,
     action: 'start' | 'stop' | 'restart'
@@ -1035,6 +1125,8 @@ export default function App() {
 
   const currentPrimaryNav =
     PRIMARY_NAV_ITEMS.find((item) => item.id === activeTab) ?? PRIMARY_NAV_ITEMS[0];
+  const currentAslSub =
+    ASL_CONFIG_SUB_TABS.find((item) => item.id === aslConfigSubTab) ?? ASL_CONFIG_SUB_TABS[0];
   const currentAdvancedSub =
     ADVANCED_SUB_TABS.find((item) => item.id === advancedSubTab) ?? ADVANCED_SUB_TABS[0];
   const activeStreamCount = streams.filter((s) => s.state !== 'idle').length;
@@ -1302,6 +1394,34 @@ export default function App() {
                     })}
                   </div>
                 )}
+
+                {item.id === 'asl-config' && (
+                  <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
+                    {ASL_CONFIG_SUB_TABS.map((sub) => {
+                      const SubIcon = sub.icon;
+                      const isSubActive =
+                        activeTab === 'asl-config' && aslConfigSubTab === sub.id;
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          onClick={() => {
+                            setActiveTab('asl-config');
+                            setAslConfigSubTab(sub.id);
+                          }}
+                          className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                            isSubActive
+                              ? 'bg-[#17202D] text-[#38BDF8] font-medium'
+                              : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+                          }`}
+                        >
+                          <SubIcon className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">{sub.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             );
           })}
@@ -1507,6 +1627,35 @@ export default function App() {
                         })}
                       </div>
                     )}
+
+                    {item.id === 'asl-config' && (
+                      <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
+                        {ASL_CONFIG_SUB_TABS.map((sub) => {
+                          const SubIcon = sub.icon;
+                          const isSubActive =
+                            activeTab === 'asl-config' && aslConfigSubTab === sub.id;
+                          return (
+                            <button
+                              key={sub.id}
+                              type="button"
+                              onClick={() => {
+                                setActiveTab('asl-config');
+                                setAslConfigSubTab(sub.id);
+                                setMobileNavOpen(false);
+                              }}
+                              className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs cursor-pointer ${
+                                isSubActive
+                                  ? 'bg-[#17202D] text-[#38BDF8] font-medium'
+                                  : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                              }`}
+                            >
+                              <SubIcon className="h-3.5 w-3.5 shrink-0" />
+                              <span className="truncate">{sub.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1601,6 +1750,14 @@ export default function App() {
                     {currentAdvancedSub.breadcrumb}
                   </h1>
                 </>
+              ) : activeTab === 'asl-config' ? (
+                <>
+                  <span className="text-[#94A3B8] whitespace-nowrap">ASL Configuration</span>
+                  <span className="text-[#475569]">/</span>
+                  <h1 className="font-semibold text-[#EEF2F6] truncate">
+                    {currentAslSub.breadcrumb}
+                  </h1>
+                </>
               ) : (
                 <h1 className="font-semibold text-[#EEF2F6] truncate">
                   {currentPrimaryNav.breadcrumb}
@@ -1677,10 +1834,96 @@ export default function App() {
                     onStopDisabledInstances={handleStopDisabledInstances}
                     onDeployConfigs={handleDeployConfigs}
                     onNavigateToAddAslNode={() => {
-                      setActiveTab('advanced');
-                      setAdvancedSubTab('asl-config');
+                      setActiveTab('asl-config');
+                      setAslConfigSubTab('nodes');
                       setAddAslNodeTrigger((n) => n + 1);
                     }}
+                  />
+                )}
+
+                {activeTab === 'asl-config' && (
+                  <div className="space-y-6">
+                    {/* ASL Configuration Sub-Tab Strip */}
+                    <div
+                      role="tablist"
+                      aria-label="ASL Configuration Sections"
+                      className="flex flex-wrap items-center gap-1 border-b border-[#222B38]"
+                    >
+                      {ASL_CONFIG_SUB_TABS.map((sub) => {
+                        const Icon = sub.icon;
+                        const isActive = sub.id === aslConfigSubTab;
+                        return (
+                          <button
+                            key={sub.id}
+                            type="button"
+                            role="tab"
+                            aria-selected={isActive}
+                            onClick={() => setAslConfigSubTab(sub.id)}
+                            className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer -mb-px ${
+                              isActive
+                                ? 'border-[#38BDF8] bg-[#11161D] text-[#EEF2F6]'
+                                : 'border-transparent text-[#94A3B8] hover:border-[#334155] hover:text-[#EEF2F6]'
+                            }`}
+                          >
+                            <Icon
+                              className={`h-3.5 w-3.5 shrink-0 ${
+                                isActive ? 'text-[#38BDF8]' : 'text-[#64748B]'
+                              }`}
+                            />
+                            <span>{sub.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {(aslConfigSubTab === 'nodes' ||
+                      aslConfigSubTab === 'echolink' ||
+                      aslConfigSubTab === 'remote-lan') && (
+                      <AslConfigView
+                        station={snapshot.station}
+                        bridges={snapshot.bridges}
+                        allstar={snapshot.allstar}
+                        activeSection={aslConfigSubTab}
+                        autoAddNodeTrigger={addAslNodeTrigger}
+                        onSaveAllStar={handleSaveAllStar}
+                        onDeployAllStar={handleDeployAllStar}
+                      />
+                    )}
+
+                    {aslConfigSubTab === 'sa818' && (
+                      <Sa818View
+                        host={snapshot.host}
+                        allstar={snapshot.allstar}
+                        radios={snapshot.sa818Radios ?? []}
+                        onAddRadio={handleAddSa818Radio}
+                        onUpdateRadio={handleUpdateSa818Radio}
+                        onDeleteRadio={handleDeleteSa818Radio}
+                        onSyncRadios={handleSyncSa818Radios}
+                      />
+                    )}
+
+                    {aslConfigSubTab === 'qx18b' && (
+                      <Qx18bView
+                        station={snapshot.station}
+                        allstar={snapshot.allstar}
+                        bridges={snapshot.bridges}
+                        qx18b={snapshot.qx18b ?? DEFAULT_QX18B_CONFIG}
+                        services={snapshot.services}
+                        isLiveHost={snapshot.host.mode === 'live-debian'}
+                        onSave={handleSaveQx18b}
+                        onDeploy={handleDeployQx18b}
+                        onServiceAction={handleServiceAction}
+                      />
+                    )}
+                  </div>
+                )}
+
+                {activeTab === 'asl-connections' && (
+                  <AslConnectionsView
+                    allstar={snapshot.allstar}
+                    bridges={snapshot.bridges}
+                    isLiveHost={snapshot.host.mode === 'live-debian'}
+                    onNotify={(msg) => showNotice(msg)}
                   />
                 )}
 
@@ -1726,17 +1969,6 @@ export default function App() {
                       />
                     )}
 
-                    {advancedSubTab === 'asl-config' && (
-                      <AslConfigView
-                        station={snapshot.station}
-                        bridges={snapshot.bridges}
-                        allstar={snapshot.allstar}
-                        autoAddNodeTrigger={addAslNodeTrigger}
-                        onSaveAllStar={handleSaveAllStar}
-                        onDeployAllStar={handleDeployAllStar}
-                      />
-                    )}
-
                     {advancedSubTab === 'allmon3' && (
                       <Allmon3View
                         host={snapshot.host}
@@ -1747,18 +1979,6 @@ export default function App() {
                         onSaveConfig={handleSaveAllmon3}
                         onDeployConfig={handleDeployAllmon3}
                         onImportFromHost={handleImportAllmon3}
-                      />
-                    )}
-
-                    {advancedSubTab === 'sa818' && (
-                      <Sa818View
-                        host={snapshot.host}
-                        allstar={snapshot.allstar}
-                        radios={snapshot.sa818Radios ?? []}
-                        onAddRadio={handleAddSa818Radio}
-                        onUpdateRadio={handleUpdateSa818Radio}
-                        onDeleteRadio={handleDeleteSa818Radio}
-                        onSyncRadios={handleSyncSa818Radios}
                       />
                     )}
 
@@ -1812,6 +2032,7 @@ export default function App() {
                         bridges={snapshot.bridges}
                         allstar={snapshot.allstar}
                         analogReflector={snapshot.analogReflector}
+                        qx18b={snapshot.qx18b ?? DEFAULT_QX18B_CONFIG}
                         installer={snapshot.installer}
                         selectedBridgeId={selectedBridgeId}
                         onSelectBridge={setSelectedBridgeId}

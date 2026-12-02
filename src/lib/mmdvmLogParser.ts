@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import type { BridgeConfig, DigitalMode, HeardEntry, StationIdentity } from '../types/dvswitch';
-import { getBridgeInstanceSlug } from './generators';
+import { getBridgeInstanceLogDir, getBridgeInstanceSlug } from './generators';
 
 export interface LiveLogActiveStream {
   bridgeId: string;
@@ -337,37 +337,47 @@ export function parseMmdvmLogDirectory(
     activeStreams: new Map(),
   };
 
-  let entries: string[];
-  try {
-    entries = fs.readdirSync(logDir);
-  } catch {
-    return result;
-  }
+  // Scan primary logDir plus each bridge's dedicated /opt/dvswitch/instances/<slug>/logs directory
+  const dirsToScan = Array.from(
+    new Set([logDir, ...bridges.map((b) => getBridgeInstanceLogDir(b))])
+  );
 
   // Group daily logs by instance slug (or __default__ for MMDVM_Bridge-YYYY-MM-DD.log)
-  const grouped = new Map<string, { slug: string | null; fileName: string; dateStr: string }[]>();
+  const grouped = new Map<
+    string,
+    { slug: string | null; fullPath: string; dateStr: string }[]
+  >();
 
-  for (const fileName of entries) {
-    let slug: string | null = null;
-    let dateStr: string | null = null;
-
-    const defaultMatch = DEFAULT_LOG_FILE_RE.exec(fileName);
-    if (defaultMatch) {
-      slug = null;
-      dateStr = defaultMatch[1];
-    } else {
-      const instMatch = INSTANCE_LOG_FILE_RE.exec(fileName);
-      if (instMatch) {
-        slug = instMatch[1];
-        dateStr = instMatch[2];
-      }
+  for (const dir of dirsToScan) {
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(dir);
+    } catch {
+      continue;
     }
 
-    if (!dateStr) continue;
-    const key = slug ? slug.toLowerCase() : '__default__';
-    const list = grouped.get(key) ?? [];
-    list.push({ slug, fileName, dateStr });
-    grouped.set(key, list);
+    for (const fileName of entries) {
+      let slug: string | null = null;
+      let dateStr: string | null = null;
+
+      const defaultMatch = DEFAULT_LOG_FILE_RE.exec(fileName);
+      if (defaultMatch) {
+        slug = null;
+        dateStr = defaultMatch[1];
+      } else {
+        const instMatch = INSTANCE_LOG_FILE_RE.exec(fileName);
+        if (instMatch) {
+          slug = instMatch[1];
+          dateStr = instMatch[2];
+        }
+      }
+
+      if (!dateStr) continue;
+      const key = slug ? slug.toLowerCase() : '__default__';
+      const list = grouped.get(key) ?? [];
+      list.push({ slug, fullPath: path.join(dir, fileName), dateStr });
+      grouped.set(key, list);
+    }
   }
 
   if (grouped.size === 0) {
@@ -440,7 +450,7 @@ export function parseMmdvmLogDirectory(
     };
 
     for (const fileInfo of recentFiles) {
-      const fullPath = path.join(logDir, fileInfo.fileName);
+      const fullPath = fileInfo.fullPath;
       let rawText: string;
       try {
         rawText = readTailText(fullPath);

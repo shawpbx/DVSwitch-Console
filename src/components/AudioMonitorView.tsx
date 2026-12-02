@@ -984,10 +984,10 @@ export function AudioMonitorView({
               {viewMode === 'single'
                 ? activeBridge.mode === 'STFU'
                   ? `journalctl -u stfu@${getBridgeInstanceSlug(activeBridge)}.service`
-                  : `/var/log/mmdvm/MMDVM_Bridge_${getBridgeInstanceSlug(activeBridge)}-*.log`
+                  : `/opt/dvswitch/instances/${getBridgeInstanceSlug(activeBridge)}/logs/MMDVM_Bridge_${getBridgeInstanceSlug(activeBridge)}-*.log`
                 : bridges.some((b) => b.mode === 'STFU')
-                ? '/var/log/mmdvm/MMDVM_Bridge*.log · journalctl -u stfu@*'
-                : '/var/log/mmdvm/MMDVM_Bridge*.log'}{' '}
+                ? '/opt/dvswitch/instances/<slug>/logs/MMDVM_Bridge*.log · journalctl -u stfu@*'
+                : '/opt/dvswitch/instances/<slug>/logs/MMDVM_Bridge*.log'}{' '}
               · Last 10 lines
             </p>
           </div>

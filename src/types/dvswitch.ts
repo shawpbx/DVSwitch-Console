@@ -258,7 +258,15 @@ export type AslRxChannelType =
   | 'dahdi-pseudo'
   | 'simpleusb'
   | 'simpleusb-allscan'
+  | 'simpleusb-cmedia'
   | 'usbradio';
+
+export type SimpleUsbChipModel =
+  | 'CM108'
+  | 'CM108AH'
+  | 'CM108B'
+  | 'CM119A'
+  | 'CM119B';
 
 export type AslDuplexMode = 0 | 1 | 2 | 3 | 4;
 
@@ -289,6 +297,8 @@ export interface EchoLinkConfig {
 export interface SimpleUsbNodeSettings {
   devstr: string;
   soundCardLabel?: string;
+  chipModel?: SimpleUsbChipModel;
+  operatingMode?: 'simplex' | 'duplex';
   hdwtype: number;
   rxboost: boolean;
   carrierfrom: 'no' | 'usb' | 'usbinvert' | 'vox';
@@ -336,6 +346,96 @@ export interface AllStarNodeConfig {
   statpostEnabled: boolean;
   statpostUrl: string;
   startupMacro?: string;
+  managedByBridgeId?: string;
+}
+
+export interface AslConnectedPeer {
+  nodeNumber: string;
+  ipAddress?: string;
+  direction: 'IN' | 'OUT' | 'LOCAL' | 'UNKNOWN';
+  mode: string;
+  elapsed: string;
+  isKeyed: boolean;
+  linkType?: 'AllStar' | 'EchoLink' | 'USRP' | 'Private';
+  rawLine?: string;
+}
+
+export interface AslNodeConnectionStatus {
+  nodeNumber: string;
+  label: string;
+  isPrivate: boolean;
+  rxChannel: AslRxChannelType;
+  bridgeId?: string;
+  bridgeName?: string;
+  bridgeSlug?: string;
+  bridgeEnabled?: boolean;
+  startupMacro?: string;
+  connectedNodes: AslConnectedPeer[];
+  queryError?: string;
+  rawOutput?: string;
+}
+
+export interface AslConnectionsResponse {
+  available: boolean;
+  polledAt: string;
+  nodes: AslNodeConnectionStatus[];
+  message?: string;
+  error?: string;
+}
+
+export type Qx18bPttMode = 'hid-evdev' | 'hidraw' | 'cm108-gpio' | 'vox';
+
+export interface Qx18bConfig {
+  enabled: boolean;
+  enableAtBoot: boolean;
+  targetType: 'asl-usrp' | 'analog-bridge' | 'custom';
+  targetNodeNumber: string;
+  targetBridgeId?: string;
+  usrpHost: string;
+  usrpTxPort: number; // Client sends audio to this remote/local port
+  usrpRxPort: number; // Client listens for audio on this port
+  callsign: string;
+  dmrId: string;
+  alsaInputDevice: string;
+  alsaOutputDevice: string;
+  pyAudioInIndex: number;
+  pyAudioOutIndex: number;
+  sampleRate: 8000 | 16000 | 48000;
+  txGain: number; // 0.1 - 3.0
+  rxGain: number; // 0.1 - 3.0
+  pttMode: Qx18bPttMode;
+  hidDevicePath: string;
+  pttKeyCode: string;
+  invertPtt: boolean;
+  voxThreshold: number;
+  txTimeoutSec: number;
+  hangTimeMs: number;
+  defaultMode: DigitalMode;
+  defaultTalkgroup: string;
+}
+
+export interface Qx18bAudioDevice {
+  alsaId: string;
+  card: number;
+  device: number;
+  name: string;
+  direction: 'input' | 'output' | 'duplex';
+  isLikelyQx18b?: boolean;
+}
+
+export interface Qx18bInputDevice {
+  path: string;
+  name: string;
+  type: 'evdev' | 'hidraw';
+  isLikelyQx18b?: boolean;
+}
+
+export interface Qx18bDevicesResponse {
+  available: boolean;
+  audioInputs: Qx18bAudioDevice[];
+  audioOutputs: Qx18bAudioDevice[];
+  inputDevices: Qx18bInputDevice[];
+  message: string;
 }
 
 export interface RemoteAslNodeEntry {
@@ -583,6 +683,7 @@ export interface ConsoleSnapshot {
   allmon3: Allmon3Config;
   sa818: Sa818Config;
   sa818Radios: Sa818RadioConfig[];
+  qx18b: Qx18bConfig;
   analogReflector: AnalogReflectorConfig;
   p25Reflector: P25ReflectorConfig;
   ysfReflector: YsfReflectorConfig;

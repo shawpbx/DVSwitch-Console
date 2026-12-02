@@ -29,11 +29,13 @@ import type {
   DeployConfigResult,
   EchoLinkAnnounceMode,
   RemoteAslNodeEntry,
+  SimpleUsbChipModel,
   SimpleUsbNodeSettings,
   StationIdentity,
 } from '../types/dvswitch';
 import {
   DEFAULT_ALLSCAN_UCI_SIMPLEUSB,
+  DEFAULT_CMEDIA_SIMPLEUSB,
   DEFAULT_SHARI_SIMPLEUSB,
   detectAslUsrpPortConflicts,
   generateAslRemoteNodesConf,
@@ -42,14 +44,18 @@ import {
   getAslNodeFileName,
   isSimpleUsbChannel,
   normalizeSimpleUsbSettings,
+  SIMPLEUSB_CHIP_PRESETS,
   suggestNextFreeUsrpPorts,
 } from '../lib/generators';
 import { authFetch } from '../lib/auth';
+
+export type AslConfigSection = 'nodes' | 'echolink' | 'remote-lan';
 
 interface AslConfigViewProps {
   station: StationIdentity;
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
+  activeSection?: AslConfigSection;
   autoAddNodeTrigger?: number;
   onSaveAllStar: (config: AllStarConfig) => Promise<{ ok: boolean; error?: string }>;
   onDeployAllStar: (restartAsterisk?: boolean) => Promise<DeployConfigResult | null>;
@@ -80,10 +86,11 @@ const DUPLEX_OPTIONS: { value: AslDuplexMode; label: string }[] = [
 ];
 
 const RX_CHANNEL_OPTIONS: { value: AslRxChannelType; label: string }[] = [
-  { value: 'usrp', label: 'USRP (DVSwitch Analog_Bridge Loopback)' },
-  { value: 'dahdi-pseudo', label: 'DAHDI/pseudo (Hub / Audio-less Node)' },
+  { value: 'simpleusb-cmedia', label: 'SimpleUSB (CM108 / CM108AH / CM108B / CM119A / CM119B)' },
   { value: 'simpleusb', label: 'SimpleUSB (SHARI Node)' },
   { value: 'simpleusb-allscan', label: 'SimpleUSB (AllScan UCI Node)' },
+  { value: 'usrp', label: 'USRP (DVSwitch Analog_Bridge Loopback)' },
+  { value: 'dahdi-pseudo', label: 'DAHDI/pseudo (Hub / Audio-less Node)' },
   { value: 'usbradio', label: 'USBRadio (DSP Squelch / CTCSS)' },
 ];
 
@@ -96,6 +103,13 @@ const EANN_OPTIONS: { value: EchoLinkAnnounceMode; label: string }[] = [
 function rxChannelShortLabel(node: AllStarNodeConfig): string {
   if (node.rxChannel === 'usrp') {
     return `USRP ${node.usrpTxPort ?? 34001}/${node.usrpRxPort ?? 32001}`;
+  }
+  if (node.rxChannel === 'simpleusb-cmedia') {
+    const chip = node.simpleusb?.chipModel || 'CM108';
+    const mode = node.simpleusb?.operatingMode === 'duplex' || Boolean(node.simpleusb?.duplex) ? 'Duplex' : 'Simplex';
+    return node.simpleusb?.devstr
+      ? `SimpleUSB ${chip} ${mode} (${node.simpleusb.devstr})`
+      : `SimpleUSB ${chip} (${mode})`;
   }
   if (node.rxChannel === 'simpleusb') {
     return node.simpleusb?.devstr
@@ -142,6 +156,7 @@ export function AslConfigView({
   station,
   bridges,
   allstar,
+  activeSection = 'nodes',
   autoAddNodeTrigger = 0,
   onSaveAllStar,
   onDeployAllStar,
@@ -247,10 +262,23 @@ export function AslConfigView({
     [draft, normalizedInitial]
   );
 
+  const existingPrivateNumbers = useMemo(() => {
+    const set = new Set<string>();
+    for (const n of getAllStarNodes(allstar)) {
+      const clean = n.nodeNumber.replace(/\D/g, '').trim();
+      const numeric = clean ? Number(clean) : 0;
+      if (clean && Number.isInteger(numeric) && numeric > 0 && numeric < 2000) {
+        set.add(String(numeric));
+      }
+    }
+    return set;
+  }, [allstar]);
+
   const nodeValidation = useMemo(() => {
     const counts = new Map<string, number>();
     const emptyIds = new Set<string>();
     const zeroIds = new Set<string>();
+    const disallowedPrivateIds = new Set<string>();
     const missingPublicPasswordIds = new Set<string>();
     for (const n of nodes) {
       const clean = n.nodeNumber.replace(/\D/g, '').trim();
@@ -262,6 +290,9 @@ export function AslConfigView({
       } else {
         const canonical = String(numeric);
         counts.set(canonical, (counts.get(canonical) ?? 0) + 1);
+        if (numeric < 2000 && !existingPrivateNumbers.has(canonical)) {
+          disallowedPrivateIds.add(n.id);
+        }
         if (numeric >= 2000 && !n.nodePassword.trim()) {
           missingPublicPasswordIds.add(n.id);
         }
@@ -278,8 +309,16 @@ export function AslConfigView({
     }
     if (zeroIds.size > 0) {
       messages.push(
-        'Default node number 0000 must be changed to a private node (0001–1999) or your registered public AllStarLink node (2000+) before saving.'
+        'Enter your registered public AllStarLink node number (2000+) before saving. Private nodes (1001–1899) are managed automatically in Analog_Bridge.'
       );
+    }
+    for (const n of nodes) {
+      if (disallowedPrivateIds.has(n.id)) {
+        const clean = n.nodeNumber.replace(/\D/g, '').trim();
+        messages.push(
+          `Private node ${clean} (0001–1999) cannot be manually configured in ASL Configuration. Private USRP nodes (1001–1899) are created automatically when adding an Analog_Bridge instance.`
+        );
+      }
     }
     for (const dup of duplicateNumbers) {
       messages.push(
@@ -306,13 +345,14 @@ export function AslConfigView({
     return {
       emptyIds,
       zeroIds,
+      disallowedPrivateIds,
       missingPublicPasswordIds,
       duplicateNumbers,
       managerSecretInvalid,
       messages,
       hasErrors: messages.length > 0,
     };
-  }, [nodes, draft.managerAdminSecret]);
+  }, [nodes, draft.managerAdminSecret, existingPrivateNumbers]);
 
   const usrpConflicts = useMemo(
     () => detectAslUsrpPortConflicts(bridges, nodes),
@@ -496,8 +536,11 @@ export function AslConfigView({
   };
 
   const isSelectedAllScan = selectedNode.rxChannel === 'simpleusb-allscan';
-  const selectedSimpleUsbProfile: 'shari' | 'allscan-uci' = isSelectedAllScan
+  const isSelectedCmedia = selectedNode.rxChannel === 'simpleusb-cmedia';
+  const selectedSimpleUsbProfile: 'shari' | 'allscan-uci' | 'cmedia' = isSelectedAllScan
     ? 'allscan-uci'
+    : isSelectedCmedia
+    ? 'cmedia'
     : 'shari';
 
   const selectedSimpleUsb = useMemo(
@@ -517,9 +560,41 @@ export function AslConfigView({
     });
   };
 
+  const handleSelectSimpleUsbChip = (chipModel: SimpleUsbChipModel) => {
+    const preset = SIMPLEUSB_CHIP_PRESETS[chipModel];
+    updateSelectedSimpleUsb({
+      chipModel,
+      hdwtype: preset.hdwtype,
+      carrierfrom: preset.carrierfrom,
+      invertptt: preset.invertptt,
+      rxmixerset: preset.rxmixerset,
+      txmixaset: preset.txmixaset,
+    });
+  };
+
+  const handleSelectSimpleUsbOperatingMode = (operatingMode: 'simplex' | 'duplex') => {
+    const nextRptDuplex: AslDuplexMode = operatingMode === 'duplex' ? 2 : 1;
+    const nextUsbDuplex = operatingMode === 'duplex';
+    updateSelectedNode({
+      duplex: nextRptDuplex,
+      simpleusb: normalizeSimpleUsbSettings(
+        {
+          ...selectedSimpleUsb,
+          operatingMode,
+          duplex: nextUsbDuplex,
+        },
+        selectedSimpleUsbProfile
+      ),
+    });
+  };
+
   const handleSelectSoundCard = (card: AslSoundCard) => {
     const label = [card.usbId, card.description].filter(Boolean).join(' ').trim();
-    const targetRx: AslRxChannelType = isSelectedAllScan ? 'simpleusb-allscan' : 'simpleusb';
+    const targetRx: AslRxChannelType = isSelectedAllScan
+      ? 'simpleusb-allscan'
+      : isSelectedCmedia
+      ? 'simpleusb-cmedia'
+      : 'simpleusb';
     updateSelectedNode({
       rxChannel: targetRx,
       simpleusb: normalizeSimpleUsbSettings(
@@ -534,11 +609,19 @@ export function AslConfigView({
   };
 
   const handleResetSimpleUsbDefaults = () => {
-    const defaults = isSelectedAllScan ? DEFAULT_ALLSCAN_UCI_SIMPLEUSB : DEFAULT_SHARI_SIMPLEUSB;
-    const targetRx: AslRxChannelType = isSelectedAllScan ? 'simpleusb-allscan' : 'simpleusb';
+    const defaults = isSelectedAllScan
+      ? DEFAULT_ALLSCAN_UCI_SIMPLEUSB
+      : isSelectedCmedia
+      ? DEFAULT_CMEDIA_SIMPLEUSB
+      : DEFAULT_SHARI_SIMPLEUSB;
+    const targetRx: AslRxChannelType = isSelectedAllScan
+      ? 'simpleusb-allscan'
+      : isSelectedCmedia
+      ? 'simpleusb-cmedia'
+      : 'simpleusb';
     updateSelectedNode({
       rxChannel: targetRx,
-      duplex: 1,
+      duplex: defaults.duplex ? 2 : 1,
       simpleusb: {
         ...defaults,
         devstr: selectedSimpleUsb.devstr,
@@ -549,7 +632,6 @@ export function AslConfigView({
 
   const handleRxChannelChange = (nextChannel: AslRxChannelType) => {
     if (nextChannel === 'usrp') {
-      // Check whether the node's current USRP ports collide or are unset; if so, auto-suggest free non-conflicting ports
       const currentTx = selectedNode.usrpTxPort;
       const currentRx = selectedNode.usrpRxPort;
       const candidateNode: AllStarNodeConfig = {
@@ -573,10 +655,23 @@ export function AslConfigView({
         });
         return;
       }
-    } else if (nextChannel === 'simpleusb' || nextChannel === 'simpleusb-allscan') {
-      const targetProfile = nextChannel === 'simpleusb-allscan' ? 'allscan-uci' : 'shari';
+    } else if (
+      nextChannel === 'simpleusb' ||
+      nextChannel === 'simpleusb-allscan' ||
+      nextChannel === 'simpleusb-cmedia'
+    ) {
+      const targetProfile =
+        nextChannel === 'simpleusb-allscan'
+          ? 'allscan-uci'
+          : nextChannel === 'simpleusb-cmedia'
+          ? 'cmedia'
+          : 'shari';
       const baseDefaults =
-        nextChannel === 'simpleusb-allscan' ? DEFAULT_ALLSCAN_UCI_SIMPLEUSB : DEFAULT_SHARI_SIMPLEUSB;
+        nextChannel === 'simpleusb-allscan'
+          ? DEFAULT_ALLSCAN_UCI_SIMPLEUSB
+          : nextChannel === 'simpleusb-cmedia'
+          ? DEFAULT_CMEDIA_SIMPLEUSB
+          : DEFAULT_SHARI_SIMPLEUSB;
       const switchingBetweenProfiles =
         isSimpleUsbChannel(selectedNode.rxChannel) && selectedNode.rxChannel !== nextChannel;
       const nextUsb =
@@ -589,6 +684,7 @@ export function AslConfigView({
             };
       updateSelectedNode({
         rxChannel: nextChannel,
+        duplex: nextUsb.duplex ? 2 : 1,
         simpleusb: nextUsb,
       });
       if (!soundCardsScanned && !scanningSoundCards) {
@@ -604,15 +700,16 @@ export function AslConfigView({
     const newId = `asl-node-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const newNode: AllStarNodeConfig = {
       id: newId,
-      label: 'New ASL Node',
-      nodeNumber: '0000',
+      label: 'Public ASL3 Node',
+      nodeNumber: '',
       nodePassword: '',
       registrationServer: selectedNode.registrationServer || 'register.allstarlink.org',
-      enableHttpRegistration: false,
-      rxChannel: 'usrp',
+      enableHttpRegistration: true,
+      rxChannel: 'simpleusb-cmedia',
       usrpTxPort: freePorts.usrpTxPort,
       usrpRxPort: freePorts.usrpRxPort,
-      duplex: 0,
+      simpleusb: { ...DEFAULT_CMEDIA_SIMPLEUSB },
+      duplex: 1,
       idRecording: `|i${station.callsign}/R`,
       idTimeSec: 540,
       politeIdMs: 30000,
@@ -716,12 +813,27 @@ export function AslConfigView({
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-md border border-[#222B38] bg-[#11161D] px-5 py-4">
         <div>
           <h2 className="text-sm font-semibold text-[#EEF2F6]">
-            AllStarLink 3 (ASL3) &amp; EchoLink Configuration
+            {activeSection === 'echolink'
+              ? 'EchoLink Integration (chan_echolink.so)'
+              : activeSection === 'remote-lan'
+              ? 'Remote / LAN Nodes (/etc/asterisk/rpt.d/nodes.conf)'
+              : 'AllStarLink 3 (ASL3) Node & SimpleUSB Configuration'}
           </h2>
           <p className="mt-0.5 text-xs text-[#94A3B8]">
-            Manage one or more local ASL3 nodes, USRP loopback ports, HTTP registration, IAX2 port, and EchoLink (
-            <span className="font-mono text-[#CBD5E1]">chan_echolink.so</span>) in{' '}
-            <span className="font-mono text-[#CBD5E1]">/etc/asterisk/</span>
+            {activeSection === 'echolink' ? (
+              <>
+                Configure <span className="font-mono text-[#CBD5E1]">/etc/asterisk/echolink.conf</span> and link your EchoLink sysop station into a local ASL3 node
+              </>
+            ) : activeSection === 'remote-lan' ? (
+              <>
+                Map remote or local LAN AllStarLink nodes inside <span className="font-mono text-[#CBD5E1]">/etc/asterisk/rpt.d/nodes.conf</span>
+              </>
+            ) : (
+              <>
+                Configure public ASL3 nodes (2000+), SimpleUSB (CM108 / CM108AH / CM108B / CM119A / CM119B, SHARI, AllScan UCI), and IAX2/AMI settings in{' '}
+                <span className="font-mono text-[#CBD5E1]">/etc/asterisk/</span>
+              </>
+            )}
           </p>
         </div>
 
@@ -832,7 +944,7 @@ export function AslConfigView({
         </div>
       )}
 
-      {/* Configured ASL3 Nodes Directory + Global IAX2 Port */}
+      {activeSection === 'nodes' && (
       <section className="rounded-md border border-[#222B38] bg-[#11161D]">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
           <div className="flex items-center gap-2">
@@ -842,7 +954,7 @@ export function AslConfigView({
                 Configured AllStarLink 3 Nodes ({nodes.length})
               </h3>
               <p className="text-xs text-[#94A3B8]">
-                Select a node to edit its channel driver, USRP ports, and registration, or add additional nodes on this host
+                Manage public ASL3 nodes (2000+) and SimpleUSB radio interfaces. Private USRP nodes (1001–1899) are automatically created and managed during Analog_Bridge setup.
               </p>
             </div>
           </div>
@@ -854,7 +966,7 @@ export function AslConfigView({
               className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>Add Node</span>
+              <span>Add Public Node</span>
             </button>
           </div>
         </div>
@@ -1035,10 +1147,12 @@ export function AslConfigView({
           </table>
         </div>
       </section>
+      )}
 
-      {/* Full-Width Selected Node + EchoLink Configuration Form */}
+      {/* Full-Width Selected Node / Remote-LAN / EchoLink Configuration Form */}
       <form onSubmit={handleSave} className="space-y-6">
         {/* Card 1: Selected AllStarLink 3 Node Configuration */}
+        {activeSection === 'nodes' && (
         <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E2734] pb-3.5">
             <div className="flex items-center gap-2">
@@ -1081,12 +1195,13 @@ export function AslConfigView({
                         : selectedNode.enableHttpRegistration,
                   });
                 }}
-                placeholder="0001–1999 (private) or 2000+ (public)"
-                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                placeholder="Public node # (2000+)"
+                readOnly={selectedNodeClass.kind === 'private' && existingPrivateNumbers.has(String(selectedNodeClass.numeric))}
+                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none read-only:opacity-65"
               />
               <p
                 className={`mt-1 text-[11px] ${
-                  selectedNodeClass.kind === 'placeholder'
+                  selectedNodeClass.kind === 'placeholder' || nodeValidation.disallowedPrivateIds.has(selectedNode.id)
                     ? 'text-[#FCA5A5]'
                     : selectedNodeClass.kind === 'private'
                     ? 'text-[#94A3B8]'
@@ -1094,9 +1209,11 @@ export function AslConfigView({
                 }`}
               >
                 {selectedNodeClass.kind === 'placeholder'
-                  ? 'Placeholder 0000: enter 0001–1999 (private) or 2000+ (public ASL node).'
+                  ? 'Enter your public AllStarLink node number (2000+). Private nodes (1001–1899) are managed automatically in Analog_Bridge.'
+                  : nodeValidation.disallowedPrivateIds.has(selectedNode.id)
+                  ? 'Private nodes (0001–1999) cannot be manually added here — configure them when creating an Analog_Bridge.'
                   : selectedNodeClass.kind === 'private'
-                  ? 'Private node (0001–1999): local only, no AllStarLink server verification required.'
+                  ? 'Analog_Bridge managed private node — ASL registration & status reporting (statpost) are automatically disabled.'
                   : 'Public node (2000+): verified against AllStarLink registration server before saving.'}
               </p>
             </div>
@@ -1251,7 +1368,7 @@ export function AslConfigView({
             </div>
           )}
 
-          {/* SimpleUSB (SHARI or AllScan UCI Node) Sound Card & simpleusb.conf Assignment */}
+          {/* SimpleUSB (C-Media CM108/CM119, SHARI, or AllScan UCI) Sound Card & simpleusb.conf Assignment */}
           {isSimpleUsbChannel(selectedNode.rxChannel) && (
             <div className="rounded-md border border-[#1E2734] bg-[#0B0F14]/80 p-4 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1259,16 +1376,18 @@ export function AslConfigView({
                   <Usb className="h-4 w-4 text-[#38BDF8]" />
                   <div>
                     <div className="text-xs font-semibold text-[#EEF2F6]">
-                      {isSelectedAllScan
+                      {isSelectedCmedia
+                        ? `SimpleUSB (${selectedSimpleUsb.chipModel || 'CM108'} USB Audio Interface) — Simplex & Duplex`
+                        : isSelectedAllScan
                         ? 'SimpleUSB (AllScan UCI Node) — USB Sound Card & simpleusb.conf'
                         : 'SimpleUSB (SHARI Node) — USB Sound Card & simpleusb.conf'}
                     </div>
                     <div className="mt-0.5 text-[11px] text-[#94A3B8]">
-                      Detect attached USB audio interfaces with{' '}
+                      Detect attached C-Media USB audio interfaces with{' '}
                       <span className="font-mono text-[#CBD5E1]">asl-find-sound</span> and bind the
                       selected card to node{' '}
                       <span className="font-mono text-[#CBD5E1]">
-                        {selectedNode.nodeNumber || '1999'}
+                        {selectedNode.nodeNumber || '2000'}
                       </span>{' '}
                       in <span className="font-mono text-[#CBD5E1]">rpt.conf</span> and{' '}
                       <span className="font-mono text-[#CBD5E1]">/etc/asterisk/simpleusb.conf</span>
@@ -1283,7 +1402,13 @@ export function AslConfigView({
                     className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
                   >
                     <RotateCcw className="h-3 w-3" />
-                    <span>{isSelectedAllScan ? 'AllScan UCI Defaults' : 'SHARI Defaults'}</span>
+                    <span>
+                      {isSelectedCmedia
+                        ? 'CM108/CM119 Defaults'
+                        : isSelectedAllScan
+                        ? 'AllScan UCI Defaults'
+                        : 'SHARI Defaults'}
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -1296,6 +1421,64 @@ export function AslConfigView({
                       {scanningSoundCards ? 'Scanning...' : 'Scan USB Sound Cards (asl-find-sound)'}
                     </span>
                   </button>
+                </div>
+              </div>
+
+              {/* C-Media Chipset Model & Simplex / Duplex Selector */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 rounded-md border border-[#1E2734] bg-[#11161D] p-3">
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">
+                    SimpleUSB Chipset Model (C-Media)
+                  </label>
+                  <select
+                    value={selectedSimpleUsb.chipModel ?? 'CM108'}
+                    onChange={(e) => handleSelectSimpleUsbChip(e.target.value as SimpleUsbChipModel)}
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    {(Object.keys(SIMPLEUSB_CHIP_PRESETS) as SimpleUsbChipModel[]).map((chip) => (
+                      <option key={chip} value={chip}>
+                        {SIMPLEUSB_CHIP_PRESETS[chip].label}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="mt-1 text-[10px] text-[#64748B]">
+                    {SIMPLEUSB_CHIP_PRESETS[selectedSimpleUsb.chipModel ?? 'CM108'].notes}
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">
+                    Radio Node Operating Mode (Simplex / Duplex)
+                  </label>
+                  <div className="mt-1 grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSelectSimpleUsbOperatingMode('simplex')}
+                      className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                        (selectedSimpleUsb.operatingMode ?? (selectedSimpleUsb.duplex ? 'duplex' : 'simplex')) === 'simplex'
+                          ? 'border-[#38BDF8] bg-[#17202D] text-[#38BDF8]'
+                          : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8] hover:text-[#EEF2F6]'
+                      }`}
+                    >
+                      Simplex Node
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectSimpleUsbOperatingMode('duplex')}
+                      className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                        (selectedSimpleUsb.operatingMode ?? (selectedSimpleUsb.duplex ? 'duplex' : 'simplex')) === 'duplex'
+                          ? 'border-[#38BDF8] bg-[#17202D] text-[#38BDF8]'
+                          : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8] hover:text-[#EEF2F6]'
+                      }`}
+                    >
+                      Duplex / Repeater
+                    </button>
+                  </div>
+                  <p className="mt-1 text-[10px] text-[#64748B]">
+                    {(selectedSimpleUsb.operatingMode ?? (selectedSimpleUsb.duplex ? 'duplex' : 'simplex')) === 'duplex'
+                      ? 'Sets rpt.conf duplex=2 & simpleusb.conf duplex=1 (full-duplex repeater / simultaneous TX+RX).'
+                      : 'Sets rpt.conf duplex=1 & simpleusb.conf duplex=0 (half-duplex simplex hotspot / transceiver).'}
+                  </p>
                 </div>
               </div>
 
@@ -1799,23 +1982,30 @@ export function AslConfigView({
             <label className="inline-flex items-center gap-2.5 text-xs text-[#CBD5E1] cursor-pointer">
               <input
                 type="checkbox"
-                checked={selectedNode.statpostEnabled}
+                checked={selectedNodeClass.kind === 'private' ? false : selectedNode.statpostEnabled}
+                disabled={selectedNodeClass.kind === 'private'}
                 onChange={(e) => updateSelectedNode({ statpostEnabled: e.target.checked })}
-                className="h-3.5 w-3.5 accent-[#0284C7]"
+                className="h-3.5 w-3.5 accent-[#0284C7] disabled:opacity-40"
               />
-              <span>Report node status to AllStarLink Stats (statpost)</span>
+              <span>
+                {selectedNodeClass.kind === 'private'
+                  ? 'Status reporting (statpost) disabled for private nodes'
+                  : 'Report node status to AllStarLink Stats (statpost)'}
+              </span>
             </label>
             <input
               type="text"
               value={selectedNode.statpostUrl}
-              disabled={!selectedNode.statpostEnabled}
+              disabled={selectedNodeClass.kind === 'private' || !selectedNode.statpostEnabled}
               onChange={(e) => updateSelectedNode({ statpostUrl: e.target.value })}
               className="w-full sm:w-72 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-[11px] text-[#CBD5E1] disabled:opacity-40 focus:border-[#38BDF8] focus:outline-none"
             />
           </div>
         </section>
+        )}
 
         {/* Card 1B: Remote / LAN AllStarLink [nodes] (/etc/asterisk/rpt.d/nodes.conf) */}
+        {activeSection === 'remote-lan' && (
         <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2734] pb-3.5">
             <div className="flex items-center gap-2">
@@ -1968,8 +2158,10 @@ export function AslConfigView({
             </pre>
           </div>
         </section>
+        )}
 
         {/* Card 2: EchoLink Integration (chan_echolink.so) */}
+        {activeSection === 'echolink' && (
         <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2734] pb-3.5">
             <div className="flex items-center gap-2">
@@ -2286,8 +2478,10 @@ export function AslConfigView({
             </div>
           </div>
         </section>
+        )}
       </form>
 
+      {activeSection === 'echolink' && (
       <div className="rounded-md border border-[#222B38] bg-[#11161D] p-4 space-y-2">
         <div className="text-xs font-semibold text-[#EEF2F6]">
           Verify EchoLink &amp; ASL3 in Asterisk CLI
@@ -2298,6 +2492,7 @@ sudo asterisk -rx "echolink dbdump" | head -n 10
 sudo asterisk -rx "rpt nodes ${selectedNode.nodeNumber || '1999'}"`}
         </pre>
       </div>
+      )}
     </div>
   );
 }
