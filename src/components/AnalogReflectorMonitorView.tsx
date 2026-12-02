@@ -1836,73 +1836,6 @@ export function AnalogReflectorMonitorView({
         </div>
       </section>
 
-      {/* Signal Path Pipeline Strip (Audio Monitor Template) */}
-      <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5">
-        <div className="mb-3 flex items-baseline justify-between">
-          <h3 className="text-sm font-semibold text-[#EEF2F6]">Digital Voice Signal Path</h3>
-          <span className="font-mono text-xs text-[#94A3B8] tabular-nums">
-            DMR ID {config.dmrID || station.dmrId} · Auto-Mute {config.autoMute ? 'On' : 'Off'}
-          </span>
-        </div>
-
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-9 items-center">
-          <div className="md:col-span-2 border-t border-[#222B38] pt-2.5 md:border-t-0 md:pt-0">
-            <div className="text-xs text-[#94A3B8]">1. Analog_Reflector</div>
-            <div className="mt-1 font-mono text-xs text-[#EEF2F6] truncate">
-              {config.nodeName || station.callsign}
-            </div>
-            <div className="mt-0.5 font-mono text-[11px] text-[#64748B] tabular-nums">
-              WS {config.wsPort || '28888'} · Mobile {config.mobilePort || '12345'}
-            </div>
-          </div>
-
-          <div className="hidden md:flex justify-center text-[#475569]">
-            <ArrowRight className="h-4 w-4" />
-          </div>
-
-          <div className="md:col-span-2 border-t border-[#222B38] pt-2.5 md:border-t-0 md:pt-0">
-            <div className="text-xs text-[#94A3B8]">2. USRP Audio Bus</div>
-            <div className="mt-1 font-mono text-xs text-[#EEF2F6] tabular-nums">
-              TX {effectiveUsrpTx} / RX {effectiveUsrpRx}
-            </div>
-            <div className="mt-0.5 font-mono text-[11px] text-[#64748B]">
-              {config.abAddress || '127.0.0.1'} · 8 kHz PCM
-            </div>
-          </div>
-
-          <div className="hidden md:flex justify-center text-[#475569]">
-            <ArrowRight className="h-4 w-4" />
-          </div>
-
-          <div className="md:col-span-1 border-t border-[#222B38] pt-2.5 md:border-t-0 md:pt-0">
-            <div className="text-xs text-[#94A3B8]">3. Mode</div>
-            <div className="mt-1 font-mono text-xs text-[#38BDF8] font-semibold">
-              {activeMode}
-            </div>
-            <div className="mt-0.5 font-mono text-[11px] text-[#64748B] truncate">
-              {matchedBridge ? matchedBridge.vocoderEngine : 'dvswitch.sh'}
-            </div>
-          </div>
-
-          <div className="hidden md:flex justify-center text-[#475569]">
-            <ArrowRight className="h-4 w-4" />
-          </div>
-
-          <div className="md:col-span-2 border-t border-[#222B38] pt-2.5 md:border-t-0 md:pt-0">
-            <div className="text-xs text-[#94A3B8]">4. Tuned Target</div>
-            <div
-              className="mt-1 font-mono text-xs text-[#EEF2F6] truncate"
-              title={activeTalkgroupLabel}
-            >
-              {activeTalkgroupLabel}
-            </div>
-            <div className="mt-0.5 font-mono text-[11px] text-[#64748B] truncate">
-              {matchedBridge ? matchedBridge.masterAddress : activeTalkgroup}
-            </div>
-          </div>
-        </div>
-      </section>
-
       {/* Last Heard / Stream Activity Table (Audio Monitor Template) */}
       <section className="rounded-md border border-[#222B38] bg-[#11161D]">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
@@ -2000,6 +1933,73 @@ export function AnalogReflectorMonitorView({
               )}
             </tbody>
           </table>
+        </div>
+      </section>
+
+      {/* Signal Path Pipeline Strip (Audio Monitor Template) */}
+      <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5">
+        <div className="mb-3 flex items-baseline justify-between">
+          <h3 className="text-sm font-semibold text-[#EEF2F6]">Digital Voice Signal Path</h3>
+          <span className="font-mono text-xs text-[#94A3B8] tabular-nums">
+            DMR ID {config.dmrID || station.dmrId} · Auto-Mute {config.autoMute ? 'On' : 'Off'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-9 items-center">
+          <div className="md:col-span-2 border-t border-[#222B38] pt-2.5 md:border-t-0 md:pt-0">
+            <div className="text-xs text-[#94A3B8]">1. Analog_Reflector</div>
+            <div className="mt-1 font-mono text-xs text-[#EEF2F6] truncate">
+              {config.nodeName || station.callsign}
+            </div>
+            <div className="mt-0.5 font-mono text-[11px] text-[#64748B] tabular-nums">
+              WS {config.wsPort || '28888'} · Mobile {config.mobilePort || '12345'}
+            </div>
+          </div>
+
+          <div className="hidden md:flex justify-center text-[#475569]">
+            <ArrowRight className="h-4 w-4" />
+          </div>
+
+          <div className="md:col-span-2 border-t border-[#222B38] pt-2.5 md:border-t-0 md:pt-0">
+            <div className="text-xs text-[#94A3B8]">2. USRP Audio Bus</div>
+            <div className="mt-1 font-mono text-xs text-[#EEF2F6] tabular-nums">
+              TX {effectiveUsrpTx} / RX {effectiveUsrpRx}
+            </div>
+            <div className="mt-0.5 font-mono text-[11px] text-[#64748B]">
+              {config.abAddress || '127.0.0.1'} · 8 kHz PCM
+            </div>
+          </div>
+
+          <div className="hidden md:flex justify-center text-[#475569]">
+            <ArrowRight className="h-4 w-4" />
+          </div>
+
+          <div className="md:col-span-1 border-t border-[#222B38] pt-2.5 md:border-t-0 md:pt-0">
+            <div className="text-xs text-[#94A3B8]">3. Mode</div>
+            <div className="mt-1 font-mono text-xs text-[#38BDF8] font-semibold">
+              {activeMode}
+            </div>
+            <div className="mt-0.5 font-mono text-[11px] text-[#64748B] truncate">
+              {matchedBridge ? matchedBridge.vocoderEngine : 'dvswitch.sh'}
+            </div>
+          </div>
+
+          <div className="hidden md:flex justify-center text-[#475569]">
+            <ArrowRight className="h-4 w-4" />
+          </div>
+
+          <div className="md:col-span-2 border-t border-[#222B38] pt-2.5 md:border-t-0 md:pt-0">
+            <div className="text-xs text-[#94A3B8]">4. Tuned Target</div>
+            <div
+              className="mt-1 font-mono text-xs text-[#EEF2F6] truncate"
+              title={activeTalkgroupLabel}
+            >
+              {activeTalkgroupLabel}
+            </div>
+            <div className="mt-0.5 font-mono text-[11px] text-[#64748B] truncate">
+              {matchedBridge ? matchedBridge.masterAddress : activeTalkgroup}
+            </div>
+          </div>
         </div>
       </section>
     </div>
