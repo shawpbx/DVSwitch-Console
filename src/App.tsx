@@ -1816,11 +1816,16 @@ export default function App() {
                     heard={snapshot.heard}
                     qx18b={snapshot.qx18b ?? DEFAULT_QX18B_CONFIG}
                     isLiveHost={snapshot.host.mode === 'live-debian'}
+                    tls={snapshot.host.tls}
                     selectedBridgeId={selectedBridgeId}
                     viewMode={monitorViewMode}
                     onSelectBridge={setSelectedBridgeId}
                     onChangeViewMode={setMonitorViewMode}
                     onUpdateBridge={handleUpdateBridge}
+                    onOpenHttpsSettings={() => {
+                      setActiveTab('advanced');
+                      setAdvancedSubTab('installer');
+                    }}
                   />
                 )}
 

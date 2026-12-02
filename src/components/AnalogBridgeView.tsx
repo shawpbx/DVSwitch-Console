@@ -597,7 +597,7 @@ export function AnalogBridgeView({
     const defaultName = `${newInstanceMode} Bridge ${suggestedNode}`;
     const defaultSlug = `${newInstanceMode.toLowerCase()}_${suggestedNode}`;
     setCreateNodeNumber(suggestedNode);
-    setCreateStartupMacro(firstPublicAslNode ? `*73${firstPublicAslNode}` : '');
+    setCreateStartupMacro('');
     setCreateIaxPort(allstar.iaxPort || 4569);
     setCreateName(defaultName);
     setCreateNameTouched(false);

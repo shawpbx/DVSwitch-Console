@@ -7,6 +7,8 @@ import {
   Copy,
   Cpu,
   Download,
+  ExternalLink,
+  Lock,
   Play,
   Plus,
   RefreshCw,
@@ -24,6 +26,7 @@ import type {
   InstallerPackageStatus,
   InstallerRunState,
   StationIdentity,
+  TlsStatusInfo,
 } from '../types/dvswitch';
 import {
   generateDebian13InstallerScript,
@@ -157,6 +160,18 @@ export function InstallerView({
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [portInput, setPortInput] = useState(String(options.webGuiPort));
   const [isEditingPort, setIsEditingPort] = useState(false);
+  const [httpsPortInput, setHttpsPortInput] = useState(String(options.webGuiHttpsPort ?? 8443));
+  const [isEditingHttpsPort, setIsEditingHttpsPort] = useState(false);
+  const [tlsCertPathInput, setTlsCertPathInput] = useState(
+    options.webGuiTlsCertPath ?? '/etc/dvswitch-webgui/ssl/cert.pem'
+  );
+  const [tlsKeyPathInput, setTlsKeyPathInput] = useState(
+    options.webGuiTlsKeyPath ?? '/etc/dvswitch-webgui/ssl/key.pem'
+  );
+  const [showCustomCertPaths, setShowCustomCertPaths] = useState(false);
+  const [tlsStatus, setTlsStatus] = useState<TlsStatusInfo | null>(host.tls ?? null);
+  const [regeneratingCert, setRegeneratingCert] = useState(false);
+  const [tlsMessage, setTlsMessage] = useState<string | null>(null);
   const [iaxPortInput, setIaxPortInput] = useState(String(options.aslIaxPort ?? 4569));
   const [isEditingIaxPort, setIsEditingIaxPort] = useState(false);
 
@@ -196,6 +211,23 @@ export function InstallerView({
       setPortInput(String(options.webGuiPort));
     }
   }, [options.webGuiPort, isEditingPort]);
+
+  useEffect(() => {
+    if (!isEditingHttpsPort) {
+      setHttpsPortInput(String(options.webGuiHttpsPort ?? 8443));
+    }
+  }, [options.webGuiHttpsPort, isEditingHttpsPort]);
+
+  useEffect(() => {
+    setTlsCertPathInput(options.webGuiTlsCertPath ?? '/etc/dvswitch-webgui/ssl/cert.pem');
+    setTlsKeyPathInput(options.webGuiTlsKeyPath ?? '/etc/dvswitch-webgui/ssl/key.pem');
+  }, [options.webGuiTlsCertPath, options.webGuiTlsKeyPath]);
+
+  useEffect(() => {
+    if (host.tls) {
+      setTlsStatus(host.tls);
+    }
+  }, [host.tls]);
 
   useEffect(() => {
     if (!isEditingIaxPort) {
@@ -255,13 +287,29 @@ export function InstallerView({
     parsedIaxPort >= 1 &&
     parsedIaxPort <= 65535;
 
+  const parsedHttpsPort = Number(httpsPortInput);
+  const hasValidHttpsPort =
+    httpsPortInput.length > 0 &&
+    Number.isInteger(parsedHttpsPort) &&
+    parsedHttpsPort >= 1 &&
+    parsedHttpsPort <= 65535;
+
   const effectiveOptions = useMemo(
     () => ({
       ...options,
       webGuiPort: hasValidPort ? parsedPort : options.webGuiPort,
+      webGuiHttpsPort: hasValidHttpsPort ? parsedHttpsPort : options.webGuiHttpsPort ?? 8443,
       aslIaxPort: hasValidIaxPort ? parsedIaxPort : options.aslIaxPort ?? 4569,
     }),
-    [options, hasValidPort, parsedPort, hasValidIaxPort, parsedIaxPort]
+    [
+      options,
+      hasValidPort,
+      parsedPort,
+      hasValidHttpsPort,
+      parsedHttpsPort,
+      hasValidIaxPort,
+      parsedIaxPort,
+    ]
   );
 
   const handlePortChange = (raw: string) => {
@@ -280,6 +328,50 @@ export function InstallerView({
     setPortInput(String(clamped));
     if (clamped !== options.webGuiPort) {
       void onUpdateOptions({ webGuiPort: clamped });
+    }
+  };
+
+  const handleHttpsPortChange = (raw: string) => {
+    const digitsOnly = raw.replace(/\D/g, '').slice(0, 5);
+    setHttpsPortInput(digitsOnly);
+  };
+
+  const commitHttpsPort = () => {
+    setIsEditingHttpsPort(false);
+    const parsed = Number(httpsPortInput);
+    const fallback = options.webGuiHttpsPort ?? 8443;
+    if (httpsPortInput.length === 0 || !Number.isInteger(parsed)) {
+      setHttpsPortInput(String(fallback));
+      return;
+    }
+    const clamped = Math.max(1, Math.min(65535, parsed));
+    setHttpsPortInput(String(clamped));
+    if (clamped !== fallback) {
+      void onUpdateOptions({ webGuiHttpsPort: clamped });
+    }
+  };
+
+  const handleRegenerateTlsCert = async () => {
+    setRegeneratingCert(true);
+    setTlsMessage(null);
+    try {
+      const res = await authFetch('/api/tls/regenerate', { method: 'POST' });
+      const data = (await res.json()) as TlsStatusInfo & { error?: string };
+      if (!res.ok) {
+        setTlsMessage(data.error || 'Failed to regenerate TLS certificate.');
+        return;
+      }
+      setTlsStatus(data);
+      setTlsMessage(
+        data.active
+          ? `Regenerated SAN TLS certificate and hot-reloaded HTTPS on TCP ${data.httpsPort}.`
+          : `Generated self-signed SAN TLS certificate at ${data.certPath}.`
+      );
+      await onRefreshSnapshot();
+    } catch (err) {
+      setTlsMessage((err as Error).message || 'Failed to regenerate TLS certificate.');
+    } finally {
+      setRegeneratingCert(false);
     }
   };
 
@@ -998,26 +1090,210 @@ export function InstallerView({
               </label>
 
               {options.installWebGuiService && (
-                <div className="pl-7">
-                  <label htmlFor="webgui-port" className="block text-xs text-[#94A3B8]">
-                    WebGUI Listen Port (TCP 1–65535)
-                  </label>
-                  <input
-                    id="webgui-port"
-                    type="text"
-                    inputMode="numeric"
-                    value={portInput}
-                    onFocus={() => setIsEditingPort(true)}
-                    onChange={(e) => handlePortChange(e.target.value)}
-                    onBlur={commitPort}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.currentTarget.blur();
-                      }
-                    }}
-                    placeholder="8081"
-                    className="mt-1 w-32 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                  />
+                <div className="pl-7 space-y-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label htmlFor="webgui-port" className="block text-xs text-[#94A3B8]">
+                        HTTP Listen Port (TCP)
+                      </label>
+                      <input
+                        id="webgui-port"
+                        type="text"
+                        inputMode="numeric"
+                        value={portInput}
+                        onFocus={() => setIsEditingPort(true)}
+                        onChange={(e) => handlePortChange(e.target.value)}
+                        onBlur={commitPort}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.currentTarget.blur();
+                          }
+                        }}
+                        placeholder="8081"
+                        className="mt-1 w-32 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                      />
+                    </div>
+
+                    {options.webGuiHttpsEnabled !== false && (
+                      <div>
+                        <label htmlFor="webgui-https-port" className="block text-xs text-[#94A3B8]">
+                          HTTPS Listen Port (TCP)
+                        </label>
+                        <input
+                          id="webgui-https-port"
+                          type="text"
+                          inputMode="numeric"
+                          value={httpsPortInput}
+                          onFocus={() => setIsEditingHttpsPort(true)}
+                          onChange={(e) => handleHttpsPortChange(e.target.value)}
+                          onBlur={commitHttpsPort}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.currentTarget.blur();
+                            }
+                          }}
+                          placeholder="8443"
+                          className="mt-1 w-32 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  {/* HTTPS / TLS Toggle & Certificate Controls */}
+                  <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] p-3 space-y-2.5">
+                    <label className="flex items-start gap-2.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={options.webGuiHttpsEnabled !== false}
+                        onChange={(e) =>
+                          void onUpdateOptions({ webGuiHttpsEnabled: e.target.checked })
+                        }
+                        className="mt-0.5 h-3.5 w-3.5 accent-[#0284C7]"
+                      />
+                      <div className="text-xs">
+                        <div className="flex items-center gap-1.5 font-medium text-[#EEF2F6]">
+                          <Lock className="h-3.5 w-3.5 text-[#22C55E]" />
+                          <span>Enable HTTPS / TLS (Required for Browser Mic &amp; QX18B PTT)</span>
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[#94A3B8]">
+                          Auto-generates a SAN TLS certificate covering this server&apos;s hostname and LAN IPv4 addresses so browsers allow microphone access.
+                        </div>
+                      </div>
+                    </label>
+
+                    {options.webGuiHttpsEnabled !== false && (
+                      <>
+                        <label className="flex items-center gap-2.5 pl-6 text-xs text-[#CBD5E1] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(options.webGuiRedirectHttpToHttps)}
+                            onChange={(e) =>
+                              void onUpdateOptions({ webGuiRedirectHttpToHttps: e.target.checked })
+                            }
+                            className="h-3.5 w-3.5 accent-[#0284C7]"
+                          />
+                          <span>Auto-redirect HTTP ({effectiveOptions.webGuiPort}) → HTTPS ({effectiveOptions.webGuiHttpsPort})</span>
+                        </label>
+
+                        {/* Live Certificate Status */}
+                        <div className="border-t border-[#1E2734] pt-2.5 space-y-2 text-[11px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2 font-mono">
+                            <span className={tlsStatus?.active ? 'text-[#22C55E]' : 'text-[#94A3B8]'}>
+                              {tlsStatus?.active
+                                ? `HTTPS Active · TCP ${tlsStatus.httpsPort}`
+                                : `HTTPS Ready · TCP ${effectiveOptions.webGuiHttpsPort} (starts in production)`}
+                            </span>
+                            {tlsStatus?.validTo && (
+                              <span className="text-[#64748B]">
+                                Valid until {new Date(tlsStatus.validTo).toLocaleDateString()}
+                              </span>
+                            )}
+                          </div>
+
+                          {tlsStatus?.sans && tlsStatus.sans.length > 0 && (
+                            <div className="font-mono text-[10.5px] text-[#64748B] truncate" title={tlsStatus.sans.join(', ')}>
+                              SANs: {tlsStatus.sans.join(', ')}
+                            </div>
+                          )}
+
+                          {tlsStatus?.error && (
+                            <div className="rounded border border-[#DC2626]/40 bg-[#261114] px-2.5 py-1.5 text-[#FCA5A5]">
+                              {tlsStatus.error}
+                            </div>
+                          )}
+
+                          {tlsMessage && (
+                            <div className="rounded border border-[#22C55E]/30 bg-[#0D2118] px-2.5 py-1.5 text-[#BBF7D0]">
+                              {tlsMessage}
+                            </div>
+                          )}
+
+                          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                            {tlsStatus?.active && typeof window !== 'undefined' && (
+                              <a
+                                href={`https://${window.location.hostname}${tlsStatus.httpsPort === 443 ? '' : `:${tlsStatus.httpsPort}`}${window.location.pathname}`}
+                                className="inline-flex items-center gap-1 rounded border border-[#22C55E]/50 bg-[#0D2116] px-2.5 py-1 text-[11px] font-medium text-[#86EFAC] hover:border-[#22C55E]"
+                              >
+                                <Lock className="h-3 w-3" />
+                                <span>Open HTTPS Console</span>
+                                <ExternalLink className="h-2.5 w-2.5" />
+                              </a>
+                            )}
+                            <button
+                              type="button"
+                              disabled={regeneratingCert}
+                              onClick={() => void handleRegenerateTlsCert()}
+                              className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] disabled:opacity-40 cursor-pointer"
+                            >
+                              <RefreshCw className={`h-3 w-3 ${regeneratingCert ? 'animate-spin text-[#38BDF8]' : ''}`} />
+                              <span>{regeneratingCert ? 'Generating...' : 'Regenerate Self-Signed Cert'}</span>
+                            </button>
+                            {tlsStatus?.certExists && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void downloadAuthenticatedFile(
+                                    '/api/tls/certificate',
+                                    'dvswitch-console-cert.pem'
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                              >
+                                <Download className="h-3 w-3" />
+                                <span>Download Cert (.pem)</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setShowCustomCertPaths((v) => !v)}
+                              className="text-[11px] text-[#38BDF8] hover:underline cursor-pointer"
+                            >
+                              {showCustomCertPaths ? 'Hide Custom Cert Paths' : 'Custom / Let’s Encrypt Paths'}
+                            </button>
+                          </div>
+
+                          {showCustomCertPaths && (
+                            <div className="space-y-2 border-t border-[#1E2734] pt-2.5">
+                              <div>
+                                <label className="block text-[11px] text-[#94A3B8]">
+                                  TLS Certificate Path (fullchain.pem / cert.pem)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={tlsCertPathInput}
+                                  onChange={(e) => setTlsCertPathInput(e.target.value)}
+                                  onBlur={() => {
+                                    if (tlsCertPathInput.trim() && tlsCertPathInput.trim() !== options.webGuiTlsCertPath) {
+                                      void onUpdateOptions({ webGuiTlsCertPath: tlsCertPathInput.trim() });
+                                    }
+                                  }}
+                                  placeholder="/etc/dvswitch-webgui/ssl/cert.pem"
+                                  className="mt-1 w-full rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-[11px] text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] text-[#94A3B8]">
+                                  TLS Private Key Path (privkey.pem / key.pem)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={tlsKeyPathInput}
+                                  onChange={(e) => setTlsKeyPathInput(e.target.value)}
+                                  onBlur={() => {
+                                    if (tlsKeyPathInput.trim() && tlsKeyPathInput.trim() !== options.webGuiTlsKeyPath) {
+                                      void onUpdateOptions({ webGuiTlsKeyPath: tlsKeyPathInput.trim() });
+                                    }
+                                  }}
+                                  placeholder="/etc/dvswitch-webgui/ssl/key.pem"
+                                  className="mt-1 w-full rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-[11px] text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                                />
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
                 </div>
               )}
             </div>

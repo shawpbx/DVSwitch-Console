@@ -3,9 +3,11 @@ import express from 'express';
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import type {
@@ -51,6 +53,7 @@ import type {
   Sa818SerialPort,
   ServiceUnit,
   StationIdentity,
+  TlsStatusInfo,
   YsfReflectorConfig,
   ZipLookupResult,
 } from './src/types/dvswitch.ts';
@@ -177,6 +180,154 @@ const DEPLOYED_CONFIG_DIR = path.join(__dirname, 'deployed-configs');
 const MMDVM_LOG_DIR = (process.env.DVSWITCH_MMDVM_LOG_DIR ?? '/var/log/mmdvm').trim() || '/var/log/mmdvm';
 const DEFAULT_PORT = process.env.NODE_ENV === 'production' ? 8081 : 3000;
 const PORT = Number(process.env.PORT ?? DEFAULT_PORT);
+const DEFAULT_HTTPS_PORT = 8443;
+const DEFAULT_TLS_CERT_PATH = '/etc/dvswitch-webgui/ssl/cert.pem';
+const DEFAULT_TLS_KEY_PATH = '/etc/dvswitch-webgui/ssl/key.pem';
+
+const tlsRuntime: {
+  active: boolean;
+  server: https.Server | null;
+  listeningPort: number | null;
+  certPath: string;
+  keyPath: string;
+  error: string | null;
+} = {
+  active: false,
+  server: null,
+  listeningPort: null,
+  certPath: DEFAULT_TLS_CERT_PATH,
+  keyPath: DEFAULT_TLS_KEY_PATH,
+  error: null,
+};
+
+function sanitizeTlsFilePath(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.replace(/[\r\n\x00-\x1f\x7f"'`$&;|<>]/g, '').trim();
+  if (!cleaned.startsWith('/') || cleaned.includes('..') || cleaned.length > 240) {
+    return fallback;
+  }
+  return cleaned;
+}
+
+function collectHostSans(): string[] {
+  const dnsSet = new Set<string>(['localhost']);
+  const ipSet = new Set<string>(['127.0.0.1']);
+  const rawHost = os.hostname().trim();
+  const shortHost = rawHost.split('.')[0] ?? '';
+  const dnsRegex = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
+  if (rawHost && dnsRegex.test(rawHost)) {
+    dnsSet.add(rawHost);
+  }
+  if (shortHost && dnsRegex.test(shortHost)) {
+    dnsSet.add(shortHost);
+    dnsSet.add(`${shortHost}.local`);
+  }
+  const ifaces = os.networkInterfaces();
+  for (const list of Object.values(ifaces)) {
+    for (const addr of list ?? []) {
+      if (addr.family === 'IPv4' && !addr.internal && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(addr.address)) {
+        ipSet.add(addr.address);
+      }
+    }
+  }
+  return [
+    ...Array.from(dnsSet).map((d) => `DNS:${d}`),
+    ...Array.from(ipSet).map((ip) => `IP:${ip}`),
+  ];
+}
+
+function generateSelfSignedTlsCert(certPath: string, keyPath: string): void {
+  fs.mkdirSync(path.dirname(certPath), { recursive: true, mode: 0o750 });
+  fs.mkdirSync(path.dirname(keyPath), { recursive: true, mode: 0o750 });
+
+  const rawHost = os.hostname().trim().split('.')[0] || 'dvswitch';
+  const safeCn = rawHost.replace(/[^a-zA-Z0-9.-]/g, '').slice(0, 60) || 'dvswitch';
+  const sans = collectHostSans().join(',');
+
+  try {
+    execFileSync(
+      'openssl',
+      [
+        'req',
+        '-x509',
+        '-newkey',
+        'ec',
+        '-pkeyopt',
+        'ec_paramgen_curve:prime256v1',
+        '-sha256',
+        '-days',
+        '825',
+        '-nodes',
+        '-keyout',
+        keyPath,
+        '-out',
+        certPath,
+        '-subj',
+        `/CN=${safeCn}`,
+        '-addext',
+        `subjectAltName=${sans}`,
+      ],
+      { stdio: 'pipe', timeout: 15000 }
+    );
+  } catch {
+    // Fallback to RSA 2048 if EC or -addext is unsupported
+    execFileSync(
+      'openssl',
+      [
+        'req',
+        '-x509',
+        '-newkey',
+        'rsa:2048',
+        '-sha256',
+        '-days',
+        '825',
+        '-nodes',
+        '-keyout',
+        keyPath,
+        '-out',
+        certPath,
+        '-subj',
+        `/CN=${safeCn}`,
+      ],
+      { stdio: 'pipe', timeout: 15000 }
+    );
+  }
+  try {
+    fs.chmodSync(keyPath, 0o600);
+    fs.chmodSync(certPath, 0o644);
+  } catch {
+    // Best-effort permissions on non-POSIX environments
+  }
+}
+
+function inspectTlsCertificate(certPath: string): {
+  exists: boolean;
+  selfSigned: boolean;
+  subject: string | null;
+  validTo: string | null;
+  sans: string[];
+} {
+  if (!fs.existsSync(certPath)) {
+    return { exists: false, selfSigned: false, subject: null, validTo: null, sans: [] };
+  }
+  try {
+    const pem = fs.readFileSync(certPath, 'utf8');
+    const x509 = new crypto.X509Certificate(pem);
+    const sans = (x509.subjectAltName ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return {
+      exists: true,
+      selfSigned: x509.subject === x509.issuer,
+      subject: x509.subject || null,
+      validTo: x509.validTo || null,
+      sans,
+    };
+  } catch {
+    return { exists: true, selfSigned: false, subject: null, validTo: null, sans: [] };
+  }
+}
 
 const ALLOWED_SYSTEMD_UNITS = new Set([
   'mmdvm_bridge.service',
@@ -1118,6 +1269,11 @@ function createInitialState(): {
       aslIaxPort: 4569,
       installWebGuiService: true,
       webGuiPort: 8081,
+      webGuiHttpsEnabled: true,
+      webGuiHttpsPort: DEFAULT_HTTPS_PORT,
+      webGuiTlsCertPath: DEFAULT_TLS_CERT_PATH,
+      webGuiTlsKeyPath: DEFAULT_TLS_KEY_PATH,
+      webGuiRedirectHttpToHttps: false,
       configureUfwFirewall: true,
       enableQemuArmhfCompat: true,
       backupExistingConfigs: true,
@@ -1482,6 +1638,26 @@ function loadState() {
               parsed.installer?.webGuiPort === 10080
                 ? 8081
                 : (parsed.installer?.webGuiPort ?? defaults.installer.webGuiPort),
+            webGuiHttpsEnabled:
+              typeof parsed.installer?.webGuiHttpsEnabled === 'boolean'
+                ? parsed.installer.webGuiHttpsEnabled
+                : true,
+            webGuiHttpsPort:
+              typeof parsed.installer?.webGuiHttpsPort === 'number' &&
+              Number.isInteger(parsed.installer.webGuiHttpsPort) &&
+              parsed.installer.webGuiHttpsPort >= 1 &&
+              parsed.installer.webGuiHttpsPort <= 65535
+                ? parsed.installer.webGuiHttpsPort
+                : DEFAULT_HTTPS_PORT,
+            webGuiTlsCertPath: sanitizeTlsFilePath(
+              parsed.installer?.webGuiTlsCertPath,
+              DEFAULT_TLS_CERT_PATH
+            ),
+            webGuiTlsKeyPath: sanitizeTlsFilePath(
+              parsed.installer?.webGuiTlsKeyPath,
+              DEFAULT_TLS_KEY_PATH
+            ),
+            webGuiRedirectHttpToHttps: Boolean(parsed.installer?.webGuiRedirectHttpToHttps),
             initialInstallCompleted:
               typeof parsed.installer?.initialInstallCompleted === 'boolean'
                 ? parsed.installer.initialInstallCompleted
@@ -4634,9 +4810,220 @@ async function refreshLiveSystemdStatus(): Promise<void> {
 // ============================================================================
 // Express App & Routes
 // ============================================================================
+function resolveEffectiveTlsPaths(): { certPath: string; keyPath: string; isCustomPath: boolean } {
+  const envCert = sanitizeTlsFilePath(process.env.TLS_CERT_PATH, '');
+  const envKey = sanitizeTlsFilePath(process.env.TLS_KEY_PATH, '');
+  const cfgCert = sanitizeTlsFilePath(state.installer.webGuiTlsCertPath, DEFAULT_TLS_CERT_PATH);
+  const cfgKey = sanitizeTlsFilePath(state.installer.webGuiTlsKeyPath, DEFAULT_TLS_KEY_PATH);
+
+  const rawCert = envCert || cfgCert;
+  const rawKey = envKey || cfgKey;
+  const isCustomPath = rawCert !== DEFAULT_TLS_CERT_PATH || rawKey !== DEFAULT_TLS_KEY_PATH;
+
+  if (!isCustomPath && !hostEnv.configWritable) {
+    return {
+      certPath: path.join(__dirname, 'ssl', 'cert.pem'),
+      keyPath: path.join(__dirname, 'ssl', 'key.pem'),
+      isCustomPath: false,
+    };
+  }
+  return { certPath: rawCert, keyPath: rawKey, isCustomPath };
+}
+
+function resolveEffectiveHttpsPort(): number {
+  const envPort = Number(process.env.HTTPS_PORT);
+  if (Number.isInteger(envPort) && envPort >= 1 && envPort <= 65535) {
+    return envPort;
+  }
+  const cfgPort = Number(state.installer.webGuiHttpsPort);
+  if (Number.isInteger(cfgPort) && cfgPort >= 1 && cfgPort <= 65535) {
+    return cfgPort;
+  }
+  return DEFAULT_HTTPS_PORT;
+}
+
+function isHttpsListenerRequested(): boolean {
+  const envFlag = (process.env.DVSWITCH_HTTPS_ENABLED ?? '').trim().toLowerCase();
+  if (envFlag === 'false' || envFlag === '0' || envFlag === 'no') return false;
+  if (envFlag === 'true' || envFlag === '1' || envFlag === 'yes') return true;
+  if (process.env.NODE_ENV === 'production' || hostEnv.mode === 'live-debian') {
+    return state.installer.webGuiHttpsEnabled !== false;
+  }
+  return false;
+}
+
+function isHttpRedirectEnabled(): boolean {
+  const envFlag = (process.env.DVSWITCH_REDIRECT_HTTP_TO_HTTPS ?? '').trim().toLowerCase();
+  if (envFlag === 'true' || envFlag === '1') return true;
+  return Boolean(state.installer.webGuiRedirectHttpToHttps);
+}
+
+function buildTlsStatus(): TlsStatusInfo {
+  const { certPath, keyPath } = resolveEffectiveTlsPaths();
+  const effectiveCertPath = tlsRuntime.active ? tlsRuntime.certPath : certPath;
+  const effectiveKeyPath = tlsRuntime.active ? tlsRuntime.keyPath : keyPath;
+  const info = inspectTlsCertificate(effectiveCertPath);
+  return {
+    enabled: state.installer.webGuiHttpsEnabled !== false,
+    active: tlsRuntime.active,
+    httpPort: PORT,
+    httpsPort: tlsRuntime.listeningPort ?? resolveEffectiveHttpsPort(),
+    certPath: effectiveCertPath,
+    keyPath: effectiveKeyPath,
+    certExists: info.exists,
+    selfSigned: info.selfSigned,
+    subject: info.subject,
+    validTo: info.validTo,
+    sans: info.sans,
+    redirectHttpToHttps: isHttpRedirectEnabled(),
+    error: tlsRuntime.error,
+  };
+}
+
+function ensureUfwAllowsHttpsPort(httpsPort: number): void {
+  if (hostEnv.mode !== 'live-debian' || !state.installer.configureUfwFirewall) return;
+  execFile('ufw', ['status'], { timeout: 4000 }, (err, stdout) => {
+    if (err || !/Status:\s+active/i.test(stdout ?? '')) return;
+    execFile(
+      'ufw',
+      ['allow', `${httpsPort}/tcp`, 'comment', 'DVSwitch WebGUI HTTPS'],
+      { timeout: 6000 },
+      () => {
+        // Best-effort UFW rule
+      }
+    );
+  });
+}
+
+async function startOrReloadHttpsListener(
+  app: express.Express,
+  options: { forceRegenerate?: boolean; allowBindInDev?: boolean } = {}
+): Promise<TlsStatusInfo> {
+  const { certPath, keyPath, isCustomPath } = resolveEffectiveTlsPaths();
+  const httpsPort = resolveEffectiveHttpsPort();
+  const shouldListen = options.allowBindInDev
+    ? state.installer.webGuiHttpsEnabled !== false
+    : isHttpsListenerRequested();
+
+  if (!shouldListen) {
+    if (tlsRuntime.server && tlsRuntime.listeningPort !== PORT) {
+      try {
+        tlsRuntime.server.close();
+      } catch {
+        // Ignore
+      }
+      tlsRuntime.server = null;
+      tlsRuntime.active = false;
+      tlsRuntime.listeningPort = null;
+    }
+    tlsRuntime.error = null;
+    return buildTlsStatus();
+  }
+
+  try {
+    const missingPair = !fs.existsSync(certPath) || !fs.existsSync(keyPath);
+    if (options.forceRegenerate || (missingPair && !isCustomPath)) {
+      generateSelfSignedTlsCert(certPath, keyPath);
+      appendLog(
+        'dvswitch-webgui.service',
+        'INFO',
+        `Generated self-signed SAN TLS certificate at ${certPath}`
+      );
+    } else if (missingPair && isCustomPath) {
+      throw new Error(`Custom TLS certificate/key not found (${certPath}, ${keyPath})`);
+    }
+
+    const key = fs.readFileSync(keyPath);
+    const cert = fs.readFileSync(certPath);
+
+    // Hot-reload certificate in-place if already listening on the same port
+    if (tlsRuntime.server && tlsRuntime.active && tlsRuntime.listeningPort === httpsPort) {
+      tlsRuntime.server.setSecureContext({ key, cert, minVersion: 'TLSv1.2' });
+      tlsRuntime.certPath = certPath;
+      tlsRuntime.keyPath = keyPath;
+      tlsRuntime.error = null;
+      appendLog('dvswitch-webgui.service', 'INFO', `Reloaded TLS certificate on HTTPS port ${httpsPort}`);
+      return buildTlsStatus();
+    }
+
+    // Close previous HTTPS listener if changing ports (and not sharing primary HTTP port)
+    if (tlsRuntime.server && tlsRuntime.listeningPort !== PORT) {
+      await new Promise<void>((resolve) => {
+        try {
+          tlsRuntime.server?.close(() => resolve());
+        } catch {
+          resolve();
+        }
+      });
+      tlsRuntime.server = null;
+      tlsRuntime.active = false;
+      tlsRuntime.listeningPort = null;
+    }
+
+    const server = https.createServer({ key, cert, minVersion: 'TLSv1.2' }, app);
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error) => {
+        server.removeListener('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        server.removeListener('error', onError);
+        resolve();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(httpsPort, '0.0.0.0');
+    });
+
+    server.on('error', (err) => {
+      tlsRuntime.error = err.message;
+      appendLog('dvswitch-webgui.service', 'ERROR', `HTTPS listener error: ${err.message}`);
+    });
+
+    tlsRuntime.server = server;
+    tlsRuntime.active = true;
+    tlsRuntime.listeningPort = httpsPort;
+    tlsRuntime.certPath = certPath;
+    tlsRuntime.keyPath = keyPath;
+    tlsRuntime.error = null;
+
+    ensureUfwAllowsHttpsPort(httpsPort);
+    console.log(`DVSwitch Debian 13 Console listening on https://0.0.0.0:${httpsPort} (${hostEnv.mode})`);
+    appendLog('dvswitch-webgui.service', 'INFO', `HTTPS listener active on TCP ${httpsPort}`);
+    return buildTlsStatus();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    tlsRuntime.error = message;
+    appendLog('dvswitch-webgui.service', 'ERROR', `HTTPS startup failed on TCP ${httpsPort}: ${message}`);
+    return buildTlsStatus();
+  }
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
+
+  // Baseline security headers & optional HTTP -> HTTPS redirect
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (req.secure) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+    } else if (
+      isHttpRedirectEnabled() &&
+      tlsRuntime.active &&
+      tlsRuntime.listeningPort &&
+      tlsRuntime.listeningPort !== PORT &&
+      req.path !== '/api/health'
+    ) {
+      const rawHost = (req.hostname || hostEnv.localIp || 'localhost').replace(/[^a-zA-Z0-9.-]/g, '');
+      const safeHost = rawHost || 'localhost';
+      const portSuffix = tlsRuntime.listeningPort === 443 ? '' : `:${tlsRuntime.listeningPort}`;
+      const safePath = req.originalUrl.startsWith('/') ? req.originalUrl : '/';
+      res.redirect(302, `https://${safeHost}${portSuffix}${safePath}`);
+      return;
+    }
+    next();
+  });
 
   // Initial live systemd probe (on Debian 13 host) + ensure all disabled instances are stopped + parse live /var/log/mmdvm/ logs
   await refreshLiveSystemdStatus();
@@ -4982,7 +5369,10 @@ async function startServer() {
 
   app.get('/api/state', (_req, res) => {
     const snapshot: ConsoleSnapshot = {
-      host: hostEnv,
+      host: {
+        ...hostEnv,
+        tls: buildTlsStatus(),
+      },
       station: {
         ...state.station,
         configured: isStationConfigured(state.station),
@@ -5002,6 +5392,52 @@ async function startServer() {
       logs: state.logs,
     };
     res.json(snapshot);
+  });
+
+  // HTTPS / TLS Certificate Management (authenticated)
+  app.get('/api/tls/status', (_req, res) => {
+    res.json(buildTlsStatus());
+  });
+
+  app.post('/api/tls/regenerate', async (_req, res) => {
+    const { certPath, keyPath, isCustomPath } = resolveEffectiveTlsPaths();
+    if (isCustomPath) {
+      res.status(400).json({
+        error:
+          'Custom TLS certificate paths are configured. Reset cert/key paths to default to generate a self-signed certificate.',
+      });
+      return;
+    }
+    try {
+      if (isHttpsListenerRequested()) {
+        const status = await startOrReloadHttpsListener(app, { forceRegenerate: true });
+        res.json(status);
+      } else {
+        generateSelfSignedTlsCert(certPath, keyPath);
+        appendLog('dvswitch-webgui.service', 'INFO', `Regenerated self-signed SAN TLS certificate at ${certPath}`);
+        res.json(buildTlsStatus());
+      }
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to regenerate TLS certificate.',
+      });
+    }
+  });
+
+  app.get('/api/tls/certificate', (_req, res) => {
+    const status = buildTlsStatus();
+    if (!status.certExists || !fs.existsSync(status.certPath)) {
+      res.status(404).json({ error: 'TLS certificate has not been generated yet.' });
+      return;
+    }
+    try {
+      const pem = fs.readFileSync(status.certPath, 'utf8');
+      res.setHeader('Content-Type', 'application/x-pem-file; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="dvswitch-console-cert.pem"');
+      res.send(pem);
+    } catch {
+      res.status(500).json({ error: 'Unable to read public TLS certificate.' });
+    }
   });
 
   const verifiedAslNodesCache = new Map<string, number>();
@@ -9062,7 +9498,7 @@ async function startServer() {
     res.json(service);
   });
 
-  app.put('/api/installer/options', (req, res) => {
+  app.put('/api/installer/options', async (req, res) => {
     const patch = req.body as Partial<InstallerOptions>;
     const rawPort = Number(patch.webGuiPort);
     const validPort =
@@ -9070,21 +9506,64 @@ async function startServer() {
         ? rawPort
         : state.installer.webGuiPort;
 
+    const rawHttpsPort = Number(patch.webGuiHttpsPort);
+    const validHttpsPort =
+      patch.webGuiHttpsPort !== undefined &&
+      Number.isInteger(rawHttpsPort) &&
+      rawHttpsPort >= 1 &&
+      rawHttpsPort <= 65535
+        ? rawHttpsPort
+        : state.installer.webGuiHttpsPort ?? DEFAULT_HTTPS_PORT;
+
     const rawIaxPort = Number(patch.aslIaxPort);
     const validIaxPort =
       patch.aslIaxPort !== undefined && Number.isInteger(rawIaxPort) && rawIaxPort >= 1 && rawIaxPort <= 65535
         ? rawIaxPort
         : state.installer.aslIaxPort ?? 4569;
 
+    const nextCertPath =
+      patch.webGuiTlsCertPath !== undefined
+        ? sanitizeTlsFilePath(patch.webGuiTlsCertPath, DEFAULT_TLS_CERT_PATH)
+        : state.installer.webGuiTlsCertPath ?? DEFAULT_TLS_CERT_PATH;
+    const nextKeyPath =
+      patch.webGuiTlsKeyPath !== undefined
+        ? sanitizeTlsFilePath(patch.webGuiTlsKeyPath, DEFAULT_TLS_KEY_PATH)
+        : state.installer.webGuiTlsKeyPath ?? DEFAULT_TLS_KEY_PATH;
+
+    const tlsSettingsChanged =
+      patch.webGuiHttpsEnabled !== undefined ||
+      patch.webGuiHttpsPort !== undefined ||
+      patch.webGuiTlsCertPath !== undefined ||
+      patch.webGuiTlsKeyPath !== undefined;
+
     state.installer = {
       ...state.installer,
       ...patch,
       webGuiPort: validPort,
+      webGuiHttpsEnabled:
+        typeof patch.webGuiHttpsEnabled === 'boolean'
+          ? patch.webGuiHttpsEnabled
+          : state.installer.webGuiHttpsEnabled !== false,
+      webGuiHttpsPort: validHttpsPort,
+      webGuiTlsCertPath: nextCertPath,
+      webGuiTlsKeyPath: nextKeyPath,
+      webGuiRedirectHttpToHttps:
+        typeof patch.webGuiRedirectHttpToHttps === 'boolean'
+          ? patch.webGuiRedirectHttpToHttps
+          : Boolean(state.installer.webGuiRedirectHttpToHttps),
       aslIaxPort: validIaxPort,
       initialInstallCompleted: state.installer.initialInstallCompleted,
     };
     syncAnalogBridgeServices();
     persistState();
+
+    // Live-apply HTTPS listener changes when running in production / Debian host
+    if (tlsSettingsChanged && (process.env.NODE_ENV === 'production' || hostEnv.mode === 'live-debian')) {
+      if (resolveEffectiveHttpsPort() !== PORT) {
+        await startOrReloadHttpsListener(app);
+      }
+    }
+
     res.json(state.installer);
   });
 
@@ -11019,9 +11498,27 @@ WantedBy=multi-user.target
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`DVSwitch Debian 13 Console listening on http://0.0.0.0:${PORT} (${hostEnv.mode})`);
-  });
+  const wantsHttps = isHttpsListenerRequested();
+  const effectiveHttpsPort = resolveEffectiveHttpsPort();
+
+  if (isProd && wantsHttps && effectiveHttpsPort === PORT) {
+    // HTTPS-only mode on the primary port
+    const tlsStatus = await startOrReloadHttpsListener(app);
+    if (!tlsStatus.active) {
+      // Fallback to HTTP so the operator is never locked out if custom certs fail
+      http.createServer(app).listen(PORT, '0.0.0.0', () => {
+        console.log(`DVSwitch Debian 13 Console fallback listening on http://0.0.0.0:${PORT} (${hostEnv.mode})`);
+      });
+    }
+  } else {
+    http.createServer(app).listen(PORT, '0.0.0.0', () => {
+      console.log(`DVSwitch Debian 13 Console listening on http://0.0.0.0:${PORT} (${hostEnv.mode})`);
+    });
+
+    if (wantsHttps && effectiveHttpsPort !== PORT) {
+      await startOrReloadHttpsListener(app);
+    }
+  }
 }
 
 startServer();

@@ -161,6 +161,11 @@ export interface InstallerOptions {
   aslIaxPort: number;
   installWebGuiService: boolean;
   webGuiPort: number;
+  webGuiHttpsEnabled?: boolean;
+  webGuiHttpsPort?: number;
+  webGuiTlsCertPath?: string;
+  webGuiTlsKeyPath?: string;
+  webGuiRedirectHttpToHttps?: boolean;
   configureUfwFirewall: boolean;
   enableQemuArmhfCompat: boolean;
   backupExistingConfigs: boolean;
@@ -243,6 +248,22 @@ export interface LogEntry {
   message: string;
 }
 
+export interface TlsStatusInfo {
+  enabled: boolean;
+  active: boolean;
+  httpPort: number;
+  httpsPort: number;
+  certPath: string;
+  keyPath: string;
+  certExists: boolean;
+  selfSigned: boolean;
+  subject: string | null;
+  validTo: string | null;
+  sans: string[];
+  redirectHttpToHttps: boolean;
+  error: string | null;
+}
+
 export interface HostEnvironment {
   mode: 'live-debian' | 'workbench';
   hostname: string;
@@ -251,6 +272,7 @@ export interface HostEnvironment {
   architecture: string;
   dvswitchInstalled: boolean;
   configWritable: boolean;
+  tls?: TlsStatusInfo;
 }
 
 export type AslRxChannelType =

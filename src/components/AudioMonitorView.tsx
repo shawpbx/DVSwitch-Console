@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  ExternalLink,
   Keyboard,
   LayoutGrid,
+  Lock,
   Maximize2,
   Mic,
   MicOff,
@@ -18,6 +20,7 @@ import type {
   BridgeConfig,
   HeardEntry,
   Qx18bConfig,
+  TlsStatusInfo,
 } from '../types/dvswitch';
 import { getBridgeInstanceSlug, isLocalAslBridge } from '../lib/generators';
 import { authFetch } from '../lib/auth';
@@ -29,11 +32,13 @@ interface AudioMonitorViewProps {
   heard: HeardEntry[];
   qx18b?: Qx18bConfig;
   isLiveHost?: boolean;
+  tls?: TlsStatusInfo;
   selectedBridgeId: string;
   viewMode: 'all' | 'single';
   onSelectBridge: (id: string) => void;
   onChangeViewMode: (mode: 'all' | 'single') => void;
   onUpdateBridge: (id: string, patch: Partial<BridgeConfig>) => Promise<void>;
+  onOpenHttpsSettings?: () => void;
 }
 
 function formatTime(iso: string): string {
@@ -54,9 +59,11 @@ interface BridgeAudioMonitorPanelProps {
   telemetry?: AudioStreamTelemetry;
   qx18b?: Qx18bConfig;
   isLiveHost?: boolean;
+  tls?: TlsStatusInfo;
   compact?: boolean;
   onFocus?: () => void;
   onUpdateBridge: (id: string, patch: Partial<BridgeConfig>) => Promise<void>;
+  onOpenHttpsSettings?: () => void;
 }
 
 function BridgeAudioMonitorPanel({
@@ -64,9 +71,11 @@ function BridgeAudioMonitorPanel({
   telemetry,
   qx18b,
   isLiveHost = false,
+  tls,
   compact = false,
   onFocus,
   onUpdateBridge,
+  onOpenHttpsSettings,
 }: BridgeAudioMonitorPanelProps) {
   const slug = getBridgeInstanceSlug(bridge);
   const [monitorAudioOn, setMonitorAudioOn] = useState(false);
@@ -332,8 +341,11 @@ function BridgeAudioMonitorPanel({
 
       // Option 2: Browser Web Audio capture (Workstation Mic via Spacebar, or Workstation USB QX18B via F2)
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+        const httpsPort = tls?.httpsPort || 8443;
+        const hostName = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
+        const portPart = httpsPort === 443 ? '' : `:${httpsPort}`;
         setPttError(
-          'Browser microphone access requires HTTPS or localhost (navigator.mediaDevices.getUserMedia unavailable).'
+          `Browser microphone access is blocked on plain HTTP. Switch to HTTPS (https://${hostName}${portPart}) or use localhost.`
         );
         return;
       }
@@ -1264,6 +1276,53 @@ function BridgeAudioMonitorPanel({
           </div>
         </div>
 
+        {typeof window !== 'undefined' &&
+          (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) &&
+          !(txSource === 'qx18b' && qx18bLocation === 'host-alsa') && (() => {
+            const httpsPort = tls?.httpsPort || 8443;
+            const portSuffix = httpsPort === 443 ? '' : `:${httpsPort}`;
+            const httpsTargetUrl = `https://${window.location.hostname}${portSuffix}${window.location.pathname}${window.location.search}`;
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#F59E0B]/40 bg-[#231A0B] px-3.5 py-2.5 text-xs text-[#FDE68A]">
+                <div className="flex items-start gap-2 min-w-0">
+                  <Lock className="mt-0.5 h-4 w-4 shrink-0 text-[#F59E0B]" />
+                  <div className="min-w-0">
+                    <div className="font-semibold text-[#FEF3C7]">
+                      HTTPS Required for Browser Microphone &amp; Workstation USB QX18B
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[#FDE68A]/90">
+                      Browsers disable <span className="font-mono">navigator.mediaDevices.getUserMedia</span> over plain HTTP.
+                      {tls?.active
+                        ? ` Your console HTTPS listener is ready on TCP ${httpsPort} — accept the self-signed certificate on first visit (or download & trust it in System Installer).`
+                        : ` Enable HTTPS on TCP ${httpsPort} in System Installer (or access via localhost) to use browser microphone PTT.`}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {(tls?.active || tls?.enabled !== false) && (
+                    <a
+                      href={httpsTargetUrl}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-[#D97706] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#B45309] whitespace-nowrap"
+                    >
+                      <Lock className="h-3.5 w-3.5" />
+                      <span>Switch to HTTPS (:{httpsPort})</span>
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+                  {onOpenHttpsSettings && (
+                    <button
+                      type="button"
+                      onClick={onOpenHttpsSettings}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/50 bg-[#0B0F14] px-2.5 py-1.5 text-xs font-medium text-[#FDE68A] hover:border-[#F59E0B] whitespace-nowrap cursor-pointer"
+                    >
+                      <span>HTTPS Settings</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
         {pttError && (
           <div
             role="alert"
@@ -1503,11 +1562,13 @@ export function AudioMonitorView({
   heard,
   qx18b,
   isLiveHost = false,
+  tls,
   selectedBridgeId,
   viewMode,
   onSelectBridge,
   onChangeViewMode,
   onUpdateBridge,
+  onOpenHttpsSettings,
 }: AudioMonitorViewProps) {
   const activeBridge = bridges.find((b) => b.id === selectedBridgeId) ?? bridges[0];
   const [searchQuery, setSearchQuery] = useState('');
@@ -1625,7 +1686,9 @@ export function AudioMonitorView({
           telemetry={streams.find((s) => s.bridgeId === activeBridge.id)}
           qx18b={qx18b}
           isLiveHost={isLiveHost}
+          tls={tls}
           onUpdateBridge={onUpdateBridge}
+          onOpenHttpsSettings={onOpenHttpsSettings}
         />
       )}
 

@@ -2362,6 +2362,37 @@ export function generateWebGuiServiceUnit(options: InstallerOptions): string {
   const afterDeps = options.installLocalAllStarLink
     ? 'network-online.target mmdvm_bridge.service asterisk.service'
     : 'network-online.target mmdvm_bridge.service analog_bridge.service';
+  const httpsEnabled = options.webGuiHttpsEnabled !== false;
+  const httpsPort =
+    typeof options.webGuiHttpsPort === 'number' &&
+    Number.isInteger(options.webGuiHttpsPort) &&
+    options.webGuiHttpsPort >= 1 &&
+    options.webGuiHttpsPort <= 65535
+      ? options.webGuiHttpsPort
+      : 8443;
+  const sanitizePath = (raw: string | undefined, fallback: string) => {
+    const clean = (raw ?? '').replace(/[\r\n\x00-\x1f\x7f"'`$&;|<>]/g, '').trim();
+    return clean.startsWith('/') ? clean : fallback;
+  };
+  const certPath = sanitizePath(options.webGuiTlsCertPath, '/etc/dvswitch-webgui/ssl/cert.pem');
+  const keyPath = sanitizePath(options.webGuiTlsKeyPath, '/etc/dvswitch-webgui/ssl/key.pem');
+
+  const envLines = [
+    'Environment=NODE_ENV=production',
+    `Environment=PORT=${options.webGuiPort}`,
+    'Environment=DVSWITCH_LIVE_MODE=true',
+    `Environment=DVSWITCH_HTTPS_ENABLED=${httpsEnabled ? 'true' : 'false'}`,
+    ...(httpsEnabled
+      ? [
+          `Environment=HTTPS_PORT=${httpsPort}`,
+          `Environment=TLS_CERT_PATH=${certPath}`,
+          `Environment=TLS_KEY_PATH=${keyPath}`,
+          ...(options.webGuiRedirectHttpToHttps
+            ? ['Environment=DVSWITCH_REDIRECT_HTTP_TO_HTTPS=true']
+            : []),
+        ]
+      : []),
+  ];
 
   return `[Unit]
 Description=DVSwitch Debian 13 WebGUI Console
@@ -2371,9 +2402,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/dvswitch-webgui
-Environment=NODE_ENV=production
-Environment=PORT=${options.webGuiPort}
-Environment=DVSWITCH_LIVE_MODE=true
+${envLines.join('\n')}
 ExecStart=/opt/dvswitch-webgui/node_modules/.bin/tsx /opt/dvswitch-webgui/server.ts
 Restart=on-failure
 RestartSec=3
@@ -2410,6 +2439,26 @@ export function generateDebian13InstallerScript(
   const installP25Reflector = Boolean(options.installP25Reflector);
   const installYsfReflector = Boolean(options.installYsfReflector);
   const aslIaxPort = options.aslIaxPort || 4569;
+  const webGuiHttpsEnabled = options.webGuiHttpsEnabled !== false;
+  const webGuiHttpsPort =
+    typeof options.webGuiHttpsPort === 'number' &&
+    Number.isInteger(options.webGuiHttpsPort) &&
+    options.webGuiHttpsPort >= 1 &&
+    options.webGuiHttpsPort <= 65535
+      ? options.webGuiHttpsPort
+      : 8443;
+  const sanitizeShellPath = (raw: string | undefined, fallback: string) => {
+    const clean = (raw ?? '').replace(/[\r\n\x00-\x1f\x7f"'`$&;|<>]/g, '').trim();
+    return clean.startsWith('/') ? clean : fallback;
+  };
+  const webGuiTlsCertPath = sanitizeShellPath(
+    options.webGuiTlsCertPath,
+    '/etc/dvswitch-webgui/ssl/cert.pem'
+  );
+  const webGuiTlsKeyPath = sanitizeShellPath(
+    options.webGuiTlsKeyPath,
+    '/etc/dvswitch-webgui/ssl/key.pem'
+  );
 
   const selectedPackages: string[] = [];
   if (options.installMmdvmBridge) selectedPackages.push('mmdvm-bridge');
@@ -2586,7 +2635,7 @@ echo "==> Step 1/7: Installing Debian 13 prerequisites..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y --no-install-recommends \\
-  ca-certificates curl gnupg lsb-release jq procps iproute2 ufw python3${installYsfReflector ? ' git build-essential' : ''}
+  ca-certificates curl gnupg lsb-release jq procps iproute2 ufw openssl python3${installYsfReflector ? ' git build-essential' : ''}
 
 ${
   needsArmhfCompat
@@ -2874,8 +2923,31 @@ curl -fsSL "https://www.pistar.uk/downloads/NXDN_Hosts.txt" -o /var/lib/mmdvm/NX
 
 ${
   options.installWebGuiService
-    ? `echo "==> Step 6/7: Configuring DVSwitch WebGUI systemd service on port ${options.webGuiPort}..."
-cat > /etc/systemd/system/dvswitch-webgui.service << 'EOF'
+    ? `echo "==> Step 6/7: Configuring DVSwitch WebGUI systemd service on HTTP ${options.webGuiPort}${webGuiHttpsEnabled ? ` & HTTPS ${webGuiHttpsPort}` : ''}..."
+${
+  webGuiHttpsEnabled
+    ? `if [[ ! -f "${webGuiTlsCertPath}" || ! -f "${webGuiTlsKeyPath}" ]]; then
+  echo "    Generating self-signed SAN TLS certificate for HTTPS audio/microphone access..."
+  install -d -m 0750 "$(dirname "${webGuiTlsCertPath}")" "$(dirname "${webGuiTlsKeyPath}")"
+  HOST_SHORT="$(hostname -s 2>/dev/null || hostname || echo dvswitch)"
+  SAN_LIST="DNS:\${HOST_SHORT},DNS:\${HOST_SHORT}.local,DNS:localhost,IP:127.0.0.1"
+  for ip in $(hostname -I 2>/dev/null); do
+    if [[ "\${ip}" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$ ]]; then
+      SAN_LIST="\${SAN_LIST},IP:\${ip}"
+    fi
+  done
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -sha256 -days 825 -nodes \\
+    -keyout "${webGuiTlsKeyPath}" -out "${webGuiTlsCertPath}" \\
+    -subj "/CN=\${HOST_SHORT}" -addext "subjectAltName=\${SAN_LIST}" 2>/dev/null || \\
+  openssl req -x509 -newkey rsa:2048 -sha256 -days 825 -nodes \\
+    -keyout "${webGuiTlsKeyPath}" -out "${webGuiTlsCertPath}" \\
+    -subj "/CN=\${HOST_SHORT}"
+  chmod 0600 "${webGuiTlsKeyPath}"
+  chmod 0644 "${webGuiTlsCertPath}"
+fi
+`
+    : ''
+}cat > /etc/systemd/system/dvswitch-webgui.service << 'EOF'
 ${webGuiUnit.trimEnd()}
 EOF
 `
@@ -2889,7 +2961,7 @@ if command -v ufw >/dev/null 2>&1; then
   for port in ${sortedUdpPorts.join(' ')}; do
     ufw allow "\${port}/udp" comment "DVSwitch bridge UDP" >/dev/null || true
   done
-${installAsl3 ? `  ufw allow "${aslIaxPort}/udp" comment "AllStarLink 3 IAX2" >/dev/null || true` : ''}${installAllmon ? `\n  ufw allow "80/tcp" comment "Allmon3 Web Dashboard" >/dev/null || true` : ''}${options.installWebGuiService ? `\n  ufw allow "${options.webGuiPort}/tcp" comment "DVSwitch WebGUI" >/dev/null || true` : ''}
+${installAsl3 ? `  ufw allow "${aslIaxPort}/udp" comment "AllStarLink 3 IAX2" >/dev/null || true` : ''}${installAllmon ? `\n  ufw allow "80/tcp" comment "Allmon3 Web Dashboard" >/dev/null || true` : ''}${options.installWebGuiService ? `\n  ufw allow "${options.webGuiPort}/tcp" comment "DVSwitch WebGUI HTTP" >/dev/null || true` : ''}${options.installWebGuiService && webGuiHttpsEnabled && webGuiHttpsPort !== options.webGuiPort ? `\n  ufw allow "${webGuiHttpsPort}/tcp" comment "DVSwitch WebGUI HTTPS" >/dev/null || true` : ''}
 fi
 `
     : ''
@@ -2935,7 +3007,19 @@ echo "   First-time setup  : Run 'sudo asl-menu' to enter your AllStarLink node 
 }echo ""
 echo " Listening UDP Bridge Sockets:"
 ss -ulnp | grep -E ":(${[...sortedUdpPorts, ...(installAsl3 ? [aslIaxPort] : [])].slice(0, 10).join('|')})\\b" || echo "   (Run 'ss -ulnp' once bridges finish initializing)"
-${options.installWebGuiService ? `echo ""\necho " WebGUI Console: http://$(hostname -I | awk '{print $1}'):${options.webGuiPort}"` : ''}
+${
+  options.installWebGuiService
+    ? `echo ""\n${
+        webGuiHttpsEnabled
+          ? `echo " WebGUI Console (HTTPS — Required for Mic/PTT): https://$(hostname -I | awk '{print $1}'):${webGuiHttpsPort}"\n`
+          : ''
+      }${
+        !webGuiHttpsEnabled || webGuiHttpsPort !== options.webGuiPort
+          ? `echo " WebGUI Console (HTTP)                        : http://$(hostname -I | awk '{print $1}'):${options.webGuiPort}"`
+          : ''
+      }`
+    : ''
+}
 `;
 }
 
