@@ -491,12 +491,14 @@ export default function App() {
       prev ? { ...prev, bridges: [...prev.bridges, created] } : prev
     );
     setSelectedBridgeId(created.id);
+    setMonitorViewMode('single');
+    setActiveTab('monitor');
     await fetchSnapshot();
     const slug = getBridgeInstanceSlug(created);
     showNotice(
       warnings
         ? `Added Analog_Bridge-${slug} (warnings: ${warnings})`
-        : `Added Analog_Bridge-${slug} (private USRP node, configs & services configured)`
+        : `Added Analog_Bridge-${slug} — opened Audio-${slug} Monitor`
     );
   };
 
@@ -1812,6 +1814,8 @@ export default function App() {
                     bridges={snapshot.bridges}
                     streams={streams}
                     heard={snapshot.heard}
+                    qx18b={snapshot.qx18b ?? DEFAULT_QX18B_CONFIG}
+                    isLiveHost={snapshot.host.mode === 'live-debian'}
                     selectedBridgeId={selectedBridgeId}
                     viewMode={monitorViewMode}
                     onSelectBridge={setSelectedBridgeId}

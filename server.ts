@@ -8681,6 +8681,308 @@ async function startServer() {
     });
   });
 
+  // --------------------------------------------------------------------------
+  // Live Audio Monitor PTT Transmit (Workstation Mic via Spacebar / QX18B via F2)
+  // Paces 8kHz 16-bit s16le PCM frames into 352-byte USRP UDP packets (20ms/frame)
+  // targeted to Analog_Bridge [USRP] rxPort with dead-man watchdog & 180s TX timeout.
+  // --------------------------------------------------------------------------
+  interface ActiveUsrpTxSession {
+    bridgeId: string;
+    rxPort: number;
+    seq: number;
+    keyed: boolean;
+    keyedAt: number;
+    source: 'mic' | 'qx18b';
+    queue: Buffer[];
+    remainder: Buffer;
+    socket: dgram.Socket | null;
+    pacerTimer: NodeJS.Timeout | null;
+    watchdogTimer: NodeJS.Timeout | null;
+    hostProc: ReturnType<typeof spawn> | null;
+  }
+
+  const activeUsrpTxSessions = new Map<string, ActiveUsrpTxSession>();
+  const USRP_FRAME_PCM_BYTES = 320; // 160 samples * 2 bytes = 20ms @ 8kHz
+  const MAX_USRP_TX_QUEUE_FRAMES = 20; // Cap latency at ~400ms
+  const MAX_USRP_TX_DURATION_MS = 180_000;
+
+  const buildUsrpVoicePacket = (seq: number, keyup: boolean, pcm320?: Buffer): Buffer => {
+    const pkt = Buffer.alloc(352);
+    pkt.write('USRP', 0, 4, 'ascii');
+    pkt.writeUInt32BE(seq >>> 0, 4);
+    pkt.writeUInt32BE(0, 8);
+    pkt.writeUInt32BE(keyup ? 1 : 0, 12);
+    pkt.writeUInt32BE(0, 16); // talkgroup=0 matches chan_usrp so Analog_Bridge applies active txTg
+    pkt.writeUInt32BE(0, 20); // USRP_TYPE_VOICE
+    pkt.writeUInt32BE(0, 24);
+    pkt.writeUInt32BE(0, 28);
+    if (keyup && pcm320 && pcm320.length > 0) {
+      pcm320.copy(pkt, 32, 0, Math.min(USRP_FRAME_PCM_BYTES, pcm320.length));
+    }
+    return pkt;
+  };
+
+  const stopUsrpTxSession = (bridgeId: string, reason?: string) => {
+    const sess = activeUsrpTxSessions.get(bridgeId);
+    if (!sess) return;
+    if (sess.pacerTimer) {
+      clearInterval(sess.pacerTimer);
+      sess.pacerTimer = null;
+    }
+    if (sess.watchdogTimer) {
+      clearTimeout(sess.watchdogTimer);
+      sess.watchdogTimer = null;
+    }
+    if (sess.hostProc && !sess.hostProc.killed) {
+      try {
+        sess.hostProc.kill('SIGTERM');
+      } catch {
+        // Non-fatal
+      }
+      sess.hostProc = null;
+    }
+    const wasKeyed = sess.keyed;
+    sess.keyed = false;
+    sess.queue = [];
+    sess.remainder = Buffer.alloc(0);
+
+    const sock = sess.socket;
+    sess.socket = null;
+    activeUsrpTxSessions.delete(bridgeId);
+
+    if (wasKeyed && sock && Number.isInteger(sess.rxPort) && sess.rxPort > 0 && sess.rxPort <= 65535) {
+      // Emit 5 unkey EOT USRP packets (20ms apart) so Analog_Bridge cleanly ends the digital TX
+      let count = 0;
+      const sendUnkey = () => {
+        if (count >= 5) {
+          try {
+            sock.close();
+          } catch {
+            // Ignore
+          }
+          return;
+        }
+        sess.seq = (sess.seq + 1) >>> 0;
+        const pkt = buildUsrpVoicePacket(sess.seq, false);
+        sock.send(pkt, 0, pkt.length, sess.rxPort, '127.0.0.1', () => {});
+        count += 1;
+        setTimeout(sendUnkey, 20);
+      };
+      sendUnkey();
+    } else if (sock) {
+      try {
+        sock.close();
+      } catch {
+        // Ignore
+      }
+    }
+
+    const bridge = state.bridges.find((b) => b.id === bridgeId);
+    if (wasKeyed && bridge) {
+      appendLog(
+        getAnalogBridgeUnitName(bridge),
+        'INFO',
+        `Audio Monitor PTT released (${sess.source === 'qx18b' ? 'QX18B F2' : 'Workstation Mic Spacebar'})${reason ? ` · ${reason}` : ''}`
+      );
+    }
+  };
+
+  const getOrCreateUsrpTxSession = (
+    bridge: BridgeConfig,
+    source: 'mic' | 'qx18b'
+  ): ActiveUsrpTxSession => {
+    let sess = activeUsrpTxSessions.get(bridge.id);
+    if (sess && sess.rxPort === bridge.usrpRxPort) {
+      sess.source = source;
+      return sess;
+    }
+    if (sess) {
+      stopUsrpTxSession(bridge.id, 'port changed');
+    }
+
+    const sock = dgram.createSocket('udp4');
+    sess = {
+      bridgeId: bridge.id,
+      rxPort: bridge.usrpRxPort,
+      seq: (usrpKerchunkSeq + 1) >>> 0,
+      keyed: true,
+      keyedAt: Date.now(),
+      source,
+      queue: [],
+      remainder: Buffer.alloc(0),
+      socket: sock,
+      pacerTimer: null,
+      watchdogTimer: null,
+      hostProc: null,
+    };
+
+    sess.pacerTimer = setInterval(() => {
+      if (!sess || !sess.keyed || !sess.socket) return;
+      if (Date.now() - sess.keyedAt >= MAX_USRP_TX_DURATION_MS) {
+        stopUsrpTxSession(bridge.id, '180s TX timeout reached');
+        return;
+      }
+      const frame = sess.queue.shift() ?? Buffer.alloc(USRP_FRAME_PCM_BYTES);
+      sess.seq = (sess.seq + 1) >>> 0;
+      usrpKerchunkSeq = sess.seq;
+      const pkt = buildUsrpVoicePacket(sess.seq, true, frame);
+      if (hostEnv.mode === 'live-debian') {
+        sess.socket.send(pkt, 0, pkt.length, sess.rxPort, '127.0.0.1', () => {});
+      }
+      updateLiveTapTelemetryFromPcm(bridge.id, frame);
+    }, 20);
+
+    activeUsrpTxSessions.set(bridge.id, sess);
+    appendLog(
+      getAnalogBridgeUnitName(bridge),
+      'INFO',
+      `Audio Monitor PTT keyed (${source === 'qx18b' ? 'QX18B F2' : 'Workstation Mic Spacebar'}) → 127.0.0.1:${bridge.usrpRxPort}`
+    );
+    return sess;
+  };
+
+  const enqueuePcmToUsrpTxSession = (sess: ActiveUsrpTxSession, pcm: Buffer) => {
+    if (!pcm || pcm.length === 0) return;
+    const combined = sess.remainder.length > 0 ? Buffer.concat([sess.remainder, pcm]) : pcm;
+    let offset = 0;
+    while (offset + USRP_FRAME_PCM_BYTES <= combined.length) {
+      const frame = Buffer.from(combined.subarray(offset, offset + USRP_FRAME_PCM_BYTES));
+      sess.queue.push(frame);
+      if (sess.queue.length > MAX_USRP_TX_QUEUE_FRAMES) {
+        sess.queue.shift();
+      }
+      offset += USRP_FRAME_PCM_BYTES;
+    }
+    sess.remainder =
+      offset < combined.length ? Buffer.from(combined.subarray(offset)) : Buffer.alloc(0);
+  };
+
+  const armUsrpTxWatchdog = (sess: ActiveUsrpTxSession, timeoutMs = 1500) => {
+    if (sess.watchdogTimer) clearTimeout(sess.watchdogTimer);
+    sess.watchdogTimer = setTimeout(() => {
+      stopUsrpTxSession(sess.bridgeId, 'idle watchdog');
+    }, timeoutMs);
+  };
+
+  app.post(
+    '/api/bridges/:id/usrp-tx',
+    express.raw({ type: ['application/octet-stream', 'audio/pcm'], limit: '64kb' }),
+    (req, res) => {
+      const bridge = state.bridges.find((b) => b.id === req.params.id);
+      if (!bridge) {
+        res.status(404).json({ error: 'Bridge not found' });
+        return;
+      }
+      if (!bridge.enabled) {
+        stopUsrpTxSession(bridge.id);
+        res.status(409).json({ error: 'Bridge is disabled. Enable it before transmitting.' });
+        return;
+      }
+      if (!Number.isInteger(bridge.usrpRxPort) || bridge.usrpRxPort <= 0 || bridge.usrpRxPort > 65535) {
+        res.status(400).json({ error: 'Bridge has no valid USRP RX port configured.' });
+        return;
+      }
+
+      const pttHeader = String(req.headers['x-usrp-ptt'] ?? '1').trim();
+      const sourceHeader =
+        String(req.headers['x-usrp-source'] ?? 'mic').trim().toLowerCase() === 'qx18b'
+          ? 'qx18b'
+          : 'mic';
+
+      if (pttHeader === '0' || pttHeader === 'false') {
+        stopUsrpTxSession(bridge.id);
+        res.json({ ok: true, keyed: false });
+        return;
+      }
+
+      const sess = getOrCreateUsrpTxSession(bridge, sourceHeader);
+      const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (rawBuf.length > 0) {
+        enqueuePcmToUsrpTxSession(sess, rawBuf);
+      }
+      armUsrpTxWatchdog(sess, 1500);
+      res.json({
+        ok: true,
+        keyed: true,
+        queuedFrames: sess.queue.length,
+        mode: hostEnv.mode,
+      });
+    }
+  );
+
+  app.post('/api/bridges/:id/usrp-tx/host-qx18b', (req, res) => {
+    const bridge = state.bridges.find((b) => b.id === req.params.id);
+    if (!bridge) {
+      res.status(404).json({ error: 'Bridge not found' });
+      return;
+    }
+    const action = String(req.body?.action ?? '').trim().toLowerCase();
+    if (action !== 'start' && action !== 'stop') {
+      res.status(400).json({ error: 'Action must be "start" or "stop".' });
+      return;
+    }
+
+    if (action === 'stop') {
+      stopUsrpTxSession(bridge.id);
+      res.json({ ok: true, keyed: false });
+      return;
+    }
+
+    if (!bridge.enabled) {
+      res.status(409).json({ error: 'Bridge is disabled. Enable it before transmitting.' });
+      return;
+    }
+    if (!Number.isInteger(bridge.usrpRxPort) || bridge.usrpRxPort <= 0 || bridge.usrpRxPort > 65535) {
+      res.status(400).json({ error: 'Bridge has no valid USRP RX port configured.' });
+      return;
+    }
+
+    const alsaDev = (state.qx18b?.alsaInputDevice || 'default').trim();
+    if (!/^[a-zA-Z0-9_:,.-]{1,64}$/.test(alsaDev)) {
+      res.status(400).json({ error: 'Invalid QX18B ALSA input device configured.' });
+      return;
+    }
+
+    refreshHostEnv();
+    const sess = getOrCreateUsrpTxSession(bridge, 'qx18b');
+    armUsrpTxWatchdog(sess, MAX_USRP_TX_DURATION_MS + 1000);
+
+    if (hostEnv.mode === 'live-debian') {
+      if (!sess.hostProc || sess.hostProc.killed) {
+        const proc = spawn(
+          'arecord',
+          ['-D', alsaDev, '-f', 'S16_LE', '-r', '8000', '-c', '1', '-t', 'raw', '-q'],
+          { stdio: ['ignore', 'pipe', 'pipe'] }
+        );
+        sess.hostProc = proc;
+        proc.stdout?.on('data', (chunk: Buffer) => {
+          enqueuePcmToUsrpTxSession(sess, chunk);
+        });
+        proc.on('error', (err) => {
+          appendLog(
+            getAnalogBridgeUnitName(bridge),
+            'WARN',
+            `Host QX18B ALSA capture error (${alsaDev}): ${err.message}`
+          );
+          stopUsrpTxSession(bridge.id, 'arecord error');
+        });
+        proc.on('close', () => {
+          if (sess.hostProc === proc) {
+            sess.hostProc = null;
+          }
+        });
+      }
+    }
+
+    res.json({
+      ok: true,
+      keyed: true,
+      source: 'host-qx18b',
+      alsaDevice: alsaDev,
+      mode: hostEnv.mode,
+    });
+  });
+
   app.post('/api/bridges/:id/test-tx', (req, res) => {
     const bridge = state.bridges.find((b) => b.id === req.params.id);
     if (!bridge) {

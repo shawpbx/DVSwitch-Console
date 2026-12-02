@@ -276,8 +276,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStartPre=/bin/mkdir -p /opt/dvswitch/instances/%i/logs /opt/MMDVM_Bridge/instances/%i
-ExecStart=/bin/sh -c 'DIR="/opt/dvswitch/instances/%i"; CFG="$DIR/mmdvm_bridge-%i.ini"; DVS="$DIR/DVSwitch_%i.ini"; if [ ! -f "$CFG" ]; then CFG="/opt/MMDVM_Bridge/mmdvm_bridge-%i.ini"; DVS="/opt/MMDVM_Bridge/DVSwitch_%i.ini"; DIR="/opt/MMDVM_Bridge/instances/%i"; fi; cd "$DIR" || exit 1; export DVSWITCH="$DVS" DVSwitch="$DVS"; exec /opt/MMDVM_Bridge/MMDVM_Bridge "$CFG"'
+ExecStartPre=/bin/mkdir -p /opt/dvswitch/instances/%i/logs
+ExecStart=/bin/sh -c 'DIR="/opt/dvswitch/instances/%i"; CFG="$DIR/mmdvm_bridge-%i.ini"; DVS="$DIR/DVSwitch_%i.ini"; if [ ! -f "$CFG" ]; then CFG="/opt/MMDVM_Bridge/mmdvm_bridge-%i.ini"; DVS="/opt/MMDVM_Bridge/DVSwitch_%i.ini"; DIR="/opt/MMDVM_Bridge/instances/%i"; mkdir -p "$DIR"; fi; cd "$DIR" || exit 1; export DVSWITCH="$DVS" DVSwitch="$DVS"; exec /opt/MMDVM_Bridge/MMDVM_Bridge "$CFG"'
 Restart=on-failure
 RestartSec=3
 

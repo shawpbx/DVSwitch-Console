@@ -1,8 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  Keyboard,
   LayoutGrid,
   Maximize2,
+  Mic,
+  MicOff,
+  Radio,
+  RefreshCw,
   Search,
   Sliders,
   Volume2,
@@ -12,6 +17,7 @@ import type {
   AudioStreamTelemetry,
   BridgeConfig,
   HeardEntry,
+  Qx18bConfig,
 } from '../types/dvswitch';
 import { getBridgeInstanceSlug, isLocalAslBridge } from '../lib/generators';
 import { authFetch } from '../lib/auth';
@@ -21,6 +27,8 @@ interface AudioMonitorViewProps {
   bridges: BridgeConfig[];
   streams: AudioStreamTelemetry[];
   heard: HeardEntry[];
+  qx18b?: Qx18bConfig;
+  isLiveHost?: boolean;
   selectedBridgeId: string;
   viewMode: 'all' | 'single';
   onSelectBridge: (id: string) => void;
@@ -44,6 +52,8 @@ function formatTime(iso: string): string {
 interface BridgeAudioMonitorPanelProps {
   bridge: BridgeConfig;
   telemetry?: AudioStreamTelemetry;
+  qx18b?: Qx18bConfig;
+  isLiveHost?: boolean;
   compact?: boolean;
   onFocus?: () => void;
   onUpdateBridge: (id: string, patch: Partial<BridgeConfig>) => Promise<void>;
@@ -52,6 +62,8 @@ interface BridgeAudioMonitorPanelProps {
 function BridgeAudioMonitorPanel({
   bridge,
   telemetry,
+  qx18b,
+  isLiveHost = false,
   compact = false,
   onFocus,
   onUpdateBridge,
@@ -128,15 +140,421 @@ function BridgeAudioMonitorPanel({
     setMonitorAudioOn(true);
   };
 
+  // --------------------------------------------------------------------------
+  // Live PTT & Microphone Transmit (Focused Single Monitor only: !compact)
+  //   - Spacebar: Workstation Microphone PTT
+  //   - F2: QX18B USB Speaker-Mic PTT (Workstation USB Mic or Host Server ALSA)
+  // --------------------------------------------------------------------------
+  const [txSource, setTxSource] = useState<'mic' | 'qx18b'>('mic');
+  const [qx18bLocation, setQx18bLocation] = useState<'workstation' | 'host-alsa'>('workstation');
+  const [audioInputs, setAudioInputs] = useState<MediaDeviceInfo[]>([]);
+  const [workstationMicId, setWorkstationMicId] = useState<string>('');
+  const [qx18bMicId, setQx18bMicId] = useState<string>('');
+  const [txMicGain, setTxMicGain] = useState<number>(1.0);
+  const [pttActive, setPttActive] = useState(false);
+  const [pttActiveSource, setPttActiveSource] = useState<'mic' | 'qx18b' | null>(null);
+
   useEffect(() => {
     if (gainNodeRef.current && audioCtxRef.current) {
       gainNodeRef.current.gain.setTargetAtTime(
-        monitorVolume,
+        pttActive ? 0 : monitorVolume,
         audioCtxRef.current.currentTime,
         0.02
       );
     }
-  }, [monitorVolume]);
+  }, [monitorVolume, pttActive]);
+  const [pttElapsedSec, setPttElapsedSec] = useState(0);
+  const [txInputLevel, setTxInputLevel] = useState(0);
+  const [pttError, setPttError] = useState<string | null>(null);
+
+  const pttActiveRef = useRef(false);
+  const pttSourceRef = useRef<'mic' | 'qx18b'>('mic');
+  const pttModeKindRef = useRef<'browser' | 'host-alsa'>('browser');
+  const txMicGainRef = useRef(txMicGain);
+  const txAudioCtxRef = useRef<AudioContext | null>(null);
+  const txStreamRef = useRef<MediaStream | null>(null);
+  const txProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const txSourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const txPcmChunksRef = useRef<Int16Array[]>([]);
+  const txPcmSamplesRef = useRef(0);
+  const txFlushTimerRef = useRef<number | null>(null);
+  const pttTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    txMicGainRef.current = txMicGain;
+  }, [txMicGain]);
+
+  const refreshBrowserMicrophones = useCallback(async (requestPermission = false) => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices) return;
+    try {
+      if (requestPermission) {
+        const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        tempStream.getTracks().forEach((t) => t.stop());
+      }
+      const list = await navigator.mediaDevices.enumerateDevices();
+      const mics = list.filter((d) => d.kind === 'audioinput');
+      setAudioInputs(mics);
+      const likelyQx = mics.find((m) =>
+        /qx-?18|c-?media|cm108|cm119|usb.*audio|pnp.*sound|speaker/i.test(m.label || '')
+      );
+      if (likelyQx) {
+        setQx18bMicId((curr) => curr || likelyQx.deviceId);
+      }
+    } catch (err) {
+      if (requestPermission) {
+        setPttError(
+          `Microphone permission error: ${(err as Error).message || 'Allow microphone access in your browser.'}`
+        );
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (compact) return;
+    void refreshBrowserMicrophones(false);
+  }, [compact, refreshBrowserMicrophones]);
+
+  const cleanupBrowserTxNodes = useCallback(() => {
+    if (txFlushTimerRef.current !== null) {
+      window.clearInterval(txFlushTimerRef.current);
+      txFlushTimerRef.current = null;
+    }
+    if (txProcessorRef.current) {
+      try {
+        txProcessorRef.current.disconnect();
+      } catch {
+        // Ignore
+      }
+      txProcessorRef.current.onaudioprocess = null;
+      txProcessorRef.current = null;
+    }
+    if (txSourceNodeRef.current) {
+      try {
+        txSourceNodeRef.current.disconnect();
+      } catch {
+        // Ignore
+      }
+      txSourceNodeRef.current = null;
+    }
+    if (txStreamRef.current) {
+      txStreamRef.current.getTracks().forEach((t) => t.stop());
+      txStreamRef.current = null;
+    }
+    if (txAudioCtxRef.current) {
+      txAudioCtxRef.current.close().catch(() => {});
+      txAudioCtxRef.current = null;
+    }
+    txPcmChunksRef.current = [];
+    txPcmSamplesRef.current = 0;
+  }, []);
+
+  const stopPtt = useCallback(async () => {
+    const wasActive = pttActiveRef.current;
+    const prevKind = pttModeKindRef.current;
+    const prevSrc = pttSourceRef.current;
+    pttActiveRef.current = false;
+    setPttActive(false);
+    setPttActiveSource(null);
+    setTxInputLevel(0);
+    if (pttTimerRef.current !== null) {
+      window.clearInterval(pttTimerRef.current);
+      pttTimerRef.current = null;
+    }
+    setPttElapsedSec(0);
+    cleanupBrowserTxNodes();
+
+    if (!wasActive) return;
+    try {
+      if (prevKind === 'host-alsa') {
+        await authFetch(`/api/bridges/${encodeURIComponent(bridge.id)}/usrp-tx/host-qx18b`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'stop' }),
+        });
+      } else {
+        await authFetch(`/api/bridges/${encodeURIComponent(bridge.id)}/usrp-tx`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-USRP-PTT': '0',
+            'X-USRP-Source': prevSrc,
+          },
+          body: new Uint8Array(0),
+        });
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, [bridge.id, cleanupBrowserTxNodes]);
+
+  const startPtt = useCallback(
+    async (source: 'mic' | 'qx18b') => {
+      if (compact || pttActiveRef.current) return;
+      if (!bridge.enabled) {
+        setPttError(`Analog_Bridge-${slug} is disabled. Enable it before transmitting.`);
+        return;
+      }
+
+      setPttError(null);
+      setTxSource(source);
+      pttSourceRef.current = source;
+
+      // Option 1: QX18B plugged directly into the Debian 13 server host (ALSA)
+      if (source === 'qx18b' && qx18bLocation === 'host-alsa') {
+        pttActiveRef.current = true;
+        pttModeKindRef.current = 'host-alsa';
+        setPttActive(true);
+        setPttActiveSource('qx18b');
+        const startedAt = Date.now();
+        pttTimerRef.current = window.setInterval(() => {
+          setPttElapsedSec((Date.now() - startedAt) / 1000);
+        }, 100);
+        try {
+          const res = await authFetch(
+            `/api/bridges/${encodeURIComponent(bridge.id)}/usrp-tx/host-qx18b`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'start' }),
+            }
+          );
+          if (!res.ok) {
+            const body = (await res.json().catch(() => ({}))) as { error?: string };
+            setPttError(body.error || `Host QX18B TX failed (HTTP ${res.status})`);
+            void stopPtt();
+          }
+        } catch (err) {
+          setPttError((err as Error).message || 'Failed to key host QX18B TX.');
+          void stopPtt();
+        }
+        return;
+      }
+
+      // Option 2: Browser Web Audio capture (Workstation Mic via Spacebar, or Workstation USB QX18B via F2)
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+        setPttError(
+          'Browser microphone access requires HTTPS or localhost (navigator.mediaDevices.getUserMedia unavailable).'
+        );
+        return;
+      }
+
+      pttActiveRef.current = true;
+      pttModeKindRef.current = 'browser';
+      setPttActive(true);
+      setPttActiveSource(source);
+      const startedAt = Date.now();
+      pttTimerRef.current = window.setInterval(() => {
+        setPttElapsedSec((Date.now() - startedAt) / 1000);
+      }, 100);
+
+      try {
+        const pickedDeviceId = source === 'qx18b' ? qx18bMicId : workstationMicId;
+        const audioConstraints: MediaTrackConstraints = {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          ...(pickedDeviceId ? { deviceId: { exact: pickedDeviceId } } : {}),
+        };
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+        if (!pttActiveRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        txStreamRef.current = stream;
+
+        // Refresh device labels once permission is granted
+        void refreshBrowserMicrophones(false);
+
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const ctx = new AudioCtx();
+        txAudioCtxRef.current = ctx;
+        if (ctx.state === 'suspended') {
+          await ctx.resume().catch(() => {});
+        }
+
+        const srcNode = ctx.createMediaStreamSource(stream);
+        txSourceNodeRef.current = srcNode;
+        const processor = ctx.createScriptProcessor(1024, 1, 1);
+        txProcessorRef.current = processor;
+
+        const targetRate = 8000;
+        const ratio = ctx.sampleRate / targetRate;
+
+        processor.onaudioprocess = (ev) => {
+          if (!pttActiveRef.current) return;
+          const input = ev.inputBuffer.getChannelData(0);
+          const outLen = Math.max(1, Math.floor(input.length / ratio));
+          const pcm16 = new Int16Array(outLen);
+          const gain = txMicGainRef.current;
+          let sumSq = 0;
+
+          for (let i = 0; i < outLen; i++) {
+            const start = Math.floor(i * ratio);
+            const end = Math.min(input.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+            let acc = 0;
+            for (let j = start; j < end; j++) {
+              acc += input[j];
+            }
+            const avg = (acc / (end - start)) * gain;
+            const clamped = Math.max(-1, Math.min(1, avg));
+            sumSq += clamped * clamped;
+            pcm16[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+          }
+
+          const rms = Math.sqrt(sumSq / outLen);
+          setTxInputLevel(Math.min(100, Math.round(rms * 240)));
+          txPcmChunksRef.current.push(pcm16);
+          txPcmSamplesRef.current += outLen;
+        };
+
+        // Connect through a zero-gain sink so onaudioprocess fires without local mic echo
+        const silentSink = ctx.createGain();
+        silentSink.gain.value = 0;
+        srcNode.connect(processor);
+        processor.connect(silentSink);
+        silentSink.connect(ctx.destination);
+
+        // Immediately notify backend PTT keydown
+        void authFetch(`/api/bridges/${encodeURIComponent(bridge.id)}/usrp-tx`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-USRP-PTT': '1',
+            'X-USRP-Source': source,
+          },
+          body: new Uint8Array(0),
+        });
+
+        // Flush batched 8kHz s16le PCM every 60ms (~960 bytes = 3 USRP frames)
+        txFlushTimerRef.current = window.setInterval(() => {
+          if (!pttActiveRef.current || txPcmSamplesRef.current === 0) return;
+          const totalSamples = txPcmSamplesRef.current;
+          const merged = new Int16Array(totalSamples);
+          let offset = 0;
+          for (const chunk of txPcmChunksRef.current) {
+            merged.set(chunk, offset);
+            offset += chunk.length;
+          }
+          txPcmChunksRef.current = [];
+          txPcmSamplesRef.current = 0;
+
+          const bytes = new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength);
+          void authFetch(`/api/bridges/${encodeURIComponent(bridge.id)}/usrp-tx`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'X-USRP-PTT': '1',
+              'X-USRP-Source': pttSourceRef.current,
+            },
+            body: bytes,
+          }).then(async (res) => {
+            if (!res.ok && pttActiveRef.current) {
+              const body = (await res.json().catch(() => ({}))) as { error?: string };
+              setPttError(body.error || `USRP TX error (HTTP ${res.status})`);
+              void stopPtt();
+            }
+          });
+        }, 60);
+      } catch (err) {
+        setPttError(
+          `Microphone capture failed: ${(err as Error).message || 'Check browser microphone permissions.'}`
+        );
+        void stopPtt();
+      }
+    },
+    [
+      bridge.enabled,
+      bridge.id,
+      compact,
+      qx18bLocation,
+      qx18bMicId,
+      refreshBrowserMicrophones,
+      slug,
+      stopPtt,
+      workstationMicId,
+    ]
+  );
+
+  // Keyboard PTT hotkeys when focused on a single Audio Monitor:
+  //   F2       -> QX18B PTT
+  //   Spacebar -> Workstation Microphone PTT
+  useEffect(() => {
+    if (compact) return;
+
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName.toLowerCase();
+      return (
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        target.isContentEditable
+      );
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isEditableTarget(e.target)) return;
+
+      if (e.code === 'F2' || e.key === 'F2') {
+        e.preventDefault();
+        if (!e.repeat) {
+          void startPtt('qx18b');
+        }
+        return;
+      }
+
+      if (e.code === 'Space' || e.key === ' ') {
+        e.preventDefault();
+        if (!e.repeat) {
+          void startPtt('mic');
+        }
+      }
+    };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'F2' || e.key === 'F2') {
+        if (pttActiveRef.current && pttSourceRef.current === 'qx18b') {
+          e.preventDefault();
+          void stopPtt();
+        }
+        return;
+      }
+      if (e.code === 'Space' || e.key === ' ') {
+        if (pttActiveRef.current && pttSourceRef.current === 'mic') {
+          e.preventDefault();
+          void stopPtt();
+        }
+      }
+    };
+
+    const handleSafetyUnkey = () => {
+      if (pttActiveRef.current) {
+        void stopPtt();
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden && pttActiveRef.current) {
+        void stopPtt();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', handleSafetyUnkey);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', handleSafetyUnkey);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      void stopPtt();
+    };
+  }, [compact, startPtt, stopPtt]);
 
   useEffect(() => {
     if (!monitorAudioOn || !bridge.id) {
@@ -621,6 +1039,241 @@ function BridgeAudioMonitorPanel({
         </div>
       )}
 
+      {/* Focused Single-Monitor Live PTT & Microphone Transmit Bar */}
+      <section className="rounded-md border border-[#222B38] bg-[#11161D] p-4 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            {pttActive ? (
+              <Radio className="h-4 w-4 text-[#F59E0B] animate-pulse shrink-0" />
+            ) : (
+              <Mic className="h-4 w-4 text-[#38BDF8] shrink-0" />
+            )}
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-xs font-semibold text-[#EEF2F6]">
+                  Live PTT Transmit · Analog_Bridge-{slug}
+                </h3>
+                {pttActive ? (
+                  <span className="font-mono text-[11px] font-semibold text-[#F59E0B] tabular-nums">
+                    ON AIR ({pttActiveSource === 'qx18b' ? 'QX18B · F2' : 'Workstation Mic · Space'}) · {pttElapsedSec.toFixed(1)}s
+                  </span>
+                ) : (
+                  <span className="font-mono text-[11px] text-[#64748B]">
+                    Ready · Hold Spacebar (Mic) or F2 (QX18B)
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-[11px] text-[#94A3B8]">
+                Transmits 8 kHz USRP voice directly to <span className="font-mono text-[#CBD5E1]">127.0.0.1:{bridge.usrpRxPort}</span> (auto-mutes local RX speaker during TX).
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* TX Source Switcher */}
+            <div className="inline-flex rounded-md border border-[#222B38] bg-[#0B0F14] p-0.5">
+              <button
+                type="button"
+                onClick={() => setTxSource('mic')}
+                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                  txSource === 'mic'
+                    ? 'bg-[#1D2736] text-[#EEF2F6]'
+                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                }`}
+              >
+                <Mic className="h-3.5 w-3.5 text-[#38BDF8]" />
+                <span>Workstation Mic</span>
+                <kbd className="rounded border border-[#334155] bg-[#11161D] px-1.5 py-0.5 font-mono text-[10px] text-[#CBD5E1]">
+                  Space
+                </kbd>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTxSource('qx18b')}
+                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                  txSource === 'qx18b'
+                    ? 'bg-[#1D2736] text-[#EEF2F6]'
+                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                }`}
+              >
+                <Keyboard className="h-3.5 w-3.5 text-[#38BDF8]" />
+                <span>QX18B</span>
+                <kbd className="rounded border border-[#334155] bg-[#11161D] px-1.5 py-0.5 font-mono text-[10px] text-[#CBD5E1]">
+                  F2
+                </kbd>
+              </button>
+            </div>
+
+            {/* Press-and-Hold PTT Button */}
+            <button
+              type="button"
+              disabled={!bridge.enabled}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                void startPtt(txSource);
+              }}
+              onMouseUp={() => void stopPtt()}
+              onMouseLeave={() => {
+                if (pttActiveRef.current) void stopPtt();
+              }}
+              onTouchStart={(e) => {
+                e.preventDefault();
+                void startPtt(txSource);
+              }}
+              onTouchEnd={() => void stopPtt()}
+              className={`inline-flex items-center gap-2 rounded-md border px-4 py-2 text-xs font-semibold transition-colors select-none cursor-pointer disabled:opacity-40 ${
+                pttActive
+                  ? 'border-[#F59E0B] bg-[#B45309] text-white'
+                  : 'border-[#0284C7] bg-[#0C2438] text-[#EEF2F6] hover:bg-[#0284C7]'
+              }`}
+            >
+              {pttActive ? (
+                <>
+                  <Mic className="h-3.5 w-3.5" />
+                  <span>TRANSMITTING (Release to Unkey)</span>
+                </>
+              ) : (
+                <>
+                  <MicOff className="h-3.5 w-3.5 text-[#38BDF8]" />
+                  <span>
+                    Hold to PTT ({txSource === 'qx18b' ? 'QX18B · F2' : 'Mic · Spacebar'})
+                  </span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Device & Gain Controls Row */}
+        <div className="grid grid-cols-1 gap-3 border-t border-[#1E2734] pt-3 md:grid-cols-12 items-end">
+          {txSource === 'qx18b' ? (
+            <>
+              <div className="md:col-span-4">
+                <label className="block text-[11px] text-[#94A3B8]">QX18B Audio Connection</label>
+                <select
+                  value={qx18bLocation}
+                  onChange={(e) =>
+                    setQx18bLocation(e.target.value as 'workstation' | 'host-alsa')
+                  }
+                  className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  <option value="workstation">Plugged into this Workstation (Browser USB Mic)</option>
+                  <option value="host-alsa">
+                    Plugged into Debian Server Host ({qx18b?.alsaInputDevice || 'default'})
+                  </option>
+                </select>
+              </div>
+              <div className="md:col-span-5">
+                {qx18bLocation === 'workstation' ? (
+                  <>
+                    <div className="flex items-center justify-between">
+                      <label className="block text-[11px] text-[#94A3B8]">
+                        QX18B USB Microphone (F2 PTT)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => void refreshBrowserMicrophones(true)}
+                        className="inline-flex items-center gap-1 text-[10px] text-[#38BDF8] hover:underline cursor-pointer"
+                      >
+                        <RefreshCw className="h-2.5 w-2.5" />
+                        <span>Detect Mics</span>
+                      </button>
+                    </div>
+                    <select
+                      value={qx18bMicId}
+                      onChange={(e) => setQx18bMicId(e.target.value)}
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    >
+                      <option value="">System Default USB Mic</option>
+                      {audioInputs.map((dev, idx) => (
+                        <option key={dev.deviceId || idx} value={dev.deviceId}>
+                          {dev.label || `Audio Input ${idx + 1}`}
+                        </option>
+                      ))}
+                    </select>
+                  </>
+                ) : (
+                  <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] px-3 py-1.5 text-[11px] text-[#94A3B8]">
+                    Host ALSA capture:{' '}
+                    <span className="font-mono text-[#CBD5E1]">
+                      {qx18b?.alsaInputDevice || 'default'}
+                    </span>{' '}
+                    {isLiveHost ? '(live Debian 13 host)' : '(workbench preview)'}
+                  </div>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="md:col-span-9">
+              <div className="flex items-center justify-between">
+                <label className="block text-[11px] text-[#94A3B8]">
+                  Workstation Microphone Input (Spacebar PTT)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void refreshBrowserMicrophones(true)}
+                  className="inline-flex items-center gap-1 text-[10px] text-[#38BDF8] hover:underline cursor-pointer"
+                >
+                  <RefreshCw className="h-2.5 w-2.5" />
+                  <span>Detect Mics</span>
+                </button>
+              </div>
+              <select
+                value={workstationMicId}
+                onChange={(e) => setWorkstationMicId(e.target.value)}
+                className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              >
+                <option value="">System Default Workstation Microphone</option>
+                {audioInputs.map((dev, idx) => (
+                  <option key={dev.deviceId || idx} value={dev.deviceId}>
+                    {dev.label || `Audio Input ${idx + 1}`}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {/* Live TX Mic Gain & Input VU Bar */}
+          <div className="md:col-span-3 space-y-1.5">
+            <div className="flex items-center justify-between font-mono text-[11px] tabular-nums">
+              <span className="text-[#94A3B8]">Mic Gain</span>
+              <span className="text-[#EEF2F6]">{txMicGain.toFixed(2)}×</span>
+            </div>
+            <input
+              type="range"
+              min={0.2}
+              max={3.0}
+              step={0.05}
+              value={txMicGain}
+              onChange={(e) => setTxMicGain(Number(e.target.value))}
+              aria-label="PTT Microphone Gain"
+              className="console-slider w-full"
+            />
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#0B0F14] border border-[#1E2734]">
+              <div
+                className={`h-full transition-all duration-75 ${
+                  txInputLevel > 85
+                    ? 'bg-[#EF4444]'
+                    : pttActive
+                    ? 'bg-[#F59E0B]'
+                    : 'bg-[#334155]'
+                }`}
+                style={{ width: `${pttActive ? Math.max(6, txInputLevel) : 0}%` }}
+              />
+            </div>
+          </div>
+        </div>
+
+        {pttError && (
+          <div
+            role="alert"
+            className="rounded-md border border-[#DC2626]/40 bg-[#261114] px-3 py-2 text-xs text-[#FCA5A5]"
+          >
+            {pttError}
+          </div>
+        )}
+      </section>
+
       {/* Focal Anchor: Real-Time Audio Telemetry & Oscilloscope */}
       <section className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-stretch">
         <div className="lg:col-span-8 rounded-md border border-[#222B38] bg-[#11161D] p-5 flex flex-col justify-between">
@@ -848,6 +1501,8 @@ export function AudioMonitorView({
   bridges,
   streams,
   heard,
+  qx18b,
+  isLiveHost = false,
   selectedBridgeId,
   viewMode,
   onSelectBridge,
@@ -968,6 +1623,8 @@ export function AudioMonitorView({
           key={activeBridge.id}
           bridge={activeBridge}
           telemetry={streams.find((s) => s.bridgeId === activeBridge.id)}
+          qx18b={qx18b}
+          isLiveHost={isLiveHost}
           onUpdateBridge={onUpdateBridge}
         />
       )}
