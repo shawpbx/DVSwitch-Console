@@ -236,6 +236,7 @@ export function AnalogReflectorMonitorView({
   const [aslConnections, setAslConnections] = useState<AslConnectionsResponse | null>(null);
   const [aslConnLoading, setAslConnLoading] = useState(false);
   const [aslTargetNode, setAslTargetNode] = useState('');
+  const [aslTargetMode, setAslTargetMode] = useState<'preset' | 'custom'>('preset');
   const [aslActionBusy, setAslActionBusy] = useState<string | null>(null);
   const [aslActionFeedback, setAslActionFeedback] = useState<string | null>(null);
   const [aslActionError, setAslActionError] = useState<string | null>(null);
@@ -274,6 +275,100 @@ export function AnalogReflectorMonitorView({
       ) ?? null
     );
   }, [aslConnections, selectedAslNode]);
+
+  const xmodeTargetOptions = useMemo(() => {
+    const cleanSelf = selectedAslNode.replace(/\D/g, '').trim();
+    const xmodeBridges = bridges.filter(
+      (b) => b.crossModeGroupId || b.endpointType === 'Cross-Mode Bridge'
+    );
+    const groups = new Map<string, BridgeConfig[]>();
+    for (const b of xmodeBridges) {
+      const key = b.crossModeGroupId || b.crossModeGroupName || b.id;
+      const list = groups.get(key) ?? [];
+      list.push(b);
+      groups.set(key, list);
+    }
+
+    const opts: { nodeNumber: string; label: string }[] = [];
+    const seen = new Set<string>();
+
+    for (const [, legs] of groups.entries()) {
+      const groupName = legs[0]?.crossModeGroupName || 'Cross-Mode Bridge';
+      const modesSummary = legs
+        .map((l) => `${l.mode}${l.talkgroup ? ` ${l.talkgroup}` : ''}`)
+        .join(' ↔ ');
+      const hubNum = (legs[0]?.crossModeHubNode || legs[0]?.aslNodeNumber || '')
+        .replace(/\D/g, '')
+        .trim();
+
+      if (hubNum && hubNum !== cleanSelf && !seen.has(hubNum)) {
+        seen.add(hubNum);
+        opts.push({
+          nodeNumber: hubNum,
+          label: `Node ${hubNum} — XMode Hub · ${groupName} (${modesSummary})`,
+        });
+      }
+
+      for (const leg of legs) {
+        const legNum = (leg.aslNodeNumber || '').replace(/\D/g, '').trim();
+        if (legNum && legNum !== cleanSelf && !seen.has(legNum)) {
+          seen.add(legNum);
+          opts.push({
+            nodeNumber: legNum,
+            label: `Node ${legNum} — XMode ${leg.mode}${leg.talkgroup ? ` TG ${leg.talkgroup}` : ''} · ${groupName}`,
+          });
+        }
+      }
+    }
+
+    return opts;
+  }, [bridges, selectedAslNode]);
+
+  const localTargetAslOptions = useMemo(() => {
+    const cleanSelf = selectedAslNode.replace(/\D/g, '').trim();
+    const xmodeNums = new Set(xmodeTargetOptions.map((o) => o.nodeNumber));
+    return allAslNodes
+      .map((n) => {
+        const clean = n.nodeNumber.replace(/\D/g, '').trim();
+        if (!clean || Number(clean) <= 0 || clean === cleanSelf || xmodeNums.has(clean)) {
+          return null;
+        }
+        const kind = Number(clean) >= 2000 ? 'Public' : 'Private';
+        return {
+          nodeNumber: clean,
+          label: `Node ${clean} — ${kind} · ${n.rxChannel}${n.label ? ` (${n.label})` : ''}`,
+        };
+      })
+      .filter((item): item is { nodeNumber: string; label: string } => item !== null);
+  }, [allAslNodes, selectedAslNode, xmodeTargetOptions]);
+
+  const savedRemoteTargetOptions = useMemo(() => {
+    const cleanSelf = selectedAslNode.replace(/\D/g, '').trim();
+    const existing = new Set([
+      ...xmodeTargetOptions.map((o) => o.nodeNumber),
+      ...localTargetAslOptions.map((o) => o.nodeNumber),
+    ]);
+    return (allstar.remoteNodes ?? [])
+      .map((rn) => {
+        const clean = rn.nodeNumber.replace(/\D/g, '').trim();
+        if (!clean || clean === cleanSelf || existing.has(clean)) return null;
+        return {
+          nodeNumber: clean,
+          label: `Node ${clean}${rn.comment ? ` — ${rn.comment}` : ' — Saved Remote Node'}`,
+        };
+      })
+      .filter((item): item is { nodeNumber: string; label: string } => item !== null);
+  }, [allstar.remoteNodes, selectedAslNode, xmodeTargetOptions, localTargetAslOptions]);
+
+  const allPresetTargetNumbers = useMemo(
+    () =>
+      new Set([
+        ...xmodeTargetOptions.map((o) => o.nodeNumber),
+        ...localTargetAslOptions.map((o) => o.nodeNumber),
+        ...savedRemoteTargetOptions.map((o) => o.nodeNumber),
+      ]),
+    [xmodeTargetOptions, localTargetAslOptions, savedRemoteTargetOptions]
+  );
 
   const fetchAslConnections = useCallback(async () => {
     setAslConnLoading(true);
@@ -1531,27 +1626,82 @@ export function AnalogReflectorMonitorView({
               </div>
 
               <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-12 items-end">
-                <div className="lg:col-span-4">
+                <div className="lg:col-span-5">
                   <label
                     htmlFor="ar-asl-target-node"
                     className="block text-[11px] text-[#94A3B8]"
                   >
                     Target AllStarLink Node Number
                   </label>
-                  <input
+                  <select
                     id="ar-asl-target-node"
-                    type="text"
-                    inputMode="numeric"
-                    value={aslTargetNode}
-                    onChange={(e) =>
-                      setAslTargetNode(e.target.value.replace(/\D/g, '').slice(0, 7))
+                    value={
+                      aslTargetMode === 'custom'
+                        ? '__custom__'
+                        : allPresetTargetNumbers.has(aslTargetNode)
+                        ? aslTargetNode
+                        : ''
                     }
-                    placeholder="e.g. 55553, 41223, 2560"
-                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
-                  />
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === '__custom__') {
+                        setAslTargetMode('custom');
+                        if (allPresetTargetNumbers.has(aslTargetNode)) {
+                          setAslTargetNode('');
+                        }
+                      } else {
+                        setAslTargetMode('preset');
+                        setAslTargetNode(val);
+                      }
+                    }}
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    <option value="">— Select XMode or Local ASL Node —</option>
+                    {xmodeTargetOptions.length > 0 && (
+                      <optgroup label="Cross-Mode (XMode) Bridge Nodes">
+                        {xmodeTargetOptions.map((opt) => (
+                          <option key={`xmode-${opt.nodeNumber}`} value={opt.nodeNumber}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {localTargetAslOptions.length > 0 && (
+                      <optgroup label="Local Configured AllStarLink Nodes">
+                        {localTargetAslOptions.map((opt) => (
+                          <option key={`local-${opt.nodeNumber}`} value={opt.nodeNumber}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {savedRemoteTargetOptions.length > 0 && (
+                      <optgroup label="Saved Remote / LAN Nodes">
+                        {savedRemoteTargetOptions.map((opt) => (
+                          <option key={`remote-${opt.nodeNumber}`} value={opt.nodeNumber}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    <option value="__custom__">Enter Custom / Remote ASL Node #…</option>
+                  </select>
+                  {aslTargetMode === 'custom' && (
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      aria-label="Custom Target AllStarLink Node Number"
+                      value={aslTargetNode}
+                      onChange={(e) =>
+                        setAslTargetNode(e.target.value.replace(/\D/g, '').slice(0, 7))
+                      }
+                      placeholder="e.g. 55553, 41223, 2061"
+                      className="mt-2 w-full rounded-md border border-[#38BDF8]/50 bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  )}
                 </div>
 
-                <div className="lg:col-span-8 flex flex-wrap items-center gap-2">
+                <div className="lg:col-span-7 flex flex-wrap items-center gap-2">
                   <button
                     type="submit"
                     disabled={Boolean(aslActionBusy) || !selectedAslNode || !aslTargetNode.trim()}
@@ -1607,7 +1757,11 @@ export function AnalogReflectorMonitorView({
                     <button
                       key={rn.id}
                       type="button"
-                      onClick={() => setAslTargetNode(rn.nodeNumber.replace(/\D/g, ''))}
+                      onClick={() => {
+                        const clean = rn.nodeNumber.replace(/\D/g, '');
+                        setAslTargetMode(allPresetTargetNumbers.has(clean) ? 'preset' : 'custom');
+                        setAslTargetNode(clean);
+                      }}
                       className="rounded border border-[#222B38] bg-[#11161D] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
                     >
                       {rn.nodeNumber}

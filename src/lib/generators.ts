@@ -258,7 +258,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/P25Gateway
-ExecStartPre=/bin/mkdir -p /opt/dvswitch/instances/%i/logs
+ExecStartPre=/bin/mkdir -p /opt/P25Gateway /opt/dvswitch/instances/%i/logs
 ExecStart=/bin/sh -c 'CFG="/opt/dvswitch/instances/%i/P25Gateway-%i.ini"; [ -f "$CFG" ] || CFG="/opt/P25Gateway/P25Gateway-%i.ini"; exec "${safeBin}" "$CFG"'
 Restart=on-failure
 RestartSec=3
@@ -1261,7 +1261,7 @@ HostsFile2=/var/lib/mmdvm/private_P25Hosts.txt
 ReloadTime=60
 ParrotAddress=127.0.0.1
 ParrotPort=42011
-${tgLabel ? `; Reflector: ${tgLabel}\n` : ''}${startupTg ? `Startup=${startupTg}\nStatic=${startupTg}` : '# Startup=10200\n# Static=10200'}
+${tgLabel ? `; Reflector: ${tgLabel}\n` : ''}${startupTg ? `Startup=${startupTg}\nStatic=${startupTg}\nRevert=1` : '# Startup=10200\n# Static=10200\nRevert=0'}
 InactivityTimeout=0
 Debug=0
 
@@ -1858,7 +1858,8 @@ ${statpostLines}${echolinkLines}
 export function upsertRptConfLocalNodes(
   existingRptConf: string,
   localNodeNumbers: string[],
-  removeNodeNumbers: string[] = []
+  removeNodeNumbers: string[] = [],
+  iaxPort = 4569
 ): string {
   const cleanNodes = Array.from(
     new Set(localNodeNumbers.map((n) => n.replace(/\D/g, '').slice(0, 7)).filter(Boolean))
@@ -1871,6 +1872,11 @@ export function upsertRptConfLocalNodes(
   );
   if (cleanNodes.length === 0 && removeSet.size === 0) return existingRptConf;
 
+  const validIaxPort =
+    Number.isInteger(iaxPort) && iaxPort >= 1024 && iaxPort <= 65535 ? iaxPort : 4569;
+  const hostSpec = validIaxPort === 4569 ? '127.0.0.1' : `127.0.0.1:${validIaxPort}`;
+  const formatLocalNodeLine = (num: string) => `${num} = radio@${hostSpec}/${num},NONE`;
+
   const handled = new Set<string>();
   const lines = existingRptConf.split(/\r?\n/);
   const out: string[] = [];
@@ -1880,7 +1886,7 @@ export function upsertRptConfLocalNodes(
   const flushRemaining = () => {
     for (const num of cleanNodes) {
       if (!handled.has(num)) {
-        out.push(`${num} = radio@127.0.0.1/${num},NONE`);
+        out.push(formatLocalNodeLine(num));
         handled.add(num);
       }
     }
@@ -1914,7 +1920,7 @@ export function upsertRptConfLocalNodes(
         }
         if (targetSet.has(num)) {
           if (!handled.has(num)) {
-            out.push(`${num} = radio@127.0.0.1/${num},NONE`);
+            out.push(formatLocalNodeLine(num));
             handled.add(num);
           }
           continue;
@@ -1933,7 +1939,7 @@ export function upsertRptConfLocalNodes(
     const block = [
       '',
       '[nodes]',
-      ...cleanNodes.map((num) => `${num} = radio@127.0.0.1/${num},NONE`),
+      ...cleanNodes.map((num) => formatLocalNodeLine(num)),
       '',
     ];
     if (includeIdx >= 0) {

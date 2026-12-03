@@ -119,6 +119,7 @@ import {
   getP25GatewayFileName,
   getP25GatewayUnitName,
   getP25InstancePorts,
+  getP25StartupTalkgroup,
   getStfuUnitName,
   getYsfCallsignParts,
   getYsfGatewayFileName,
@@ -2386,10 +2387,19 @@ function provisionBridgeInstanceFiles(
     }
 
     if (bridge.mode === 'P25') {
+      const p25IniContent = generateP25GatewayInstanceIni(state.station, bridge, state.bridges);
+      const p25FileName = getP25GatewayFileName(bridge);
       safeWriteFileInDir(
         instanceDir,
-        getP25GatewayFileName(bridge),
-        generateP25GatewayInstanceIni(state.station, bridge, state.bridges),
+        p25FileName,
+        p25IniContent,
+        writtenFiles,
+        warnings
+      );
+      safeWriteFileInDir(
+        '/opt/P25Gateway',
+        p25FileName,
+        p25IniContent,
         writtenFiles,
         warnings
       );
@@ -2567,6 +2577,14 @@ async function startBridgeInstanceServices(bridge: BridgeConfig): Promise<string
 
   if (isLive) {
     await ensureModeHostFilesReady(bridge.mode);
+    if (bridge.mode === 'P25') {
+      await ensureP25ReflectorInHostsFiles(
+        getP25StartupTalkgroup(bridge),
+        bridge.masterAddress,
+        bridge.masterPort,
+        getP25GatewayUnitName(bridge)
+      );
+    }
     if (bridge.mode === 'STFU') {
       await ensureStfuBinaryAvailable(getStfuUnitName(bridge));
     }
@@ -3087,6 +3105,118 @@ async function activateDmrTalkgroupWithVerify(
   );
 }
 
+async function ensureP25ReflectorInHostsFiles(
+  tg: string,
+  masterAddress?: string,
+  masterPort?: number,
+  logUnit = 'p25gateway.service'
+): Promise<{ found: boolean; source: string }> {
+  const cleanTg = tg.replace(/\D/g, '').trim();
+  if (!cleanTg || hostEnv.mode !== 'live-debian' || !hostEnv.configWritable) {
+    return { found: false, source: 'skipped' };
+  }
+
+  const p25HostsPath = '/var/lib/mmdvm/P25Hosts.txt';
+  const privateP25HostsPath = '/var/lib/mmdvm/private_P25Hosts.txt';
+  const tgRegex = new RegExp(`^\\s*${cleanTg}\\s+(\\S+)\\s+(\\d+)`, 'm');
+
+  const checkFile = (filePath: string): string | null => {
+    try {
+      if (!fs.existsSync(filePath)) return null;
+      const content = fs.readFileSync(filePath, 'utf8');
+      const m = content.match(tgRegex);
+      return m ? `${m[1]}:${m[2]}` : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const existingPrivate = checkFile(privateP25HostsPath);
+  if (existingPrivate) {
+    return { found: true, source: `private_P25Hosts.txt (${existingPrivate})` };
+  }
+  const existingPublic = checkFile(p25HostsPath);
+  if (existingPublic) {
+    return { found: true, source: `P25Hosts.txt (${existingPublic})` };
+  }
+
+  // Refresh P25Hosts.txt from upstream directory in case local file is stale
+  try {
+    await getHostDirectory('P25', true);
+  } catch {
+    // Non-fatal
+  }
+
+  const refreshedPublic = checkFile(p25HostsPath);
+  if (refreshedPublic) {
+    appendLog(logUnit, 'INFO', `Resolved P25 reflector TG ${cleanTg} in P25Hosts.txt (${refreshedPublic})`);
+    return { found: true, source: `P25Hosts.txt (${refreshedPublic})` };
+  }
+
+  // Fallback: if bridge has an explicit non-loopback host/port, register it in private_P25Hosts.txt
+  const cleanHost = (masterAddress ?? '').trim().replace(/\s+/g, '');
+  const validPort =
+    Number.isInteger(Number(masterPort)) && Number(masterPort) > 0 && Number(masterPort) <= 65535
+      ? Number(masterPort)
+      : 41000;
+  if (cleanHost && cleanHost !== '127.0.0.1' && cleanHost !== 'localhost') {
+    try {
+      fs.mkdirSync('/var/lib/mmdvm', { recursive: true });
+      const prev = fs.existsSync(privateP25HostsPath)
+        ? fs.readFileSync(privateP25HostsPath, 'utf8')
+        : '# Private P25 Hosts\n';
+      const entryLine = `${cleanTg}\t${cleanHost}\t${validPort}`;
+      const next = `${prev.trimEnd()}\n${entryLine}\n`;
+      fs.writeFileSync(privateP25HostsPath, next, 'utf8');
+      appendLog(
+        logUnit,
+        'INFO',
+        `Added P25 reflector TG ${cleanTg} (${cleanHost}:${validPort}) to /var/lib/mmdvm/private_P25Hosts.txt`
+      );
+      return { found: true, source: `private_P25Hosts.txt (${cleanHost}:${validPort})` };
+    } catch (err) {
+      appendLog(
+        logUnit,
+        'WARN',
+        `Failed to add TG ${cleanTg} to private_P25Hosts.txt: ${(err as Error).message}`
+      );
+    }
+  }
+
+  appendLog(
+    logUnit,
+    'WARN',
+    `P25 reflector TG ${cleanTg} was not found in /var/lib/mmdvm/P25Hosts.txt or private_P25Hosts.txt — P25Gateway cannot connect until an entry exists`
+  );
+  return { found: false, source: 'missing' };
+}
+
+async function sendP25GatewayLinkCommand(bridge: BridgeConfig, cleanTg: string): Promise<void> {
+  if (hostEnv.mode !== 'live-debian') return;
+  const p25Unit = getP25GatewayUnitName(bridge);
+  const ports = getP25InstancePorts(bridge, state.bridges);
+  const lower = cleanTg.trim().toLowerCase();
+  const digits = cleanTg.replace(/\D/g, '').trim();
+  const cmd =
+    !digits || lower === 'disconnect' || lower === 'unlink' || digits === '0' || digits === '9999'
+      ? 'Unlink'
+      : `TalkGroup${digits}`;
+  try {
+    await sendUdpCommand(ports.remotePort, cmd);
+    appendLog(
+      p25Unit,
+      'INFO',
+      `Sent P25Gateway remote command "${cmd}" to 127.0.0.1:${ports.remotePort}`
+    );
+  } catch (err) {
+    appendLog(
+      p25Unit,
+      'WARN',
+      `Failed to send P25Gateway remote command "${cmd}" to 127.0.0.1:${ports.remotePort}: ${(err as Error).message}`
+    );
+  }
+}
+
 function scheduleBridgeAutoTune(bridge: BridgeConfig, sinceMs = Date.now() - 4000): void {
   if (hostEnv.mode !== 'live-debian' || !bridge.enabled) return;
   const tg = bridge.talkgroup?.trim();
@@ -3105,10 +3235,13 @@ function scheduleBridgeAutoTune(bridge: BridgeConfig, sinceMs = Date.now() - 400
       void runDvswitchTuneForBridge(bridge, tg, 1);
     }, 2500);
   } else if (bridge.mode === 'P25') {
-    // P25Gateway already links via Startup= & Static=; sync Analog_Bridge txTg after services settle
+    // P25Gateway links via Startup=/Static= plus explicit UDP TalkGroup<id> remote command; sync Analog_Bridge txTg too
     setTimeout(() => {
-      void runDvswitchTuneForBridge(bridge, tg, 1);
-    }, 2000);
+      void (async () => {
+        await sendP25GatewayLinkCommand(bridge, tg);
+        await runDvswitchTuneForBridge(bridge, tg, 1);
+      })();
+    }, 1800);
   }
 }
 
@@ -3152,38 +3285,40 @@ async function tuneLiveBridgeTarget(bridge: BridgeConfig, cleanTg: string): Prom
 
   if (bridge.mode === 'P25') {
     const p25Unit = getP25GatewayUnitName(bridge);
-    const p25InstanceIniPath = `/opt/P25Gateway/${getP25GatewayFileName(bridge)}`;
+    const p25FileName = getP25GatewayFileName(bridge);
+    const instanceDir = getBridgeInstanceDir(bridge);
+    const p25InstanceIniPath = path.join(instanceDir, p25FileName);
+    const p25LegacyIniPath = `/opt/P25Gateway/${p25FileName}`;
     await ensureModeHostFilesReady('P25');
+    await ensureP25ReflectorInHostsFiles(cleanTg, bridge.masterAddress, bridge.masterPort, p25Unit);
     if (hostEnv.configWritable) {
       try {
+        const p25Content = generateP25GatewayInstanceIni(state.station, bridge, state.bridges);
+        fs.mkdirSync(instanceDir, { recursive: true });
         fs.mkdirSync('/opt/P25Gateway', { recursive: true });
-        fs.writeFileSync(
-          p25InstanceIniPath,
-          generateP25GatewayInstanceIni(state.station, bridge, state.bridges),
-          'utf8'
-        );
+        fs.writeFileSync(p25InstanceIniPath, p25Content, 'utf8');
+        fs.writeFileSync(p25LegacyIniPath, p25Content, 'utf8');
         fs.writeFileSync(
           '/etc/systemd/system/p25gateway@.service',
           generateP25GatewayTemplateUnit(resolveP25GatewayBinaryPath()),
           'utf8'
         );
-        fs.writeFileSync(
-          `/opt/Analog_Bridge/${getAnalogBridgeFileName(bridge)}`,
-          generateAnalogBridgeIni(state.station, bridge),
-          'utf8'
-        );
-        fs.writeFileSync(
-          `/opt/MMDVM_Bridge/${getDvswitchInstanceFileName(bridge)}`,
-          generateDvswitchInstanceIni(state.station, bridge),
-          'utf8'
-        );
+        const abContent = generateAnalogBridgeIni(state.station, bridge);
+        const dvsContent = generateDvswitchInstanceIni(state.station, bridge);
+        fs.writeFileSync(path.join(instanceDir, getAnalogBridgeFileName(bridge)), abContent, 'utf8');
+        fs.writeFileSync(`/opt/Analog_Bridge/${getAnalogBridgeFileName(bridge)}`, abContent, 'utf8');
+        fs.writeFileSync(path.join(instanceDir, getDvswitchInstanceFileName(bridge)), dvsContent, 'utf8');
+        fs.writeFileSync(`/opt/MMDVM_Bridge/${getDvswitchInstanceFileName(bridge)}`, dvsContent, 'utf8');
       } catch (err) {
         appendLog(p25Unit, 'WARN', `Failed to update P25Gateway config for tune: ${(err as Error).message}`);
       }
     }
 
     // Restart per-instance p25gateway@<slug>.service so P25Gateway links cleanly to the new Startup/Static TG
-    const targetUnit = fs.existsSync(p25InstanceIniPath) ? p25Unit : 'p25gateway.service';
+    const targetUnit =
+      fs.existsSync(p25InstanceIniPath) || fs.existsSync(p25LegacyIniPath)
+        ? p25Unit
+        : 'p25gateway.service';
     try {
       await execFileAsync('systemctl', ['daemon-reload']);
       if (targetUnit !== 'p25gateway.service') {
@@ -3200,7 +3335,9 @@ async function tuneLiveBridgeTarget(bridge: BridgeConfig, cleanTg: string): Prom
       appendLog(targetUnit, 'WARN', `Failed to reload ${targetUnit}: ${(err as Error).message}`);
     }
 
-    // Update Analog_Bridge live txTg via dvswitch.sh with exact matched ABInfo file
+    // Wait briefly for P25Gateway UDP remote command socket, then send explicit TalkGroup<id> command + sync Analog_Bridge txTg
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    await sendP25GatewayLinkCommand(bridge, cleanTg);
     await runDvswitchTuneForBridge(bridge, cleanTg, 1);
     return;
   }
@@ -3341,7 +3478,8 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
         const updatedRpt = upsertRptConfLocalNodes(
           cleanedRpt,
           allLocalNodeNums,
-          nodesToRemoveFromLocalMap
+          nodesToRemoveFromLocalMap,
+          state.allstar.iaxPort
         );
         if (updatedRpt !== currentRpt) {
           writeFileSafe('/etc/asterisk/rpt.conf', updatedRpt);
@@ -3530,13 +3668,114 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
   };
 }
 
+async function waitForAsteriskNodesReady(
+  nodeNumbers: string[],
+  maxWaitMs = 15000
+): Promise<boolean> {
+  if (hostEnv.mode !== 'live-debian') return false;
+  const targets = Array.from(
+    new Set(nodeNumbers.map((n) => n.replace(/\D/g, '').trim()).filter(Boolean))
+  );
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    try {
+      if (targets.length === 0) {
+        const { stdout } = await execFileAsync('asterisk', ['-rx', 'core show uptime'], {
+          timeout: 3000,
+        });
+        if (/system uptime/i.test(stdout)) return true;
+      } else {
+        let allReady = true;
+        for (const num of targets) {
+          const { stdout } = await execFileAsync('asterisk', ['-rx', `rpt stats ${num}`], {
+            timeout: 3000,
+          });
+          if (!stdout.trim() || /not found|no such|invalid|unable to connect/i.test(stdout)) {
+            allReady = false;
+            break;
+          }
+        }
+        if (allReady) return true;
+      }
+    } catch {
+      // Asterisk socket not listening yet
+    }
+    await new Promise((resolve) => setTimeout(resolve, 600));
+  }
+  return false;
+}
+
+async function linkAslNodesWithRetry(
+  fromNode: string,
+  toNode: string,
+  retries = 3
+): Promise<{ linked: boolean; error?: string }> {
+  if (hostEnv.mode !== 'live-debian') return { linked: false };
+  const cleanFrom = fromNode.replace(/\D/g, '').trim();
+  const cleanTo = toNode.replace(/\D/g, '').trim();
+  if (!cleanFrom || !cleanTo || cleanFrom === cleanTo) {
+    return { linked: false, error: 'Invalid source/target ASL node numbers' };
+  }
+
+  let lastErr = '';
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      await execFileAsync(
+        'asterisk',
+        ['-rx', `rpt cmd ${cleanFrom} ilink 13 ${cleanTo}`],
+        { timeout: 6000 }
+      );
+      await new Promise((resolve) => setTimeout(resolve, 1400));
+
+      const { stdout: lstats } = await execFileAsync(
+        'asterisk',
+        ['-rx', `rpt lstats ${cleanFrom}`],
+        { timeout: 5000 }
+      ).catch(() => ({ stdout: '' }));
+
+      const { stdout: stats } = await execFileAsync(
+        'asterisk',
+        ['-rx', `rpt stats ${cleanFrom}`],
+        { timeout: 5000 }
+      ).catch(() => ({ stdout: '' }));
+
+      const nodePattern = new RegExp(`(?:^|[\\s,T]|\\b)${cleanTo}(?:\\b|[\\s,])`);
+      if (nodePattern.test(lstats) || nodePattern.test(stats)) {
+        appendLog(
+          'asterisk.service',
+          'INFO',
+          `Verified permanent ASL3 transceive link (*73): Node ${cleanFrom} ↔ Node ${cleanTo}`
+        );
+        return { linked: true };
+      }
+      lastErr = `Node ${cleanTo} not yet visible in rpt lstats ${cleanFrom} (attempt ${attempt}/${retries})`;
+    } catch (err) {
+      lastErr = (err as Error).message;
+    }
+    if (attempt < retries) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+    }
+  }
+
+  appendLog(
+    'asterisk.service',
+    'WARN',
+    `Failed to verify ASL3 link ${cleanFrom} → ${cleanTo} after ${retries} attempts: ${lastErr}`
+  );
+  return { linked: false, error: lastErr };
+}
+
 async function reloadAsteriskForLocalAsl(options?: {
   nodeNumber?: string;
+  waitNodes?: string[];
   forceRestart?: boolean;
 }): Promise<void> {
   if (hostEnv.mode !== 'live-debian' || !fs.existsSync('/etc/asterisk')) return;
 
   const cleanNode = (options?.nodeNumber ?? '').replace(/\D/g, '').trim();
+  const waitList = Array.from(
+    new Set([...(options?.waitNodes ?? []), ...(cleanNode ? [cleanNode] : [])].filter(Boolean))
+  );
   let needsRestart = Boolean(options?.forceRestart);
 
   if (!needsRestart) {
@@ -3572,10 +3811,11 @@ async function reloadAsteriskForLocalAsl(options?: {
   if (needsRestart) {
     try {
       await execFileAsync('systemctl', ['restart', 'asterisk.service'], { timeout: 20000 });
+      const ready = await waitForAsteriskNodesReady(waitList, 15000);
       appendLog(
         'asterisk.service',
-        'INFO',
-        `Restarted asterisk.service so ASL3 loads chan_dahdi.so, chan_usrp.so, chan_simpleusb.so and binds updated node${cleanNode ? ` ${cleanNode}` : 's'}`
+        ready ? 'INFO' : 'WARN',
+        `Restarted asterisk.service so ASL3 loads chan_dahdi.so, chan_usrp.so, chan_simpleusb.so and binds updated node${cleanNode ? ` ${cleanNode}` : 's'}${ready ? ' (ready)' : ' (timed out waiting for app_rpt)'}`
       );
       return;
     } catch (err) {
@@ -3590,6 +3830,7 @@ async function reloadAsteriskForLocalAsl(options?: {
   // ASL3 (Asterisk 20) uses `module reload app_rpt` (legacy `rpt reload` does not exist)
   try {
     await execFileAsync('asterisk', ['-rx', 'module reload app_rpt'], { timeout: 8000 });
+    await waitForAsteriskNodesReady(waitList, 8000);
     appendLog('asterisk.service', 'INFO', 'Reloaded ASL3 app_rpt module (module reload app_rpt)');
   } catch (err) {
     appendLog(
@@ -4183,7 +4424,8 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
           const updatedRpt = upsertRptConfLocalNodes(
             cleanedRpt,
             allLocalNodeNums,
-            nodesToRemoveFromLocalMap
+            nodesToRemoveFromLocalMap,
+            state.allstar.iaxPort
           );
           if (updatedRpt !== currentRpt) {
             writeFileSafe('/etc/asterisk/rpt.conf', updatedRpt);
@@ -4351,6 +4593,14 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
       }
       if (enabledP25Bridges.length > 0) {
         await ensureModeHostFilesReady('P25');
+        for (const p25b of enabledP25Bridges) {
+          await ensureP25ReflectorInHostsFiles(
+            getP25StartupTalkgroup(p25b),
+            p25b.masterAddress,
+            p25b.masterPort,
+            getP25GatewayUnitName(p25b)
+          );
+        }
         // Stop legacy single-instance p25gateway.service so per-instance p25gateway@<slug>.service owns UDP 42010/42020/32010
         try {
           await execFileAsync('systemctl', ['disable', '--now', 'p25gateway.service']);
@@ -4378,6 +4628,36 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
           }
         } catch (err) {
           warnings.push(`Failed to reload ${unit}: ${(err as Error).message}`);
+        }
+      }
+
+      // Verify and link enabled Cross-Mode (asl-hub) spoke -> hub ASL nodes once Asterisk finishes booting
+      const xmodeHubBridges = enabledBridges.filter(
+        (b) =>
+          (b.crossModeGroupId || b.endpointType === 'Cross-Mode Bridge') &&
+          b.crossModeLinkType !== 'direct-usrp' &&
+          b.crossModeHubNode &&
+          b.aslNodeNumber
+      );
+      if (xmodeHubBridges.length > 0) {
+        const waitTargets = Array.from(
+          new Set(
+            xmodeHubBridges.flatMap((b) => [
+              (b.crossModeHubNode || '').replace(/\D/g, ''),
+              (b.aslNodeNumber || '').replace(/\D/g, ''),
+            ]).filter(Boolean)
+          )
+        );
+        await waitForAsteriskNodesReady(waitTargets, 15000);
+        for (const xb of xmodeHubBridges) {
+          const legNum = (xb.aslNodeNumber || '').replace(/\D/g, '').trim();
+          const hubNum = (xb.crossModeHubNode || '').replace(/\D/g, '').trim();
+          if (legNum && hubNum && legNum !== hubNum) {
+            const linkRes = await linkAslNodesWithRetry(legNum, hubNum, 3);
+            if (!linkRes.linked && linkRes.error) {
+              warnings.push(`XMode ASL link ${legNum} → ${hubNum}: ${linkRes.error}`);
+            }
+          }
         }
       }
 
@@ -9258,32 +9538,25 @@ async function startServer() {
     }
 
     if (isLive && linkType === 'asl-hub' && hubNodeNumber) {
-      await reloadAsteriskForLocalAsl({
-        nodeNumber: hubNodeNumber,
-        forceRestart: true,
-      });
-
       const spokeNodes = createdNodes
         .map((n) => n.nodeNumber)
         .filter((num) => num && num !== hubNodeNumber);
+      await reloadAsteriskForLocalAsl({
+        nodeNumber: hubNodeNumber,
+        waitNodes: [hubNodeNumber, ...spokeNodes],
+        forceRestart: true,
+      });
+
       for (const spoke of spokeNodes) {
-        try {
-          await execFileAsync('asterisk', ['-rx', `rpt cmd ${spoke} ilink 13 ${hubNodeNumber}`], {
-            timeout: 6000,
-          });
-        } catch {
-          // startup_macro will also link automatically on Asterisk startup
+        const resLink = await linkAslNodesWithRetry(spoke, hubNodeNumber, 3);
+        if (!resLink.linked && resLink.error) {
+          warnings.push(`ASL link ${spoke} → ${hubNodeNumber}: ${resLink.error}`);
         }
       }
       if (targetAslNode && !targetIsLocalAslNode) {
-        try {
-          await execFileAsync(
-            'asterisk',
-            ['-rx', `rpt cmd ${hubNodeNumber} ilink 13 ${targetAslNode}`],
-            { timeout: 6000 }
-          );
-        } catch {
-          // Non-fatal
+        const resRemote = await linkAslNodesWithRetry(hubNodeNumber, targetAslNode, 3);
+        if (!resRemote.linked && resRemote.error) {
+          warnings.push(`ASL link ${hubNodeNumber} → ${targetAslNode}: ${resRemote.error}`);
         }
       }
     }
