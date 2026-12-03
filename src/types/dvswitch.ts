@@ -870,6 +870,7 @@ export interface RemoteSiteRegistration {
   lastSyncAt: string | null;
   syncState: 'synced' | 'pending' | 'offline';
   pendingCommandsCount: number;
+  pollIntervalSec?: number;
   createdAt: string;
 }
 
@@ -881,6 +882,7 @@ export interface SatelliteSyncConfig {
   allowSelfSignedTls?: boolean;
   lastHeartbeatAt: string | null;
   lastManifestSyncAt: string | null;
+  nextPollAt?: string | null;
   connectionStatus: 'connected' | 'disconnected' | 'error';
   lastError?: string | null;
   assignedSiteId?: string | null;

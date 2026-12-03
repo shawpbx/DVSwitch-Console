@@ -1218,10 +1218,15 @@ export function registerAnnouncementAndUserRoutes(
 
     const nowMs = Date.now();
     for (const site of store.sync.sites) {
-      // Refresh online status: online if heartbeat within 90s (or kept online in workbench demo)
+      // Refresh online status using Satellite's reported pollIntervalSec (at least 2.5x interval + 15s, min 90s)
       const lastSeenMs = site.lastSeen ? Date.parse(site.lastSeen) : 0;
+      const reportedPollSec =
+        typeof site.pollIntervalSec === 'number' && Number.isFinite(site.pollIntervalSec)
+          ? Math.max(5, Math.min(300, site.pollIntervalSec))
+          : 120;
+      const onlineGraceMs = Math.max(90_000, Math.round((reportedPollSec * 2.5 + 15) * 1000));
       const isOnline = isLive
-        ? Boolean(lastSeenMs && nowMs - lastSeenMs < 90_000)
+        ? Boolean(lastSeenMs && nowMs - lastSeenMs < onlineGraceMs)
         : site.online;
       site.online = isOnline;
       if (!isOnline) site.syncState = 'offline';
@@ -2112,12 +2117,31 @@ export function registerAnnouncementAndUserRoutes(
       const nextContent = [...preserved, ...cronLines].join('\n') + '\n';
       await new Promise<void>((resolve, reject) => {
         const child = spawn('crontab', ['-'], { shell: false, stdio: ['pipe', 'ignore', 'pipe'] });
+        let settled = false;
         let errOut = '';
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // Ignore
+          }
+          reject(new Error('crontab update timed out after 10s'));
+        }, 10_000);
         child.stderr?.on('data', (d: Buffer) => {
           errOut += d.toString('utf8');
         });
-        child.on('error', reject);
+        child.on('error', (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        });
         child.on('close', (code) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
           if (code === 0) resolve();
           else reject(new Error(errOut || `crontab exited ${code}`));
         });
@@ -2189,7 +2213,11 @@ export function registerAnnouncementAndUserRoutes(
     if (changed) {
       store.schedules = remainingSchedules;
       persistStore();
-      await syncLocalCrontabForSchedules(store.schedules, 'local');
+      const cronScope =
+        store.sync.mode === 'satellite' && store.sync.satellite.assignedSiteId
+          ? store.sync.satellite.assignedSiteId
+          : 'local';
+      await syncLocalCrontabForSchedules(store.schedules, cronScope);
     }
   };
 
@@ -2257,6 +2285,20 @@ export function registerAnnouncementAndUserRoutes(
           ...(isHttps ? { rejectUnauthorized: !allowSelfSignedTls } : {}),
         };
 
+        let settled = false;
+        const finishResolve = (val: SatelliteHttpResponse) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(hardTimer);
+          resolve(val);
+        };
+        const finishReject = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(hardTimer);
+          reject(err);
+        };
+
         const req = transport.request(reqOptions, (res) => {
           const chunks: Buffer[] = [];
           let totalBytes = 0;
@@ -2271,7 +2313,7 @@ export function registerAnnouncementAndUserRoutes(
           res.on('end', () => {
             const body = Buffer.concat(chunks);
             const status = res.statusCode ?? 0;
-            resolve({
+            finishResolve({
               status,
               ok: status >= 200 && status < 300,
               headers: res.headers,
@@ -2279,8 +2321,12 @@ export function registerAnnouncementAndUserRoutes(
               json: <T = unknown>() => JSON.parse(body.toString('utf8')) as T,
             });
           });
-          res.on('error', reject);
+          res.on('error', finishReject);
         });
+
+        const hardTimer = setTimeout(() => {
+          req.destroy(new Error(`Connection timed out after ${Math.round(timeoutMs / 1000)}s (${parsed.host})`));
+        }, timeoutMs + 2000);
 
         req.on('timeout', () => {
           req.destroy(new Error(`Connection timed out after ${Math.round(timeoutMs / 1000)}s (${parsed.host})`));
@@ -2297,7 +2343,7 @@ export function registerAnnouncementAndUserRoutes(
             tlsCertErr && !allowSelfSignedTls
               ? ' — Enable "Allow self-signed HTTPS certificate" for DVSwitch Console (:8443).'
               : '';
-          reject(new Error(`${code}${err.message}${hint}`));
+          finishReject(new Error(`${code}${err.message}${hint}`));
         });
 
         if (bodyBuf) {
@@ -2349,9 +2395,31 @@ export function registerAnnouncementAndUserRoutes(
 
   let satelliteTimer: ReturnType<typeof setTimeout> | null = null;
   let satelliteBusy = false;
+  let satelliteBusySinceMs = 0;
+  let nextSatellitePollAtMs = 0;
+
+  const getSatelliteIntervalMs = (): number =>
+    Math.max(5, Math.min(300, store.sync.satellite.pollIntervalSec || 10)) * 1000;
+
+  const setNextSatellitePollTarget = (delayMs?: number) => {
+    if (store.sync.mode !== 'satellite') {
+      nextSatellitePollAtMs = 0;
+      store.sync.satellite.nextPollAt = null;
+      return;
+    }
+    const ms = Math.max(1000, delayMs ?? getSatelliteIntervalMs());
+    nextSatellitePollAtMs = Date.now() + ms;
+    store.sync.satellite.nextPollAt = new Date(nextSatellitePollAtMs).toISOString();
+  };
 
   const runSatelliteSyncCycle = async (): Promise<{ ok: boolean; error?: string }> => {
-    if (satelliteBusy) return { ok: true };
+    if (satelliteBusy) {
+      // Safety reset if a previous cycle somehow exceeded 90s
+      if (Date.now() - satelliteBusySinceMs < 90_000) {
+        return { ok: true };
+      }
+      satelliteBusy = false;
+    }
     if (store.sync.mode !== 'satellite') return { ok: true };
     const sat = store.sync.satellite;
     const normalizedToken = extractPairingToken(sat.pairingToken || '');
@@ -2370,6 +2438,7 @@ export function registerAnnouncementAndUserRoutes(
     }
 
     satelliteBusy = true;
+    satelliteBusySinceMs = Date.now();
     try {
       const baseUrl = urlCheck.url.toString().replace(/\/+$/, '');
       const allowSelfSignedTls = sat.allowSelfSignedTls !== false;
@@ -2379,7 +2448,7 @@ export function registerAnnouncementAndUserRoutes(
           ? localNodes.filter((n) => sat.selectedLocalNodes.includes(n.node))
           : localNodes;
 
-      // 1. Send Heartbeat with discovered /etc/asterisk/rpt.d/*.conf nodes
+      // 1. Send Heartbeat with discovered /etc/asterisk/rpt.d/*.conf nodes + configured pollIntervalSec
       const hbRes = await satelliteHttpRequest(`${baseUrl}/api/announcements/sync/heartbeat`, {
         method: 'POST',
         headers: {
@@ -2389,6 +2458,7 @@ export function registerAnnouncementAndUserRoutes(
         body: JSON.stringify({
           nodes: nodesToReport,
           hostname: deps.getHostLocalIp(),
+          pollIntervalSec: Math.max(5, Math.min(300, sat.pollIntervalSec || 10)),
         }),
         timeoutMs: 8000,
         allowSelfSignedTls,
@@ -2405,6 +2475,7 @@ export function registerAnnouncementAndUserRoutes(
         sat.connectionStatus = 'error';
         sat.lastError = msg;
         appendSyncLog('ERROR', `Satellite heartbeat failed: ${msg}`);
+        setNextSatellitePollTarget();
         persistStore();
         return { ok: false, error: msg };
       }
@@ -2416,6 +2487,7 @@ export function registerAnnouncementAndUserRoutes(
         pendingCommands?: PendingRemoteCommand[];
       }>();
 
+      const wasDisconnected = sat.connectionStatus !== 'connected';
       sat.connectionStatus = 'connected';
       sat.lastError = null;
       sat.lastHeartbeatAt = new Date().toISOString();
@@ -2454,6 +2526,11 @@ export function registerAnnouncementAndUserRoutes(
           schedules: AnnouncementSchedule[];
         }>();
 
+        const prevSchedulesSig = JSON.stringify(store.schedules);
+        const prevAudioSig = JSON.stringify(
+          store.announcements.map((a) => `${a.id}:${a.sha256 || ''}:${a.status}`)
+        );
+
         const annDir = getAnnouncementsDir();
         ensureDir(annDir);
         try {
@@ -2476,6 +2553,7 @@ export function registerAnnouncementAndUserRoutes(
           }
 
           if (needsDownload) {
+            let itemDownloaded = false;
             for (const ext of ['wav', 'ulaw'] as const) {
               const dlRes = await satelliteHttpRequest(
                 `${baseUrl}/api/announcements/sync/audio/${encodeURIComponent(`${item.filename}.${ext}`)}`,
@@ -2494,9 +2572,17 @@ export function registerAnnouncementAndUserRoutes(
                 } catch {
                   // Best-effort permissions for Asterisk
                 }
+                itemDownloaded = true;
+              } else {
+                appendSyncLog(
+                  'WARN',
+                  `Failed to download "${item.filename}.${ext}" from Primary (HTTP ${dlRes.status}).`
+                );
               }
             }
-            downloadedCount += 1;
+            if (itemDownloaded) {
+              downloadedCount += 1;
+            }
           }
         }
 
@@ -2509,15 +2595,25 @@ export function registerAnnouncementAndUserRoutes(
           await syncLocalCrontabForSchedules(manifest.schedules, manifest.siteId);
         }
 
+        const nextSchedulesSig = JSON.stringify(store.schedules);
+        const nextAudioSig = JSON.stringify(
+          store.announcements.map((a) => `${a.id}:${a.sha256 || ''}:${a.status}`)
+        );
+        const schedulesChanged = nextSchedulesSig !== prevSchedulesSig;
+        const audioListChanged = nextAudioSig !== prevAudioSig;
+
         sat.lastManifestSyncAt = new Date().toISOString();
-        if (downloadedCount > 0) {
+        if (downloadedCount > 0 || schedulesChanged || audioListChanged || wasDisconnected) {
           appendSyncLog(
             'INFO',
-            `Synced ${downloadedCount} audio file(s) & ${manifest.schedules?.length ?? 0} schedule(s) from Primary (${hbData.siteName}).`
+            `Synced ${downloadedCount} new/updated audio file(s) & ${manifest.schedules?.length ?? 0} schedule(s) from Primary (${hbData.siteName}) — local crontab updated.`
           );
         }
+      } else {
+        appendSyncLog('WARN', `Primary manifest pull returned HTTP ${manifestRes.status}.`);
       }
 
+      setNextSatellitePollTarget();
       persistStore();
       return { ok: true };
     } catch (err) {
@@ -2526,27 +2622,61 @@ export function registerAnnouncementAndUserRoutes(
       sat.connectionStatus = 'error';
       sat.lastError = msg;
       appendSyncLog('ERROR', `Satellite sync error: ${msg}`);
+      setNextSatellitePollTarget();
       persistStore();
       return { ok: false, error: msg };
     } finally {
       satelliteBusy = false;
+      satelliteBusySinceMs = 0;
     }
   };
 
-  const scheduleNextSatellitePoll = () => {
+  const scheduleNextSatellitePoll = (delayMs?: number) => {
     if (satelliteTimer) {
       clearTimeout(satelliteTimer);
       satelliteTimer = null;
     }
-    if (store.sync.mode !== 'satellite') return;
-    const intervalMs = Math.max(5, Math.min(300, store.sync.satellite.pollIntervalSec || 10)) * 1000;
+    if (store.sync.mode !== 'satellite') {
+      nextSatellitePollAtMs = 0;
+      store.sync.satellite.nextPollAt = null;
+      return;
+    }
+    setNextSatellitePollTarget(delayMs);
+    const waitMs = Math.max(1000, nextSatellitePollAtMs - Date.now());
     satelliteTimer = setTimeout(() => {
+      satelliteTimer = null;
       void runSatelliteSyncCycle().finally(() => scheduleNextSatellitePoll());
-    }, intervalMs);
+    }, waitMs);
   };
 
+  // Monotonic 5-second watchdog guarantees Satellite background polling never stalls or misses its schedule
+  setInterval(() => {
+    if (store.sync.mode !== 'satellite') return;
+    if (!store.sync.satellite.primaryUrl || !store.sync.satellite.pairingToken) return;
+    if (satelliteBusy) {
+      if (Date.now() - satelliteBusySinceMs >= 90_000) {
+        satelliteBusy = false;
+        satelliteBusySinceMs = 0;
+      } else {
+        return;
+      }
+    }
+    if (nextSatellitePollAtMs === 0) {
+      scheduleNextSatellitePoll(3000);
+      return;
+    }
+    if (Date.now() >= nextSatellitePollAtMs) {
+      if (satelliteTimer) {
+        clearTimeout(satelliteTimer);
+        satelliteTimer = null;
+      }
+      void runSatelliteSyncCycle().finally(() => scheduleNextSatellitePoll());
+    }
+  }, 5000);
+
   if (store.sync.mode === 'satellite') {
-    scheduleNextSatellitePoll();
+    // Run an initial background sync shortly after server boot, then every pollIntervalSec
+    scheduleNextSatellitePoll(3000);
   }
 
   // ==========================================================================
@@ -2574,7 +2704,7 @@ export function registerAnnouncementAndUserRoutes(
       return;
     }
 
-    const body = req.body as { nodes?: unknown[]; hostname?: string };
+    const body = req.body as { nodes?: unknown[]; hostname?: string; pollIntervalSec?: unknown };
     const reportedNodes: DiscoveredAslNode[] = [];
     const seen = new Set<string>();
     if (Array.isArray(body?.nodes)) {
@@ -2590,6 +2720,13 @@ export function registerAnnouncementAndUserRoutes(
         const label = typeof obj.label === 'string' ? obj.label.slice(0, 64) : undefined;
         const sourceFile = typeof obj.sourceFile === 'string' ? obj.sourceFile.slice(0, 128) : undefined;
         reportedNodes.push({ node, slug: slug || `node_${node}`, label, sourceFile });
+      }
+    }
+
+    if (body?.pollIntervalSec !== undefined) {
+      const parsedPoll = Number(body.pollIntervalSec);
+      if (Number.isFinite(parsedPoll)) {
+        site.pollIntervalSec = Math.max(5, Math.min(300, Math.floor(parsedPoll)));
       }
     }
 
@@ -3622,6 +3759,13 @@ export function registerAnnouncementAndUserRoutes(
     };
 
     store.schedules.unshift(created);
+    for (const key of created.targetNodes) {
+      const m = key.match(COMPOSITE_NODE_RE);
+      if (m && m[1] !== 'local') {
+        const remoteSite = store.sync.sites.find((s) => s.siteId === m[1]);
+        if (remoteSite && remoteSite.online) remoteSite.syncState = 'pending';
+      }
+    }
     persistStore();
     await syncLocalCrontabForSchedules(store.schedules, 'local');
 
@@ -3751,6 +3895,13 @@ export function registerAnnouncementAndUserRoutes(
     }
 
     sched.updatedAt = new Date().toISOString();
+    for (const key of sched.targetNodes) {
+      const m = key.match(COMPOSITE_NODE_RE);
+      if (m && m[1] !== 'local') {
+        const remoteSite = store.sync.sites.find((s) => s.siteId === m[1]);
+        if (remoteSite && remoteSite.online) remoteSite.syncState = 'pending';
+      }
+    }
     persistStore();
     await syncLocalCrontabForSchedules(store.schedules, 'local');
 
@@ -3780,6 +3931,13 @@ export function registerAnnouncementAndUserRoutes(
       return;
     }
 
+    for (const key of target.targetNodes) {
+      const m = key.match(COMPOSITE_NODE_RE);
+      if (m && m[1] !== 'local') {
+        const remoteSite = store.sync.sites.find((s) => s.siteId === m[1]);
+        if (remoteSite && remoteSite.online) remoteSite.syncState = 'pending';
+      }
+    }
     store.schedules.splice(idx, 1);
     persistStore();
     await syncLocalCrontabForSchedules(store.schedules, 'local');

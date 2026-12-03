@@ -351,10 +351,11 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
   const [satPollInterval, setSatPollInterval] = useState(10);
   const [satAllowSelfSigned, setSatAllowSelfSigned] = useState(true);
   const [testingSatSync, setTestingSatSync] = useState(false);
+  const satFormInitRef = useRef(false);
 
-  const loadAll = useCallback(async (silent = false) => {
+  const loadAll = useCallback(async (silent = false, syncSatForm = false) => {
     if (!silent) setLoading(true);
-    setError(null);
+    if (!silent) setError(null);
     try {
       const [stateRes, voicesRes] = await Promise.all([
         authFetch('/api/announcements/state', { cache: 'no-store' }),
@@ -369,15 +370,18 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
       setStateData(stateBody);
       setPrimaryUrlDraft((prev) => prev || stateBody.sync.primaryPublicUrl || '');
       setVoicesDirInput((prev) => prev || stateBody.piperVoicesDir || '');
-      setSatPrimaryUrl(stateBody.sync.satellite.primaryUrl || '');
-      setSatPairingToken(stateBody.sync.satellite.pairingToken || '');
-      setSatPollInterval(stateBody.sync.satellite.pollIntervalSec || 10);
-      setSatAllowSelfSigned(stateBody.sync.satellite.allowSelfSignedTls !== false);
-      setSatSelectedLocalNodes(
-        stateBody.sync.satellite.selectedLocalNodes.length > 0
-          ? stateBody.sync.satellite.selectedLocalNodes
-          : stateBody.localDiscoveredNodes.map((n) => n.node)
-      );
+      if (!satFormInitRef.current || syncSatForm) {
+        satFormInitRef.current = true;
+        setSatPrimaryUrl(stateBody.sync.satellite.primaryUrl || '');
+        setSatPairingToken(stateBody.sync.satellite.pairingToken || '');
+        setSatPollInterval(stateBody.sync.satellite.pollIntervalSec || 10);
+        setSatAllowSelfSigned(stateBody.sync.satellite.allowSelfSignedTls !== false);
+        setSatSelectedLocalNodes(
+          stateBody.sync.satellite.selectedLocalNodes.length > 0
+            ? stateBody.sync.satellite.selectedLocalNodes
+            : stateBody.localDiscoveredNodes.map((n) => n.node)
+        );
+      }
 
       // Keep selected broadcast nodes valid
       const allowedKeys = new Set(stateBody.nodes.map((n) => n.key));
@@ -406,19 +410,29 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
         );
       }
     } catch (err) {
-      setError((err as Error).message || 'Unable to load Announcement Manager.');
+      if (!silent) {
+        setError((err as Error).message || 'Unable to load Announcement Manager.');
+      }
     } finally {
       if (!silent) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadAll(false);
+    void loadAll(false, true);
     return () => {
       if (previewUrlRef.current) {
         URL.revokeObjectURL(previewUrlRef.current);
       }
     };
+  }, [loadAll]);
+
+  // Periodically refresh synced state, schedules, audio library, and Sync Activity Log in the background
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      void loadAll(true, false);
+    }, 10_000);
+    return () => window.clearInterval(timer);
   }, [loadAll]);
 
   const nodesBySite = useMemo(() => {
@@ -1132,7 +1146,7 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
       } else {
         onNotice?.('Satellite connected to Primary Console and synced successfully.');
       }
-      await loadAll(true);
+      await loadAll(true, true);
     } finally {
       setTestingSatSync(false);
     }
@@ -3208,6 +3222,12 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                       </span>
                       {stateData.sync.satellite.assignedSiteName && (
                         <> · Paired as {stateData.sync.satellite.assignedSiteName}</>
+                      )}
+                      {stateData.sync.satellite.lastManifestSyncAt && (
+                        <> · Last Sync {new Date(stateData.sync.satellite.lastManifestSyncAt).toLocaleTimeString()}</>
+                      )}
+                      {stateData.sync.satellite.nextPollAt && (
+                        <> · Next Poll {new Date(stateData.sync.satellite.nextPollAt).toLocaleTimeString()}</>
                       )}
                       {stateData.sync.satellite.lastError && (
                         <span className="ml-2 text-[#FCA5A5]">({stateData.sync.satellite.lastError})</span>
