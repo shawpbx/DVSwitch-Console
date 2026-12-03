@@ -262,97 +262,27 @@ export function AslConfigView({
     [draft, normalizedInitial]
   );
 
-  const existingPrivateNumbers = useMemo(() => {
-    const set = new Set<string>();
-    for (const n of getAllStarNodes(allstar)) {
-      const clean = n.nodeNumber.replace(/\D/g, '').trim();
-      const numeric = clean ? Number(clean) : 0;
-      if (clean && Number.isInteger(numeric) && numeric > 0 && numeric < 2000) {
-        set.add(String(numeric));
-      }
-    }
-    return set;
-  }, [allstar]);
-
-  const nodeValidation = useMemo(() => {
+  const duplicateNodeNumbers = useMemo(() => {
     const counts = new Map<string, number>();
-    const emptyIds = new Set<string>();
-    const zeroIds = new Set<string>();
-    const disallowedPrivateIds = new Set<string>();
-    const missingPublicPasswordIds = new Set<string>();
     for (const n of nodes) {
       const clean = n.nodeNumber.replace(/\D/g, '').trim();
       const numeric = clean ? Number(clean) : 0;
-      if (!clean) {
-        emptyIds.add(n.id);
-      } else if (!Number.isInteger(numeric) || numeric <= 0) {
-        zeroIds.add(n.id);
-      } else {
+      if (clean && Number.isInteger(numeric) && numeric > 0) {
         const canonical = String(numeric);
         counts.set(canonical, (counts.get(canonical) ?? 0) + 1);
-        if (numeric < 2000 && !existingPrivateNumbers.has(canonical)) {
-          disallowedPrivateIds.add(n.id);
-        }
-        if (numeric >= 2000 && !n.nodePassword.trim()) {
-          missingPublicPasswordIds.add(n.id);
-        }
       }
     }
-    const duplicateNumbers = new Set(
+    return new Set(
       Array.from(counts.entries())
         .filter(([, count]) => count > 1)
         .map(([num]) => num)
     );
-    const messages: string[] = [];
-    if (emptyIds.size > 0) {
-      messages.push('Every ASL3 node must have a numeric node number before saving or deploying.');
-    }
-    if (zeroIds.size > 0) {
-      messages.push(
-        'Enter your registered public AllStarLink node number (2000+) before saving. Private nodes (1001–1899) are managed automatically in Analog_Bridge.'
-      );
-    }
-    for (const n of nodes) {
-      if (disallowedPrivateIds.has(n.id)) {
-        const clean = n.nodeNumber.replace(/\D/g, '').trim();
-        messages.push(
-          `Private node ${clean} (0001–1999) cannot be manually configured in ASL Configuration. Private USRP nodes (1001–1899) are created automatically when adding an Analog_Bridge instance.`
-        );
-      }
-    }
-    for (const dup of duplicateNumbers) {
-      messages.push(
-        `Duplicate node number ${dup}: multiple nodes cannot share /etc/asterisk/rpt.d/${getAslNodeFileName(dup)}.`
-      );
-    }
-    for (const n of nodes) {
-      if (missingPublicPasswordIds.has(n.id)) {
-        const clean = n.nodeNumber.replace(/\D/g, '').trim();
-        messages.push(
-          `Public AllStarLink node ${clean} (2000+) requires your AllStarLink portal node password so ownership can be verified with the registration server before saving.`
-        );
-      }
-    }
-    const rawManagerSecret = draft.managerAdminSecret ?? '';
-    const managerSecretTrimmed = rawManagerSecret.trim();
-    const managerSecretInvalid =
-      !managerSecretTrimmed || /[\r\n;[\]]/.test(managerSecretTrimmed);
-    if (managerSecretInvalid) {
-      messages.push(
-        'Asterisk manager.conf [admin] secret cannot be empty or contain invalid characters (; [ ] or newlines).'
-      );
-    }
-    return {
-      emptyIds,
-      zeroIds,
-      disallowedPrivateIds,
-      missingPublicPasswordIds,
-      duplicateNumbers,
-      managerSecretInvalid,
-      messages,
-      hasErrors: messages.length > 0,
-    };
-  }, [nodes, draft.managerAdminSecret, existingPrivateNumbers]);
+  }, [nodes]);
+
+  const managerSecretInvalid = useMemo(() => {
+    const trimmed = (draft.managerAdminSecret ?? '').trim();
+    return !trimmed || /[\r\n;[\]]/.test(trimmed);
+  }, [draft.managerAdminSecret]);
 
   const usrpConflicts = useMemo(
     () => detectAslUsrpPortConflicts(bridges, nodes),
@@ -700,16 +630,15 @@ export function AslConfigView({
     const newId = `asl-node-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const newNode: AllStarNodeConfig = {
       id: newId,
-      label: 'Public ASL3 Node',
+      label: 'ASL3 Node',
       nodeNumber: '',
       nodePassword: '',
       registrationServer: selectedNode.registrationServer || 'register.allstarlink.org',
-      enableHttpRegistration: true,
-      rxChannel: 'simpleusb-cmedia',
+      enableHttpRegistration: false,
+      rxChannel: 'usrp',
       usrpTxPort: freePorts.usrpTxPort,
       usrpRxPort: freePorts.usrpRxPort,
-      simpleusb: { ...DEFAULT_CMEDIA_SIMPLEUSB },
-      duplex: 1,
+      duplex: 0,
       idRecording: `|i${station.callsign}/R`,
       idTimeSec: 540,
       politeIdMs: 30000,
@@ -762,10 +691,6 @@ export function AslConfigView({
 
   const handleSave = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (nodeValidation.hasErrors) {
-      setSaveError(nodeValidation.messages[0]);
-      return;
-    }
     setSaveError(null);
     setSaving(true);
     try {
@@ -782,10 +707,6 @@ export function AslConfigView({
   };
 
   const handleDeploy = async () => {
-    if (nodeValidation.hasErrors) {
-      setSaveError(nodeValidation.messages[0]);
-      return;
-    }
     setSaveError(null);
     setDeploying(true);
     try {
@@ -817,7 +738,7 @@ export function AslConfigView({
               ? 'EchoLink Integration (chan_echolink.so)'
               : activeSection === 'remote-lan'
               ? 'Remote / LAN Nodes (/etc/asterisk/rpt.d/nodes.conf)'
-              : 'AllStarLink 3 (ASL3) Node & SimpleUSB Configuration'}
+              : 'AllStarLink 3 (ASL3) Node Configuration'}
           </h2>
           <p className="mt-0.5 text-xs text-[#94A3B8]">
             {activeSection === 'echolink' ? (
@@ -830,7 +751,7 @@ export function AslConfigView({
               </>
             ) : (
               <>
-                Configure public ASL3 nodes (2000+), SimpleUSB (CM108 / CM108AH / CM108B / CM119A / CM119B, SHARI, AllScan UCI), and IAX2/AMI settings in{' '}
+                Configure ASL3 nodes, USRP / SimpleUSB drivers (CM108 / CM119, SHARI, AllScan UCI), and IAX2/AMI settings in{' '}
                 <span className="font-mono text-[#CBD5E1]">/etc/asterisk/</span>
               </>
             )}
@@ -862,7 +783,7 @@ export function AslConfigView({
           </button>
           <button
             type="button"
-            disabled={saving || deploying || nodeValidation.hasErrors}
+            disabled={saving || deploying}
             onClick={() => void handleSave()}
             className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3.5 py-2 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
@@ -871,7 +792,7 @@ export function AslConfigView({
           </button>
           <button
             type="button"
-            disabled={deploying || saving || nodeValidation.hasErrors}
+            disabled={deploying || saving}
             onClick={() => void handleDeploy()}
             className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
@@ -907,22 +828,14 @@ export function AslConfigView({
         </div>
       )}
 
-      {/* Duplicate / Missing Node Number Validation Alert */}
-      {(nodeValidation.hasErrors || saveError) && (
+      {/* Save Error Banner */}
+      {saveError && (
         <div
           role="alert"
           className="flex items-start gap-3 rounded-md border border-[#DC2626]/50 bg-[#261114] px-4 py-3 text-xs text-[#FCA5A5]"
         >
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#EF4444]" />
-          <div>
-            <div className="font-semibold text-[#FEE2E2]">AllStarLink Node Validation Error</div>
-            <ul className="mt-1 space-y-0.5 font-mono text-[11px]">
-              {nodeValidation.messages.map((msg) => (
-                <li key={msg}>{msg}</li>
-              ))}
-              {saveError && !nodeValidation.messages.includes(saveError) && <li>{saveError}</li>}
-            </ul>
-          </div>
+          <div className="font-mono text-[11px]">{saveError}</div>
         </div>
       )}
 
@@ -954,7 +867,7 @@ export function AslConfigView({
                 Configured AllStarLink 3 Nodes ({nodes.length})
               </h3>
               <p className="text-xs text-[#94A3B8]">
-                Manage public ASL3 nodes (2000+) and SimpleUSB radio interfaces. Private USRP nodes (1001–1899) are automatically created and managed during Analog_Bridge setup.
+                Manage public and private ASL3 nodes, USRP loopback ports, and SimpleUSB radio interfaces.
               </p>
             </div>
           </div>
@@ -966,7 +879,7 @@ export function AslConfigView({
               className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>Add Public Node</span>
+              <span>Add Node</span>
             </button>
           </div>
         </div>
@@ -1023,7 +936,7 @@ export function AslConfigView({
                 placeholder="llcgi"
                 autoComplete="new-password"
                 className={`w-full rounded-md border bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:outline-none ${
-                  nodeValidation.managerSecretInvalid
+                  managerSecretInvalid
                     ? 'border-[#DC2626] focus:border-[#EF4444]'
                     : 'border-[#222B38] focus:border-[#38BDF8]'
                 }`}
@@ -1065,11 +978,8 @@ export function AslConfigView({
                 const nodeInfo = classifyAslNodeNumber(node.nodeNumber);
                 const cleanNum = node.nodeNumber.replace(/\D/g, '').trim();
                 const canonicalNum = nodeInfo.numeric > 0 ? String(nodeInfo.numeric) : '';
-                const isNodeInvalid =
-                  nodeValidation.emptyIds.has(node.id) ||
-                  nodeValidation.zeroIds.has(node.id) ||
-                  nodeValidation.missingPublicPasswordIds.has(node.id) ||
-                  (canonicalNum !== '' && nodeValidation.duplicateNumbers.has(canonicalNum));
+                const isDuplicate =
+                  canonicalNum !== '' && duplicateNodeNumbers.has(canonicalNum);
                 const nodeHasConflict = usrpConflicts.some((c) => c.nodeId === node.id);
                 return (
                   <tr
@@ -1081,23 +991,21 @@ export function AslConfigView({
                   >
                     <td
                       className={`px-5 py-2.5 font-mono font-semibold tabular-nums ${
-                        isNodeInvalid ? 'text-[#FCA5A5]' : 'text-[#38BDF8]'
+                        isDuplicate ? 'text-[#FCA5A5]' : 'text-[#38BDF8]'
                       }`}
                     >
-                      {cleanNum || '0000'}
+                      {cleanNum || 'New'}
                     </td>
                     <td className="px-4 py-2.5 text-[#EEF2F6]">
                       {node.label?.trim() || (index === 0 ? 'Primary Node' : `Node ${index + 1}`)}
                     </td>
                     <td className="px-4 py-2.5 font-mono text-[11px] tabular-nums">
                       {nodeInfo.kind === 'placeholder' ? (
-                        <span className="text-[#EF4444]">Set node # (0001–1999 or 2000+)</span>
+                        <span className="text-[#94A3B8]">Enter node #</span>
                       ) : (
-                        <span className={isNodeInvalid ? 'text-[#EF4444]' : 'text-[#94A3B8]'}>
+                        <span className={isDuplicate ? 'text-[#EF4444]' : 'text-[#94A3B8]'}>
                           {getAslNodeFileName(cleanNum)}
-                          {canonicalNum && nodeValidation.duplicateNumbers.has(canonicalNum)
-                            ? ' (Duplicate)'
-                            : ''}
+                          {isDuplicate ? ' (Duplicate)' : ''}
                         </span>
                       )}
                     </td>
@@ -1114,13 +1022,13 @@ export function AslConfigView({
                     </td>
                     <td className="px-4 py-2.5 font-mono text-[11px]">
                       {nodeInfo.kind === 'placeholder' ? (
-                        <span className="text-[#EF4444]">Placeholder (0000)</span>
+                        <span className="text-[#64748B]">Unassigned</span>
                       ) : nodeInfo.kind === 'private' ? (
                         <span className="text-[#64748B]">Private (0001–1999)</span>
                       ) : node.nodePassword.trim() ? (
-                        <span className="text-[#22C55E]">Public · Verify on save</span>
+                        <span className="text-[#22C55E]">Public · HTTP Registration</span>
                       ) : (
-                        <span className="text-[#F59E0B]">Public · Password required</span>
+                        <span className="text-[#94A3B8]">Public · No password set</span>
                       )}
                     </td>
                     <td
@@ -1195,26 +1103,19 @@ export function AslConfigView({
                         : selectedNode.enableHttpRegistration,
                   });
                 }}
-                placeholder="Public node # (2000+)"
-                readOnly={selectedNodeClass.kind === 'private' && existingPrivateNumbers.has(String(selectedNodeClass.numeric))}
-                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none read-only:opacity-65"
+                placeholder="e.g. 54321 or 1999"
+                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
               />
               <p
                 className={`mt-1 text-[11px] ${
-                  selectedNodeClass.kind === 'placeholder' || nodeValidation.disallowedPrivateIds.has(selectedNode.id)
-                    ? 'text-[#FCA5A5]'
-                    : selectedNodeClass.kind === 'private'
-                    ? 'text-[#94A3B8]'
-                    : 'text-[#38BDF8]'
+                  selectedNodeClass.kind === 'public' ? 'text-[#38BDF8]' : 'text-[#94A3B8]'
                 }`}
               >
                 {selectedNodeClass.kind === 'placeholder'
-                  ? 'Enter your public AllStarLink node number (2000+). Private nodes (1001–1899) are managed automatically in Analog_Bridge.'
-                  : nodeValidation.disallowedPrivateIds.has(selectedNode.id)
-                  ? 'Private nodes (0001–1999) cannot be manually added here — configure them when creating an Analog_Bridge.'
+                  ? 'Enter any private (0001–1999) or public (2000+) AllStarLink node number.'
                   : selectedNodeClass.kind === 'private'
-                  ? 'Analog_Bridge managed private node — ASL registration & status reporting (statpost) are automatically disabled.'
-                  : 'Public node (2000+): verified against AllStarLink registration server before saving.'}
+                  ? 'Private node (0001–1999): ASL HTTP registration & status reporting (statpost) are automatically disabled.'
+                  : 'Public node (2000+): optionally configure your AllStarLink portal password below for HTTP registration.'}
               </p>
             </div>
 

@@ -134,8 +134,8 @@ const ASL_CONFIG_SUB_TABS: {
 }[] = [
   {
     id: 'nodes',
-    label: 'Nodes & SimpleUSB',
-    breadcrumb: 'Public ASL3 Nodes & SimpleUSB',
+    label: 'Node Configuration',
+    breadcrumb: 'Node Configuration',
     icon: PhoneCall,
   },
   {

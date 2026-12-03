@@ -5790,21 +5790,14 @@ async function startServer() {
 
         if (!rawNum) {
           res.status(400).json({
-            error: `ASL3 node #${idx + 1} is missing a numeric node number. Enter a unique public node number (2000+) before saving.`,
+            error: `ASL3 node #${idx + 1} is missing a numeric node number. Enter a node number before saving.`,
           });
           return;
         }
         const numericVal = Number(rawNum);
         if (!Number.isInteger(numericVal) || numericVal <= 0) {
           res.status(400).json({
-            error: `Node number ${rawNum} is invalid. Enter a verified public AllStarLink node (2000+). Private nodes (1001–1899) are managed automatically in Analog_Bridge.`,
-          });
-          return;
-        }
-        if (numericVal < 2000 && !existingNodeNumbers.has(rawNum)) {
-          res.status(400).json({
-            error: `Private node ${rawNum} (0001–1999) cannot be manually added in ASL Configuration. Private USRP nodes (1001–1899) are automatically created and managed during Analog_Bridge setup.`,
-            failedNodeNumber: rawNum,
+            error: `Node number ${rawNum} is invalid. Enter a numeric AllStarLink node number.`,
           });
           return;
         }
@@ -5832,41 +5825,6 @@ async function startServer() {
             : parsedServer.host
           : 'register.allstarlink.org';
 
-        if (isPublicNode) {
-          if (!parsedServer) {
-            res.status(400).json({
-              error: `Node ${rawNum}: Registration server must be register.allstarlink.org or an official *.allstarlink.org host.`,
-              failedNodeNumber: rawNum,
-            });
-            return;
-          }
-          if (!cleanNodePassword) {
-            res.status(400).json({
-              error: `Public AllStarLink node ${rawNum} (2000+) requires your AllStarLink portal node password so ownership can be verified before saving.`,
-              failedNodeNumber: rawNum,
-            });
-            return;
-          }
-          const cacheKey = makeAslVerifyCacheKey(rawNum, cleanNodePassword, cleanRegServer);
-          const cachedExpiry = verifiedAslNodesCache.get(cacheKey);
-          const isCachedValid = typeof cachedExpiry === 'number' && cachedExpiry > Date.now();
-          if (!isCachedValid) {
-            const verification = await verifyAllStarNodeRegistration(
-              rawNum,
-              cleanNodePassword,
-              cleanRegServer,
-              validIaxPort
-            );
-            if (!verification.verified) {
-              res.status(400).json({
-                error: verification.message,
-                failedNodeNumber: rawNum,
-              });
-              return;
-            }
-          }
-        }
-
         const nextRxChannel = sanitizeRxChannel(raw.rxChannel, fallback?.rxChannel ?? 'usrp');
         const usbProfile =
           nextRxChannel === 'simpleusb-allscan'
@@ -5883,7 +5841,7 @@ async function startServer() {
           nodeNumber: rawNum,
           nodePassword: isPublicNode ? cleanNodePassword : '',
           registrationServer: cleanRegServer,
-          enableHttpRegistration: isPublicNode ? true : false,
+          enableHttpRegistration: isPublicNode && cleanNodePassword.length > 0,
           rxChannel: nextRxChannel,
           usrpTxPort: sanitizePort(raw.usrpTxPort, fallback?.usrpTxPort ?? 34001 + idx * 10),
           usrpRxPort: sanitizePort(raw.usrpRxPort, fallback?.usrpRxPort ?? 32001 + idx * 10),
@@ -5927,14 +5885,7 @@ async function startServer() {
       const numericVal = Number(cleanNode);
       if (!Number.isInteger(numericVal) || numericVal <= 0) {
         res.status(400).json({
-          error: `Node number ${cleanNode || '0000'} is invalid. Enter a verified public node (2000+).`,
-        });
-        return;
-      }
-      if (numericVal < 2000 && !existingNodeNumbers.has(cleanNode)) {
-        res.status(400).json({
-          error: `Private node ${cleanNode} (0001–1999) cannot be manually added in ASL Configuration. Private USRP nodes (1001–1899) are managed automatically in Analog_Bridge.`,
-          failedNodeNumber: cleanNode,
+          error: `Node number ${cleanNode || '0000'} is invalid. Enter a numeric AllStarLink node number.`,
         });
         return;
       }
@@ -5953,39 +5904,13 @@ async function startServer() {
           : parsedServer.host
         : 'register.allstarlink.org';
       const isPublicNode = numericVal >= 2000;
-      if (isPublicNode) {
-        if (!parsedServer) {
-          res.status(400).json({
-            error: 'Registration server must be register.allstarlink.org or an official *.allstarlink.org host.',
-            failedNodeNumber: cleanNode,
-          });
-          return;
-        }
-        const cacheKey = makeAslVerifyCacheKey(cleanNode, cleanNodePassword, cleanRegServer);
-        const cachedExpiry = verifiedAslNodesCache.get(cacheKey);
-        if (!(typeof cachedExpiry === 'number' && cachedExpiry > Date.now())) {
-          const verification = await verifyAllStarNodeRegistration(
-            cleanNode,
-            cleanNodePassword,
-            cleanRegServer,
-            validIaxPort
-          );
-          if (!verification.verified) {
-            res.status(400).json({
-              error: verification.message,
-              failedNodeNumber: cleanNode,
-            });
-            return;
-          }
-        }
-      }
       const nextPrimaryRx = sanitizeRxChannel(patch.rxChannel, state.allstar.rxChannel);
       const primaryUpdated: AllStarNodeConfig = {
         ...existingNodes[0],
         nodeNumber: cleanNode,
         nodePassword: isPublicNode ? cleanNodePassword : '',
         registrationServer: cleanRegServer,
-        enableHttpRegistration: isPublicNode ? true : false,
+        enableHttpRegistration: isPublicNode && cleanNodePassword.length > 0,
         rxChannel: nextPrimaryRx,
         usrpTxPort: sanitizePort(patch.usrpTxPort, state.allstar.usrpTxPort ?? 34001),
         usrpRxPort: sanitizePort(patch.usrpRxPort, state.allstar.usrpRxPort ?? 32001),
