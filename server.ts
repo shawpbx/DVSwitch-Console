@@ -60,6 +60,10 @@ import type {
   ZipLookupResult,
 } from './src/types/dvswitch.ts';
 import {
+  backupAndCleanThirdPartyRptFiles,
+  scanExistingAsl3Configs,
+} from './src/lib/aslImporter.ts';
+import {
   buildSa818CliArgs,
   DEFAULT_ALLMON3_SYSCMDS,
   DEFAULT_QX18B_CONFIG,
@@ -6548,6 +6552,240 @@ async function startServer() {
     const restartAsterisk = req.body?.restartAsterisk !== false;
     const result = await deployAllStarConfigurations(restartAsterisk);
     res.json(result);
+  });
+
+  app.get('/api/allstar/import/scan', (req, res) => {
+    const session = getSessionFromRequest(req);
+    if (!session || session.role !== 'admin') {
+      res.status(403).json({ error: 'Administrator privileges are required to scan and import ASL3 configs.' });
+      return;
+    }
+
+    const scan = scanExistingAsl3Configs({
+      existingNodes: getAllStarNodes(state.allstar),
+      existingRemoteNodes: Array.isArray(state.allstar.remoteNodes) ? state.allstar.remoteNodes : [],
+      isLiveMode: hostEnv.mode === 'live-debian',
+      stationCallsign: state.station.callsign,
+    });
+
+    // Never return plaintext registration passwords or AMI secrets in the read-only scan preview
+    const safeNodes = scan.nodes.map((candidate) => ({
+      ...candidate,
+      node: {
+        ...candidate.node,
+        nodePassword: '',
+      },
+    }));
+
+    res.json({
+      mode: scan.mode,
+      filesFound: scan.filesFound,
+      nodes: safeNodes,
+      remoteNodes: scan.remoteNodes,
+      iaxPort: scan.iaxPort,
+      managerAdminSecretFound: scan.managerAdminSecretFound,
+      warnings: scan.warnings,
+    });
+  });
+
+  app.post('/api/allstar/import/apply', async (req, res) => {
+    const session = getSessionFromRequest(req);
+    if (!session || session.role !== 'admin') {
+      res.status(403).json({ error: 'Administrator privileges are required to import ASL3 configs.' });
+      return;
+    }
+
+    const body = req.body as {
+      selectedNodeNumbers?: unknown;
+      replacePlaceholderNodes?: unknown;
+      overwriteExisting?: unknown;
+      importIaxPort?: unknown;
+      importRemoteNodes?: unknown;
+      importManagerSecret?: unknown;
+      convertAndDeployNow?: unknown;
+    };
+
+    const selectedSet = new Set(
+      Array.isArray(body?.selectedNodeNumbers)
+        ? body.selectedNodeNumbers
+            .map((v) => String(v ?? '').replace(/\D/g, '').trim())
+            .filter((n) => /^\d{1,7}$/.test(n))
+        : []
+    );
+
+    const replacePlaceholderNodes = body?.replacePlaceholderNodes !== false;
+    const overwriteExisting = Boolean(body?.overwriteExisting);
+    const importIaxPort = body?.importIaxPort !== false;
+    const importRemoteNodes = body?.importRemoteNodes !== false;
+    const importManagerSecret = body?.importManagerSecret !== false;
+    const convertAndDeployNow = Boolean(body?.convertAndDeployNow);
+
+    const scan = scanExistingAsl3Configs({
+      existingNodes: getAllStarNodes(state.allstar),
+      existingRemoteNodes: Array.isArray(state.allstar.remoteNodes) ? state.allstar.remoteNodes : [],
+      isLiveMode: hostEnv.mode === 'live-debian',
+      stationCallsign: state.station.callsign,
+    });
+
+    const chosenCandidates = scan.nodes.filter((c) => selectedSet.has(c.node.nodeNumber));
+    const hasGlobalImports =
+      (importIaxPort && scan.iaxPort !== null) ||
+      (importRemoteNodes && scan.remoteNodes.length > 0) ||
+      (importManagerSecret && Boolean(scan.discoveredManagerSecret));
+
+    if (chosenCandidates.length === 0 && !hasGlobalImports) {
+      res.status(400).json({ error: 'Select at least one discovered ASL3 node or global setting to import.' });
+      return;
+    }
+
+    let nextNodes = [...getAllStarNodes(state.allstar)];
+
+    // Optionally drop unconfigured placeholder nodes (0000 or default 1999 with no password/custom config)
+    if (replacePlaceholderNodes && chosenCandidates.length > 0) {
+      const selectedNums = new Set(chosenCandidates.map((c) => c.node.nodeNumber));
+      const filtered = nextNodes.filter((n) => {
+        const cleanNum = n.nodeNumber.replace(/\D/g, '').trim();
+        const isZeroPlaceholder = !cleanNum || Number(cleanNum) <= 0;
+        const isDefault1999Placeholder =
+          cleanNum === '1999' &&
+          !selectedNums.has('1999') &&
+          !n.nodePassword &&
+          !n.managedByBridgeId &&
+          (n.id === 'asl-node-1' || n.label === 'Primary ASL Node' || n.label === 'New ASL Node');
+        return !isZeroPlaceholder && !isDefault1999Placeholder;
+      });
+      nextNodes = filtered;
+    }
+
+    let importedCount = 0;
+    let updatedCount = 0;
+    const importedNodeNumbers: string[] = [];
+
+    for (const candidate of chosenCandidates) {
+      const incoming = candidate.node;
+      const existingIdx = nextNodes.findIndex(
+        (n) => n.nodeNumber.replace(/\D/g, '').trim() === incoming.nodeNumber
+      );
+      if (existingIdx !== -1) {
+        if (overwriteExisting) {
+          const existing = nextNodes[existingIdx];
+          nextNodes[existingIdx] = {
+            ...incoming,
+            id: existing.id,
+            nodePassword: incoming.nodePassword || existing.nodePassword,
+            managedByBridgeId: existing.managedByBridgeId,
+          };
+          updatedCount += 1;
+          importedNodeNumbers.push(incoming.nodeNumber);
+        }
+      } else {
+        const uniqueId = `asl-node-${incoming.nodeNumber}-${Date.now().toString(36).slice(-4)}`;
+        nextNodes.push({
+          ...incoming,
+          id: uniqueId,
+        });
+        importedCount += 1;
+        importedNodeNumbers.push(incoming.nodeNumber);
+      }
+    }
+
+    if (nextNodes.length === 0) {
+      nextNodes = getAllStarNodes(state.allstar);
+    }
+
+    const primaryNode = nextNodes[0];
+    const nextIaxPort = importIaxPort && scan.iaxPort ? scan.iaxPort : state.allstar.iaxPort;
+    const nextManagerSecret =
+      importManagerSecret && scan.discoveredManagerSecret
+        ? scan.discoveredManagerSecret
+        : state.allstar.managerAdminSecret;
+
+    let nextRemoteNodes = Array.isArray(state.allstar.remoteNodes) ? [...state.allstar.remoteNodes] : [];
+    let importedRemoteCount = 0;
+    if (importRemoteNodes && scan.remoteNodes.length > 0) {
+      const existingRemoteNums = new Set(nextRemoteNodes.map((r) => r.nodeNumber.replace(/\D/g, '').trim()));
+      for (const rn of scan.remoteNodes) {
+        if (!existingRemoteNums.has(rn.nodeNumber)) {
+          nextRemoteNodes.push({
+            ...rn,
+            id: `remote-${rn.nodeNumber}-${Date.now().toString(36).slice(-4)}`,
+          });
+          existingRemoteNums.add(rn.nodeNumber);
+          importedRemoteCount += 1;
+        }
+      }
+    }
+
+    state.allstar = {
+      ...state.allstar,
+      nodeNumber: primaryNode.nodeNumber,
+      nodePassword: primaryNode.nodePassword,
+      registrationServer: primaryNode.registrationServer,
+      enableHttpRegistration: primaryNode.enableHttpRegistration,
+      iaxPort: nextIaxPort,
+      managerAdminSecret: nextManagerSecret,
+      rxChannel: primaryNode.rxChannel,
+      usrpTxPort: primaryNode.usrpTxPort,
+      usrpRxPort: primaryNode.usrpRxPort,
+      duplex: primaryNode.duplex,
+      idRecording: primaryNode.idRecording,
+      idTimeSec: primaryNode.idTimeSec,
+      politeIdMs: primaryNode.politeIdMs,
+      hangTimeMs: primaryNode.hangTimeMs,
+      txTimeoutSec: primaryNode.txTimeoutSec,
+      statpostEnabled: primaryNode.statpostEnabled,
+      statpostUrl: primaryNode.statpostUrl,
+      startupMacro: primaryNode.startupMacro ?? '',
+      nodes: nextNodes,
+      remoteNodes: nextRemoteNodes,
+    };
+
+    state.installer.aslIaxPort = nextIaxPort;
+    if (importedNodeNumbers.length > 0) {
+      state.installer.installLocalAllStarLink = true;
+    }
+
+    const warnings: string[] = [...scan.warnings];
+    let backupDir: string | null = null;
+    let cleanedFiles: string[] = [];
+    let deployResult: DeployConfigResult | null = null;
+
+    persistState();
+
+    if (convertAndDeployNow) {
+      if (hostEnv.mode === 'live-debian' && hostEnv.configWritable && importedNodeNumbers.length > 0) {
+        const backupRes = backupAndCleanThirdPartyRptFiles(importedNodeNumbers);
+        backupDir = backupRes.backupDir;
+        cleanedFiles = backupRes.cleanedFiles;
+        warnings.push(...backupRes.warnings);
+      }
+      deployResult = await deployAllStarConfigurations(hostEnv.mode === 'live-debian');
+      if (deployResult?.warnings?.length) {
+        warnings.push(...deployResult.warnings);
+      }
+    }
+
+    appendLog(
+      'asterisk.service',
+      'INFO',
+      `Imported existing ASL3 config: ${importedCount} added, ${updatedCount} updated, ${importedRemoteCount} remote node(s), IAX2 UDP ${nextIaxPort}${
+        backupDir ? ` (backup: ${backupDir})` : ''
+      }.`
+    );
+
+    res.json({
+      ok: true,
+      importedCount,
+      updatedCount,
+      importedRemoteCount,
+      iaxPortApplied: importIaxPort ? scan.iaxPort : null,
+      managerSecretApplied: Boolean(importManagerSecret && scan.discoveredManagerSecret),
+      backupDir,
+      cleanedFiles,
+      deployResult,
+      warnings,
+      allstar: state.allstar,
+    });
   });
 
   app.get('/api/allstar/sound-cards', async (_req, res) => {

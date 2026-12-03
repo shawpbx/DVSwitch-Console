@@ -4,6 +4,7 @@ import {
   ArrowLeftRight,
   Check,
   CheckCircle2,
+  Download,
   Eye,
   EyeOff,
   Loader2,
@@ -18,11 +19,14 @@ import {
   ShieldCheck,
   Trash2,
   Usb,
+  X,
 } from 'lucide-react';
 import type {
   AllStarConfig,
   AllStarNodeConfig,
   AslDuplexMode,
+  AslImportApplyResponse,
+  AslImportScanResult,
   AslRxChannelType,
   AslSoundCard,
   BridgeConfig,
@@ -59,6 +63,7 @@ interface AslConfigViewProps {
   autoAddNodeTrigger?: number;
   onSaveAllStar: (config: AllStarConfig) => Promise<{ ok: boolean; error?: string }>;
   onDeployAllStar: (restartAsterisk?: boolean) => Promise<DeployConfigResult | null>;
+  onImportComplete?: () => void;
 }
 
 function classifyAslNodeNumber(raw: string): {
@@ -160,6 +165,7 @@ export function AslConfigView({
   autoAddNodeTrigger = 0,
   onSaveAllStar,
   onDeployAllStar,
+  onImportComplete,
 }: AslConfigViewProps) {
   const normalizedInitial = useMemo(() => normalizeDraft(allstar), [allstar]);
   const [draft, setDraft] = useState<AllStarConfig>(normalizedInitial);
@@ -186,6 +192,21 @@ export function AslConfigView({
   const [soundCardsMessage, setSoundCardsMessage] = useState<string | null>(null);
   const [soundCardsRaw, setSoundCardsRaw] = useState<string>('');
   const lastAutoAddTriggerRef = useRef(0);
+
+  // Import Existing ASL3 Nodes modal state
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [scanningImport, setScanningImport] = useState(false);
+  const [applyingImport, setApplyingImport] = useState(false);
+  const [importScan, setImportScan] = useState<AslImportScanResult | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importSelectedNodes, setImportSelectedNodes] = useState<string[]>([]);
+  const [importReplacePlaceholders, setImportReplacePlaceholders] = useState(true);
+  const [importOverwriteExisting, setImportOverwriteExisting] = useState(false);
+  const [importIaxPortOpt, setImportIaxPortOpt] = useState(true);
+  const [importRemoteNodesOpt, setImportRemoteNodesOpt] = useState(true);
+  const [importManagerSecretOpt, setImportManagerSecretOpt] = useState(true);
+  const [importConvertAndDeploy, setImportConvertAndDeploy] = useState(false);
+  const [importResultBanner, setImportResultBanner] = useState<AslImportApplyResponse | null>(null);
 
   useEffect(() => {
     const next = normalizeDraft(allstar);
@@ -724,6 +745,80 @@ export function AslConfigView({
     }
   };
 
+  const handleOpenImportScan = async () => {
+    setImportModalOpen(true);
+    setScanningImport(true);
+    setImportError(null);
+    setImportScan(null);
+    try {
+      const res = await authFetch('/api/allstar/import/scan', { cache: 'no-store' });
+      const data = (await res.json().catch(() => ({}))) as AslImportScanResult & { error?: string };
+      if (!res.ok) {
+        setImportError(data.error || `Scan failed (HTTP ${res.status}).`);
+        return;
+      }
+      setImportScan(data);
+      // Auto-check all non-placeholder nodes that aren't already in the console
+      const defaultChecked = (data.nodes ?? [])
+        .filter((c) => !c.isFactoryPlaceholder && !c.alreadyInConsole)
+        .map((c) => c.node.nodeNumber);
+      setImportSelectedNodes(
+        defaultChecked.length > 0
+          ? defaultChecked
+          : (data.nodes ?? []).filter((c) => !c.isFactoryPlaceholder).map((c) => c.node.nodeNumber)
+      );
+      setImportOverwriteExisting(
+        defaultChecked.length === 0 && (data.nodes ?? []).some((c) => c.alreadyInConsole)
+      );
+      setImportIaxPortOpt(data.iaxPort !== null);
+      setImportRemoteNodesOpt((data.remoteNodes?.length ?? 0) > 0);
+      setImportManagerSecretOpt(Boolean(data.managerAdminSecretFound));
+      setImportConvertAndDeploy(false);
+    } catch {
+      setImportError('Unable to scan /etc/asterisk/ on the backend.');
+    } finally {
+      setScanningImport(false);
+    }
+  };
+
+  const handleApplyImport = async () => {
+    setApplyingImport(true);
+    setImportError(null);
+    try {
+      const res = await authFetch('/api/allstar/import/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          selectedNodeNumbers: importSelectedNodes,
+          replacePlaceholderNodes: importReplacePlaceholders,
+          overwriteExisting: importOverwriteExisting,
+          importIaxPort: importIaxPortOpt,
+          importRemoteNodes: importRemoteNodesOpt,
+          importManagerSecret: importManagerSecretOpt,
+          convertAndDeployNow: importConvertAndDeploy,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as AslImportApplyResponse & { error?: string };
+      if (!res.ok || !data.ok) {
+        setImportError(data.error || `Import failed (HTTP ${res.status}).`);
+        return;
+      }
+      const next = normalizeDraft(data.allstar);
+      setDraft(next);
+      setSelectedNodeId(next.nodes?.[0]?.id ?? 'asl-node-1');
+      setImportResultBanner(data);
+      if (data.deployResult) {
+        setDeployResult(data.deployResult);
+      }
+      setImportModalOpen(false);
+      onImportComplete?.();
+    } catch {
+      setImportError('Failed to apply imported ASL3 configuration.');
+    } finally {
+      setApplyingImport(false);
+    }
+  };
+
   const isUsingSuggested =
     selectedNode.usrpTxPort === suggestedFreePorts.usrpTxPort &&
     selectedNode.usrpRxPort === suggestedFreePorts.usrpRxPort;
@@ -857,6 +952,46 @@ export function AslConfigView({
         </div>
       )}
 
+      {importResultBanner && (
+        <div className="rounded-md border border-[#22C55E]/40 bg-[#0D2115] px-4 py-3 text-xs text-[#86EFAC]">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="font-semibold">
+                Imported Existing ASL3 Configuration — {importResultBanner.importedCount} node(s) added
+                {importResultBanner.updatedCount > 0 ? `, ${importResultBanner.updatedCount} updated` : ''}
+                {importResultBanner.importedRemoteCount > 0
+                  ? `, ${importResultBanner.importedRemoteCount} LAN/remote node(s)`
+                  : ''}
+                {importResultBanner.iaxPortApplied ? ` · IAX2 UDP ${importResultBanner.iaxPortApplied}` : ''}
+                {importResultBanner.managerSecretApplied ? ' · Preserved AMI [admin] secret' : ''}.
+              </div>
+              {importResultBanner.backupDir && (
+                <div className="mt-1 font-mono text-[11px] opacity-90">
+                  Backup created at {importResultBanner.backupDir}
+                  {importResultBanner.cleanedFiles && importResultBanner.cleanedFiles.length > 0
+                    ? ` · Cleaned: ${importResultBanner.cleanedFiles.join(', ')}`
+                    : ''}
+                </div>
+              )}
+              {!importResultBanner.deployResult && (
+                <div className="mt-1 text-[11px] text-[#BBF7D0]">
+                  Review the imported nodes below, then click <strong>Write Configs &amp; Restart Asterisk</strong> when ready to convert them to managed{' '}
+                  <span className="font-mono">/etc/asterisk/rpt.d/dvswitch-asl-&lt;node&gt;.conf</span> files.
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setImportResultBanner(null)}
+              className="text-[#86EFAC]/70 hover:text-[#86EFAC] cursor-pointer"
+              aria-label="Dismiss import notice"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {activeSection === 'nodes' && (
       <section className="rounded-md border border-[#222B38] bg-[#11161D]">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
@@ -872,7 +1007,16 @@ export function AslConfigView({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleOpenImportScan()}
+              disabled={scanningImport || saving || deploying}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#38BDF8]/40 bg-[#0F2436] px-3 py-1.5 text-xs font-medium text-[#7DD3FC] hover:border-[#38BDF8] hover:text-[#E0F2FE] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Import Existing ASL3 Nodes</span>
+            </button>
             <button
               type="button"
               onClick={handleAddNode}
@@ -2392,6 +2536,334 @@ sudo asterisk -rx "echolink dbdump" | head -n 10
 sudo asterisk -rx "rpt nodes ${selectedNode.nodeNumber || '1999'}"`}
         </pre>
       </div>
+      )}
+
+      {importModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-md border border-[#222B38] bg-[#11161D] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-[#222B38] bg-[#0E131A] px-5 py-3.5">
+              <div>
+                <h3 className="text-sm font-semibold text-[#EEF2F6]">
+                  Import Existing AllStarLink 3 Nodes
+                </h3>
+                <p className="mt-0.5 text-[11px] text-[#94A3B8]">
+                  Scans <span className="font-mono text-[#CBD5E1]">rpt.conf</span>,{' '}
+                  <span className="font-mono text-[#CBD5E1]">rpt.d/*.conf</span>,{' '}
+                  <span className="font-mono text-[#CBD5E1]">rpt_http_registrations.conf</span>,{' '}
+                  <span className="font-mono text-[#CBD5E1]">iax.conf</span>, and{' '}
+                  <span className="font-mono text-[#CBD5E1]">simpleusb.conf</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setImportModalOpen(false)}
+                className="rounded p-1 text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
+                aria-label="Close import modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              {scanningImport ? (
+                <div className="flex items-center justify-center gap-2.5 py-10 text-xs text-[#94A3B8]">
+                  <Loader2 className="h-4 w-4 animate-spin text-[#38BDF8]" />
+                  <span>Scanning /etc/asterisk/ configuration files…</span>
+                </div>
+              ) : (
+                <>
+                  {importError && (
+                    <div className="flex items-start gap-2 rounded-md border border-[#DC2626]/50 bg-[#261114] px-3.5 py-2.5 text-xs text-[#FCA5A5]">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#EF4444]" />
+                      <span>{importError}</span>
+                    </div>
+                  )}
+
+                  {importScan && (
+                    <>
+                      {importScan.warnings.length > 0 && (
+                        <div className="rounded-md border border-[#F59E0B]/40 bg-[#1F170A] px-3.5 py-2.5 text-[11px] text-[#FCD34D] space-y-1">
+                          {importScan.warnings.map((w, i) => (
+                            <div key={i}>{w}</div>
+                          ))}
+                        </div>
+                      )}
+
+                      <div>
+                        <div className="text-[11px] font-semibold uppercase tracking-wide text-[#94A3B8]">
+                          Scanned Config Files ({importScan.filesFound.length})
+                        </div>
+                        {importScan.filesFound.length === 0 ? (
+                          <div className="mt-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2.5 text-xs text-[#94A3B8]">
+                            No AllStarLink 3 config files were found under <span className="font-mono">/etc/asterisk/</span>.
+                          </div>
+                        ) : (
+                          <div className="mt-1.5 flex flex-wrap gap-1.5">
+                            {importScan.filesFound.map((f) => (
+                              <span
+                                key={f}
+                                className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[10px] text-[#CBD5E1]"
+                              >
+                                {f}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div>
+                        <div className="flex items-center justify-between">
+                          <div className="text-[11px] font-semibold uppercase tracking-wide text-[#94A3B8]">
+                            Discovered ASL3 Nodes ({importScan.nodes.length})
+                          </div>
+                          {importScan.nodes.length > 0 && (
+                            <div className="flex items-center gap-2 text-[11px]">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setImportSelectedNodes(importScan.nodes.map((c) => c.node.nodeNumber))
+                                }
+                                className="text-[#38BDF8] hover:underline cursor-pointer"
+                              >
+                                Select All
+                              </button>
+                              <span className="text-[#475569]">·</span>
+                              <button
+                                type="button"
+                                onClick={() => setImportSelectedNodes([])}
+                                className="text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
+                              >
+                                Clear
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        {importScan.nodes.length === 0 ? (
+                          <div className="mt-2 rounded-md border border-[#222B38] bg-[#0B0F14] px-3.5 py-4 text-xs text-[#94A3B8]">
+                            No numeric ASL3 node stanzas were discovered in <span className="font-mono">rpt.conf</span> or{' '}
+                            <span className="font-mono">rpt.d/*.conf</span>.
+                          </div>
+                        ) : (
+                          <div className="mt-2 space-y-2">
+                            {importScan.nodes.map((cand) => {
+                              const num = cand.node.nodeNumber;
+                              const checked = importSelectedNodes.includes(num);
+                              return (
+                                <label
+                                  key={num}
+                                  className={`flex items-start gap-3 rounded-md border px-3.5 py-2.5 cursor-pointer ${
+                                    checked
+                                      ? 'border-[#38BDF8]/60 bg-[#0F2436]/50'
+                                      : 'border-[#222B38] bg-[#0B0F14]'
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() =>
+                                      setImportSelectedNodes((prev) =>
+                                        prev.includes(num) ? prev.filter((x) => x !== num) : [...prev, num]
+                                      )
+                                    }
+                                    className="mt-0.5 h-3.5 w-3.5 accent-[#38BDF8]"
+                                  />
+                                  <div className="min-w-0 flex-1 text-xs">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span className="font-mono font-semibold text-[#EEF2F6]">Node {num}</span>
+                                      <span className="rounded border border-[#222B38] bg-[#11161D] px-1.5 py-0.5 font-mono text-[10px] text-[#7DD3FC]">
+                                        {rxChannelShortLabel(cand.node)}
+                                      </span>
+                                      <span className="rounded border border-[#222B38] bg-[#11161D] px-1.5 py-0.5 font-mono text-[10px] text-[#CBD5E1]">
+                                        duplex={cand.node.duplex}
+                                      </span>
+                                      {cand.hasPassword && (
+                                        <span className="rounded border border-[#22C55E]/40 bg-[#0D2115] px-1.5 py-0.5 font-mono text-[10px] text-[#86EFAC]">
+                                          {cand.node.enableHttpRegistration ? 'HTTP Reg + Password' : 'IAX Reg + Password'}
+                                        </span>
+                                      )}
+                                      {cand.simpleUsbMatchedStanza && (
+                                        <span className="rounded border border-[#38BDF8]/40 bg-[#0F2436] px-1.5 py-0.5 font-mono text-[10px] text-[#7DD3FC]">
+                                          simpleusb [{cand.simpleUsbMatchedStanza}]
+                                        </span>
+                                      )}
+                                      {cand.alreadyInConsole && (
+                                        <span className="rounded border border-[#F59E0B]/40 bg-[#1F170A] px-1.5 py-0.5 font-mono text-[10px] text-[#FCD34D]">
+                                          Already in Console
+                                        </span>
+                                      )}
+                                      {cand.isFactoryPlaceholder && (
+                                        <span className="rounded border border-[#475569] bg-[#1E293B] px-1.5 py-0.5 font-mono text-[10px] text-[#94A3B8]">
+                                          Factory Default Placeholder
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10px] text-[#94A3B8]">
+                                      <span>ID: {cand.node.idRecording}</span>
+                                      {cand.node.startupMacro && <span>Startup: {cand.node.startupMacro}</span>}
+                                      <span>Source: {cand.sourceFiles.join(', ')}</span>
+                                    </div>
+                                  </div>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Discovered Global & Conversion Options */}
+                      <div className="rounded-md border border-[#222B38] bg-[#0B0F14] p-3.5 space-y-2.5 text-xs">
+                        <div className="text-[11px] font-semibold uppercase tracking-wide text-[#94A3B8]">
+                          Import &amp; Conversion Options
+                        </div>
+
+                        {importScan.iaxPort !== null && (
+                          <label className="flex items-center gap-2 text-[#CBD5E1] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={importIaxPortOpt}
+                              onChange={(e) => setImportIaxPortOpt(e.target.checked)}
+                              className="h-3.5 w-3.5 accent-[#38BDF8]"
+                            />
+                            <span>
+                              Import IAX2 UDP port <span className="font-mono text-[#7DD3FC]">{importScan.iaxPort}</span> from{' '}
+                              <span className="font-mono">/etc/asterisk/iax.conf</span>
+                            </span>
+                          </label>
+                        )}
+
+                        {importScan.remoteNodes.length > 0 && (
+                          <label className="flex items-center gap-2 text-[#CBD5E1] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={importRemoteNodesOpt}
+                              onChange={(e) => setImportRemoteNodesOpt(e.target.checked)}
+                              className="h-3.5 w-3.5 accent-[#38BDF8]"
+                            />
+                            <span>
+                              Import {importScan.remoteNodes.length} remote / LAN node mapping(s) from{' '}
+                              <span className="font-mono">[nodes]</span> ({importScan.remoteNodes.map((r) => r.nodeNumber).join(', ')})
+                            </span>
+                          </label>
+                        )}
+
+                        {importScan.managerAdminSecretFound && (
+                          <label className="flex items-center gap-2 text-[#CBD5E1] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={importManagerSecretOpt}
+                              onChange={(e) => setImportManagerSecretOpt(e.target.checked)}
+                              className="h-3.5 w-3.5 accent-[#38BDF8]"
+                            />
+                            <span>
+                              Preserve existing AMI <span className="font-mono">[admin]</span> secret from{' '}
+                              <span className="font-mono">/etc/asterisk/manager.conf</span>
+                            </span>
+                          </label>
+                        )}
+
+                        <label className="flex items-center gap-2 text-[#CBD5E1] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={importReplacePlaceholders}
+                            onChange={(e) => setImportReplacePlaceholders(e.target.checked)}
+                            className="h-3.5 w-3.5 accent-[#38BDF8]"
+                          />
+                          <span>
+                            Remove unconfigured console placeholder nodes (<span className="font-mono">0000</span> / default{' '}
+                            <span className="font-mono">1999</span>)
+                          </span>
+                        </label>
+
+                        {importScan.nodes.some((c) => c.alreadyInConsole) && (
+                          <label className="flex items-center gap-2 text-[#CBD5E1] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={importOverwriteExisting}
+                              onChange={(e) => setImportOverwriteExisting(e.target.checked)}
+                              className="h-3.5 w-3.5 accent-[#38BDF8]"
+                            />
+                            <span>Overwrite existing console node entries with live /etc/asterisk settings</span>
+                          </label>
+                        )}
+
+                        <div className="border-t border-[#1E2734] pt-2.5">
+                          <label className="flex items-start gap-2 text-[#CBD5E1] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={importConvertAndDeploy}
+                              onChange={(e) => setImportConvertAndDeploy(e.target.checked)}
+                              className="mt-0.5 h-3.5 w-3.5 accent-[#38BDF8]"
+                            />
+                            <span>
+                              <span className="font-semibold text-[#EEF2F6]">
+                                Immediately convert &amp; write managed config files and restart Asterisk
+                              </span>
+                              <span className="block text-[11px] text-[#94A3B8]">
+                                Creates a timestamped backup under <span className="font-mono">/etc/asterisk/dvswitch-import-backup-…/</span>, archives any duplicate third-party{' '}
+                                <span className="font-mono">rpt.d/*.conf</span> stanzas, writes{' '}
+                                <span className="font-mono">dvswitch-asl-&lt;node&gt;.conf</span>, and restarts Asterisk. Leave unchecked to review imported settings in the console first.
+                              </span>
+                            </span>
+                          </label>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-3 border-t border-[#222B38] bg-[#0E131A] px-5 py-3">
+              <button
+                type="button"
+                onClick={() => void handleOpenImportScan()}
+                disabled={scanningImport || applyingImport}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-1.5 text-xs text-[#CBD5E1] hover:border-[#38BDF8] disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${scanningImport ? 'animate-spin' : ''}`} />
+                <span>Rescan</span>
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setImportModalOpen(false)}
+                  disabled={applyingImport}
+                  className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3.5 py-1.5 text-xs text-[#CBD5E1] hover:border-[#334155] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleApplyImport()}
+                  disabled={
+                    scanningImport ||
+                    applyingImport ||
+                    !importScan ||
+                    (importSelectedNodes.length === 0 &&
+                      !(importIaxPortOpt && importScan.iaxPort !== null) &&
+                      !(importRemoteNodesOpt && importScan.remoteNodes.length > 0) &&
+                      !(importManagerSecretOpt && importScan.managerAdminSecretFound))
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
+                >
+                  {applyingImport ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {applyingImport
+                      ? 'Importing…'
+                      : importConvertAndDeploy
+                      ? 'Import, Convert & Restart Asterisk'
+                      : 'Import into Console'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

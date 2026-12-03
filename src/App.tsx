@@ -1996,6 +1996,7 @@ export default function App() {
                         autoAddNodeTrigger={addAslNodeTrigger}
                         onSaveAllStar={handleSaveAllStar}
                         onDeployAllStar={handleDeployAllStar}
+                        onImportComplete={() => void fetchSnapshot()}
                       />
                     )}
 

@@ -516,6 +516,39 @@ export interface AllStarConfig {
   echolink: EchoLinkConfig;
 }
 
+export interface AslImportCandidate {
+  node: AllStarNodeConfig;
+  sourceFiles: string[];
+  alreadyInConsole: boolean;
+  isFactoryPlaceholder: boolean;
+  hasPassword: boolean;
+  simpleUsbMatchedStanza?: string;
+}
+
+export interface AslImportScanResult {
+  mode: 'live-debian' | 'workbench';
+  filesFound: string[];
+  nodes: AslImportCandidate[];
+  remoteNodes: RemoteAslNodeEntry[];
+  iaxPort: number | null;
+  managerAdminSecretFound: boolean;
+  warnings: string[];
+}
+
+export interface AslImportApplyResponse {
+  ok: boolean;
+  importedCount: number;
+  updatedCount: number;
+  importedRemoteCount: number;
+  iaxPortApplied?: number | null;
+  managerSecretApplied?: boolean;
+  backupDir?: string | null;
+  cleanedFiles?: string[];
+  deployResult?: DeployConfigResult | null;
+  warnings: string[];
+  allstar: AllStarConfig;
+}
+
 export interface AnalogReflectorAslBridge {
   id: string;
   node: string;
