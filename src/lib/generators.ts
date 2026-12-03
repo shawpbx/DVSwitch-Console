@@ -2137,7 +2137,7 @@ export interface AsteriskModuleLoadOptions {
 
 export function patchAsteriskModulesConf(
   existingConf: string,
-  opts: AsteriskModuleLoadOptions
+  opts: AsteriskModuleLoadOptions = {}
 ): string {
   const directives: Array<{ module: string; action: 'load' | 'noload' }> = [];
   if (typeof opts.echoLink === 'boolean') {
@@ -2146,20 +2146,22 @@ export function patchAsteriskModulesConf(
       action: opts.echoLink ? 'load' : 'noload',
     });
   }
-  if (opts.usrp) {
+  // Core ASL3 channel & timing drivers must always be explicitly enabled (load =>)
+  // so app_rpt conference audio mixing, USRP bridges, and SimpleUSB work reliably at boot.
+  if (opts.dahdi !== false) {
+    directives.push({ module: 'chan_dahdi.so', action: 'load' });
+  }
+  if (opts.usrp !== false) {
     directives.push({ module: 'chan_usrp.so', action: 'load' });
   }
-  if (opts.simpleusb || opts.usbradio) {
+  if (opts.simpleusb !== false || opts.usbradio) {
     directives.push({ module: 'res_usbradio.so', action: 'load' });
   }
-  if (opts.simpleusb) {
+  if (opts.simpleusb !== false) {
     directives.push({ module: 'chan_simpleusb.so', action: 'load' });
   }
   if (opts.usbradio) {
     directives.push({ module: 'chan_usbradio.so', action: 'load' });
-  }
-  if (opts.dahdi) {
-    directives.push({ module: 'chan_dahdi.so', action: 'load' });
   }
   if (directives.length === 0) return existingConf;
 
@@ -2168,7 +2170,7 @@ export function patchAsteriskModulesConf(
   for (const { module, action } of directives) {
     const baseName = module.replace(/\.so$/i, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const pattern = new RegExp(`^\\s*;?\\s*(?:no)?load\\s*=>?\\s*${baseName}(?:\\.so)?\\b`, 'i');
-    const targetLine = `${action} = ${module}`;
+    const targetLine = `${action} => ${module}`;
     let replaced = false;
     const nextLines: string[] = [];
 
@@ -2902,12 +2904,15 @@ PYEOF
 fi
 
 if [[ -f /etc/asterisk/modules.conf ]]; then
-  if grep -qE '^\\s*;?\\s*(no)?load\\s*=>?\\s*chan_usrp(\\.so)?\\b' /etc/asterisk/modules.conf; then
-    sed -i -E 's/^\\s*;?\\s*(no)?load\\s*=>?\\s*chan_usrp(\\.so)?.*/load = chan_usrp.so/' /etc/asterisk/modules.conf
-  else
-    printf '\\nload = chan_usrp.so\\n' >> /etc/asterisk/modules.conf
-  fi
-  echo "    Enabled chan_usrp.so in /etc/asterisk/modules.conf"
+  for mod in chan_dahdi.so chan_usrp.so res_usbradio.so chan_simpleusb.so; do
+    mod_base="\${mod%.so}"
+    if grep -qE "^\\s*;?\\s*(no)?load\\s*=>?\\s*\${mod_base}(\\.so)?\\b" /etc/asterisk/modules.conf; then
+      sed -i -E "s/^\\s*;?\\s*(no)?load\\s*=>?\\s*\${mod_base}(\\.so)?.*/load => \${mod}/" /etc/asterisk/modules.conf
+    else
+      printf '\\nload => %s\\n' "\${mod}" >> /etc/asterisk/modules.conf
+    fi
+  done
+  echo "    Enabled chan_dahdi.so, chan_usrp.so, and chan_simpleusb.so (load =>) in /etc/asterisk/modules.conf"
 fi
 `
     : ''

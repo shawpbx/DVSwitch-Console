@@ -2,10 +2,12 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
+  Check,
   Eye,
   EyeOff,
   FolderOpen,
   Globe,
+  Link2,
   Plus,
   Power,
   PowerOff,
@@ -145,7 +147,27 @@ interface AnalogBridgeViewProps {
   onDeleteBridge: (id: string) => Promise<void>;
   onStopDisabledInstances?: () => Promise<void>;
   onDeployConfigs: () => Promise<DeployConfigResult | null>;
+  onCrossModeCreated?: (firstBridgeId: string, message: string) => void;
   onNavigateToAddAslNode?: () => void;
+}
+
+const CROSS_MODE_OPTIONS: { mode: DigitalMode; label: string; subtitle: string }[] = [
+  { mode: 'STFU', label: 'STFU', subtitle: 'BrandMeister ODMRTP' },
+  { mode: 'DMR', label: 'DMR', subtitle: 'MMDVM DMR Master' },
+  { mode: 'YSF', label: 'YSF', subtitle: 'System Fusion' },
+  { mode: 'P25', label: 'P25', subtitle: 'APCO Project 25' },
+  { mode: 'NXDN', label: 'NXDN', subtitle: 'NXDN Reflector' },
+  { mode: 'DSTAR', label: 'D-STAR', subtitle: 'ircDDB / REF / XLX' },
+];
+
+interface CrossModeLegDraft {
+  talkgroup: string;
+  talkgroupLabel: string;
+  masterAddress: string;
+  masterPort: number;
+  masterPassword: string;
+  selectedHostId: string;
+  hostFilter: string;
 }
 
 const USRP_AUDIO_MODES: AnalogAudioMode[] = [
@@ -196,6 +218,7 @@ export function AnalogBridgeView({
   onDeleteBridge,
   onStopDisabledInstances,
   onDeployConfigs,
+  onCrossModeCreated,
   onNavigateToAddAslNode,
 }: AnalogBridgeViewProps) {
   const selectedBridge =
@@ -241,6 +264,74 @@ export function AnalogBridgeView({
   const [bmServersLoaded, setBmServersLoaded] = useState(false);
   const [showBmPassword, setShowBmPassword] = useState(false);
   const [customBmMode, setCustomBmMode] = useState(false);
+
+  // Multi-mode cross-bridging modal state
+  const [showCrossModeModal, setShowCrossModeModal] = useState(false);
+  const [crossSelectedModes, setCrossSelectedModes] = useState<DigitalMode[]>(['DMR', 'YSF']);
+  const [crossGroupName, setCrossGroupName] = useState('');
+  const [crossLinkType, setCrossLinkType] = useState<'asl-hub' | 'direct-usrp'>('asl-hub');
+  const [crossPublicAslNode, setCrossPublicAslNode] = useState('');
+  const [crossLegDrafts, setCrossLegDrafts] = useState<Record<DigitalMode, CrossModeLegDraft>>(() => {
+    const bmPass = station.brandmeisterPassword?.trim() || 'passw0rd';
+    return {
+      STFU: {
+        talkgroup: MODE_PORT_DEFAULTS.STFU.tg,
+        talkgroupLabel: MODE_PORT_DEFAULTS.STFU.label,
+        masterAddress: '3102.repeater.net',
+        masterPort: 54006,
+        masterPassword: bmPass,
+        selectedHostId: '3102',
+        hostFilter: '',
+      },
+      DMR: {
+        talkgroup: MODE_PORT_DEFAULTS.DMR.tg,
+        talkgroupLabel: MODE_PORT_DEFAULTS.DMR.label,
+        masterAddress: '3102.master.brandmeister.network',
+        masterPort: 62031,
+        masterPassword: bmPass,
+        selectedHostId: '3102',
+        hostFilter: '',
+      },
+      YSF: {
+        talkgroup: MODE_PORT_DEFAULTS.YSF.tg,
+        talkgroupLabel: MODE_PORT_DEFAULTS.YSF.label,
+        masterAddress: '127.0.0.1',
+        masterPort: MODE_PORT_DEFAULTS.YSF.masterPort,
+        masterPassword: '',
+        selectedHostId: '',
+        hostFilter: '',
+      },
+      P25: {
+        talkgroup: MODE_PORT_DEFAULTS.P25.tg,
+        talkgroupLabel: MODE_PORT_DEFAULTS.P25.label,
+        masterAddress: '127.0.0.1',
+        masterPort: MODE_PORT_DEFAULTS.P25.masterPort,
+        masterPassword: '',
+        selectedHostId: '',
+        hostFilter: '',
+      },
+      NXDN: {
+        talkgroup: MODE_PORT_DEFAULTS.NXDN.tg,
+        talkgroupLabel: MODE_PORT_DEFAULTS.NXDN.label,
+        masterAddress: '127.0.0.1',
+        masterPort: MODE_PORT_DEFAULTS.NXDN.masterPort,
+        masterPassword: '',
+        selectedHostId: '',
+        hostFilter: '',
+      },
+      DSTAR: {
+        talkgroup: MODE_PORT_DEFAULTS.DSTAR.tg,
+        talkgroupLabel: MODE_PORT_DEFAULTS.DSTAR.label,
+        masterAddress: '127.0.0.1',
+        masterPort: MODE_PORT_DEFAULTS.DSTAR.masterPort,
+        masterPassword: '',
+        selectedHostId: 'REF001C',
+        hostFilter: '',
+      },
+    };
+  });
+  const [creatingCrossMode, setCreatingCrossMode] = useState(false);
+  const [crossModeError, setCrossModeError] = useState<string | null>(null);
 
   useEffect(() => {
     if (selectedBridge) {
@@ -1320,14 +1411,585 @@ export function AnalogBridgeView({
     );
   };
 
+  const openCrossModeModal = () => {
+    const bmPass = station.brandmeisterPassword?.trim() || 'passw0rd';
+    const initialModes: DigitalMode[] = ['DMR', 'YSF'];
+    setCrossSelectedModes(initialModes);
+    setCrossGroupName('');
+    setCrossLinkType(localAslEnabled ? 'asl-hub' : 'direct-usrp');
+    setCrossPublicAslNode('');
+    setCrossModeError(null);
+    setCrossLegDrafts((prev) => ({
+      ...prev,
+      STFU: { ...prev.STFU, masterPassword: prev.STFU.masterPassword || bmPass },
+      DMR: { ...prev.DMR, masterPassword: prev.DMR.masterPassword || bmPass },
+    }));
+    setShowCrossModeModal(true);
+    if (!bmServersLoaded) {
+      void loadBmServers(false);
+    }
+    if (!reflectorsByMode.YSF) {
+      void loadModeReflectors('YSF', false);
+    }
+  };
+
+  const toggleCrossMode = (mode: DigitalMode) => {
+    setCrossModeError(null);
+    setCrossSelectedModes((prev) => {
+      const exists = prev.includes(mode);
+      const next = exists ? prev.filter((m) => m !== mode) : [...prev, mode];
+      if (next.length > 2 && crossLinkType === 'direct-usrp') {
+        setCrossLinkType('asl-hub');
+      }
+      if (!exists) {
+        if (mode === 'DMR' && !bmServersLoaded) {
+          void loadBmServers(false);
+        } else if ((mode === 'YSF' || mode === 'P25' || mode === 'NXDN') && !reflectorsByMode[mode]) {
+          void loadModeReflectors(mode, false);
+        }
+      }
+      return next;
+    });
+  };
+
+  const updateCrossLegDraft = (mode: DigitalMode, patch: Partial<CrossModeLegDraft>) => {
+    setCrossLegDrafts((prev) => ({
+      ...prev,
+      [mode]: {
+        ...prev[mode],
+        ...patch,
+      },
+    }));
+  };
+
+  const handleSubmitCrossMode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (crossSelectedModes.length < 2) {
+      setCrossModeError('Select at least 2 digital modes to bridge together.');
+      return;
+    }
+    if (crossLinkType === 'direct-usrp' && crossSelectedModes.length !== 2) {
+      setCrossModeError(
+        'Direct USRP Loopback links exactly 2 digital modes. Switch to Local ASL3 Conference Hub to bridge 3 or more modes.'
+      );
+      return;
+    }
+
+    setCreatingCrossMode(true);
+    setCrossModeError(null);
+    try {
+      const payload = {
+        groupName: crossGroupName.trim() || undefined,
+        linkType: crossLinkType,
+        linkPublicAslNode:
+          crossLinkType === 'asl-hub' ? crossPublicAslNode.replace(/\D/g, '').trim() || undefined : undefined,
+        legs: crossSelectedModes.map((mode) => {
+          const leg = crossLegDrafts[mode];
+          const defaults = MODE_PORT_DEFAULTS[mode];
+          return {
+            mode,
+            talkgroup: leg.talkgroup.trim() || defaults.tg,
+            talkgroupLabel: leg.talkgroupLabel.trim() || leg.talkgroup.trim() || defaults.label,
+            masterAddress: leg.masterAddress.trim() || undefined,
+            masterPort:
+              Number.isInteger(leg.masterPort) && leg.masterPort > 0
+                ? leg.masterPort
+                : defaults.masterPort,
+            masterPassword: leg.masterPassword.trim() || undefined,
+          };
+        }),
+      };
+
+      const res = await authFetch('/api/bridges/cross-mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        message?: string;
+        bridges?: BridgeConfig[];
+      };
+      if (!res.ok) {
+        setCrossModeError(data.error || 'Failed to create multi-mode cross-bridge.');
+        return;
+      }
+
+      setShowCrossModeModal(false);
+      const firstId = data.bridges?.[0]?.id || '';
+      onCrossModeCreated?.(
+        firstId,
+        data.message || `Created cross-mode bridge (${crossSelectedModes.join(' ↔ ')})`
+      );
+    } catch (err) {
+      setCrossModeError((err as Error).message || 'Network error while creating cross-mode bridge.');
+    } finally {
+      setCreatingCrossMode(false);
+    }
+  };
+
+  const renderCrossModeModal = () => {
+    if (!showCrossModeModal) return null;
+
+    const autoGroupLabel =
+      crossSelectedModes.length >= 2
+        ? `Cross-Mode ${crossSelectedModes.join(' ↔ ')}`
+        : 'Cross-Mode Bridge';
+
+    const publicAslNodeCandidates = localAslNodes.filter((n) => {
+      const num = Number(n.nodeNumber.replace(/\D/g, ''));
+      return Number.isInteger(num) && num >= 2000;
+    });
+
+    return (
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="cross-mode-modal-title"
+      >
+        <div className="max-h-[92vh] w-full max-w-3xl overflow-y-auto rounded-lg border border-[#2A3544] bg-[#11161D] shadow-2xl">
+          <div className="flex items-center justify-between border-b border-[#222B38] px-5 py-4">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 items-center justify-center rounded-md border border-[#38BDF8]/30 bg-[#0F2436] text-[#38BDF8]">
+                <Link2 className="h-4 w-4" />
+              </div>
+              <div>
+                <h2 id="cross-mode-modal-title" className="text-sm font-semibold text-[#EEF2F6]">
+                  Bridge Multiple Digital Modes Together
+                </h2>
+                <p className="text-xs text-[#94A3B8]">
+                  Select 2 to 6 digital modes to link into a single transcoding cross-mode bridge group.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => !creatingCrossMode && setShowCrossModeModal(false)}
+              className="rounded-md p-1 text-[#94A3B8] hover:bg-[#1A222E] hover:text-[#EEF2F6] cursor-pointer"
+              aria-label="Close multi-mode bridge dialog"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <form onSubmit={(e) => void handleSubmitCrossMode(e)} className="space-y-5 p-5">
+            {crossModeError && (
+              <div className="flex items-start gap-2 rounded-md border border-[#EF4444]/40 bg-[#2A1418] px-3.5 py-2.5 text-xs text-[#FCA5A5]">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#EF4444]" />
+                <span>{crossModeError}</span>
+              </div>
+            )}
+
+            {/* Step 1: Select Digital Modes */}
+            <div className="rounded-md border border-[#222B38] bg-[#0B0F14] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-[#EEF2F6]">
+                    Step 1 — Pick Digital Modes to Bridge Together
+                  </div>
+                  <div className="text-[11px] text-[#94A3B8]">
+                    Choose 2 or more modes. Each mode gets its own dedicated Analog_Bridge leg with automatic conflict-free TLV, USRP, and vocoder ports.
+                  </div>
+                </div>
+                <span className="font-mono text-[11px] text-[#38BDF8]">
+                  {crossSelectedModes.length} selected
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                {CROSS_MODE_OPTIONS.map((opt) => {
+                  const isPicked = crossSelectedModes.includes(opt.mode);
+                  return (
+                    <button
+                      key={opt.mode}
+                      type="button"
+                      onClick={() => toggleCrossMode(opt.mode)}
+                      className={`flex items-center justify-between rounded-md border px-3 py-2.5 text-left transition-colors cursor-pointer ${
+                        isPicked
+                          ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                          : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:border-[#334155] hover:text-[#CBD5E1]'
+                      }`}
+                    >
+                      <div>
+                        <div className="font-mono text-xs font-semibold">{opt.label}</div>
+                        <div className="text-[11px] text-[#94A3B8]">{opt.subtitle}</div>
+                      </div>
+                      <span
+                        className={`flex h-4 w-4 items-center justify-center rounded border ${
+                          isPicked
+                            ? 'border-[#38BDF8] bg-[#38BDF8] text-[#0B0F14]'
+                            : 'border-[#334155] bg-[#0B0F14]'
+                        }`}
+                      >
+                        {isPicked && <Check className="h-3 w-3 stroke-[3]" />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Step 2: Cross-Mode Linking Architecture */}
+            <div className="rounded-md border border-[#222B38] bg-[#0B0F14] p-4 space-y-3">
+              <div className="text-xs font-semibold text-[#EEF2F6]">
+                Step 2 — Group Name &amp; Inter-Mode Audio Linking
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">
+                    Cross-Mode Group Name (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={crossGroupName}
+                    onChange={(e) => setCrossGroupName(e.target.value)}
+                    placeholder={autoGroupLabel}
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">Audio Linking Method</label>
+                  <select
+                    value={crossLinkType}
+                    onChange={(e) =>
+                      setCrossLinkType(e.target.value as 'asl-hub' | 'direct-usrp')
+                    }
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    <option value="asl-hub">
+                      Local ASL3 Conference Hub (2–6 modes · auto *73 link)
+                    </option>
+                    <option value="direct-usrp" disabled={crossSelectedModes.length !== 2}>
+                      Direct USRP Loopback (2 modes only · no Asterisk required)
+                    </option>
+                  </select>
+                </div>
+              </div>
+
+              {crossLinkType === 'asl-hub' && (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 pt-1">
+                  <div>
+                    <label className="block text-[11px] text-[#94A3B8]">
+                      Also Link Public ASL Node # (Optional)
+                    </label>
+                    {publicAslNodeCandidates.length > 0 ? (
+                      <select
+                        value={crossPublicAslNode}
+                        onChange={(e) => setCrossPublicAslNode(e.target.value)}
+                        className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      >
+                        <option value="">None (Digital modes bridged privately)</option>
+                        {publicAslNodeCandidates.map((n) => (
+                          <option key={n.nodeNumber} value={n.nodeNumber}>
+                            Node {n.nodeNumber}
+                            {n.label ? ` — ${n.label}` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={crossPublicAslNode}
+                        onChange={(e) =>
+                          setCrossPublicAslNode(e.target.value.replace(/\D/g, '').slice(0, 7))
+                        }
+                        placeholder="e.g. 54321 (leave blank for digital-only)"
+                        className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      />
+                    )}
+                  </div>
+                  <div className="flex items-end">
+                    <div className="w-full rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2 text-[11px] text-[#94A3B8]">
+                      Creates one private USRP ASL node per mode and automatically connects all spoke modes to the hub leg via permanent transceive (<span className="font-mono text-[#38BDF8]">*73</span>).
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {crossLinkType === 'direct-usrp' && (
+                <div className="rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2 text-[11px] text-[#94A3B8]">
+                  Crosses USRP TX/RX UDP ports directly between{' '}
+                  <span className="font-mono text-[#38BDF8]">{crossSelectedModes[0]}</span> and{' '}
+                  <span className="font-mono text-[#38BDF8]">{crossSelectedModes[1]}</span> on{' '}
+                  <span className="font-mono text-[#CBD5E1]">127.0.0.1</span> without using an AllStarLink node.
+                </div>
+              )}
+            </div>
+
+            {/* Step 3: Per-Mode Target & Host Configuration */}
+            <div className="rounded-md border border-[#222B38] bg-[#0B0F14] p-4 space-y-3">
+              <div className="text-xs font-semibold text-[#EEF2F6]">
+                Step 3 — Target Talkgroup / Reflector &amp; Host Per Mode
+              </div>
+
+              {crossSelectedModes.length === 0 ? (
+                <div className="rounded-md border border-dashed border-[#222B38] py-4 text-center text-xs text-[#94A3B8]">
+                  Pick at least two digital modes in Step 1 above.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {crossSelectedModes.map((mode, idx) => {
+                    const leg = crossLegDrafts[mode];
+                    const defaults = MODE_PORT_DEFAULTS[mode];
+                    const q = leg.hostFilter.trim().toLowerCase();
+                    const hostOptions: ReflectorOption[] =
+                      mode === 'DMR'
+                        ? bmServers.map((s) => ({
+                            id: s.id,
+                            name: s.name,
+                            description: `${s.address}:${s.port}`,
+                            startupValue: s.id,
+                            address: s.address,
+                            port: s.port,
+                          }))
+                        : mode === 'STFU'
+                        ? STFU_BM_SERVERS.map((s) => ({
+                            id: s.id,
+                            name: s.name,
+                            description: `${s.address}:${s.port}`,
+                            startupValue: s.id,
+                            address: s.address,
+                            port: s.port,
+                          }))
+                        : mode === 'DSTAR'
+                        ? STATIC_MODE_REFLECTORS.DSTAR ?? []
+                        : reflectorsByMode[mode]?.entries ?? [];
+
+                    const filteredHosts = q
+                      ? hostOptions
+                          .filter(
+                            (h) =>
+                              h.id.toLowerCase().includes(q) ||
+                              h.name.toLowerCase().includes(q) ||
+                              h.description.toLowerCase().includes(q) ||
+                              (h.address ?? '').toLowerCase().includes(q)
+                          )
+                          .slice(0, 250)
+                      : hostOptions.slice(0, 250);
+
+                    const hostFileLabel =
+                      mode === 'DMR'
+                        ? 'DMR Hosts'
+                        : mode === 'STFU'
+                        ? 'BrandMeister ODMRTP Servers'
+                        : mode === 'YSF'
+                        ? 'YSFHosts'
+                        : mode === 'P25'
+                        ? 'P25Hosts'
+                        : mode === 'NXDN'
+                        ? 'NXDNHosts'
+                        : 'D-STAR Reflectors';
+
+                    return (
+                      <div
+                        key={mode}
+                        className="rounded-md border border-[#1E2734] bg-[#11161D] p-3.5 space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-xs font-semibold text-[#38BDF8]">
+                              {mode}
+                            </span>
+                            <span className="text-[11px] text-[#94A3B8]">
+                              Leg {idx + 1}
+                              {crossLinkType === 'asl-hub'
+                                ? idx === 0
+                                  ? ' · Conference Hub'
+                                  : ' · Auto-Linked Spoke (*73)'
+                                : ' · Direct USRP Peer'}
+                            </span>
+                          </div>
+                          {(mode === 'DMR' || mode === 'YSF' || mode === 'P25' || mode === 'NXDN') && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                mode === 'DMR'
+                                  ? void loadBmServers(true)
+                                  : void loadModeReflectors(mode, true)
+                              }
+                              className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 text-[10px] text-[#94A3B8] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+                            >
+                              <RefreshCw className="h-2.5 w-2.5" />
+                              <span>Refresh {hostFileLabel}</span>
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                          <div>
+                            <label className="block text-[11px] text-[#94A3B8]">
+                              {mode === 'DSTAR'
+                                ? 'Reflector Module'
+                                : mode === 'YSF'
+                                ? 'YSF Room / ID'
+                                : 'Talkgroup / Room #'}
+                            </label>
+                            <input
+                              type="text"
+                              value={leg.talkgroup}
+                              onChange={(e) =>
+                                updateCrossLegDraft(mode, { talkgroup: e.target.value })
+                              }
+                              placeholder={defaults.tg}
+                              className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                            />
+                          </div>
+
+                          <div>
+                            <label className="block text-[11px] text-[#94A3B8]">Label</label>
+                            <input
+                              type="text"
+                              value={leg.talkgroupLabel}
+                              onChange={(e) =>
+                                updateCrossLegDraft(mode, { talkgroupLabel: e.target.value })
+                              }
+                              placeholder={defaults.label}
+                              className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                            />
+                          </div>
+
+                          <div>
+                            <label className="block text-[11px] text-[#94A3B8]">
+                              Filter {hostFileLabel}
+                            </label>
+                            <input
+                              type="text"
+                              value={leg.hostFilter}
+                              onChange={(e) =>
+                                updateCrossLegDraft(mode, { hostFilter: e.target.value })
+                              }
+                              placeholder={`Search ${hostFileLabel}…`}
+                              className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                          <div>
+                            <label className="block text-[11px] text-[#94A3B8]">
+                              {hostFileLabel} Directory ({hostOptions.length} entries)
+                            </label>
+                            <select
+                              value={leg.selectedHostId}
+                              onChange={(e) => {
+                                const pickedId = e.target.value;
+                                const picked = hostOptions.find((h) => h.id === pickedId);
+                                if (!picked) {
+                                  updateCrossLegDraft(mode, { selectedHostId: '' });
+                                  return;
+                                }
+                                if (mode === 'DMR' || mode === 'STFU') {
+                                  updateCrossLegDraft(mode, {
+                                    selectedHostId: picked.id,
+                                    masterAddress: picked.address || leg.masterAddress,
+                                    masterPort: picked.port || defaults.masterPort,
+                                  });
+                                } else {
+                                  updateCrossLegDraft(mode, {
+                                    selectedHostId: picked.id,
+                                    talkgroup: picked.startupValue || picked.id,
+                                    talkgroupLabel: picked.name || picked.id,
+                                    ...(picked.address ? { masterAddress: picked.address } : {}),
+                                    ...(picked.port ? { masterPort: picked.port } : {}),
+                                  });
+                                }
+                              }}
+                              className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                            >
+                              <option value="">— Select from {hostFileLabel} —</option>
+                              {filteredHosts.map((h) => (
+                                <option key={`${mode}-${h.id}-${h.name}`} value={h.id}>
+                                  {h.id} — {h.name}
+                                  {h.address ? ` (${h.address}${h.port ? `:${h.port}` : ''})` : ''}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          {(mode === 'DMR' || mode === 'STFU') ? (
+                            <div>
+                              <label className="block text-[11px] text-[#94A3B8]">
+                                Master Server Host &amp; Port
+                              </label>
+                              <div className="mt-1 flex gap-1.5">
+                                <input
+                                  type="text"
+                                  value={leg.masterAddress}
+                                  onChange={(e) =>
+                                    updateCrossLegDraft(mode, { masterAddress: e.target.value })
+                                  }
+                                  className="min-w-0 flex-1 rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                                />
+                                <input
+                                  type="number"
+                                  value={leg.masterPort}
+                                  onChange={(e) =>
+                                    updateCrossLegDraft(mode, {
+                                      masterPort: Number(e.target.value) || defaults.masterPort,
+                                    })
+                                  }
+                                  className="w-20 rounded-md border border-[#222B38] bg-[#0B0F14] px-2 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                                />
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="flex items-end">
+                              <div className="w-full rounded-md border border-[#1E2734] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-[11px] text-[#94A3B8]">
+                                Startup target:{' '}
+                                <span className="text-[#CBD5E1]">
+                                  {leg.talkgroup || defaults.tg}
+                                </span>
+                                {leg.talkgroupLabel ? ` (${leg.talkgroupLabel})` : ''}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#222B38]">
+              <button
+                type="button"
+                disabled={creatingCrossMode}
+                onClick={() => setShowCrossModeModal(false)}
+                className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3.5 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#334155] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={creatingCrossMode || crossSelectedModes.length < 2}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                <span>
+                  {creatingCrossMode
+                    ? 'Creating Cross-Mode Bridge…'
+                    : `Create ${crossSelectedModes.length}-Mode Bridge (${crossSelectedModes.join(' ↔ ') || 'Pick 2+'})`}
+                </span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    );
+  };
+
   if (!effectiveDraft) {
     return (
       <>
         {renderCreateModal()}
+        {renderCrossModeModal()}
         <div className="rounded-md border border-[#222B38] bg-[#11161D] p-8 text-center">
           <h2 className="text-base font-semibold text-[#EEF2F6]">No Analog_Bridge Instances</h2>
           <p className="mt-2 text-sm text-[#94A3B8]">
-            Create your first Analog_Bridge instance — you will be prompted to configure its private USRP ASL node (1001–1899), startup macro, IAX port, and custom name.
+            Create a single Analog_Bridge instance or bridge multiple digital modes together in one step.
           </p>
           <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
             <select
@@ -1350,6 +2012,14 @@ export function AnalogBridgeView({
             >
               <Plus className="h-3.5 w-3.5" />
               <span>Create First Analog_Bridge Instance</span>
+            </button>
+            <button
+              type="button"
+              onClick={openCrossModeModal}
+              className="inline-flex items-center gap-2 rounded-md border border-[#38BDF8]/40 bg-[#0F2436] px-4 py-2 text-xs font-medium text-[#7DD3FC] hover:border-[#38BDF8] cursor-pointer"
+            >
+              <Link2 className="h-3.5 w-3.5" />
+              <span>Bridge Multiple Modes</span>
             </button>
           </div>
         </div>
@@ -1392,6 +2062,7 @@ export function AnalogBridgeView({
   return (
     <div className="space-y-6">
       {renderCreateModal()}
+      {renderCrossModeModal()}
       {/* Multi-Instance Analog_Bridge Directory Bar */}
       <section className="rounded-md border border-[#222B38] bg-[#11161D]">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
@@ -1429,6 +2100,14 @@ export function AnalogBridgeView({
             >
               <Plus className="h-3.5 w-3.5" />
               <span>Add Analog_Bridge Instance</span>
+            </button>
+            <button
+              type="button"
+              onClick={openCrossModeModal}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#38BDF8]/40 bg-[#0F2436] px-3 py-1.5 text-xs font-medium text-[#7DD3FC] hover:border-[#38BDF8] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Link2 className="h-3.5 w-3.5" />
+              <span>Bridge Multiple Modes</span>
             </button>
             {disabledCount > 0 && onStopDisabledInstances && (
               <button
@@ -1489,11 +2168,26 @@ export function AnalogBridgeView({
                     } ${!bridge.enabled ? 'opacity-70' : ''}`}
                   >
                     <td className="px-5 py-2.5">
-                      <div className="font-semibold text-[#EEF2F6]">
-                        {bridge.name || `Analog_Bridge-${slug}`}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-[#EEF2F6]">
+                          {bridge.name || `Analog_Bridge-${slug}`}
+                        </span>
+                        {(bridge.crossModeGroupId || bridge.endpointType === 'Cross-Mode Bridge') && (
+                          <span className="inline-flex items-center gap-1 rounded border border-[#38BDF8]/30 bg-[#0F2436] px-1.5 py-0.5 font-mono text-[10px] text-[#7DD3FC]">
+                            <Link2 className="h-2.5 w-2.5" />
+                            <span>
+                              {bridge.crossModeLinkType === 'direct-usrp'
+                                ? 'Cross-Mode · Direct USRP'
+                                : bridge.crossModeHubNode
+                                ? `Cross-Mode · Hub ${bridge.crossModeHubNode}`
+                                : 'Cross-Mode'}
+                            </span>
+                          </span>
+                        )}
                       </div>
                       <div className="font-mono text-[11px] text-[#64748B]">
                         {getBridgeInstanceDir(slug)}/{fileName} · {unitName}
+                        {bridge.crossModeGroupName ? ` · ${bridge.crossModeGroupName}` : ''}
                       </div>
                     </td>
                     <td className="px-4 py-2.5 font-mono whitespace-nowrap">
@@ -1511,14 +2205,18 @@ export function AnalogBridgeView({
                     </td>
                     <td className="px-4 py-2.5 font-mono text-[#38BDF8]">{bridge.mode}</td>
                     <td className="px-4 py-2.5 font-mono">
-                      {bridgeLocal ? (
+                      {bridge.crossModeLinkType === 'direct-usrp' ? (
+                        <span className="text-[#7DD3FC]">Direct USRP · 127.0.0.1</span>
+                      ) : bridgeLocal ? (
                         <span className="text-[#22C55E]">Local ASL3 · 127.0.0.1</span>
                       ) : (
                         <span className="text-[#CBD5E1]">Remote · {bridge.usrpHost}</span>
                       )}
                     </td>
                     <td className="px-4 py-2.5 font-mono text-[#EEF2F6] tabular-nums">
-                      {bridge.aslNodeNumber?.trim() || '1999'}
+                      {bridge.crossModeLinkType === 'direct-usrp'
+                        ? 'Direct USRP'
+                        : bridge.aslNodeNumber?.trim() || '1999'}
                     </td>
                     <td className="px-4 py-2.5 font-mono text-[#CBD5E1] tabular-nums">
                       {bridge.usrpTxPort} / {bridge.usrpRxPort}

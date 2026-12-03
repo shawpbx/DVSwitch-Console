@@ -1887,6 +1887,13 @@ export default function App() {
                     onDeleteBridge={handleDeleteBridge}
                     onStopDisabledInstances={handleStopDisabledInstances}
                     onDeployConfigs={handleDeployConfigs}
+                    onCrossModeCreated={(firstBridgeId, message) => {
+                      if (firstBridgeId) {
+                        setSelectedBridgeId(firstBridgeId);
+                      }
+                      void fetchSnapshot();
+                      showNotice(message);
+                    }}
                     onNavigateToAddAslNode={() => {
                       setActiveTab('asl-config');
                       setAslConfigSubTab('nodes');

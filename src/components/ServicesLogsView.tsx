@@ -9,6 +9,7 @@ import {
   RotateCw,
   Search,
   Square,
+  Terminal,
   X,
 } from 'lucide-react';
 import type { HostEnvironment, LogEntry, ServiceUnit } from '../types/dvswitch';
@@ -27,6 +28,23 @@ interface HostSyncItem {
   count: number;
   livePath?: string;
   writtenToHost?: boolean;
+}
+
+interface AsteriskCoreModuleStatus {
+  module: string;
+  loaded: boolean;
+  configuredInModulesConf: boolean;
+}
+
+interface AsteriskModulesResult {
+  ok: boolean;
+  available: boolean;
+  mode: string;
+  command: string;
+  checkedAt: string;
+  output?: string;
+  error?: string;
+  coreModules?: AsteriskCoreModuleStatus[];
 }
 
 interface ServicesLogsViewProps {
@@ -77,6 +95,10 @@ export function ServicesLogsView({
   const [syncingHosts, setSyncingHosts] = useState(false);
   const [hostSyncResults, setHostSyncResults] = useState<HostSyncItem[] | null>(null);
   const [hostSyncError, setHostSyncError] = useState<string | null>(null);
+  const [loadingModules, setLoadingModules] = useState(false);
+  const [asteriskModules, setAsteriskModules] = useState<AsteriskModulesResult | null>(null);
+  const [asteriskModulesError, setAsteriskModulesError] = useState<string | null>(null);
+  const [copiedModules, setCopiedModules] = useState(false);
   const githubUpdate = useGitHubUpdate(githubCheckTrigger);
 
   const visibleLogsSource = paused ? frozenLogs : logs;
@@ -144,6 +166,40 @@ export function ServicesLogsView({
     }
   };
 
+  const handleShowLoadedModules = async () => {
+    setLoadingModules(true);
+    setAsteriskModulesError(null);
+    try {
+      const res = await authFetch('/api/asterisk/modules');
+      const payload = (await res.json().catch(() => ({}))) as AsteriskModulesResult;
+      if (!res.ok) {
+        setAsteriskModulesError(
+          payload.error ?? `Failed to query Asterisk modules (HTTP ${res.status}).`
+        );
+        if (payload.command) {
+          setAsteriskModules(payload);
+        }
+        return;
+      }
+      setAsteriskModules(payload);
+    } catch (err) {
+      setAsteriskModulesError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to reach backend to inspect loaded Asterisk modules.'
+      );
+    } finally {
+      setLoadingModules(false);
+    }
+  };
+
+  const handleCopyModulesOutput = async () => {
+    if (!asteriskModules?.output) return;
+    await navigator.clipboard.writeText(asteriskModules.output);
+    setCopiedModules(true);
+    setTimeout(() => setCopiedModules(false), 1800);
+  };
+
   const runningCount = services.filter((s) => s.status === 'running').length;
 
   return (
@@ -172,6 +228,19 @@ export function ServicesLogsView({
               onClick={() => void githubUpdate.checkForUpdates()}
               onApply={() => void githubUpdate.applyUpdate()}
             />
+            <button
+              type="button"
+              disabled={loadingModules}
+              onClick={() => void handleShowLoadedModules()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {loadingModules ? (
+                <RefreshCw className="h-3.5 w-3.5 text-[#38BDF8] animate-spin" />
+              ) : (
+                <Terminal className="h-3.5 w-3.5 text-[#38BDF8]" />
+              )}
+              <span>{loadingModules ? 'Checking Modules...' : 'Show Loaded Modules'}</span>
+            </button>
             <button
               type="button"
               disabled={syncingHosts}
@@ -256,6 +325,122 @@ export function ServicesLogsView({
                 </div>
               ))}
             </div>
+          </div>
+        )}
+
+        {asteriskModulesError && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-3 border-b border-[#DC2626]/40 bg-[#261114] px-5 py-2.5 text-xs text-[#FCA5A5]"
+          >
+            <span>{asteriskModulesError}</span>
+            <button
+              type="button"
+              onClick={() => setAsteriskModulesError(null)}
+              aria-label="Dismiss Asterisk modules error"
+              className="text-[#FCA5A5] hover:text-white cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {asteriskModules && (
+          <div className="border-b border-[#222B38] bg-[#0D141C] px-5 py-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <Terminal className="h-3.5 w-3.5 text-[#38BDF8]" />
+                <span className="font-semibold text-[#EEF2F6]">Asterisk Loaded Modules</span>
+                <code className="rounded border border-[#1E2734] bg-[#0B0F14] px-2 py-0.5 font-mono text-[11px] text-[#38BDF8]">
+                  {asteriskModules.command}
+                </code>
+                <span className="font-mono text-[11px] text-[#64748B] tabular-nums">
+                  Checked {formatLogTime(asteriskModules.checkedAt)}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={loadingModules}
+                  onClick={() => void handleShowLoadedModules()}
+                  className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1 text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={`h-3 w-3 ${loadingModules ? 'animate-spin' : ''}`} />
+                  <span>Refresh</span>
+                </button>
+                {asteriskModules.output && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyModulesOutput()}
+                    className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1 text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                  >
+                    {copiedModules ? (
+                      <>
+                        <Check className="h-3 w-3 text-[#22C55E]" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAsteriskModules(null);
+                    setAsteriskModulesError(null);
+                  }}
+                  aria-label="Close loaded modules output"
+                  className="text-[#64748B] hover:text-[#CBD5E1] cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {asteriskModules.coreModules && asteriskModules.coreModules.length > 0 && (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                {asteriskModules.coreModules.map((mod) => (
+                  <div
+                    key={mod.module}
+                    className="rounded border border-[#1E2734] bg-[#11161D] px-3 py-2 font-mono text-[11px]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[#EEF2F6]">{mod.module}</span>
+                      <span
+                        className={
+                          !asteriskModules.available
+                            ? 'text-[#94A3B8]'
+                            : mod.loaded
+                            ? 'text-[#22C55E]'
+                            : 'text-[#EF4444]'
+                        }
+                      >
+                        {!asteriskModules.available
+                          ? 'Preview'
+                          : mod.loaded
+                          ? 'Loaded'
+                          : 'Not Loaded'}
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[10px] text-[#64748B]">
+                      {mod.module === 'app_rpt.so'
+                        ? 'Core ASL3 app_rpt module'
+                        : mod.configuredInModulesConf
+                        ? 'modules.conf: load => enabled'
+                        : 'modules.conf: load => pending deploy'}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <pre className="max-h-56 overflow-auto rounded-md border border-[#1E2734] bg-[#0B0F14] p-3 font-mono text-[11.5px] leading-relaxed text-[#CBD5E1] whitespace-pre-wrap">
+              {asteriskModules.output || '(no output returned)'}
+            </pre>
           </div>
         )}
 

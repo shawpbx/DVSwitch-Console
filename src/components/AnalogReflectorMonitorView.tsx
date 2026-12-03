@@ -32,7 +32,7 @@ import type {
   StationIdentity,
   TlsStatusInfo,
 } from '../types/dvswitch';
-import { getAllStarNodes, getBridgeInstanceSlug } from '../lib/generators';
+import { getAllStarNodes, getBridgeInstanceSlug, isLocalAslBridge } from '../lib/generators';
 import { authFetch } from '../lib/auth';
 import { AudioScopeCanvas } from './AudioScopeCanvas';
 
@@ -172,25 +172,37 @@ export function AnalogReflectorMonitorView({
   const activeTalkgroup = config.activeTalkgroup ?? '91';
   const activeTalkgroupLabel = config.activeTalkgroupLabel || activeTalkgroup;
 
-  // Public AllStarLink nodes (node >= 2000) configured with USRP (DVSwitch Analog_Bridge Loopback)
+  // Any configured AllStarLink node using the USRP driver that is NOT currently used by an Analog_Bridge
   const allAslNodes = useMemo(() => getAllStarNodes(allstar), [allstar]);
-  const publicUsrpAslNodes = useMemo(
+  const usedBridgeAslNodes = useMemo(() => {
+    const set = new Set<string>();
+    for (const b of bridges) {
+      if (isLocalAslBridge(b)) {
+        const clean = (b.aslNodeNumber ?? '').replace(/\D/g, '').trim();
+        if (clean) set.add(clean);
+      }
+    }
+    return set;
+  }, [bridges]);
+
+  const unusedUsrpAslNodes = useMemo(
     () =>
       allAslNodes.filter((n) => {
-        const num = Number(n.nodeNumber.replace(/\D/g, ''));
-        return Number.isInteger(num) && num >= 2000 && n.rxChannel === 'usrp';
+        const clean = n.nodeNumber.replace(/\D/g, '').trim();
+        if (!clean || n.rxChannel !== 'usrp') return false;
+        return !usedBridgeAslNodes.has(clean);
       }),
-    [allAslNodes]
+    [allAslNodes, usedBridgeAslNodes]
   );
 
-  const defaultPublicNodeNum =
-    publicUsrpAslNodes[0]?.nodeNumber.replace(/\D/g, '') || '';
+  const defaultUnusedNodeNum =
+    unusedUsrpAslNodes[0]?.nodeNumber.replace(/\D/g, '') || '';
   const configuredActiveAslNum = (config.activeAslNode || '').replace(/\D/g, '');
   const activeAslNodeNum =
     (configuredActiveAslNum &&
-    publicUsrpAslNodes.some((n) => n.nodeNumber.replace(/\D/g, '') === configuredActiveAslNum)
+    unusedUsrpAslNodes.some((n) => n.nodeNumber.replace(/\D/g, '') === configuredActiveAslNum)
       ? configuredActiveAslNum
-      : '') || defaultPublicNodeNum;
+      : '') || defaultUnusedNodeNum;
 
   // Match the Analog_Bridge serving the active digital mode (null in ASL Standalone mode)
   const matchedBridge = useMemo(() => {
@@ -249,9 +261,9 @@ export function AnalogReflectorMonitorView({
 
   const selectedAslNodeConfig = useMemo(
     () =>
-      publicUsrpAslNodes.find((n) => n.nodeNumber.replace(/\D/g, '') === selectedAslNode) ??
+      unusedUsrpAslNodes.find((n) => n.nodeNumber.replace(/\D/g, '') === selectedAslNode) ??
       null,
-    [publicUsrpAslNodes, selectedAslNode]
+    [unusedUsrpAslNodes, selectedAslNode]
   );
 
   const selectedNodeConnectionStatus = useMemo(() => {
@@ -293,7 +305,7 @@ export function AnalogReflectorMonitorView({
     ) => {
       const localNode = selectedAslNode.replace(/\D/g, '');
       if (!localNode) {
-        setAslActionError('Select a configured public AllStarLink node first.');
+        setAslActionError('Select an unused USRP AllStarLink node first.');
         return;
       }
       const targetNode = (targetOverride ?? aslTargetNode).replace(/\D/g, '');
@@ -450,17 +462,17 @@ export function AnalogReflectorMonitorView({
   );
 
   const handleSelectAslStandalone = (nodeOverride?: string) => {
-    const rawCandidate = (nodeOverride ?? selectedAslNode ?? defaultPublicNodeNum).replace(
+    const rawCandidate = (nodeOverride ?? selectedAslNode ?? defaultUnusedNodeNum).replace(
       /\D/g,
       ''
     );
     const chosenNode =
       (rawCandidate &&
-      publicUsrpAslNodes.some((n) => n.nodeNumber.replace(/\D/g, '') === rawCandidate)
+      unusedUsrpAslNodes.some((n) => n.nodeNumber.replace(/\D/g, '') === rawCandidate)
         ? rawCandidate
-        : '') || defaultPublicNodeNum;
+        : '') || defaultUnusedNodeNum;
     const nodeCfg =
-      publicUsrpAslNodes.find((n) => n.nodeNumber.replace(/\D/g, '') === chosenNode) ?? null;
+      unusedUsrpAslNodes.find((n) => n.nodeNumber.replace(/\D/g, '') === chosenNode) ?? null;
     const label = chosenNode
       ? `ASL Node ${chosenNode}${nodeCfg?.label ? ` (${nodeCfg.label})` : ''}`
       : 'AllStarLink Standalone';
@@ -1275,7 +1287,7 @@ export function AnalogReflectorMonitorView({
           <p className="mt-0.5 text-xs text-[#94A3B8] font-mono tabular-nums">
             {config.nodeName || station.callsign} · USRP {effectiveUsrpTx}/{effectiveUsrpRx}
             {isAslStandalone
-              ? ` · Direct AllStarLink Mode (No Digital Mode)${activeAslNodeNum ? ` · Public Node ${activeAslNodeNum}` : ''}`
+              ? ` · Direct AllStarLink Mode (No Digital Mode)${activeAslNodeNum ? ` · ASL Node ${activeAslNodeNum}` : ''}`
               : ` · WS ${config.wsPort || '28888'} · Mobile ${config.mobilePort || '12345'}${matchedBridge ? ` · Analog_Bridge-${getBridgeInstanceSlug(matchedBridge)}` : ''}`}
           </p>
         </div>
@@ -1358,7 +1370,7 @@ export function AnalogReflectorMonitorView({
             </h3>
             <p className="mt-0.5 text-xs text-[#94A3B8]">
               {selectedMode === 'ASL'
-                ? 'Transmit and monitor directly on a configured public AllStarLink node without requiring a digital voice mode.'
+                ? 'Transmit and monitor directly on any unused USRP-configured AllStarLink node without requiring a digital voice mode.'
                 : 'Switch digital voice modes, tune talkgroups/reflectors, or switch to AllStarLink Standalone mode.'}
             </p>
           </div>
@@ -1415,24 +1427,24 @@ export function AnalogReflectorMonitorView({
 
         {selectedMode === 'ASL' ? (
           <div className="space-y-4">
-            {/* USRP-Configured Public AllStarLink Node Dropdown */}
+            {/* Unused USRP-Configured AllStarLink Node Dropdown (No Public/Private Restriction) */}
             <div className="grid grid-cols-1 gap-3 md:grid-cols-12 items-end">
               <div className="md:col-span-6">
                 <div className="flex items-center justify-between gap-2">
                   <label
-                    htmlFor="ar-public-asl-node"
+                    htmlFor="ar-unused-usrp-asl-node"
                     className="block text-xs font-medium text-[#94A3B8]"
                   >
                     AllStarLink Node #
                   </label>
                   <span className="font-mono text-[10px] text-[#64748B]">
-                    Public USRP (DVSwitch Analog_Bridge Loopback)
+                    Unused USRP Nodes ({unusedUsrpAslNodes.length} available)
                   </span>
                 </div>
                 <select
-                  id="ar-public-asl-node"
+                  id="ar-unused-usrp-asl-node"
                   value={selectedAslNode}
-                  disabled={tuning || publicUsrpAslNodes.length === 0}
+                  disabled={tuning || unusedUsrpAslNodes.length === 0}
                   onChange={(e) => {
                     const nextNode = e.target.value;
                     setSelectedAslNode(nextNode);
@@ -1440,12 +1452,12 @@ export function AnalogReflectorMonitorView({
                   }}
                   className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none disabled:opacity-60"
                 >
-                  {publicUsrpAslNodes.length === 0 ? (
+                  {unusedUsrpAslNodes.length === 0 ? (
                     <option value="">
-                      — No USRP-configured public ASL nodes found (node # ≥ 2000) —
+                      — No unused USRP ASL nodes available —
                     </option>
                   ) : (
-                    publicUsrpAslNodes.map((node) => {
+                    unusedUsrpAslNodes.map((node) => {
                       const cleanNum = node.nodeNumber.replace(/\D/g, '');
                       return (
                         <option key={node.id} value={cleanNum}>
@@ -1457,14 +1469,11 @@ export function AnalogReflectorMonitorView({
                     })
                   )}
                 </select>
-                {publicUsrpAslNodes.length === 0 && (
+                {unusedUsrpAslNodes.length === 0 && (
                   <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#F59E0B]/40 bg-[#1F170A] px-3 py-1.5 text-[11px] text-[#FCD34D]">
                     <span>
-                      Configure a public ASL node (≥ 2000) with RX Channel set to{' '}
-                      <span className="font-mono text-[#FEF3C7]">
-                        USRP (DVSwitch Analog_Bridge Loopback)
-                      </span>
-                      .
+                      All configured USRP ASL nodes are currently assigned to Analog_Bridge instances, or none use the{' '}
+                      <span className="font-mono text-[#FEF3C7]">USRP</span> driver.
                     </span>
                     {onOpenAslConfig && (
                       <button
@@ -1516,8 +1525,8 @@ export function AnalogReflectorMonitorView({
                 </span>
                 <span className="font-mono text-[11px] text-[#64748B]">
                   {selectedAslNode
-                    ? `Operating from Public Node ${selectedAslNode}`
-                    : 'Select a public node above'}
+                    ? `Operating from ASL Node ${selectedAslNode}`
+                    : 'Select an unused USRP node above'}
                 </span>
               </div>
 
@@ -1626,7 +1635,7 @@ export function AnalogReflectorMonitorView({
                   <div className="text-xs text-[#64748B] font-mono">
                     {selectedAslNode
                       ? `No remote AllStarLink nodes currently linked to node ${selectedAslNode}.`
-                      : 'Select a public AllStarLink node to view active connections.'}
+                      : 'Select an unused USRP AllStarLink node to view active connections.'}
                   </div>
                 ) : (
                   <div className="flex flex-wrap gap-2">
@@ -2344,7 +2353,7 @@ export function AnalogReflectorMonitorView({
                 <div className="font-mono text-[11px] tabular-nums space-y-1">
                   {isAslStandalone ? (
                     <>
-                      <div>Public ASL Node: {activeAslNodeNum || 'None selected'}</div>
+                      <div>ASL USRP Node: {activeAslNodeNum || 'None selected'}</div>
                       <div>
                         Connected Peers: {selectedNodeConnectionStatus?.connectedNodes.length ?? 0}
                       </div>
@@ -2526,7 +2535,7 @@ export function AnalogReflectorMonitorView({
 
           <div className="md:col-span-2 border-t border-[#222B38] pt-2.5 md:border-t-0 md:pt-0">
             <div className="text-xs text-[#94A3B8]">
-              {isAslStandalone ? '4. Public ASL Node' : '4. Tuned Target'}
+              {isAslStandalone ? '4. ASL USRP Node' : '4. Tuned Target'}
             </div>
             <div
               className="mt-1 font-mono text-xs text-[#EEF2F6] truncate"

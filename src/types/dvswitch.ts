@@ -124,6 +124,10 @@ export interface BridgeConfig {
   agcEnabled: boolean;
   jitterBufferMs: number;
   minTxTimeMs: number;
+  crossModeGroupId?: string;
+  crossModeGroupName?: string;
+  crossModeHubNode?: string;
+  crossModeLinkType?: 'asl-hub' | 'direct-usrp';
 }
 
 export interface InstallerRunState {

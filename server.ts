@@ -3413,14 +3413,12 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
 
       if (fs.existsSync('/etc/asterisk/modules.conf')) {
         const currentModules = fs.readFileSync('/etc/asterisk/modules.conf', 'utf8');
-        const hasUsrpNode =
-          aslNodes.some((n) => n.rxChannel === 'usrp') ||
-          state.bridges.some((b) => b.enabled && isLocalAslBridge(b));
         const hasUsbRadioNode = aslNodes.some((n) => n.rxChannel === 'usbradio');
         const patchedModules = patchAsteriskModulesConf(currentModules, {
           echoLink: state.allstar.echolink.enabled,
-          usrp: hasUsrpNode,
-          simpleusb: hasSimpleUsbNode,
+          dahdi: true,
+          usrp: true,
+          simpleusb: true,
           usbradio: hasUsbRadioNode,
         });
         if (patchedModules !== currentModules) {
@@ -3542,15 +3540,19 @@ async function reloadAsteriskForLocalAsl(options?: {
   let needsRestart = Boolean(options?.forceRestart);
 
   if (!needsRestart) {
-    try {
-      const { stdout: modOut } = await execFileAsync('asterisk', ['-rx', 'module show like chan_usrp'], {
-        timeout: 5000,
-      });
-      if (!/chan_usrp\.so\b/i.test(modOut) || /\b0 modules loaded\b/i.test(modOut)) {
+    for (const reqMod of ['chan_dahdi', 'chan_usrp', 'chan_simpleusb']) {
+      try {
+        const { stdout: modOut } = await execFileAsync('asterisk', ['-rx', `module show like ${reqMod}`], {
+          timeout: 5000,
+        });
+        if (!new RegExp(`${reqMod}\\.so\\b`, 'i').test(modOut) || /\b0 modules loaded\b/i.test(modOut)) {
+          needsRestart = true;
+          break;
+        }
+      } catch {
         needsRestart = true;
+        break;
       }
-    } catch {
-      needsRestart = true;
     }
   }
 
@@ -3573,7 +3575,7 @@ async function reloadAsteriskForLocalAsl(options?: {
       appendLog(
         'asterisk.service',
         'INFO',
-        `Restarted asterisk.service so ASL3 app_rpt loads chan_usrp.so and binds updated USRP node${cleanNode ? ` ${cleanNode}` : 's'}`
+        `Restarted asterisk.service so ASL3 loads chan_dahdi.so, chan_usrp.so, chan_simpleusb.so and binds updated node${cleanNode ? ` ${cleanNode}` : 's'}`
       );
       return;
     } catch (err) {
@@ -4190,14 +4192,12 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
 
         if (fs.existsSync('/etc/asterisk/modules.conf')) {
           const currentModules = fs.readFileSync('/etc/asterisk/modules.conf', 'utf8');
-          const hasUsrpNode =
-            aslNodes.some((n) => n.rxChannel === 'usrp') ||
-            enabledBridges.some((b) => isLocalAslBridge(b));
-          const hasSimpleUsbNode = aslNodes.some((n) => isSimpleUsbChannel(n.rxChannel));
           const hasUsbRadioNode = aslNodes.some((n) => n.rxChannel === 'usbradio');
           const patchedModules = patchAsteriskModulesConf(currentModules, {
-            usrp: hasUsrpNode,
-            simpleusb: hasSimpleUsbNode,
+            echoLink: state.allstar.echolink.enabled,
+            dahdi: true,
+            usrp: true,
+            simpleusb: true,
             usbradio: hasUsbRadioNode,
           });
           if (patchedModules !== currentModules) {
@@ -6563,6 +6563,104 @@ async function startServer() {
     }
   });
 
+  // Asterisk Loaded Modules Diagnostic Endpoint (asterisk -rx "module show like rpt")
+  app.get('/api/asterisk/modules', async (_req, res) => {
+    refreshHostEnv();
+    const command = 'asterisk -rx "module show like rpt"';
+    const checkedAt = new Date().toISOString();
+    const requiredModules = ['chan_dahdi.so', 'chan_usrp.so', 'chan_simpleusb.so', 'app_rpt.so'];
+
+    let modulesConfRaw = '';
+    try {
+      if (fs.existsSync('/etc/asterisk/modules.conf')) {
+        modulesConfRaw = fs.readFileSync('/etc/asterisk/modules.conf', 'utf8');
+      }
+    } catch {
+      modulesConfRaw = '';
+    }
+
+    const isConfiguredLoad = (mod: string): boolean => {
+      if (!modulesConfRaw) return false;
+      const base = mod.replace(/\.so$/i, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`^\\s*load\\s*=>?\\s*${base}(?:\\.so)?\\b`, 'im').test(modulesConfRaw);
+    };
+
+    if (hostEnv.mode !== 'live-debian') {
+      res.json({
+        ok: true,
+        available: false,
+        mode: hostEnv.mode,
+        command,
+        checkedAt,
+        output:
+          'Workbench preview mode — deploy to your Debian 13 ASL3 host to run live `asterisk -rx "module show like rpt"` diagnostics.\nCore modules configured via /etc/asterisk/modules.conf: load => chan_dahdi.so, load => chan_usrp.so, load => chan_simpleusb.so',
+        coreModules: requiredModules.map((mod) => ({
+          module: mod,
+          loaded: false,
+          configuredInModulesConf: mod === 'app_rpt.so' ? true : isConfiguredLoad(mod),
+        })),
+      });
+      return;
+    }
+
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        'asterisk',
+        ['-rx', 'module show like rpt'],
+        { timeout: 6000 }
+      );
+      const output = `${stdout || ''}${stderr ? `\n${stderr}` : ''}`.trim();
+
+      const coreModules = await Promise.all(
+        requiredModules.map(async (mod) => {
+          const base = mod.replace(/\.so$/i, '');
+          let loaded = false;
+          try {
+            const { stdout: mOut } = await execFileAsync(
+              'asterisk',
+              ['-rx', `module show like ${base}`],
+              { timeout: 4000 }
+            );
+            loaded =
+              new RegExp(`${base}\\.so\\b`, 'i').test(mOut) &&
+              !/\b0 modules loaded\b/i.test(mOut);
+          } catch {
+            loaded = false;
+          }
+          return {
+            module: mod,
+            loaded,
+            configuredInModulesConf: mod === 'app_rpt.so' ? true : isConfiguredLoad(mod),
+          };
+        })
+      );
+
+      res.json({
+        ok: true,
+        available: true,
+        mode: hostEnv.mode,
+        command,
+        checkedAt,
+        output: output || '(no output returned)',
+        coreModules,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        available: false,
+        mode: hostEnv.mode,
+        command,
+        checkedAt,
+        error: `Failed to execute ${command}: ${(err as Error).message}`,
+        coreModules: requiredModules.map((mod) => ({
+          module: mod,
+          loaded: false,
+          configuredInModulesConf: mod === 'app_rpt.so' ? true : isConfiguredLoad(mod),
+        })),
+      });
+    }
+  });
+
   app.get('/api/qx18b/devices', async (_req, res) => {
     refreshHostEnv();
     const audioInputs: Qx18bAudioDevice[] = [];
@@ -6947,19 +7045,29 @@ async function startServer() {
         ? body.talkgroupLabel.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 80)
         : '';
 
-    // Standalone AllStarLink mode (No Digital Mode required)
+    // Standalone AllStarLink mode (No Digital Mode required) — allow ANY unused USRP-configured node
     if (requestedMode === 'ASL') {
       const configuredNodes = getAllStarNodes(state.allstar);
-      const publicUsrpNodes = configuredNodes.filter((n) => {
-        const num = Number(n.nodeNumber.replace(/\D/g, ''));
-        return Number.isInteger(num) && num >= 2000 && n.rxChannel === 'usrp';
+      const usedBridgeAslNodes = new Set(
+        state.bridges
+          .filter((b) => isLocalAslBridge(b))
+          .map((b) => (b.aslNodeNumber ?? '').replace(/\D/g, '').trim())
+          .filter(Boolean)
+      );
+      const usrpNodes = configuredNodes.filter((n) => {
+        const clean = n.nodeNumber.replace(/\D/g, '').trim();
+        return clean !== '' && n.rxChannel === 'usrp';
       });
+      const unusedUsrpNodes = usrpNodes.filter(
+        (n) => !usedBridgeAslNodes.has(n.nodeNumber.replace(/\D/g, '').trim())
+      );
       const requestedAslNode = String(body?.aslNode ?? body?.talkgroup ?? '')
         .replace(/\D/g, '')
         .slice(0, 7);
       const matchedNode =
-        publicUsrpNodes.find((n) => n.nodeNumber.replace(/\D/g, '') === requestedAslNode) ??
-        publicUsrpNodes[0] ??
+        unusedUsrpNodes.find((n) => n.nodeNumber.replace(/\D/g, '') === requestedAslNode) ??
+        usrpNodes.find((n) => n.nodeNumber.replace(/\D/g, '') === requestedAslNode) ??
+        unusedUsrpNodes[0] ??
         null;
       const chosenAslNode =
         matchedNode?.nodeNumber.replace(/\D/g, '') ||
@@ -8886,6 +8994,384 @@ async function startServer() {
     res.status(201).json(newBridge);
   });
 
+  // Create & Link a Multi-Mode Cross-Mode Digital Bridge (2 to 6 digital modes bridged together)
+  app.post('/api/bridges/cross-mode', async (req, res) => {
+    const ALLOWED_MODES: DigitalMode[] = ['DMR', 'STFU', 'YSF', 'P25', 'NXDN', 'DSTAR'];
+    const body = req.body as {
+      groupName?: string;
+      linkType?: 'asl-hub' | 'direct-usrp';
+      linkPublicAslNode?: string;
+      legs?: Array<{
+        mode?: string;
+        talkgroup?: string;
+        talkgroupLabel?: string;
+        masterAddress?: string;
+        masterPort?: number;
+        masterPassword?: string;
+      }>;
+    };
+
+    const rawLegs = Array.isArray(body?.legs) ? body.legs : [];
+    const seenModes = new Set<DigitalMode>();
+    const validLegs = rawLegs.filter((leg) => {
+      const m = String(leg?.mode ?? '').trim().toUpperCase() as DigitalMode;
+      if (!ALLOWED_MODES.includes(m) || seenModes.has(m)) return false;
+      seenModes.add(m);
+      return true;
+    });
+
+    if (validLegs.length < 2) {
+      res.status(400).json({
+        error: 'Select at least 2 distinct digital modes to bridge together.',
+      });
+      return;
+    }
+
+    const linkType: 'asl-hub' | 'direct-usrp' =
+      body?.linkType === 'direct-usrp' && validLegs.length === 2 ? 'direct-usrp' : 'asl-hub';
+    const groupId = `xmode-${Date.now().toString(36)}`;
+    const modeListLabel = validLegs.map((l) => String(l.mode).toUpperCase()).join(' ↔ ');
+    const groupName =
+      typeof body?.groupName === 'string' && body.groupName.trim()
+        ? body.groupName.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 48)
+        : `Cross-Mode ${modeListLabel}`;
+    const publicLinkNode = String(body?.linkPublicAslNode ?? '')
+      .replace(/\D/g, '')
+      .slice(0, 7);
+
+    const modePortDefaults: Record<
+      DigitalMode,
+      { tlvBase: number; masterPort: number; tg: string; label: string; master: string }
+    > = {
+      DMR: {
+        tlvBase: 31100,
+        masterPort: 62031,
+        tg: '3100',
+        label: 'USA Nationwide',
+        master: '3102.master.brandmeister.network',
+      },
+      STFU: {
+        tlvBase: 36100,
+        masterPort: 54006,
+        tg: '91',
+        label: 'Worldwide',
+        master: '3102.repeater.net',
+      },
+      YSF: {
+        tlvBase: 35100,
+        masterPort: 42000,
+        tg: '21080',
+        label: 'US-AmericaLink',
+        master: '127.0.0.1',
+      },
+      P25: {
+        tlvBase: 34100,
+        masterPort: 42020,
+        tg: '10200',
+        label: 'P25 Worldwide',
+        master: '127.0.0.1',
+      },
+      NXDN: {
+        tlvBase: 33100,
+        masterPort: 42021,
+        tg: '65000',
+        label: 'NXDN Worldwide',
+        master: '127.0.0.1',
+      },
+      DSTAR: {
+        tlvBase: 32100,
+        masterPort: 20010,
+        tg: 'REF001C',
+        label: 'REF001 C',
+        master: '127.0.0.1',
+      },
+    };
+
+    const usedTlvPorts = new Set<number>();
+    const usedUsrpPorts = new Set<number>();
+    const usedBridgeFreqs = new Set<number>();
+    const existingSlugs = new Set<string>();
+    for (const b of state.bridges) {
+      usedTlvPorts.add(b.tlvRxPort);
+      usedTlvPorts.add(b.tlvTxPort);
+      usedUsrpPorts.add(b.usrpRxPort);
+      usedUsrpPorts.add(b.usrpTxPort);
+      existingSlugs.add(getBridgeInstanceSlug(b));
+      if (isValidBridgeFrequencyHz(b.rxFrequency)) {
+        usedBridgeFreqs.add(Math.round(b.rxFrequency));
+      }
+    }
+    for (const n of getAllStarNodes(state.allstar)) {
+      if (n.rxChannel === 'usrp') {
+        if (n.usrpRxPort) usedUsrpPorts.add(n.usrpRxPort);
+        if (n.usrpTxPort) usedUsrpPorts.add(n.usrpTxPort);
+      }
+    }
+
+    const allocFreeTlvPair = (base: number): { tlvRxPort: number; tlvTxPort: number } => {
+      let cand = base;
+      while (usedTlvPorts.has(cand) || usedTlvPorts.has(cand + 3)) {
+        cand += 10;
+      }
+      usedTlvPorts.add(cand);
+      usedTlvPorts.add(cand + 3);
+      return { tlvRxPort: cand, tlvTxPort: cand + 3 };
+    };
+
+    const allocFreeUsrpPair = (): { usrpTxPort: number; usrpRxPort: number } => {
+      let tx = 32001;
+      while (usedUsrpPorts.has(tx) || usedUsrpPorts.has(tx + 2000)) {
+        tx += 1;
+      }
+      const rx = tx + 2000;
+      usedUsrpPorts.add(tx);
+      usedUsrpPorts.add(rx);
+      return { usrpTxPort: tx, usrpRxPort: rx };
+    };
+
+    const createdBridges: BridgeConfig[] = [];
+    const createdNodes: AllStarNodeConfig[] = [];
+    const warnings: string[] = [];
+    const startedUnits: string[] = [];
+
+    const directPair = linkType === 'direct-usrp' ? allocFreeUsrpPair() : null;
+    let hubNodeNumber = '';
+
+    for (let i = 0; i < validLegs.length; i++) {
+      const leg = validLegs[i];
+      const mode = String(leg.mode).trim().toUpperCase() as DigitalMode;
+      const defaults = modePortDefaults[mode];
+      const bridgeId = `bridge-${Date.now()}-${i}`;
+      const { tlvRxPort, tlvTxPort } = allocFreeTlvPair(defaults.tlvBase);
+
+      let aslNodeNumber = '';
+      let usrpTxPort = 32001;
+      let usrpRxPort = 34001;
+      let startupMacro = '';
+
+      if (linkType === 'direct-usrp' && directPair) {
+        usrpTxPort = i === 0 ? directPair.usrpTxPort : directPair.usrpRxPort;
+        usrpRxPort = i === 0 ? directPair.usrpRxPort : directPair.usrpTxPort;
+      } else {
+        const nextPrivateNode = suggestNextPrivateAslNode(state.allstar, state.bridges, 1001, 1899);
+        aslNodeNumber = nextPrivateNode;
+        if (i === 0) {
+          hubNodeNumber = nextPrivateNode;
+          if (publicLinkNode) {
+            startupMacro = `*73${publicLinkNode}`;
+          }
+        } else {
+          startupMacro = `*73${hubNodeNumber}`;
+        }
+        const pair = allocFreeUsrpPair();
+        usrpTxPort = pair.usrpTxPort;
+        usrpRxPort = pair.usrpRxPort;
+      }
+
+      const rawSlug = `xmode_${mode.toLowerCase()}_${aslNodeNumber || i + 1}`
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '_')
+        .slice(0, 32);
+      let uniqueSlug = rawSlug;
+      let suffix = 2;
+      while (existingSlugs.has(uniqueSlug)) {
+        uniqueSlug = `${rawSlug.slice(0, 28)}_${suffix}`;
+        suffix += 1;
+      }
+      existingSlugs.add(uniqueSlug);
+
+      const assignedFreq = pickRandomBridgeFrequencyHz(usedBridgeFreqs);
+      usedBridgeFreqs.add(assignedFreq);
+      const vocoderPort = findNextFreeVocoderPort(state.bridges);
+
+      const cleanTg =
+        typeof leg.talkgroup === 'string' && leg.talkgroup.trim()
+          ? leg.talkgroup.replace(/[^a-zA-Z0-9._:@/*#-]/g, '').trim().slice(0, 64)
+          : defaults.tg;
+      const cleanTgLabel =
+        typeof leg.talkgroupLabel === 'string' && leg.talkgroupLabel.trim()
+          ? leg.talkgroupLabel.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 64)
+          : cleanTg || defaults.label;
+      const masterAddress =
+        typeof leg.masterAddress === 'string' && leg.masterAddress.trim()
+          ? leg.masterAddress.trim().slice(0, 128)
+          : defaults.master;
+      const masterPort =
+        Number.isInteger(Number(leg.masterPort)) && Number(leg.masterPort) > 0
+          ? Number(leg.masterPort)
+          : defaults.masterPort;
+      const masterPassword =
+        typeof leg.masterPassword === 'string' && leg.masterPassword.trim()
+          ? leg.masterPassword.trim()
+          : mode === 'DMR' || mode === 'STFU'
+          ? state.station.brandmeisterPassword?.trim() || 'passw0rd'
+          : 'passw0rd';
+
+      const newBridge: BridgeConfig = {
+        id: bridgeId,
+        instanceSlug: uniqueSlug,
+        name: `${groupName} · ${mode}`.slice(0, 64),
+        enabled: true,
+        mode,
+        endpointType: 'Cross-Mode Bridge',
+        aslTargetMode: linkType === 'direct-usrp' ? 'remote' : 'local',
+        masterAddress,
+        masterPort,
+        masterPassword,
+        talkgroup: cleanTg,
+        talkgroupLabel: cleanTgLabel,
+        rxFrequency: assignedFreq,
+        txFrequency: assignedFreq,
+        timeslot: 2,
+        colorCode: 1,
+        tlvRxPort,
+        tlvTxPort,
+        usrpRxPort,
+        usrpTxPort,
+        usrpHost: '127.0.0.1',
+        aslNodeNumber,
+        dvswitchPublicIp: '',
+        usrpAudioMode: 'AUDIO_USE_AGC',
+        tlvAudioMode: 'AUDIO_USE_GAIN',
+        usrpAgc: '-20,10,100',
+        logLevel: mode === 'STFU' ? 3 : 2,
+        exportMetadata: true,
+        vocoderEngine: 'md380-emu',
+        vocoderPort,
+        vocoderDevice: '/dev/ttyUSB0',
+        vocoderBaud: 460800,
+        ambeMode: mode === 'YSF' ? 'YSFN' : mode,
+        txAudioGain: 0,
+        rxAudioGain: 0,
+        agcEnabled: true,
+        jitterBufferMs: 360,
+        minTxTimeMs: 2500,
+        crossModeGroupId: groupId,
+        crossModeGroupName: groupName,
+        crossModeHubNode: hubNodeNumber || undefined,
+        crossModeLinkType: linkType,
+      };
+
+      if (linkType === 'asl-hub' && aslNodeNumber) {
+        const newNode: AllStarNodeConfig = {
+          id: `asl-node-${aslNodeNumber}-${Date.now().toString(36)}-${i}`,
+          label: `${groupName} · ${mode} (USRP)`.slice(0, 44),
+          nodeNumber: aslNodeNumber,
+          nodePassword: '',
+          registrationServer: 'register.allstarlink.org',
+          enableHttpRegistration: false,
+          rxChannel: 'usrp',
+          usrpTxPort: usrpRxPort,
+          usrpRxPort: usrpTxPort,
+          duplex: 0,
+          idRecording: `|i${(state.station.callsign || 'N0CALL').toUpperCase()}`,
+          idTimeSec: 540,
+          politeIdMs: 30000,
+          hangTimeMs: 100,
+          txTimeoutSec: 180,
+          statpostEnabled: false,
+          statpostUrl: 'http://stats.allstarlink.org/uhandler',
+          startupMacro,
+          managedByBridgeId: bridgeId,
+        };
+        const currentNodes = getAllStarNodes(state.allstar);
+        state.allstar = {
+          ...state.allstar,
+          nodes: [...currentNodes, newNode],
+        };
+        createdNodes.push(newNode);
+      }
+
+      state.bridges.push(newBridge);
+      createdBridges.push(newBridge);
+    }
+
+    syncAnalogBridgeServices();
+
+    let isLive = false;
+    for (let i = 0; i < createdBridges.length; i++) {
+      const b = createdBridges[i];
+      const prov = provisionBridgeInstanceFiles(b, {
+        writePrimaryAnalogIni: state.bridges.length === createdBridges.length && i === 0,
+        writeSharedConfigs: i === createdBridges.length - 1,
+      });
+      if (prov.isLive) isLive = true;
+      warnings.push(...prov.warnings);
+    }
+
+    if (linkType === 'asl-hub' && createdNodes.length > 0) {
+      try {
+        await deployAllStarConfigurations(false);
+      } catch (err) {
+        warnings.push(`ASL3 deployment warning: ${(err as Error).message}`);
+      }
+    }
+
+    for (const b of createdBridges) {
+      const startTs = Date.now();
+      const units = await startBridgeInstanceServices(b);
+      startedUnits.push(...units);
+      if (isLive) {
+        scheduleBridgeAutoTune(b, startTs);
+      }
+    }
+
+    if (isLive && linkType === 'asl-hub' && hubNodeNumber) {
+      await reloadAsteriskForLocalAsl({
+        nodeNumber: hubNodeNumber,
+        forceRestart: true,
+      });
+
+      const spokeNodes = createdNodes
+        .map((n) => n.nodeNumber)
+        .filter((num) => num && num !== hubNodeNumber);
+      for (const spoke of spokeNodes) {
+        try {
+          await execFileAsync('asterisk', ['-rx', `rpt cmd ${spoke} ilink 13 ${hubNodeNumber}`], {
+            timeout: 6000,
+          });
+        } catch {
+          // startup_macro will also link automatically on Asterisk startup
+        }
+      }
+      if (publicLinkNode) {
+        try {
+          await execFileAsync(
+            'asterisk',
+            ['-rx', `rpt cmd ${hubNodeNumber} ilink 13 ${publicLinkNode}`],
+            { timeout: 6000 }
+          );
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+
+    appendLog(
+      'analog_bridge.service',
+      'INFO',
+      `Created multi-mode cross-bridge "${groupName}" (${modeListLabel}, ${
+        linkType === 'direct-usrp'
+          ? `Direct USRP ${directPair?.usrpTxPort}/${directPair?.usrpRxPort}`
+          : `ASL3 Hub Node ${hubNodeNumber}`
+      })`
+    );
+    persistState();
+
+    res.status(201).json({
+      ok: true,
+      groupId,
+      groupName,
+      linkType,
+      hubNodeNumber: hubNodeNumber || null,
+      bridges: createdBridges,
+      createdNodes,
+      startedUnits,
+      warnings,
+      message: `Created cross-mode bridge "${groupName}" linking ${modeListLabel}.`,
+    });
+  });
+
   app.put('/api/bridges/:id', async (req, res) => {
     const idx = state.bridges.findIndex((b) => b.id === req.params.id);
     if (idx === -1) {
@@ -9847,12 +10333,7 @@ async function startServer() {
         (ar.aslBridges ?? [])[0] ??
         null;
       const anyLocalUsrpNode =
-        configuredNodes.find((n) => {
-          const num = Number(n.nodeNumber.replace(/\D/g, ''));
-          return Number.isInteger(num) && num >= 2000 && n.rxChannel === 'usrp';
-        }) ??
-        configuredNodes.find((n) => n.rxChannel === 'usrp') ??
-        null;
+        configuredNodes.find((n) => n.rxChannel === 'usrp') ?? null;
 
       // Priority:
       // 1. Selected ASL node itself if rxChannel === 'usrp'
@@ -12293,6 +12774,31 @@ WantedBy=multi-user.target
 
     if (wantsHttps && effectiveHttpsPort !== PORT) {
       await startOrReloadHttpsListener(app);
+    }
+  }
+
+  // Ensure core Asterisk ASL3 channel/timing modules are always enabled in /etc/asterisk/modules.conf on live Debian
+  if (hostEnv.mode === 'live-debian' && fs.existsSync('/etc/asterisk/modules.conf')) {
+    try {
+      const currentModules = fs.readFileSync('/etc/asterisk/modules.conf', 'utf8');
+      const aslNodes = getAllStarNodes(state.allstar);
+      const patchedModules = patchAsteriskModulesConf(currentModules, {
+        echoLink: state.allstar.echolink.enabled,
+        dahdi: true,
+        usrp: true,
+        simpleusb: true,
+        usbradio: aslNodes.some((n) => n.rxChannel === 'usbradio'),
+      });
+      if (patchedModules !== currentModules) {
+        fs.writeFileSync('/etc/asterisk/modules.conf', patchedModules, 'utf8');
+        appendLog(
+          'asterisk.service',
+          'INFO',
+          'Enabled core ASL3 modules (load => chan_dahdi.so, chan_usrp.so, chan_simpleusb.so) in /etc/asterisk/modules.conf'
+        );
+      }
+    } catch {
+      // Non-fatal if /etc/asterisk/modules.conf is read-only
     }
   }
 }
