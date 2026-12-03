@@ -1874,6 +1874,75 @@ export function registerAnnouncementAndUserRoutes(
     };
   };
 
+  const validateCronField = (
+    raw: unknown,
+    min: number,
+    max: number
+  ): { ok: true; value: string } | { ok: false; error: string } => {
+    const str = typeof raw === 'number' ? String(Math.floor(raw)) : typeof raw === 'string' ? raw.trim() : '';
+    if (!str || str.length > 48 || /\s/.test(str)) {
+      return { ok: false, error: `Cron expression must be 1–48 characters with no spaces (range ${min}–${max}).` };
+    }
+    if (!/^[0-9*,/-]+$/.test(str)) {
+      return { ok: false, error: `Invalid characters in "${str}". Use only digits, *, /, -, and commas.` };
+    }
+    const parts = str.split(',');
+    if (parts.length > 16) {
+      return { ok: false, error: `Too many comma-separated entries in "${str}" (max 16).` };
+    }
+    const maxStep = max - min + 1;
+    for (const part of parts) {
+      if (!part) {
+        return { ok: false, error: `Empty segment in cron field "${str}".` };
+      }
+      const stepSplit = part.split('/');
+      if (stepSplit.length > 2) {
+        return { ok: false, error: `Invalid step syntax in "${part}".` };
+      }
+      const [base, stepStr] = stepSplit;
+      if (stepStr !== undefined) {
+        if (!/^\d{1,2}$/.test(stepStr)) {
+          return { ok: false, error: `Invalid step value "/${stepStr}" in "${part}".` };
+        }
+        const step = Number(stepStr);
+        if (!Number.isInteger(step) || step < 1 || step > maxStep) {
+          return { ok: false, error: `Step "/${stepStr}" must be between 1 and ${maxStep}.` };
+        }
+      }
+      if (base === '*') {
+        continue;
+      }
+      if (base.includes('-')) {
+        const rangeParts = base.split('-');
+        if (rangeParts.length !== 2 || !/^\d{1,2}$/.test(rangeParts[0]) || !/^\d{1,2}$/.test(rangeParts[1])) {
+          return { ok: false, error: `Invalid range "${base}". Expected start-end (e.g. 7-21).` };
+        }
+        const start = Number(rangeParts[0]);
+        const end = Number(rangeParts[1]);
+        if (start < min || start > max || end < min || end > max || start > end) {
+          return { ok: false, error: `Range "${base}" must satisfy ${min} <= start <= end <= ${max}.` };
+        }
+      } else {
+        if (!/^\d{1,2}$/.test(base)) {
+          return { ok: false, error: `Invalid value "${base}". Expected ${min}–${max}, *, range, or step.` };
+        }
+        const val = Number(base);
+        if (val < min || val > max) {
+          return { ok: false, error: `Value "${base}" out of range (${min}–${max}).` };
+        }
+      }
+    }
+    return { ok: true, value: str };
+  };
+
+  const extractFirstCronNumber = (expr: string, fallback: number, min: number, max: number): number => {
+    const match = expr.match(/\d{1,2}/);
+    if (!match) return fallback;
+    const n = Number(match[0]);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, Math.floor(n)));
+  };
+
   const syncLocalCrontabForSchedules = async (
     schedulesToApply: AnnouncementSchedule[],
     localSiteScope: 'local' | string
@@ -1917,13 +1986,27 @@ export function registerAnnouncementAndUserRoutes(
           cronExpr = `${dt.getMinutes()} ${dt.getHours()} ${dt.getDate()} ${dt.getMonth() + 1} *`;
         }
       } else {
-        const min = Math.max(0, Math.min(59, Math.floor(sched.minute || 0)));
-        const hr = Math.max(0, Math.min(23, Math.floor(sched.hour || 0)));
+        const minRes = validateCronField(
+          sched.cronMinute ?? String(Math.max(0, Math.min(59, Math.floor(sched.minute || 0)))),
+          0,
+          59
+        );
+        const hrRes = validateCronField(
+          sched.cronHour ?? String(Math.max(0, Math.min(23, Math.floor(sched.hour || 0)))),
+          0,
+          23
+        );
+        const domRes = validateCronField(sched.cronDayOfMonth ?? '*', 1, 31);
+        const monRes = validateCronField(sched.cronMonth ?? '*', 1, 12);
+        const minExpr = minRes.ok ? minRes.value : String(Math.max(0, Math.min(59, Math.floor(sched.minute || 0))));
+        const hrExpr = hrRes.ok ? hrRes.value : String(Math.max(0, Math.min(23, Math.floor(sched.hour || 0))));
+        const domExpr = domRes.ok ? domRes.value : '*';
+        const monExpr = monRes.ok ? monRes.value : '*';
         const dowList = Array.from(
           new Set((sched.daysOfWeek ?? []).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))
         ).sort((a, b) => a - b);
         const dowExpr = dowList.length === 0 || dowList.length === 7 ? '*' : dowList.join(',');
-        cronExpr = `${min} ${hr} * * ${dowExpr}`;
+        cronExpr = `${minExpr} ${hrExpr} ${domExpr} ${monExpr} ${dowExpr}`;
       }
 
       if (!cronExpr) continue;
@@ -3213,8 +3296,40 @@ export function registerAnnouncementAndUserRoutes(
           (a, b) => a - b
         )
       : [0, 1, 2, 3, 4, 5, 6];
-    const hour = Math.max(0, Math.min(23, Math.floor(Number(body?.hour ?? 12))));
-    const minute = Math.max(0, Math.min(59, Math.floor(Number(body?.minute ?? 0))));
+
+    const rawCronMin = body?.cronMinute !== undefined ? body.cronMinute : body?.minute ?? '0';
+    const rawCronHr = body?.cronHour !== undefined ? body.cronHour : body?.hour ?? '12';
+    const rawCronDom = body?.cronDayOfMonth !== undefined && String(body.cronDayOfMonth).trim() ? body.cronDayOfMonth : '*';
+    const rawCronMon = body?.cronMonth !== undefined && String(body.cronMonth).trim() ? body.cronMonth : '*';
+
+    const minVal = validateCronField(rawCronMin, 0, 59);
+    if (scheduleType === 'recurring' && !minVal.ok) {
+      res.status(400).json({ error: `Minute field: ${minVal.error}` });
+      return;
+    }
+    const hrVal = validateCronField(rawCronHr, 0, 23);
+    if (scheduleType === 'recurring' && !hrVal.ok) {
+      res.status(400).json({ error: `Hour field: ${hrVal.error}` });
+      return;
+    }
+    const domVal = validateCronField(rawCronDom, 1, 31);
+    if (scheduleType === 'recurring' && !domVal.ok) {
+      res.status(400).json({ error: `Day of Month field: ${domVal.error}` });
+      return;
+    }
+    const monVal = validateCronField(rawCronMon, 1, 12);
+    if (scheduleType === 'recurring' && !monVal.ok) {
+      res.status(400).json({ error: `Month field: ${monVal.error}` });
+      return;
+    }
+
+    const cronMinute = minVal.ok ? minVal.value : '0';
+    const cronHour = hrVal.ok ? hrVal.value : '12';
+    const cronDayOfMonth = domVal.ok ? domVal.value : '*';
+    const cronMonth = monVal.ok ? monVal.value : '*';
+    const hour = extractFirstCronNumber(cronHour, 12, 0, 23);
+    const minute = extractFirstCronNumber(cronMinute, 0, 0, 59);
+
     const oneTimeAt =
       scheduleType === 'onetime' && typeof body?.oneTimeAt === 'string' && body.oneTimeAt.trim()
         ? body.oneTimeAt.trim()
@@ -3249,6 +3364,10 @@ export function registerAnnouncementAndUserRoutes(
       daysOfWeek,
       hour,
       minute,
+      cronMinute,
+      cronHour,
+      cronDayOfMonth,
+      cronMonth,
       oneTimeAt,
       expiresAt,
       expirationAction,
@@ -3329,11 +3448,47 @@ export function registerAnnouncementAndUserRoutes(
         new Set(body.daysOfWeek.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))
       ).sort((a, b) => a - b);
     }
-    if (body?.hour !== undefined) {
-      sched.hour = Math.max(0, Math.min(23, Math.floor(Number(body.hour))));
+    if (body?.cronMinute !== undefined) {
+      const check = validateCronField(body.cronMinute, 0, 59);
+      if (!check.ok) {
+        res.status(400).json({ error: `Minute field: ${check.error}` });
+        return;
+      }
+      sched.cronMinute = check.value;
+      sched.minute = extractFirstCronNumber(check.value, 0, 0, 59);
+    } else if (body?.minute !== undefined) {
+      const m = Math.max(0, Math.min(59, Math.floor(Number(body.minute))));
+      sched.minute = m;
+      sched.cronMinute = String(m);
     }
-    if (body?.minute !== undefined) {
-      sched.minute = Math.max(0, Math.min(59, Math.floor(Number(body.minute))));
+    if (body?.cronHour !== undefined) {
+      const check = validateCronField(body.cronHour, 0, 23);
+      if (!check.ok) {
+        res.status(400).json({ error: `Hour field: ${check.error}` });
+        return;
+      }
+      sched.cronHour = check.value;
+      sched.hour = extractFirstCronNumber(check.value, 0, 0, 23);
+    } else if (body?.hour !== undefined) {
+      const h = Math.max(0, Math.min(23, Math.floor(Number(body.hour))));
+      sched.hour = h;
+      sched.cronHour = String(h);
+    }
+    if (body?.cronDayOfMonth !== undefined) {
+      const check = validateCronField(String(body.cronDayOfMonth).trim() || '*', 1, 31);
+      if (!check.ok) {
+        res.status(400).json({ error: `Day of Month field: ${check.error}` });
+        return;
+      }
+      sched.cronDayOfMonth = check.value;
+    }
+    if (body?.cronMonth !== undefined) {
+      const check = validateCronField(String(body.cronMonth).trim() || '*', 1, 12);
+      if (!check.ok) {
+        res.status(400).json({ error: `Month field: ${check.error}` });
+        return;
+      }
+      sched.cronMonth = check.value;
     }
     if (body?.oneTimeAt !== undefined) {
       sched.oneTimeAt = body.oneTimeAt || null;

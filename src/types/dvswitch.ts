@@ -819,6 +819,11 @@ export interface AnnouncementSchedule {
   daysOfWeek: number[];
   hour: number;
   minute: number;
+  /** Full cron field expressions (e.g. minute "*\/30", hour "7-21/2", dom "*", month "*") */
+  cronMinute?: string;
+  cronHour?: string;
+  cronDayOfMonth?: string;
+  cronMonth?: string;
   oneTimeAt?: string | null;
   expiresAt?: string | null;
   expirationAction: AnnouncementExpirationAction;

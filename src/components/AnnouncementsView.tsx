@@ -55,6 +55,175 @@ interface AnnouncementsViewProps {
 
 const DAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
+const CRON_QUICK_PRESETS: Array<{
+  label: string;
+  minute: string;
+  hour: string;
+  dom: string;
+  month: string;
+  days: number[];
+}> = [
+  { label: 'Top of Hour', minute: '0', hour: '*', dom: '*', month: '*', days: [0, 1, 2, 3, 4, 5, 6] },
+  { label: 'Every 30 min', minute: '*/30', hour: '*', dom: '*', month: '*', days: [0, 1, 2, 3, 4, 5, 6] },
+  { label: 'Daytime Every 2h (7–21)', minute: '0', hour: '7-21/2', dom: '*', month: '*', days: [0, 1, 2, 3, 4, 5, 6] },
+  { label: 'Daytime Every 30m (7–21)', minute: '*/30', hour: '7-21', dom: '*', month: '*', days: [0, 1, 2, 3, 4, 5, 6] },
+  { label: 'Every 15m (8–20)', minute: '*/15', hour: '8-20', dom: '*', month: '*', days: [0, 1, 2, 3, 4, 5, 6] },
+  { label: 'Morning & Evening (8,20)', minute: '0', hour: '8,20', dom: '*', month: '*', days: [0, 1, 2, 3, 4, 5, 6] },
+  { label: 'Weekdays Noon', minute: '0', hour: '12', dom: '*', month: '*', days: [1, 2, 3, 4, 5] },
+];
+
+const MINUTE_CRON_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '0', label: '0 — Top of the hour (:00)' },
+  { value: '30', label: '30 — Half past (:30)' },
+  { value: '*/5', label: '*/5 — Every 5 minutes' },
+  { value: '*/10', label: '*/10 — Every 10 minutes' },
+  { value: '*/15', label: '*/15 — Every 15 minutes' },
+  { value: '*/20', label: '*/20 — Every 20 minutes' },
+  { value: '*/30', label: '*/30 — Every 30 minutes' },
+  { value: '0,30', label: '0,30 — At :00 and :30' },
+  { value: '0,15,30,45', label: '0,15,30,45 — Quarter hours' },
+  { value: '5-55/10', label: '5-55/10 — Every 10m offset :05' },
+  { value: '*', label: '* — Every minute' },
+];
+
+const HOUR_CRON_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '*', label: '* — Every hour (00–23)' },
+  { value: '*/2', label: '*/2 — Every 2 hours' },
+  { value: '*/3', label: '*/3 — Every 3 hours' },
+  { value: '*/4', label: '*/4 — Every 4 hours' },
+  { value: '*/6', label: '*/6 — Every 6 hours' },
+  { value: '7-21', label: '7-21 — Daytime (07:00–21:00)' },
+  { value: '7-21/2', label: '7-21/2 — Daytime every 2 hours' },
+  { value: '7-21/3', label: '7-21/3 — Daytime every 3 hours' },
+  { value: '8-20', label: '8-20 — Daytime (08:00–20:00)' },
+  { value: '8-20/2', label: '8-20/2 — 08:00–20:00 every 2h' },
+  { value: '8-18', label: '8-18 — Business hours (08–18)' },
+  { value: '6-22/2', label: '6-22/2 — 06:00–22:00 every 2h' },
+  { value: '8,12,18,20', label: '8,12,18,20 — 08, 12, 18, 20' },
+  { value: '8,20', label: '8,20 — Morning & Evening' },
+  { value: '12', label: '12 — Noon (12:00)' },
+  { value: '19', label: '19 — Evening (19:00)' },
+];
+
+const DOM_CRON_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '*', label: '* — Every day of month' },
+  { value: '1', label: '1 — 1st of month' },
+  { value: '1,15', label: '1,15 — 1st & 15th' },
+  { value: '1-7', label: '1-7 — First week of month' },
+  { value: '*/2', label: '*/2 — Every other day' },
+];
+
+const MONTH_CRON_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '*', label: '* — Every month' },
+  { value: '1,4,7,10', label: '1,4,7,10 — Quarterly' },
+  { value: '6-11', label: '6-11 — Jun–Nov (Storm Season)' },
+  { value: '6-8', label: '6-8 — Summer (Jun–Aug)' },
+  { value: '11,12,1,2', label: '11,12,1,2 — Winter' },
+];
+
+function validateClientCronField(raw: string, min: number, max: number): string | null {
+  const str = raw.trim();
+  if (!str || str.length > 48 || /\s/.test(str)) {
+    return `Enter 1–48 chars with no spaces (${min}–${max})`;
+  }
+  if (!/^[0-9*,/-]+$/.test(str)) {
+    return 'Use only digits, *, /, -, and commas';
+  }
+  const parts = str.split(',');
+  if (parts.length > 16) return 'Max 16 comma-separated entries';
+  const maxStep = max - min + 1;
+  for (const part of parts) {
+    if (!part) return 'Empty item in list';
+    const stepSplit = part.split('/');
+    if (stepSplit.length > 2) return `Invalid step "${part}"`;
+    const [base, stepStr] = stepSplit;
+    if (stepStr !== undefined) {
+      if (!/^\d{1,2}$/.test(stepStr)) return `Invalid step "/${stepStr}"`;
+      const step = Number(stepStr);
+      if (step < 1 || step > maxStep) return `Step must be 1–${maxStep}`;
+    }
+    if (base === '*') continue;
+    if (base.includes('-')) {
+      const rp = base.split('-');
+      if (rp.length !== 2 || !/^\d{1,2}$/.test(rp[0]) || !/^\d{1,2}$/.test(rp[1])) {
+        return `Invalid range "${base}"`;
+      }
+      const s = Number(rp[0]);
+      const e = Number(rp[1]);
+      if (s < min || s > max || e < min || e > max || s > e) {
+        return `Range "${base}" must be within ${min}–${max}`;
+      }
+    } else {
+      if (!/^\d{1,2}$/.test(base)) return `Invalid value "${base}"`;
+      const v = Number(base);
+      if (v < min || v > max) return `Value ${v} out of range (${min}–${max})`;
+    }
+  }
+  return null;
+}
+
+function describeCronField(expr: string, unit: 'minute' | 'hour'): string {
+  const t = expr.trim();
+  if (t === '*') return unit === 'minute' ? 'Every minute' : 'Every hour';
+  const everyStep = t.match(/^\*\/(\d{1,2})$/);
+  if (everyStep) return `Every ${everyStep[1]} ${unit}s`;
+  const rangeStep = t.match(/^(\d{1,2})-(\d{1,2})\/(\d{1,2})$/);
+  if (rangeStep) {
+    return unit === 'hour'
+      ? `Hours ${rangeStep[1].padStart(2, '0')}–${rangeStep[2].padStart(2, '0')} every ${rangeStep[3]}h`
+      : `Min :${rangeStep[1].padStart(2, '0')}–:${rangeStep[2].padStart(2, '0')} every ${rangeStep[3]}m`;
+  }
+  const rangeOnly = t.match(/^(\d{1,2})-(\d{1,2})$/);
+  if (rangeOnly) {
+    return unit === 'hour'
+      ? `Hours ${rangeOnly[1].padStart(2, '0')}–${rangeOnly[2].padStart(2, '0')}`
+      : `Min :${rangeOnly[1].padStart(2, '0')}–:${rangeOnly[2].padStart(2, '0')}`;
+  }
+  if (/^\d{1,2}$/.test(t)) {
+    return unit === 'hour' ? `At ${t.padStart(2, '0')}:xx` : `At :${t.padStart(2, '0')}`;
+  }
+  return unit === 'hour' ? `Hours ${t}` : `Min ${t}`;
+}
+
+function formatScheduleSummary(sched: AnnouncementSchedule): { primary: string; cronLine: string } {
+  if (sched.scheduleType === 'onetime' && sched.oneTimeAt) {
+    const dt = new Date(sched.oneTimeAt);
+    const cronLine = Number.isFinite(dt.getTime())
+      ? `${dt.getMinutes()} ${dt.getHours()} ${dt.getDate()} ${dt.getMonth() + 1} *`
+      : 'one-time';
+    return { primary: `Once: ${dt.toLocaleString()}`, cronLine };
+  }
+  const minExpr = sched.cronMinute ?? String(sched.minute);
+  const hrExpr = sched.cronHour ?? String(sched.hour);
+  const domExpr = sched.cronDayOfMonth ?? '*';
+  const monExpr = sched.cronMonth ?? '*';
+  const dowExpr =
+    sched.daysOfWeek.length === 0 || sched.daysOfWeek.length === 7
+      ? '*'
+      : sched.daysOfWeek.join(',');
+  const cronLine = `${minExpr} ${hrExpr} ${domExpr} ${monExpr} ${dowExpr}`;
+
+  const daysText =
+    sched.daysOfWeek.length === 7 || sched.daysOfWeek.length === 0
+      ? 'Daily'
+      : sched.daysOfWeek.join(',') === '1,2,3,4,5'
+      ? 'Weekdays'
+      : sched.daysOfWeek.join(',') === '0,6'
+      ? 'Weekends'
+      : sched.daysOfWeek.map((d) => DAY_LABELS[d]).join(', ');
+
+  if (/^\d{1,2}$/.test(hrExpr) && /^\d{1,2}$/.test(minExpr) && domExpr === '*' && monExpr === '*') {
+    return {
+      primary: `${daysText} @ ${hrExpr.padStart(2, '0')}:${minExpr.padStart(2, '0')}`,
+      cronLine,
+    };
+  }
+  return {
+    primary: `${describeCronField(minExpr, 'minute')} · ${describeCronField(hrExpr, 'hour')} · ${daysText}`,
+    cronLine,
+  };
+}
+
 const COURTESY_TONE_LABELS: Record<CourtesyToneType, string> = {
   none: 'None',
   soft_two_tone: 'Soft Two-Tone Chime',
@@ -144,11 +313,14 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
   const [schedPlaybackMode, setSchedPlaybackMode] = useState<AnnouncementPlaybackMode>('localplay');
   const [schedType, setSchedType] = useState<'recurring' | 'onetime'>('recurring');
   const [schedDays, setSchedDays] = useState<number[]>([0, 1, 2, 3, 4, 5, 6]);
-  const [schedHour, setSchedHour] = useState(19);
-  const [schedMinute, setSchedMinute] = useState(0);
+  const [schedCronMinute, setSchedCronMinute] = useState('0');
+  const [schedCronHour, setSchedCronHour] = useState('19');
+  const [schedCronDom, setSchedCronDom] = useState('*');
+  const [schedCronMonth, setSchedCronMonth] = useState('*');
   const [schedOneTimeAt, setSchedOneTimeAt] = useState('');
   const [schedExpirationAction, setSchedExpirationAction] = useState<AnnouncementExpirationAction>('none');
   const [schedExpiresAt, setSchedExpiresAt] = useState('');
+  const [schedError, setSchedError] = useState<string | null>(null);
   const [savingSchedule, setSavingSchedule] = useState(false);
 
   // Tab 4: Piper Voice Manager state
@@ -551,11 +723,14 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
     setSchedPlaybackMode('localplay');
     setSchedType('recurring');
     setSchedDays([0, 1, 2, 3, 4, 5, 6]);
-    setSchedHour(19);
-    setSchedMinute(0);
+    setSchedCronMinute('0');
+    setSchedCronHour('19');
+    setSchedCronDom('*');
+    setSchedCronMonth('*');
     setSchedOneTimeAt('');
     setSchedExpirationAction('none');
     setSchedExpiresAt('');
+    setSchedError(null);
   };
 
   const startEditSchedule = (sched: AnnouncementSchedule) => {
@@ -565,29 +740,62 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
     setSchedPlaybackMode(sched.playbackMode);
     setSchedType(sched.scheduleType);
     setSchedDays([...sched.daysOfWeek]);
-    setSchedHour(sched.hour);
-    setSchedMinute(sched.minute);
+    setSchedCronMinute(sched.cronMinute ?? String(sched.minute));
+    setSchedCronHour(sched.cronHour ?? String(sched.hour));
+    setSchedCronDom(sched.cronDayOfMonth ?? '*');
+    setSchedCronMonth(sched.cronMonth ?? '*');
     setSchedOneTimeAt(sched.oneTimeAt ? sched.oneTimeAt.slice(0, 16) : '');
     setSchedExpirationAction(sched.expirationAction);
     setSchedExpiresAt(sched.expiresAt ? sched.expiresAt.slice(0, 16) : '');
+    setSchedError(null);
   };
 
   const handleSaveSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSchedError(null);
     if (!schedAudioId) {
-      onNotice?.('Select a saved announcement audio file.');
+      const msg = 'Select a saved announcement audio file.';
+      setSchedError(msg);
+      onNotice?.(msg);
       return;
     }
     if (schedTargetNodes.length === 0) {
-      onNotice?.('Select at least one target ASL node.');
+      const msg = 'Select at least one target ASL node.';
+      setSchedError(msg);
+      onNotice?.(msg);
       return;
     }
+    if (schedType === 'recurring') {
+      const minErr = validateClientCronField(schedCronMinute, 0, 59);
+      if (minErr) {
+        setSchedError(`Minute field: ${minErr}`);
+        return;
+      }
+      const hrErr = validateClientCronField(schedCronHour, 0, 23);
+      if (hrErr) {
+        setSchedError(`Hour field: ${hrErr}`);
+        return;
+      }
+      const domErr = validateClientCronField(schedCronDom || '*', 1, 31);
+      if (domErr) {
+        setSchedError(`Day of Month field: ${domErr}`);
+        return;
+      }
+      const monErr = validateClientCronField(schedCronMonth || '*', 1, 12);
+      if (monErr) {
+        setSchedError(`Month field: ${monErr}`);
+        return;
+      }
+    }
+
     setSavingSchedule(true);
     try {
       const endpoint = editingScheduleId
         ? `/api/announcements/schedules/${encodeURIComponent(editingScheduleId)}`
         : '/api/announcements/schedules';
       const method = editingScheduleId ? 'PUT' : 'POST';
+      const firstHr = Number(schedCronHour.match(/\d{1,2}/)?.[0] ?? '0');
+      const firstMin = Number(schedCronMinute.match(/\d{1,2}/)?.[0] ?? '0');
       const res = await authFetch(endpoint, {
         method,
         headers: { 'Content-Type': 'application/json' },
@@ -597,8 +805,12 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
           playbackMode: schedPlaybackMode,
           scheduleType: schedType,
           daysOfWeek: schedDays,
-          hour: schedHour,
-          minute: schedMinute,
+          hour: Number.isFinite(firstHr) ? firstHr : 0,
+          minute: Number.isFinite(firstMin) ? firstMin : 0,
+          cronMinute: schedCronMinute.trim() || '0',
+          cronHour: schedCronHour.trim() || '*',
+          cronDayOfMonth: schedCronDom.trim() || '*',
+          cronMonth: schedCronMonth.trim() || '*',
           oneTimeAt: schedType === 'onetime' && schedOneTimeAt ? new Date(schedOneTimeAt).toISOString() : null,
           expirationAction: schedExpirationAction,
           expiresAt:
@@ -609,7 +821,9 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
       });
       const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
-        onNotice?.(data.error || 'Unable to save schedule.');
+        const msg = data.error || 'Unable to save schedule.';
+        setSchedError(msg);
+        onNotice?.(msg);
         return;
       }
       onNotice?.(editingScheduleId ? 'Updated scheduled announcement.' : 'Created scheduled announcement & updated crontab.');
@@ -1796,59 +2010,269 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
             </div>
 
             {schedType === 'recurring' ? (
-              <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
-                <div>
-                  <label className="block text-xs text-[#94A3B8]">Days of the Week</label>
-                  <div className="mt-1.5 flex flex-wrap gap-1.5">
-                    {DAY_LABELS.map((day, idx) => {
-                      const picked = schedDays.includes(idx);
-                      return (
-                        <button
-                          key={day}
-                          type="button"
-                          onClick={() =>
-                            setSchedDays((prev) =>
-                              prev.includes(idx)
-                                ? prev.filter((d) => d !== idx)
-                                : [...prev, idx].sort((a, b) => a - b)
-                            )
-                          }
-                          className={`rounded border px-2.5 py-1 font-mono text-xs cursor-pointer ${
-                            picked
-                              ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
-                              : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8]'
-                          }`}
-                        >
-                          {day}
-                        </button>
-                      );
-                    })}
+              <div className="space-y-4 rounded-md border border-[#1E2734] bg-[#0B0F14]/70 p-4">
+                {/* Quick Repeater Cron Presets */}
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-medium text-[#94A3B8]">
+                    Quick Cron Presets
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {CRON_QUICK_PRESETS.map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => {
+                          setSchedCronMinute(preset.minute);
+                          setSchedCronHour(preset.hour);
+                          setSchedCronDom(preset.dom);
+                          setSchedCronMonth(preset.month);
+                          setSchedDays([...preset.days]);
+                          setSchedError(null);
+                        }}
+                        className="rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1 text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] transition-colors cursor-pointer"
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
                   </div>
                 </div>
-                <div className="flex items-end gap-3">
-                  <div>
-                    <label className="block text-xs text-[#94A3B8]">Hour (0–23)</label>
+
+                {/* Cron Fields Grid: Minute, Hour, Day of Month, Month */}
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  {/* Minute (0-59) */}
+                  <div className="space-y-1.5">
+                    <label className="flex items-center justify-between text-xs text-[#CBD5E1]">
+                      <span>Minute (0–59)</span>
+                      <span className="font-mono text-[10px] text-[#64748B]">e.g. */30, 0,30</span>
+                    </label>
                     <input
-                      type="number"
-                      min={0}
-                      max={23}
-                      value={schedHour}
-                      onChange={(e) => setSchedHour(Math.max(0, Math.min(23, Number(e.target.value) || 0)))}
-                      className="mt-1 w-24 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6]"
+                      type="text"
+                      value={schedCronMinute}
+                      onChange={(e) => {
+                        setSchedCronMinute(e.target.value);
+                        setSchedError(null);
+                      }}
+                      placeholder="0, */15, */30"
+                      className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                     />
+                    <select
+                      aria-label="Quick pick minute cron expression"
+                      value={MINUTE_CRON_OPTIONS.some((o) => o.value === schedCronMinute) ? schedCronMinute : ''}
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          setSchedCronMinute(e.target.value);
+                          setSchedError(null);
+                        }
+                      }}
+                      className="w-full rounded border border-[#1E2734] bg-[#11161D] px-2 py-1 text-[11px] text-[#94A3B8] focus:border-[#38BDF8] focus:outline-none"
+                    >
+                      <option value="">Quick pick minute…</option>
+                      {MINUTE_CRON_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
                   </div>
-                  <div>
-                    <label className="block text-xs text-[#94A3B8]">Minute (0–59)</label>
+
+                  {/* Hour (0-23) */}
+                  <div className="space-y-1.5">
+                    <label className="flex items-center justify-between text-xs text-[#CBD5E1]">
+                      <span>Hour (0–23)</span>
+                      <span className="font-mono text-[10px] text-[#64748B]">e.g. 7-21/2, *</span>
+                    </label>
                     <input
-                      type="number"
-                      min={0}
-                      max={59}
-                      value={schedMinute}
-                      onChange={(e) => setSchedMinute(Math.max(0, Math.min(59, Number(e.target.value) || 0)))}
-                      className="mt-1 w-24 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6]"
+                      type="text"
+                      value={schedCronHour}
+                      onChange={(e) => {
+                        setSchedCronHour(e.target.value);
+                        setSchedError(null);
+                      }}
+                      placeholder="*, 7-21/2, 8,20"
+                      className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                     />
+                    <select
+                      aria-label="Quick pick hour cron expression"
+                      value={HOUR_CRON_OPTIONS.some((o) => o.value === schedCronHour) ? schedCronHour : ''}
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          setSchedCronHour(e.target.value);
+                          setSchedError(null);
+                        }
+                      }}
+                      className="w-full rounded border border-[#1E2734] bg-[#11161D] px-2 py-1 text-[11px] text-[#94A3B8] focus:border-[#38BDF8] focus:outline-none"
+                    >
+                      <option value="">Quick pick hour…</option>
+                      {HOUR_CRON_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Day of Month (1-31) */}
+                  <div className="space-y-1.5">
+                    <label className="flex items-center justify-between text-xs text-[#CBD5E1]">
+                      <span>Day of Month (1–31)</span>
+                      <span className="font-mono text-[10px] text-[#64748B]">default *</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={schedCronDom}
+                      onChange={(e) => {
+                        setSchedCronDom(e.target.value);
+                        setSchedError(null);
+                      }}
+                      placeholder="*, 1, 1,15"
+                      className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                    <select
+                      aria-label="Quick pick day of month cron expression"
+                      value={DOM_CRON_OPTIONS.some((o) => o.value === schedCronDom) ? schedCronDom : ''}
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          setSchedCronDom(e.target.value);
+                          setSchedError(null);
+                        }
+                      }}
+                      className="w-full rounded border border-[#1E2734] bg-[#11161D] px-2 py-1 text-[11px] text-[#94A3B8] focus:border-[#38BDF8] focus:outline-none"
+                    >
+                      <option value="">Quick pick day…</option>
+                      {DOM_CRON_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Month (1-12) */}
+                  <div className="space-y-1.5">
+                    <label className="flex items-center justify-between text-xs text-[#CBD5E1]">
+                      <span>Month (1–12)</span>
+                      <span className="font-mono text-[10px] text-[#64748B]">default *</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={schedCronMonth}
+                      onChange={(e) => {
+                        setSchedCronMonth(e.target.value);
+                        setSchedError(null);
+                      }}
+                      placeholder="*, 6-11"
+                      className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                    <select
+                      aria-label="Quick pick month cron expression"
+                      value={MONTH_CRON_OPTIONS.some((o) => o.value === schedCronMonth) ? schedCronMonth : ''}
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          setSchedCronMonth(e.target.value);
+                          setSchedError(null);
+                        }
+                      }}
+                      className="w-full rounded border border-[#1E2734] bg-[#11161D] px-2 py-1 text-[11px] text-[#94A3B8] focus:border-[#38BDF8] focus:outline-none"
+                    >
+                      <option value="">Quick pick month…</option>
+                      {MONTH_CRON_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                 </div>
+
+                {/* Days of the Week */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div className="space-y-1.5">
+                    <label className="block text-xs text-[#CBD5E1]">Days of the Week (0=Sun … 6=Sat)</label>
+                    <div className="flex flex-wrap gap-1.5">
+                      {DAY_LABELS.map((day, idx) => {
+                        const picked = schedDays.includes(idx);
+                        return (
+                          <button
+                            key={day}
+                            type="button"
+                            onClick={() =>
+                              setSchedDays((prev) =>
+                                prev.includes(idx)
+                                  ? prev.filter((d) => d !== idx)
+                                  : [...prev, idx].sort((a, b) => a - b)
+                              )
+                            }
+                            className={`rounded border px-2.5 py-1 font-mono text-xs cursor-pointer ${
+                              picked
+                                ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                                : 'border-[#222B38] bg-[#11161D] text-[#94A3B8]'
+                            }`}
+                          >
+                            {day}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setSchedDays([0, 1, 2, 3, 4, 5, 6])}
+                      className="rounded border border-[#222B38] bg-[#11161D] px-2 py-1 text-[11px] text-[#94A3B8] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+                    >
+                      Every Day
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSchedDays([1, 2, 3, 4, 5])}
+                      className="rounded border border-[#222B38] bg-[#11161D] px-2 py-1 text-[11px] text-[#94A3B8] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+                    >
+                      Weekdays
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSchedDays([0, 6])}
+                      className="rounded border border-[#222B38] bg-[#11161D] px-2 py-1 text-[11px] text-[#94A3B8] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+                    >
+                      Weekends
+                    </button>
+                  </div>
+                </div>
+
+                {/* Live 5-Field Crontab Expression Preview */}
+                {(() => {
+                  const minV = schedCronMinute.trim() || '0';
+                  const hrV = schedCronHour.trim() || '*';
+                  const domV = schedCronDom.trim() || '*';
+                  const monV = schedCronMonth.trim() || '*';
+                  const dowV =
+                    schedDays.length === 0 || schedDays.length === 7 ? '*' : schedDays.join(',');
+                  const liveErr =
+                    validateClientCronField(minV, 0, 59) ||
+                    validateClientCronField(hrV, 0, 23) ||
+                    validateClientCronField(domV, 1, 31) ||
+                    validateClientCronField(monV, 1, 12);
+                  return (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[11px] text-[#94A3B8]">Crontab:</span>
+                        <code className="rounded bg-[#0B0F14] px-2 py-0.5 font-mono text-xs font-semibold text-[#38BDF8]">
+                          {`${minV} ${hrV} ${domV} ${monV} ${dowV}`}
+                        </code>
+                        <span className="font-mono text-[10px] text-[#64748B]">
+                          (min hr dom mon dow)
+                        </span>
+                      </div>
+                      {liveErr ? (
+                        <span className="text-[11px] text-[#FCA5A5]">{liveErr}</span>
+                      ) : (
+                        <span className="text-[11px] text-[#86EFAC]">
+                          {describeCronField(minV, 'minute')} · {describeCronField(hrV, 'hour')}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             ) : (
               <div>
@@ -1902,6 +2326,12 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                 </div>
               )}
             </div>
+
+            {schedError && (
+              <div className="rounded-md border border-[#EF4444]/40 bg-[#2A1418] px-3 py-2 text-xs text-[#FCA5A5]">
+                {schedError}
+              </div>
+            )}
 
             <div className="flex justify-end pt-2">
               <button
@@ -1965,14 +2395,18 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                         <td className="px-4 py-3 font-mono text-[11px] text-[#38BDF8]">
                           {sched.playbackMode === 'playback' ? 'Global' : 'Local'}
                         </td>
-                        <td className="px-4 py-3 font-mono text-[11px] text-[#CBD5E1] whitespace-nowrap">
-                          {sched.scheduleType === 'onetime' && sched.oneTimeAt
-                            ? `Once: ${new Date(sched.oneTimeAt).toLocaleString()}`
-                            : `${
-                                sched.daysOfWeek.length === 7
-                                  ? 'Daily'
-                                  : sched.daysOfWeek.map((d) => DAY_LABELS[d]).join(', ')
-                              } @ ${String(sched.hour).padStart(2, '0')}:${String(sched.minute).padStart(2, '0')}`}
+                        <td className="px-4 py-3 text-[11px] text-[#CBD5E1]">
+                          {(() => {
+                            const summary = formatScheduleSummary(sched);
+                            return (
+                              <div>
+                                <div className="whitespace-nowrap">{summary.primary}</div>
+                                <div className="mt-0.5 font-mono text-[10px] text-[#38BDF8]">
+                                  {summary.cronLine}
+                                </div>
+                              </div>
+                            );
+                          })()}
                         </td>
                         <td className="px-4 py-3 text-[11px] text-[#94A3B8]">
                           {sched.expirationAction === 'none' || !sched.expiresAt ? (
