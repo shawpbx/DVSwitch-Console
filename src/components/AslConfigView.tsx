@@ -953,8 +953,7 @@ export function AslConfigView({
             <p className="mt-1 text-[11px] text-[#94A3B8]">
               Sets <span className="font-mono text-[#CBD5E1]">secret =</span> under{' '}
               <span className="font-mono text-[#CBD5E1]">[admin]</span> in{' '}
-              <span className="font-mono text-[#CBD5E1]">manager.conf</span> and automatically syncs{' '}
-              <span className="text-[#CBD5E1]">Allmon3 → AMI Password (pass)</span>.
+              <span className="font-mono text-[#CBD5E1]">manager.conf</span> for Asterisk AMI access.
             </p>
           </div>
         </div>

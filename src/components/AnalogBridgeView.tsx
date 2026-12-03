@@ -273,6 +273,7 @@ export function AnalogBridgeView({
   const [crossBridgeToAsl, setCrossBridgeToAsl] = useState(false);
   const [crossAslNodeSelection, setCrossAslNodeSelection] = useState('');
   const [crossCustomAslNode, setCrossCustomAslNode] = useState('');
+  const [crossOutboundPublicNode, setCrossOutboundPublicNode] = useState('');
   const [crossLegDrafts, setCrossLegDrafts] = useState<Record<DigitalMode, CrossModeLegDraft>>(() => {
     const bmPass = station.brandmeisterPassword?.trim() || 'passw0rd';
     return {
@@ -1413,6 +1414,38 @@ export function AnalogBridgeView({
     );
   };
 
+  const configuredAslNodeCandidates = useMemo(() => {
+    const valid = localAslNodes.filter((n) => {
+      const num = Number(n.nodeNumber.replace(/\D/g, ''));
+      return Number.isInteger(num) && num > 0;
+    });
+    return [...valid].sort((a, b) => {
+      const numA = Number(a.nodeNumber.replace(/\D/g, ''));
+      const numB = Number(b.nodeNumber.replace(/\D/g, ''));
+      const pubA = numA >= 2000 ? 0 : 1;
+      const pubB = numB >= 2000 ? 0 : 1;
+      if (pubA !== pubB) return pubA - pubB;
+      return numA - numB;
+    });
+  }, [localAslNodes]);
+
+  const configuredPublicAslNodes = useMemo(
+    () =>
+      configuredAslNodeCandidates.filter(
+        (n) => Number(n.nodeNumber.replace(/\D/g, '')) >= 2000
+      ),
+    [configuredAslNodeCandidates]
+  );
+
+  const configuredPrivateAslNodes = useMemo(
+    () =>
+      configuredAslNodeCandidates.filter((n) => {
+        const num = Number(n.nodeNumber.replace(/\D/g, ''));
+        return num > 0 && num < 2000;
+      }),
+    [configuredAslNodeCandidates]
+  );
+
   const openCrossModeModal = () => {
     const bmPass = station.brandmeisterPassword?.trim() || 'passw0rd';
     const initialModes: DigitalMode[] = ['DMR', 'YSF'];
@@ -1420,14 +1453,15 @@ export function AnalogBridgeView({
     setCrossGroupName('');
     setCrossLinkType(localAslEnabled ? 'asl-hub' : 'direct-usrp');
     setCrossBridgeToAsl(false);
-    const configuredNodes = localAslNodes.filter((n) => {
-      const num = Number(n.nodeNumber.replace(/\D/g, ''));
-      return Number.isInteger(num) && num > 0;
-    });
-    const preferredNode =
-      configuredNodes.find((n) => Number(n.nodeNumber.replace(/\D/g, '')) >= 2000) ??
-      configuredNodes[0];
-    setCrossAslNodeSelection(preferredNode ? preferredNode.nodeNumber.replace(/\D/g, '') : '__custom__');
+    const preferredNode = configuredPublicAslNodes[0] ?? configuredAslNodeCandidates[0];
+    setCrossAslNodeSelection(
+      preferredNode ? preferredNode.nodeNumber.replace(/\D/g, '').trim() : '__custom__'
+    );
+    setCrossOutboundPublicNode(
+      configuredPublicAslNodes[0]
+        ? configuredPublicAslNodes[0].nodeNumber.replace(/\D/g, '').trim()
+        : ''
+    );
     setCrossCustomAslNode('');
     setCrossModeError(null);
     setCrossLegDrafts((prev) => ({
@@ -1469,6 +1503,22 @@ export function AnalogBridgeView({
       const next = !prev;
       if (next) {
         setCrossLinkType('asl-hub');
+        const hasValidSelection =
+          crossAslNodeSelection === '__custom__' ||
+          configuredAslNodeCandidates.some(
+            (n) => n.nodeNumber.replace(/\D/g, '').trim() === crossAslNodeSelection
+          );
+        if (!hasValidSelection) {
+          const preferred = configuredPublicAslNodes[0] ?? configuredAslNodeCandidates[0];
+          setCrossAslNodeSelection(
+            preferred ? preferred.nodeNumber.replace(/\D/g, '').trim() : '__custom__'
+          );
+        }
+        if (!crossOutboundPublicNode && configuredPublicAslNodes[0]) {
+          setCrossOutboundPublicNode(
+            configuredPublicAslNodes[0].nodeNumber.replace(/\D/g, '').trim()
+          );
+        }
       }
       return next;
     });
@@ -1484,11 +1534,43 @@ export function AnalogBridgeView({
     }));
   };
 
+  const effectiveCrossAslSelection =
+    crossAslNodeSelection === '__custom__'
+      ? '__custom__'
+      : configuredAslNodeCandidates.some(
+          (n) => n.nodeNumber.replace(/\D/g, '').trim() === crossAslNodeSelection
+        )
+      ? crossAslNodeSelection
+      : configuredPublicAslNodes[0]
+      ? configuredPublicAslNodes[0].nodeNumber.replace(/\D/g, '').trim()
+      : configuredAslNodeCandidates[0]
+      ? configuredAslNodeCandidates[0].nodeNumber.replace(/\D/g, '').trim()
+      : '__custom__';
+
   const resolvedCrossAslNode = crossBridgeToAsl
-    ? (crossAslNodeSelection === '__custom__' ? crossCustomAslNode : crossAslNodeSelection)
+    ? (effectiveCrossAslSelection === '__custom__'
+        ? crossCustomAslNode
+        : effectiveCrossAslSelection
+      )
         .replace(/\D/g, '')
         .trim()
     : '';
+
+  const isTargetLocalAslNode = Boolean(
+    resolvedCrossAslNode &&
+      configuredAslNodeCandidates.some(
+        (n) => n.nodeNumber.replace(/\D/g, '').trim() === resolvedCrossAslNode
+      )
+  );
+
+  const effectiveOutboundPublicNode =
+    crossBridgeToAsl && resolvedCrossAslNode && !isTargetLocalAslNode && configuredPublicAslNodes.length > 0
+      ? configuredPublicAslNodes.some(
+          (n) => n.nodeNumber.replace(/\D/g, '').trim() === crossOutboundPublicNode
+        )
+        ? crossOutboundPublicNode
+        : configuredPublicAslNodes[0].nodeNumber.replace(/\D/g, '').trim()
+      : '';
 
   const handleSubmitCrossMode = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1497,7 +1579,7 @@ export function AnalogBridgeView({
       return;
     }
     if (crossBridgeToAsl && !resolvedCrossAslNode) {
-      setCrossModeError('Select a configured AllStarLink node or enter a target ASL node number.');
+      setCrossModeError('Select a configured AllStarLink node or enter a public/remote ASL node number.');
       return;
     }
     if (!crossBridgeToAsl && crossLinkType === 'direct-usrp' && crossSelectedModes.length !== 2) {
@@ -1517,6 +1599,7 @@ export function AnalogBridgeView({
         groupName: crossGroupName.trim() || undefined,
         linkType: effectiveLinkType,
         linkAslNode: resolvedCrossAslNode || undefined,
+        outboundPublicAslNode: effectiveOutboundPublicNode || undefined,
         legs: crossSelectedModes.map((mode) => {
           const leg = crossLegDrafts[mode];
           const defaults = MODE_PORT_DEFAULTS[mode];
@@ -1574,16 +1657,12 @@ export function AnalogBridgeView({
         ? `Cross-Mode ${summaryEndpoints.join(' ↔ ')}`
         : 'Cross-Mode Bridge';
 
-    const configuredAslNodeCandidates = localAslNodes.filter((n) => {
-      const num = Number(n.nodeNumber.replace(/\D/g, ''));
-      return Number.isInteger(num) && num > 0;
-    });
-    const isTargetLocalAslNode = Boolean(
-      resolvedCrossAslNode &&
-        configuredAslNodeCandidates.some(
-          (n) => n.nodeNumber.replace(/\D/g, '').trim() === resolvedCrossAslNode
-        )
-    );
+    const targetHubDisplay =
+      crossBridgeToAsl && isTargetLocalAslNode
+        ? resolvedCrossAslNode
+        : crossBridgeToAsl && effectiveOutboundPublicNode
+        ? effectiveOutboundPublicNode
+        : '';
 
     return (
       <div
@@ -1751,31 +1830,51 @@ export function AnalogBridgeView({
                         Target AllStarLink (ASL) Node
                       </label>
                       <select
-                        value={crossAslNodeSelection}
+                        value={effectiveCrossAslSelection}
                         onChange={(e) => {
                           setCrossAslNodeSelection(e.target.value);
                           setCrossModeError(null);
                         }}
                         className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#22C55E] focus:outline-none"
                       >
-                        {configuredAslNodeCandidates.map((n) => {
-                          const clean = n.nodeNumber.replace(/\D/g, '').trim();
-                          const isPublic = Number(clean) >= 2000;
-                          return (
-                            <option key={n.id} value={clean}>
-                              Node {clean} ({isPublic ? 'Public' : 'Private'} · {n.rxChannel})
-                              {n.label ? ` — ${n.label}` : ''}
-                            </option>
-                          );
-                        })}
-                        <option value="__custom__">Enter Custom / Remote ASL Node #…</option>
+                        {configuredPublicAslNodes.length > 0 && (
+                          <optgroup label="Configured Public AllStarLink Nodes (2000+)">
+                            {configuredPublicAslNodes.map((n) => {
+                              const clean = n.nodeNumber.replace(/\D/g, '').trim();
+                              return (
+                                <option key={n.id} value={clean}>
+                                  Node {clean} (Public · {n.rxChannel})
+                                  {n.label ? ` — ${n.label}` : ''}
+                                </option>
+                              );
+                            })}
+                          </optgroup>
+                        )}
+                        {configuredPrivateAslNodes.length > 0 && (
+                          <optgroup label="Configured Private AllStarLink Nodes (0001–1999)">
+                            {configuredPrivateAslNodes.map((n) => {
+                              const clean = n.nodeNumber.replace(/\D/g, '').trim();
+                              return (
+                                <option key={n.id} value={clean}>
+                                  Node {clean} (Private · {n.rxChannel})
+                                  {n.label ? ` — ${n.label}` : ''}
+                                </option>
+                              );
+                            })}
+                          </optgroup>
+                        )}
+                        <optgroup label="Any Public / Remote AllStarLink Node">
+                          <option value="__custom__">
+                            Enter Public / Remote ASL Node #…
+                          </option>
+                        </optgroup>
                       </select>
                     </div>
 
-                    {crossAslNodeSelection === '__custom__' ? (
+                    {effectiveCrossAslSelection === '__custom__' ? (
                       <div>
                         <label className="block text-[11px] text-[#86EFAC]">
-                          Custom / Remote ASL Node #
+                          Public / Remote ASL Node #
                         </label>
                         <input
                           type="text"
@@ -1785,35 +1884,74 @@ export function AnalogBridgeView({
                             setCrossCustomAslNode(e.target.value.replace(/\D/g, '').slice(0, 7));
                             setCrossModeError(null);
                           }}
-                          placeholder="e.g. 20803 or 2061"
+                          placeholder="e.g. 20803, 2061, or 55553"
                           className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#22C55E] focus:outline-none"
                         />
                       </div>
                     ) : (
                       <div className="flex items-end">
                         <div className="w-full rounded-md border border-[#1E2734] bg-[#0B0F14] px-3 py-2 text-[11px] text-[#94A3B8]">
-                          Local ASL node{' '}
+                          {Number(resolvedCrossAslNode) >= 2000 ? 'Public' : 'Local'} ASL node{' '}
                           <span className="font-mono text-[#86EFAC]">{resolvedCrossAslNode}</span>{' '}
-                          will act as the conference hub — every digital mode leg connects directly to it via{' '}
+                          acts directly as the conference hub — every digital leg links straight to it via{' '}
                           <span className="font-mono text-[#38BDF8]">*73{resolvedCrossAslNode}</span>.
                         </div>
                       </div>
                     )}
                   </div>
 
-                  {crossAslNodeSelection === '__custom__' && resolvedCrossAslNode && (
+                  {effectiveCrossAslSelection === '__custom__' &&
+                    resolvedCrossAslNode &&
+                    !isTargetLocalAslNode &&
+                    configuredPublicAslNodes.length > 0 && (
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 border-t border-[#22C55E]/20 pt-2.5">
+                        <div>
+                          <label className="block text-[11px] text-[#86EFAC]">
+                            Outbound Local Public ASL Node (Gateway)
+                          </label>
+                          <select
+                            value={effectiveOutboundPublicNode}
+                            onChange={(e) => setCrossOutboundPublicNode(e.target.value)}
+                            className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#22C55E] focus:outline-none"
+                          >
+                            {configuredPublicAslNodes.map((n) => {
+                              const clean = n.nodeNumber.replace(/\D/g, '').trim();
+                              return (
+                                <option key={n.id} value={clean}>
+                                  Node {clean} (Public · {n.rxChannel})
+                                  {n.label ? ` — ${n.label}` : ''}
+                                </option>
+                              );
+                            })}
+                          </select>
+                        </div>
+                        <div className="flex items-end">
+                          <div className="w-full rounded-md border border-[#1E2734] bg-[#0B0F14] px-3 py-2 text-[11px] text-[#94A3B8]">
+                            Digital legs connect to local public node{' '}
+                            <span className="font-mono text-[#86EFAC]">{effectiveOutboundPublicNode}</span>{' '}
+                            (<span className="font-mono text-[#38BDF8]">*73{effectiveOutboundPublicNode}</span>) and{' '}
+                            <span className="font-mono text-[#86EFAC]">{effectiveOutboundPublicNode}</span> links out to public ASL node{' '}
+                            <span className="font-mono text-[#86EFAC]">{resolvedCrossAslNode}</span>{' '}
+                            (<span className="font-mono text-[#38BDF8]">*73{resolvedCrossAslNode}</span>).
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                  {effectiveCrossAslSelection === '__custom__' && resolvedCrossAslNode && (
                     <div className="text-[11px] text-[#94A3B8]">
                       {isTargetLocalAslNode ? (
                         <>
-                          Local ASL node{' '}
+                          Local {Number(resolvedCrossAslNode) >= 2000 ? 'public ' : ''}ASL node{' '}
                           <span className="font-mono text-[#86EFAC]">{resolvedCrossAslNode}</span>{' '}
-                          will act as the conference hub for all selected digital modes (<span className="font-mono text-[#38BDF8]">*73{resolvedCrossAslNode}</span>).
+                          will act directly as the conference hub for all selected digital modes (
+                          <span className="font-mono text-[#38BDF8]">*73{resolvedCrossAslNode}</span>).
                         </>
-                      ) : (
+                      ) : effectiveOutboundPublicNode ? null : (
                         <>
-                          Leg 1&apos;s private ASL hub links out to remote ASL node{' '}
+                          Leg 1&apos;s private ASL hub will attempt to link to remote ASL node{' '}
                           <span className="font-mono text-[#86EFAC]">{resolvedCrossAslNode}</span>{' '}
-                          via <span className="font-mono text-[#38BDF8]">*73{resolvedCrossAslNode}</span> while all other digital legs link to the hub.
+                          via <span className="font-mono text-[#38BDF8]">*73{resolvedCrossAslNode}</span>. Note: linking to external public AllStarLink nodes requires a registered local public node (2000+) configured under ASL Configuration.
                         </>
                       )}
                     </div>
@@ -1913,7 +2051,9 @@ export function AnalogBridgeView({
                             </span>
                             <span className="text-[11px] text-[#94A3B8]">
                               Leg {idx + 1}
-                              {crossLinkType === 'asl-hub'
+                              {targetHubDisplay
+                                ? ` · Auto-Linked Spoke (*73${targetHubDisplay})`
+                                : crossLinkType === 'asl-hub'
                                 ? idx === 0
                                   ? ' · Conference Hub'
                                   : ' · Auto-Linked Spoke (*73)'
@@ -2071,6 +2211,13 @@ export function AnalogBridgeView({
                 </div>
               )}
             </div>
+
+            {crossModeError && (
+              <div className="flex items-start gap-2 rounded-md border border-[#EF4444]/40 bg-[#2A1418] px-3.5 py-2.5 text-xs text-[#FCA5A5]">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#EF4444]" />
+                <span>{crossModeError}</span>
+              </div>
+            )}
 
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#222B38]">
               <button

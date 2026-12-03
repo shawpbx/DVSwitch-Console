@@ -2,7 +2,6 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   BadgeCheck,
-  ExternalLink,
   FileCode2,
   GitBranch,
   Globe,
@@ -21,7 +20,6 @@ import {
   X,
 } from 'lucide-react';
 import type {
-  Allmon3Config,
   AllStarConfig,
   AnalogReflectorConfig,
   AudioStreamTelemetry,
@@ -43,7 +41,6 @@ import { AudioMonitorView } from './components/AudioMonitorView';
 import { AnalogBridgeView, type AddBridgePayload } from './components/AnalogBridgeView';
 import { AslConfigView, type AslConfigSection } from './components/AslConfigView';
 import { AslConnectionsView } from './components/AslConnectionsView';
-import { Allmon3View } from './components/Allmon3View';
 import { Sa818View } from './components/Sa818View';
 import { Qx18bView } from './components/Qx18bView';
 import { AnalogReflectorView } from './components/AnalogReflectorView';
@@ -56,7 +53,6 @@ import { StationIdView } from './components/StationIdView';
 import { ConfigFilesView } from './components/ConfigFilesView';
 import { LoginView } from './components/LoginView';
 import {
-  buildAllmon3Url,
   DEFAULT_QX18B_CONFIG,
   getBridgeInstanceSlug,
 } from './lib/generators';
@@ -78,7 +74,6 @@ type AslConfigSubTab = AslConfigSection | 'sa818' | 'qx18b';
 
 type AdvancedSubTab =
   | 'station-id'
-  | 'allmon3'
   | 'analog-reflector'
   | 'p25-reflector'
   | 'ysf-reflector'
@@ -175,12 +170,6 @@ const ADVANCED_SUB_TABS: {
     label: 'Station ID',
     breadcrumb: 'Station Identity & Defaults',
     icon: BadgeCheck,
-  },
-  {
-    id: 'allmon3',
-    label: 'Allmon3',
-    breadcrumb: 'Allmon3 Configuration',
-    icon: Globe,
   },
   {
     id: 'analog-reflector',
@@ -884,72 +873,6 @@ export default function App() {
     return { ok: true };
   };
 
-  const handleSaveAllmon3 = async (
-    config: Allmon3Config
-  ): Promise<{ ok: boolean; error?: string }> => {
-    const res = await authFetch('/api/allmon3', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(config),
-    });
-    if (!res.ok) {
-      let errMsg = 'Unable to save Allmon3 settings';
-      try {
-        const body = (await res.json()) as { error?: string };
-        if (body?.error) errMsg = body.error;
-      } catch {
-        // Fallback
-      }
-      showNotice(errMsg);
-      return { ok: false, error: errMsg };
-    }
-    const updated = (await res.json()) as Allmon3Config;
-    setSnapshot((prev) => (prev ? { ...prev, allmon3: updated } : prev));
-    showNotice(`Saved Allmon3 configuration (${updated.nodes.length} node(s))`);
-    return { ok: true };
-  };
-
-  const handleDeployAllmon3 = async (
-    restartService = true
-  ): Promise<DeployConfigResult | null> => {
-    const res = await authFetch('/api/allmon3/deploy', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ restartService }),
-    });
-    if (!res.ok) {
-      showNotice('Failed to write Allmon3 configuration files');
-      return null;
-    }
-    const result = (await res.json()) as DeployConfigResult;
-    await fetchSnapshot();
-    showNotice(
-      result.warnings.length > 0
-        ? 'Allmon3 applied with warnings'
-        : 'Wrote allmon3.ini & web.ini & applied service state'
-    );
-    return result;
-  };
-
-  const handleImportAllmon3 = async (): Promise<{ ok: boolean; error?: string }> => {
-    const res = await authFetch('/api/allmon3/import', { method: 'POST' });
-    if (!res.ok) {
-      let errMsg = 'Unable to import /etc/allmon3/allmon3.ini from host';
-      try {
-        const body = (await res.json()) as { error?: string };
-        if (body?.error) errMsg = body.error;
-      } catch {
-        // Fallback
-      }
-      showNotice(errMsg);
-      return { ok: false, error: errMsg };
-    }
-    const imported = (await res.json()) as Allmon3Config;
-    setSnapshot((prev) => (prev ? { ...prev, allmon3: imported } : prev));
-    showNotice('Imported /etc/allmon3/allmon3.ini from host');
-    return { ok: true };
-  };
-
   const handleAddSa818Radio = async (
     payload: Omit<Sa818RadioConfig, 'id'>
   ): Promise<{ ok: boolean; radio?: Sa818RadioConfig; error?: string }> => {
@@ -1146,18 +1069,6 @@ export default function App() {
   const activeStreamCount = streams.filter((s) => s.state !== 'idle').length;
   const runningServices =
     snapshot?.services.filter((s) => s.status === 'running').length ?? 0;
-  const allmon3Url = buildAllmon3Url(
-    snapshot?.allmon3,
-    snapshot?.host.localIp,
-    typeof window !== 'undefined' ? window.location.hostname : '127.0.0.1'
-  );
-  const allmon3HostLabel =
-    snapshot?.allmon3?.webHost?.trim() ||
-    (snapshot?.host.localIp && snapshot.host.localIp !== '127.0.0.1'
-      ? snapshot.host.localIp
-      : typeof window !== 'undefined'
-      ? window.location.hostname
-      : '127.0.0.1');
 
   if (authLoading) {
     return (
@@ -1441,26 +1352,8 @@ export default function App() {
           })}
         </nav>
 
-        {/* Lower Left Panel: Allmon3 Link & Advanced Settings */}
+        {/* Lower Left Panel: GitHub Updates & Advanced Settings */}
         <div className="border-t border-[#222B38] px-3 py-3 space-y-1">
-          <a
-            href={allmon3Url}
-            target="_blank"
-            rel="noopener noreferrer"
-            title={`Open Allmon3 Dashboard (${allmon3Url})`}
-            className="flex w-full items-center justify-between gap-2 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-sm font-medium text-[#CBD5E1] transition-colors hover:border-[#38BDF8] hover:text-[#EEF2F6]"
-          >
-            <span className="flex items-center gap-2.5 min-w-0">
-              <Globe className="h-4 w-4 shrink-0 text-[#38BDF8]" />
-              <span className="flex flex-col min-w-0 leading-tight">
-                <span className="text-sm font-medium whitespace-nowrap">Allmon3</span>
-                <span className="font-mono text-[10px] text-[#64748B] truncate">
-                  {allmon3HostLabel}
-                </span>
-              </span>
-            </span>
-            <ExternalLink className="h-3.5 w-3.5 shrink-0 text-[#64748B]" />
-          </a>
           <button
             type="button"
             onClick={() => {
@@ -1675,24 +1568,6 @@ export default function App() {
               })}
             </nav>
             <div className="border-t border-[#222B38] px-3 py-3 space-y-1">
-              <a
-                href={allmon3Url}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={() => setMobileNavOpen(false)}
-                className="flex w-full items-center justify-between gap-2 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-sm font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6]"
-              >
-                <span className="flex items-center gap-2.5 min-w-0">
-                  <Globe className="h-4 w-4 shrink-0 text-[#38BDF8]" />
-                  <span className="flex flex-col min-w-0 leading-tight">
-                    <span className="text-sm font-medium whitespace-nowrap">Allmon3</span>
-                    <span className="font-mono text-[10px] text-[#64748B] truncate">
-                      {allmon3HostLabel}
-                    </span>
-                  </span>
-                </span>
-                <ExternalLink className="h-3.5 w-3.5 shrink-0 text-[#64748B]" />
-              </a>
               <button
                 type="button"
                 onClick={() => {
@@ -2027,19 +1902,6 @@ export default function App() {
                       <StationIdView
                         station={snapshot.station}
                         onSaveStation={handleSaveStation}
-                      />
-                    )}
-
-                    {advancedSubTab === 'allmon3' && (
-                      <Allmon3View
-                        host={snapshot.host}
-                        station={snapshot.station}
-                        allstar={snapshot.allstar}
-                        webGuiPort={snapshot.installer.webGuiPort}
-                        config={snapshot.allmon3}
-                        onSaveConfig={handleSaveAllmon3}
-                        onDeployConfig={handleDeployAllmon3}
-                        onImportFromHost={handleImportAllmon3}
                       />
                     )}
 

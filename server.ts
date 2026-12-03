@@ -9207,6 +9207,7 @@ async function startServer() {
       linkType?: 'asl-hub' | 'direct-usrp';
       linkAslNode?: string;
       linkPublicAslNode?: string;
+      outboundPublicAslNode?: string;
       legs?: Array<{
         mode?: string;
         talkgroup?: string;
@@ -9240,12 +9241,23 @@ async function startServer() {
       !targetAslNode && body?.linkType === 'direct-usrp' && validLegs.length === 2
         ? 'direct-usrp'
         : 'asl-hub';
-    const existingLocalAslNumbers = new Set(
-      getAllStarNodes(state.allstar)
-        .map((n) => n.nodeNumber.replace(/\D/g, '').trim())
-        .filter(Boolean)
-    );
+    const localAslNodeList = getAllStarNodes(state.allstar)
+      .map((n) => n.nodeNumber.replace(/\D/g, '').trim())
+      .filter(Boolean);
+    const existingLocalAslNumbers = new Set(localAslNodeList);
+    const localPublicAslNodes = localAslNodeList.filter((num) => Number(num) >= 2000);
     const targetIsLocalAslNode = Boolean(targetAslNode && existingLocalAslNumbers.has(targetAslNode));
+    const requestedOutboundPublic = String(body?.outboundPublicAslNode ?? '')
+      .replace(/\D/g, '')
+      .slice(0, 7);
+    const outboundPublicGatewayNode =
+      !targetIsLocalAslNode && targetAslNode
+        ? requestedOutboundPublic && existingLocalAslNumbers.has(requestedOutboundPublic)
+          ? requestedOutboundPublic
+          : Number(targetAslNode) >= 2000 && localPublicAslNodes.length > 0
+          ? localPublicAslNodes[0]
+          : ''
+        : '';
     const groupId = `xmode-${Date.now().toString(36)}`;
     const modeListLabel = [
       ...validLegs.map((l) => String(l.mode).toUpperCase()),
@@ -9373,9 +9385,13 @@ async function startServer() {
         const nextPrivateNode = suggestNextPrivateAslNode(state.allstar, state.bridges, 1001, 1899);
         aslNodeNumber = nextPrivateNode;
         if (targetIsLocalAslNode && targetAslNode) {
-          // Local ASL node acts directly as the conference hub for all digital legs
+          // Local (public or private) ASL node acts directly as the conference hub for all digital legs
           hubNodeNumber = targetAslNode;
           startupMacro = `*73${targetAslNode}`;
+        } else if (outboundPublicGatewayNode) {
+          // Route digital legs through a registered local public ASL node, which connects out to the remote public ASL node
+          hubNodeNumber = outboundPublicGatewayNode;
+          startupMacro = `*73${outboundPublicGatewayNode}`;
         } else if (i === 0) {
           hubNodeNumber = nextPrivateNode;
           if (targetAslNode) {
@@ -9537,29 +9553,9 @@ async function startServer() {
       }
     }
 
-    if (isLive && linkType === 'asl-hub' && hubNodeNumber) {
-      const spokeNodes = createdNodes
-        .map((n) => n.nodeNumber)
-        .filter((num) => num && num !== hubNodeNumber);
-      await reloadAsteriskForLocalAsl({
-        nodeNumber: hubNodeNumber,
-        waitNodes: [hubNodeNumber, ...spokeNodes],
-        forceRestart: true,
-      });
-
-      for (const spoke of spokeNodes) {
-        const resLink = await linkAslNodesWithRetry(spoke, hubNodeNumber, 3);
-        if (!resLink.linked && resLink.error) {
-          warnings.push(`ASL link ${spoke} → ${hubNodeNumber}: ${resLink.error}`);
-        }
-      }
-      if (targetAslNode && !targetIsLocalAslNode) {
-        const resRemote = await linkAslNodesWithRetry(hubNodeNumber, targetAslNode, 3);
-        if (!resRemote.linked && resRemote.error) {
-          warnings.push(`ASL link ${hubNodeNumber} → ${targetAslNode}: ${resRemote.error}`);
-        }
-      }
-    }
+    const spokeNodes = createdNodes
+      .map((n) => n.nodeNumber)
+      .filter((num) => num && num !== hubNodeNumber);
 
     appendLog(
       'analog_bridge.service',
@@ -9567,10 +9563,40 @@ async function startServer() {
       `Created multi-mode cross-bridge "${groupName}" (${modeListLabel}, ${
         linkType === 'direct-usrp'
           ? `Direct USRP ${directPair?.usrpTxPort}/${directPair?.usrpRxPort}`
-          : `ASL3 Hub Node ${hubNodeNumber}${targetAslNode && !targetIsLocalAslNode ? ` → Remote ASL ${targetAslNode}` : ''}`
+          : `ASL3 Hub Node ${hubNodeNumber}${
+              targetAslNode && !targetIsLocalAslNode ? ` → Remote Public ASL ${targetAslNode}` : ''
+            }`
       })`
     );
     persistState();
+
+    // Run Asterisk restart + *73 permanent transceive linking asynchronously so the HTTP response never hangs
+    if (isLive && linkType === 'asl-hub' && hubNodeNumber) {
+      const bgHub = hubNodeNumber;
+      const bgSpokes = [...spokeNodes];
+      const bgRemoteTarget = targetAslNode && !targetIsLocalAslNode ? targetAslNode : '';
+      void (async () => {
+        try {
+          await reloadAsteriskForLocalAsl({
+            nodeNumber: bgHub,
+            waitNodes: [bgHub, ...bgSpokes],
+            forceRestart: true,
+          });
+          for (const spoke of bgSpokes) {
+            await linkAslNodesWithRetry(spoke, bgHub, 4);
+          }
+          if (bgRemoteTarget) {
+            await linkAslNodesWithRetry(bgHub, bgRemoteTarget, 4);
+          }
+        } catch (err) {
+          appendLog(
+            'asterisk.service',
+            'WARN',
+            `Cross-mode ASL3 post-create linking warning (${groupName}): ${(err as Error).message}`
+          );
+        }
+      })();
+    }
 
     res.status(201).json({
       ok: true,
@@ -9579,11 +9605,16 @@ async function startServer() {
       linkType,
       hubNodeNumber: hubNodeNumber || null,
       linkedAslNode: targetAslNode || null,
+      outboundPublicAslNode: outboundPublicGatewayNode || null,
       bridges: createdBridges,
       createdNodes,
       startedUnits,
       warnings,
-      message: `Created cross-mode bridge "${groupName}" linking ${modeListLabel}.`,
+      message: `Created cross-mode bridge "${groupName}" linking ${modeListLabel}${
+        outboundPublicGatewayNode && targetAslNode && !targetIsLocalAslNode
+          ? ` via local public node ${outboundPublicGatewayNode}`
+          : ''
+      }.`,
     });
   });
 
@@ -11072,7 +11103,6 @@ async function startServer() {
     { key: 'ysfreflector', optionKey: 'installYsfReflector', label: 'YSFReflector (nostar/DVReflectors)', pkg: 'DVReflectors', unit: 'ysfreflector.service', kind: 'source' },
     { key: 'analog-reflector', optionKey: 'installAnalogReflector', label: 'Analog_Reflector', pkg: 'analog-reflector', unit: 'analog_reflector.service', kind: 'apt' },
     { key: 'asl3', optionKey: 'installLocalAllStarLink', label: 'AllStarLink 3 (Asterisk)', pkg: 'asl3', unit: 'asterisk.service', kind: 'apt' },
-    { key: 'allmon3', optionKey: 'installAllmon3', label: 'Allmon3 Dashboard', pkg: 'allmon3', unit: 'allmon3.service', kind: 'apt' },
   ];
 
   const MANAGED_COMPONENT_MAP = new Map(MANAGED_COMPONENTS.map((c) => [c.key, c]));
@@ -11829,7 +11859,7 @@ WantedBy=multi-user.target
     // Workbench / Preview dry-run execution: writes real generated script + all multi-instance INI configs locally
     const enabledBridges = state.bridges.filter((b) => b.enabled);
     const installAsl3 = Boolean(state.installer.installLocalAllStarLink);
-    const installAllmon = installAsl3 && Boolean(state.installer.installAllmon3);
+    const installAllmon = false;
     const aslIaxPort = state.installer.aslIaxPort || 4569;
 
     const dryRunSteps: { step: string; lines: string[] }[] = [

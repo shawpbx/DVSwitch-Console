@@ -978,33 +978,6 @@ export function InstallerView({
             {options.installLocalAllStarLink && (
               <div className="space-y-3 border-t border-[#1E2734] pt-3 pl-7">
                 <div>
-                  <label className="flex items-start gap-3 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(options.installAllmon3)}
-                      onChange={(e) =>
-                        void onUpdateOptions({ installAllmon3: e.target.checked })
-                      }
-                      className="mt-0.5 h-4 w-4 accent-[#0284C7]"
-                    />
-                    <div className="min-w-0 flex-1 text-xs">
-                      <div className="flex items-baseline justify-between gap-2">
-                        <span className="font-medium text-[#EEF2F6]">
-                          Install Allmon3 Web Dashboard
-                        </span>
-                        <span className="font-mono text-[11px] text-[#64748B]">allmon3</span>
-                      </div>
-                      <p className="mt-0.5 text-[#94A3B8]">
-                        Optional ASL3 node monitor &amp; link control web UI (allmon3.service)
-                      </p>
-                    </div>
-                  </label>
-                  <div className="pl-7">
-                    {renderSingleServiceActions('allmon3', Boolean(options.installAllmon3))}
-                  </div>
-                </div>
-
-                <div>
                   <label htmlFor="asl-iax-port" className="block text-xs text-[#94A3B8]">
                     AllStarLink IAX2 UDP Port (1–65535)
                   </label>

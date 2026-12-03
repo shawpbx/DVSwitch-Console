@@ -2443,7 +2443,7 @@ export function generateDebian13InstallerScript(
   const webGuiUnit = generateWebGuiServiceUnit(options);
 
   const installAsl3 = Boolean(options.installLocalAllStarLink);
-  const installAllmon = installAsl3 && Boolean(options.installAllmon3);
+  const installAllmon = false;
   const installP25Reflector = Boolean(options.installP25Reflector);
   const installYsfReflector = Boolean(options.installYsfReflector);
   const aslIaxPort = options.aslIaxPort || 4569;
