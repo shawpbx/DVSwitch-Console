@@ -5416,7 +5416,8 @@ async function startServer() {
       const safeHost = rawHost || 'localhost';
       const portSuffix = tlsRuntime.listeningPort === 443 ? '' : `:${tlsRuntime.listeningPort}`;
       const safePath = req.originalUrl.startsWith('/') ? req.originalUrl : '/';
-      res.redirect(302, `https://${safeHost}${portSuffix}${safePath}`);
+      const redirectStatus = req.method === 'GET' || req.method === 'HEAD' ? 302 : 307;
+      res.redirect(redirectStatus, `https://${safeHost}${portSuffix}${safePath}`);
       return;
     }
     next();
@@ -5648,6 +5649,11 @@ async function startServer() {
     getLocalAllStarConfig: () => state.allstar,
     getHostLocalIp: () => hostEnv.localIp,
     getWebGuiPort: () => state.installer.webGuiPort || PORT,
+    getTlsInfo: () => ({
+      enabled: state.installer.webGuiHttpsEnabled !== false,
+      active: tlsRuntime.active,
+      httpsPort: tlsRuntime.listeningPort ?? resolveEffectiveHttpsPort(),
+    }),
     getSession: (req) => getSessionFromRequest(req),
     revokeUserSessions: (username) => revokeSessionsForUser(username),
     appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),

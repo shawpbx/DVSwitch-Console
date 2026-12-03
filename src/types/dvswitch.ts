@@ -878,6 +878,7 @@ export interface SatelliteSyncConfig {
   pairingToken: string;
   selectedLocalNodes: string[];
   pollIntervalSec: number;
+  allowSelfSignedTls?: boolean;
   lastHeartbeatAt: string | null;
   lastManifestSyncAt: string | null;
   connectionStatus: 'connected' | 'disconnected' | 'error';

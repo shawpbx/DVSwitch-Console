@@ -349,6 +349,7 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
   const [satPairingToken, setSatPairingToken] = useState('');
   const [satSelectedLocalNodes, setSatSelectedLocalNodes] = useState<string[]>([]);
   const [satPollInterval, setSatPollInterval] = useState(10);
+  const [satAllowSelfSigned, setSatAllowSelfSigned] = useState(true);
   const [testingSatSync, setTestingSatSync] = useState(false);
 
   const loadAll = useCallback(async (silent = false) => {
@@ -371,6 +372,7 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
       setSatPrimaryUrl(stateBody.sync.satellite.primaryUrl || '');
       setSatPairingToken(stateBody.sync.satellite.pairingToken || '');
       setSatPollInterval(stateBody.sync.satellite.pollIntervalSec || 10);
+      setSatAllowSelfSigned(stateBody.sync.satellite.allowSelfSignedTls !== false);
       setSatSelectedLocalNodes(
         stateBody.sync.satellite.selectedLocalNodes.length > 0
           ? stateBody.sync.satellite.selectedLocalNodes
@@ -979,10 +981,16 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ primaryPublicUrl: primaryUrlDraft.trim() }),
     });
-    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    const data = (await res.json().catch(() => ({}))) as {
+      sync?: { primaryPublicUrl?: string };
+      error?: string;
+    };
     if (!res.ok) {
       onNotice?.(data.error || 'Invalid Primary URL.');
       return;
+    }
+    if (data.sync?.primaryPublicUrl) {
+      setPrimaryUrlDraft(data.sync.primaryPublicUrl);
     }
     onNotice?.('Saved Primary Console URL for Satellite pairing.');
     await loadAll(true);
@@ -1078,6 +1086,7 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
           pairingToken: satPairingToken.trim(),
           selectedLocalNodes: satSelectedLocalNodes,
           pollIntervalSec: satPollInterval,
+          allowSelfSignedTls: satAllowSelfSigned,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
@@ -2847,14 +2856,14 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                         Primary Console Reachable URL (for Satellite Pairing)
                       </div>
                       <p className="text-[11px] text-[#94A3B8]">
-                        Included in one-click Pairing Bundles copied for remote Satellite consoles.
+                        Defaults to this console&apos;s HTTPS endpoint (port 8443) and is included in one-click Pairing Bundles for remote Satellites.
                       </p>
                       <div className="flex gap-2">
                         <input
                           type="url"
                           value={primaryUrlDraft}
                           onChange={(e) => setPrimaryUrlDraft(e.target.value)}
-                          placeholder="https://hub.example.org:8443"
+                          placeholder="https://192.168.1.251:8443"
                           className="min-w-0 flex-1 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6]"
                         />
                         <button
@@ -3056,7 +3065,7 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                         required
                         value={satPrimaryUrl}
                         onChange={(e) => setSatPrimaryUrl(e.target.value)}
-                        placeholder="https://hub.example.org:8443"
+                        placeholder="https://192.168.1.251:8443"
                         className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6]"
                       />
                     </div>
@@ -3083,6 +3092,23 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                       />
                     </div>
                   </div>
+
+                  <label className="flex items-start gap-2.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={satAllowSelfSigned}
+                      onChange={(e) => setSatAllowSelfSigned(e.target.checked)}
+                      className="mt-0.5 h-3.5 w-3.5 accent-[#38BDF8]"
+                    />
+                    <span className="text-[11px] leading-relaxed text-[#CBD5E1]">
+                      <span className="font-semibold text-[#EEF2F6]">
+                        Allow self-signed HTTPS certificate (for DVSwitch Console :8443)
+                      </span>
+                      <span className="block text-[#94A3B8]">
+                        Keep enabled when syncing to a Primary console using its built-in self-signed TLS certificate. Uncheck if using a public CA certificate (e.g. Let&apos;s Encrypt).
+                      </span>
+                    </span>
+                  </label>
 
                   <div>
                     <div className="text-xs text-[#94A3B8]">

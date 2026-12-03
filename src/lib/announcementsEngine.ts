@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -76,6 +78,7 @@ export interface AnnouncementEngineDeps {
   getLocalAllStarConfig: () => AllStarConfig;
   getHostLocalIp: () => string;
   getWebGuiPort: () => number;
+  getTlsInfo?: () => { enabled: boolean; active: boolean; httpsPort: number };
   getSession: (req: express.Request) => AnnouncementAuthSession | null;
   revokeUserSessions: (username: string) => void;
   appendConsoleLog: (unit: string, level: 'INFO' | 'WARN' | 'ERROR', message: string) => void;
@@ -816,11 +819,57 @@ export function registerAnnouncementAndUserRoutes(
     fs.mkdirSync(dirPath, { recursive: true });
   };
 
+  const getDefaultPrimaryPublicUrl = (): string => {
+    const localIp = deps.getHostLocalIp() || '127.0.0.1';
+    const tls = deps.getTlsInfo?.();
+    if (tls && (tls.active || tls.enabled)) {
+      const httpsPort = tls.httpsPort || 8443;
+      const portSuffix = httpsPort === 443 ? '' : `:${httpsPort}`;
+      return `https://${localIp}${portSuffix}`;
+    }
+    const port = deps.getWebGuiPort() || 3000;
+    const portSuffix = port === 80 ? '' : `:${port}`;
+    return `http://${localIp}${portSuffix}`;
+  };
+
+  const maybeUpgradeLegacyPrimaryPublicUrl = (sync: AnnouncementSyncConfig): boolean => {
+    const tls = deps.getTlsInfo?.();
+    if (!tls || (!tls.active && !tls.enabled)) return false;
+    const recommended = getDefaultPrimaryPublicUrl();
+    const current = (sync.primaryPublicUrl || '').trim();
+    if (!current) {
+      sync.primaryPublicUrl = recommended;
+      return true;
+    }
+    try {
+      const parsed = new URL(current);
+      const localIp = (deps.getHostLocalIp() || '127.0.0.1').toLowerCase();
+      const webPort = String(deps.getWebGuiPort() || 3000);
+      const hostLower = parsed.hostname.toLowerCase();
+      const isLocalHostMatch =
+        hostLower === localIp || hostLower === '127.0.0.1' || hostLower === 'localhost';
+      const isLegacyHttpPort =
+        parsed.port === webPort || parsed.port === '8081' || parsed.port === '3000' || parsed.port === '';
+      if (
+        parsed.protocol === 'http:' &&
+        isLocalHostMatch &&
+        isLegacyHttpPort &&
+        (parsed.pathname === '/' || parsed.pathname === '')
+      ) {
+        if (sync.primaryPublicUrl !== recommended) {
+          sync.primaryPublicUrl = recommended;
+          return true;
+        }
+      }
+    } catch {
+      // Leave custom/unparseable value alone
+    }
+    return false;
+  };
+
   const createDefaultStore = (): PersistedAnnouncementStore => {
     const nowIso = new Date().toISOString();
     const recentIso = new Date(Date.now() - 8000).toISOString();
-    const localIp = deps.getHostLocalIp() || '127.0.0.1';
-    const port = deps.getWebGuiPort() || 3000;
     const isLive = deps.isLiveMode();
 
     const defaultSites: RemoteSiteRegistration[] = isLive
@@ -888,13 +937,14 @@ export function registerAnnouncementAndUserRoutes(
       customTones: [],
       sync: {
         mode: 'primary',
-        primaryPublicUrl: `http://${localIp}:${port}`,
+        primaryPublicUrl: getDefaultPrimaryPublicUrl(),
         sites: defaultSites,
         satellite: {
           primaryUrl: '',
           pairingToken: '',
           selectedLocalNodes: [],
           pollIntervalSec: 10,
+          allowSelfSignedTls: true,
           lastHeartbeatAt: null,
           lastManifestSyncAt: null,
           connectionStatus: 'disconnected',
@@ -955,7 +1005,7 @@ export function registerAnnouncementAndUserRoutes(
       if (fs.existsSync(storePath)) {
         const parsed = JSON.parse(fs.readFileSync(storePath, 'utf8')) as Partial<PersistedAnnouncementStore>;
         const defaults = createDefaultStore();
-        return {
+        const loaded: PersistedAnnouncementStore = {
           ...defaults,
           ...parsed,
           sync: {
@@ -964,6 +1014,7 @@ export function registerAnnouncementAndUserRoutes(
             satellite: {
               ...defaults.sync.satellite,
               ...(parsed.sync?.satellite ?? {}),
+              allowSelfSignedTls: parsed.sync?.satellite?.allowSelfSignedTls ?? true,
             },
             sites: Array.isArray(parsed.sync?.sites) ? parsed.sync!.sites : defaults.sync.sites,
             activityLog: Array.isArray(parsed.sync?.activityLog)
@@ -975,6 +1026,8 @@ export function registerAnnouncementAndUserRoutes(
           customTones: Array.isArray(parsed.customTones) ? parsed.customTones : [],
           pendingCommands: Array.isArray(parsed.pendingCommands) ? parsed.pendingCommands : [],
         };
+        maybeUpgradeLegacyPrimaryPublicUrl(loaded.sync);
+        return loaded;
       }
     } catch {
       // Fallback to fresh store
@@ -2134,6 +2187,152 @@ export function registerAnnouncementAndUserRoutes(
   // Satellite Background Pull Worker
   // ==========================================================================
 
+  interface SatelliteHttpResponse {
+    status: number;
+    ok: boolean;
+    headers: http.IncomingHttpHeaders;
+    body: Buffer;
+    json: <T = unknown>() => T;
+  }
+
+  const MAX_SATELLITE_RESPONSE_BYTES = 25 * 1024 * 1024;
+
+  const satelliteHttpRequest = async (
+    targetUrl: string,
+    opts: {
+      method?: 'GET' | 'POST';
+      headers?: Record<string, string>;
+      body?: string;
+      timeoutMs?: number;
+      allowSelfSignedTls?: boolean;
+      maxRedirects?: number;
+    } = {}
+  ): Promise<SatelliteHttpResponse> => {
+    const maxRedirects = opts.maxRedirects ?? 3;
+    const allowSelfSignedTls = opts.allowSelfSignedTls !== false;
+    const timeoutMs = opts.timeoutMs ?? 10_000;
+
+    let currentUrl = targetUrl;
+    let currentMethod: 'GET' | 'POST' = opts.method ?? 'GET';
+    let currentBody = opts.body;
+    let currentHeaders: Record<string, string> = { ...(opts.headers ?? {}) };
+
+    for (let hop = 0; hop <= maxRedirects; hop += 1) {
+      const check = validateSatellitePrimaryUrl(currentUrl);
+      if (!check.ok) {
+        throw new Error(check.error);
+      }
+      const parsed = check.url;
+      const isHttps = parsed.protocol === 'https:';
+      const reqHeaders: Record<string, string> = { ...currentHeaders };
+      const bodyBuf = currentBody !== undefined ? Buffer.from(currentBody, 'utf8') : undefined;
+      if (bodyBuf) {
+        reqHeaders['Content-Length'] = String(bodyBuf.length);
+      }
+
+      const response = await new Promise<SatelliteHttpResponse>((resolve, reject) => {
+        const transport = isHttps ? https : http;
+        const reqOptions: https.RequestOptions = {
+          protocol: parsed.protocol,
+          hostname: parsed.hostname,
+          port: parsed.port ? Number(parsed.port) : isHttps ? 443 : 80,
+          path: `${parsed.pathname}${parsed.search}`,
+          method: currentMethod,
+          headers: reqHeaders,
+          timeout: timeoutMs,
+          ...(isHttps ? { rejectUnauthorized: !allowSelfSignedTls } : {}),
+        };
+
+        const req = transport.request(reqOptions, (res) => {
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+          res.on('data', (chunk: Buffer) => {
+            totalBytes += chunk.length;
+            if (totalBytes > MAX_SATELLITE_RESPONSE_BYTES) {
+              req.destroy(new Error('Primary response exceeded 25 MB safety limit.'));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on('end', () => {
+            const body = Buffer.concat(chunks);
+            const status = res.statusCode ?? 0;
+            resolve({
+              status,
+              ok: status >= 200 && status < 300,
+              headers: res.headers,
+              body,
+              json: <T = unknown>() => JSON.parse(body.toString('utf8')) as T,
+            });
+          });
+          res.on('error', reject);
+        });
+
+        req.on('timeout', () => {
+          req.destroy(new Error(`Connection timed out after ${Math.round(timeoutMs / 1000)}s (${parsed.host})`));
+        });
+
+        req.on('error', (err: NodeJS.ErrnoException) => {
+          const code = err.code ? `[${err.code}] ` : '';
+          const tlsCertErr =
+            err.code === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
+            err.code === 'SELF_SIGNED_CERT_IN_CHAIN' ||
+            err.code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+            err.code === 'ERR_TLS_CERT_ALTNAME_INVALID';
+          const hint =
+            tlsCertErr && !allowSelfSignedTls
+              ? ' — Enable "Allow self-signed HTTPS certificate" for DVSwitch Console (:8443).'
+              : '';
+          reject(new Error(`${code}${err.message}${hint}`));
+        });
+
+        if (bodyBuf) {
+          req.write(bodyBuf);
+        }
+        req.end();
+      });
+
+      const isRedirect =
+        (response.status === 301 ||
+          response.status === 302 ||
+          response.status === 303 ||
+          response.status === 307 ||
+          response.status === 308) &&
+        typeof response.headers.location === 'string' &&
+        response.headers.location.trim().length > 0;
+
+      if (!isRedirect) {
+        return response;
+      }
+
+      if (hop === maxRedirects) {
+        throw new Error('Too many HTTP redirects from Primary Console.');
+      }
+
+      const nextUrl = new URL(response.headers.location!, parsed);
+      const sameHost = nextUrl.hostname.toLowerCase() === parsed.hostname.toLowerCase();
+      if (!sameHost) {
+        delete currentHeaders.Authorization;
+        delete currentHeaders.authorization;
+      }
+      // Preserve POST method & body on 307/308 or same-host HTTP -> HTTPS upgrade
+      const isSameHostHttpsUpgrade =
+        sameHost && parsed.protocol === 'http:' && nextUrl.protocol === 'https:';
+      if (
+        response.status !== 307 &&
+        response.status !== 308 &&
+        !isSameHostHttpsUpgrade
+      ) {
+        currentMethod = 'GET';
+        currentBody = undefined;
+        delete currentHeaders['Content-Type'];
+      }
+      currentUrl = nextUrl.toString();
+    }
+
+    throw new Error('Satellite sync request failed.');
+  };
+
   let satelliteTimer: ReturnType<typeof setTimeout> | null = null;
   let satelliteBusy = false;
 
@@ -2154,6 +2353,7 @@ export function registerAnnouncementAndUserRoutes(
     satelliteBusy = true;
     try {
       const baseUrl = urlCheck.url.toString().replace(/\/+$/, '');
+      const allowSelfSignedTls = sat.allowSelfSignedTls !== false;
       const localNodes = discoverLocalAsteriskRptNodes(deps.getLocalAllStarConfig(), deps.isLiveMode());
       const nodesToReport =
         sat.selectedLocalNodes.length > 0
@@ -2161,7 +2361,7 @@ export function registerAnnouncementAndUserRoutes(
           : localNodes;
 
       // 1. Send Heartbeat with discovered /etc/asterisk/rpt.d/*.conf nodes
-      const hbRes = await fetch(`${baseUrl}/api/announcements/sync/heartbeat`, {
+      const hbRes = await satelliteHttpRequest(`${baseUrl}/api/announcements/sync/heartbeat`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -2171,11 +2371,17 @@ export function registerAnnouncementAndUserRoutes(
           nodes: nodesToReport,
           hostname: deps.getHostLocalIp(),
         }),
-        signal: AbortSignal.timeout(8000),
+        timeoutMs: 8000,
+        allowSelfSignedTls,
       });
 
       if (!hbRes.ok) {
-        const errBody = (await hbRes.json().catch(() => ({}))) as { error?: string };
+        let errBody: { error?: string } = {};
+        try {
+          errBody = hbRes.json<{ error?: string }>();
+        } catch {
+          // Non-JSON error body
+        }
         const msg = errBody.error || `Primary returned HTTP ${hbRes.status}`;
         sat.connectionStatus = 'error';
         sat.lastError = msg;
@@ -2184,12 +2390,12 @@ export function registerAnnouncementAndUserRoutes(
         return { ok: false, error: msg };
       }
 
-      const hbData = (await hbRes.json()) as {
+      const hbData = hbRes.json<{
         ok: boolean;
         siteId: string;
         siteName: string;
         pendingCommands?: PendingRemoteCommand[];
-      };
+      }>();
 
       sat.connectionStatus = 'connected';
       sat.lastError = null;
@@ -2215,20 +2421,27 @@ export function registerAnnouncementAndUserRoutes(
       }
 
       // 3. Pull Manifest (scoped strictly to this Satellite siteId)
-      const manifestRes = await fetch(`${baseUrl}/api/announcements/sync/manifest`, {
+      const manifestRes = await satelliteHttpRequest(`${baseUrl}/api/announcements/sync/manifest`, {
+        method: 'GET',
         headers: { Authorization: `Bearer ${sat.pairingToken}` },
-        signal: AbortSignal.timeout(10_000),
+        timeoutMs: 10_000,
+        allowSelfSignedTls,
       });
 
       if (manifestRes.ok) {
-        const manifest = (await manifestRes.json()) as {
+        const manifest = manifestRes.json<{
           siteId: string;
           audioFiles: AnnouncementAudioItem[];
           schedules: AnnouncementSchedule[];
-        };
+        }>();
 
         const annDir = getAnnouncementsDir();
         ensureDir(annDir);
+        try {
+          fs.chmodSync(annDir, 0o755);
+        } catch {
+          // Best-effort permissions for Asterisk
+        }
         let downloadedCount = 0;
 
         for (const item of manifest.audioFiles ?? []) {
@@ -2245,17 +2458,23 @@ export function registerAnnouncementAndUserRoutes(
 
           if (needsDownload) {
             for (const ext of ['wav', 'ulaw'] as const) {
-              const dlRes = await fetch(
+              const dlRes = await satelliteHttpRequest(
                 `${baseUrl}/api/announcements/sync/audio/${encodeURIComponent(`${item.filename}.${ext}`)}`,
                 {
+                  method: 'GET',
                   headers: { Authorization: `Bearer ${sat.pairingToken}` },
-                  signal: AbortSignal.timeout(20_000),
+                  timeoutMs: 20_000,
+                  allowSelfSignedTls,
                 }
               );
               if (dlRes.ok) {
-                const ab = await dlRes.arrayBuffer();
                 const target = ext === 'wav' ? localWav : localUlaw;
-                fs.writeFileSync(target, Buffer.from(ab));
+                fs.writeFileSync(target, dlRes.body);
+                try {
+                  fs.chmodSync(target, 0o644);
+                } catch {
+                  // Best-effort permissions for Asterisk
+                }
               }
             }
             downloadedCount += 1;
@@ -2283,7 +2502,8 @@ export function registerAnnouncementAndUserRoutes(
       persistStore();
       return { ok: true };
     } catch (err) {
-      const msg = (err as Error).message || 'Network error reaching Primary Console';
+      const e = err as Error & { cause?: Error };
+      const msg = e.message || e.cause?.message || 'Network error reaching Primary Console';
       sat.connectionStatus = 'error';
       sat.lastError = msg;
       appendSyncLog('ERROR', `Satellite sync error: ${msg}`);
@@ -2595,6 +2815,10 @@ export function registerAnnouncementAndUserRoutes(
       session.role === 'admin' || session.allowAllNodes
         ? store.schedules
         : store.schedules.filter((s) => s.targetNodes.some((k) => allowedSet.has(k)));
+
+    if (maybeUpgradeLegacyPrimaryPublicUrl(store.sync)) {
+      persistStore();
+    }
 
     const engineStatus = await probeTtsEngineStatus();
 
@@ -3831,6 +4055,9 @@ export function registerAnnouncementAndUserRoutes(
         const sec = Math.max(5, Math.min(300, Math.floor(Number(s.pollIntervalSec) || 10)));
         store.sync.satellite.pollIntervalSec = sec;
       }
+      if (typeof s.allowSelfSignedTls === 'boolean') {
+        store.sync.satellite.allowSelfSignedTls = s.allowSelfSignedTls;
+      }
     }
 
     appendSyncLog('INFO', `Sync mode updated to ${store.sync.mode.toUpperCase()}.`);
@@ -3864,6 +4091,9 @@ export function registerAnnouncementAndUserRoutes(
         5,
         Math.min(300, Math.floor(Number(body.pollIntervalSec) || 10))
       );
+    }
+    if (typeof body?.allowSelfSignedTls === 'boolean') {
+      store.sync.satellite.allowSelfSignedTls = body.allowSelfSignedTls;
     }
     store.sync.mode = 'satellite';
     persistStore();
