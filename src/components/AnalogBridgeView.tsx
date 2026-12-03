@@ -1574,8 +1574,12 @@ export function AnalogBridgeView({
 
   const handleSubmitCrossMode = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (crossSelectedModes.length < 2) {
-      setCrossModeError('Select at least 2 digital modes to bridge together.');
+    if (crossSelectedModes.length === 0 || (!crossBridgeToAsl && crossSelectedModes.length < 2)) {
+      setCrossModeError(
+        crossBridgeToAsl
+          ? 'Select at least 1 digital mode to bridge with your AllStarLink node.'
+          : 'Select at least 2 digital modes (or 1 digital mode + AllStarLink) to bridge together.'
+      );
       return;
     }
     if (crossBridgeToAsl && !resolvedCrossAslNode) {
@@ -1652,10 +1656,11 @@ export function AnalogBridgeView({
       ...crossSelectedModes,
       ...(resolvedCrossAslNode ? [`ASL ${resolvedCrossAslNode}`] : crossBridgeToAsl ? ['ASL'] : []),
     ];
-    const autoGroupLabel =
-      crossSelectedModes.length >= 2
-        ? `Cross-Mode ${summaryEndpoints.join(' ↔ ')}`
-        : 'Cross-Mode Bridge';
+    const totalEndpointCount = crossSelectedModes.length + (crossBridgeToAsl ? 1 : 0);
+    const hasEnoughEndpoints = crossSelectedModes.length >= 1 && totalEndpointCount >= 2;
+    const autoGroupLabel = hasEnoughEndpoints
+      ? `Cross-Mode ${summaryEndpoints.join(' ↔ ')}`
+      : 'Cross-Mode Bridge';
 
     const targetHubDisplay =
       crossBridgeToAsl && isTargetLocalAslNode
@@ -1682,7 +1687,7 @@ export function AnalogBridgeView({
                   Bridge Multiple Digital Modes Together
                 </h2>
                 <p className="text-xs text-[#94A3B8]">
-                  Select 2 to 6 digital modes to link into a single transcoding cross-mode bridge group.
+                  Select 2 to 6 digital modes — or 1+ digital mode with an AllStarLink (ASL) node — to link into a single transcoding cross-mode bridge group.
                 </p>
               </div>
             </div>
@@ -1712,7 +1717,7 @@ export function AnalogBridgeView({
                     Step 1 — Pick Digital Modes &amp; AllStarLink Node to Bridge Together
                   </div>
                   <div className="text-[11px] text-[#94A3B8]">
-                    Choose 2 or more digital modes, and optionally include an AllStarLink (ASL) node in the bridge.
+                    Choose 2 or more digital modes, or pick 1+ digital mode and include an AllStarLink (ASL) node.
                   </div>
                 </div>
                 <span className="font-mono text-[11px] text-[#38BDF8]">
@@ -1810,7 +1815,7 @@ export function AnalogBridgeView({
                     className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                   >
                     <option value="asl-hub">
-                      Local ASL3 Conference Hub (2–6 modes + ASL · auto *73 link)
+                      Local ASL3 Conference Hub (1–6 modes + ASL, or 2–6 digital modes · auto *73 link)
                     </option>
                     <option
                       value="direct-usrp"
@@ -1983,7 +1988,9 @@ export function AnalogBridgeView({
 
               {crossSelectedModes.length === 0 ? (
                 <div className="rounded-md border border-dashed border-[#222B38] py-4 text-center text-xs text-[#94A3B8]">
-                  Pick at least two digital modes in Step 1 above.
+                  {crossBridgeToAsl
+                    ? 'Pick at least one digital mode in Step 1 above to bridge with AllStarLink.'
+                    : 'Pick at least two digital modes (or one digital mode + AllStarLink) in Step 1 above.'}
                 </div>
               ) : (
                 <div className="space-y-3">
@@ -2230,7 +2237,7 @@ export function AnalogBridgeView({
               </button>
               <button
                 type="submit"
-                disabled={creatingCrossMode || crossSelectedModes.length < 2}
+                disabled={creatingCrossMode || !hasEnoughEndpoints}
                 className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
               >
                 <Link2 className="h-3.5 w-3.5" />

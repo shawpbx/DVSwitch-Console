@@ -9565,16 +9565,18 @@ async function startServer() {
       return true;
     });
 
-    if (validLegs.length < 2) {
-      res.status(400).json({
-        error: 'Select at least 2 distinct digital modes to bridge together.',
-      });
-      return;
-    }
-
     const targetAslNode = String(body?.linkAslNode ?? body?.linkPublicAslNode ?? '')
       .replace(/\D/g, '')
       .slice(0, 7);
+
+    if (validLegs.length === 0 || (validLegs.length < 2 && !targetAslNode)) {
+      res.status(400).json({
+        error: targetAslNode
+          ? 'Select at least 1 digital mode to bridge with AllStarLink.'
+          : 'Select at least 2 distinct digital modes (or 1 digital mode + an AllStarLink node) to bridge together.',
+      });
+      return;
+    }
     const linkType: 'asl-hub' | 'direct-usrp' =
       !targetAslNode && body?.linkType === 'direct-usrp' && validLegs.length === 2
         ? 'direct-usrp'
