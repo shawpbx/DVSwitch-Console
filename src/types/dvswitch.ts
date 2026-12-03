@@ -905,6 +905,21 @@ export interface AnnouncementPlaybackResult {
   errors: string[];
 }
 
+export interface AnnouncementEngineStatus {
+  isLiveMode: boolean;
+  piperInstalled: boolean;
+  piperPath: string | null;
+  piperMethod: 'binary' | 'python-module' | 'none';
+  espeakInstalled: boolean;
+  espeakPath: string | null;
+  ffmpegInstalled: boolean;
+  soxInstalled: boolean;
+  announcementsDir: string;
+  announcementsDirWritable: boolean;
+  installedVoicesCount: number;
+  readyForLiveTts: boolean;
+}
+
 export interface AnnouncementStateResponse {
   mode: 'live-debian' | 'workbench';
   announcementsDir: string;
@@ -917,4 +932,5 @@ export interface AnnouncementStateResponse {
   sync: AnnouncementSyncConfig;
   canManageSync: boolean;
   canUseCustomNode: boolean;
+  engineStatus?: AnnouncementEngineStatus;
 }

@@ -9,6 +9,7 @@ import type express from 'express';
 import type {
   AllStarConfig,
   AnnouncementAudioItem,
+  AnnouncementEngineStatus,
   AnnouncementExpirationAction,
   AnnouncementPlaybackMode,
   AnnouncementPlaybackResult,
@@ -1326,7 +1327,14 @@ export function registerAnnouncementAndUserRoutes(
   const findBinary = async (candidates: string[]): Promise<string | null> => {
     for (const c of candidates) {
       if (c.startsWith('/')) {
-        if (fs.existsSync(c)) return c;
+        try {
+          if (fs.existsSync(c)) {
+            fs.accessSync(c, fs.constants.X_OK);
+            return c;
+          }
+        } catch {
+          // Not executable
+        }
       } else {
         try {
           const { stdout } = await execFileAsync('which', [c], { timeout: 2500 });
@@ -1338,6 +1346,76 @@ export function registerAnnouncementAndUserRoutes(
       }
     }
     return null;
+  };
+
+  const detectPiperRuntime = async (): Promise<{
+    method: 'binary' | 'python-module' | 'none';
+    commandPath: string | null;
+  }> => {
+    const bin = await findBinary([
+      '/opt/piper/piper',
+      '/opt/piper/venv/bin/piper',
+      '/usr/local/bin/piper',
+      '/usr/bin/piper',
+      '/root/.local/bin/piper',
+      '/opt/piper-tts/piper',
+      'piper',
+    ]);
+    if (bin) {
+      return { method: 'binary', commandPath: bin };
+    }
+    const pyBin = await findBinary(['/opt/piper/venv/bin/python3', '/usr/bin/python3', 'python3']);
+    if (pyBin) {
+      try {
+        await execFileAsync(pyBin, ['-m', 'piper', '--help'], { timeout: 4000 });
+        return { method: 'python-module', commandPath: pyBin };
+      } catch {
+        // piper python module not installed
+      }
+    }
+    return { method: 'none', commandPath: null };
+  };
+
+  const probeTtsEngineStatus = async (): Promise<AnnouncementEngineStatus> => {
+    const isLive = deps.isLiveMode();
+    const annDir = getAnnouncementsDir();
+    let annDirWritable = false;
+    try {
+      ensureDir(annDir);
+      fs.accessSync(annDir, fs.constants.W_OK);
+      annDirWritable = true;
+    } catch {
+      annDirWritable = false;
+    }
+
+    const [piper, espeakPath, ffmpegPath, soxPath] = await Promise.all([
+      detectPiperRuntime(),
+      findBinary(['/usr/bin/espeak-ng', 'espeak-ng', '/usr/bin/espeak', 'espeak']),
+      findBinary(['/usr/bin/ffmpeg', 'ffmpeg']),
+      findBinary(['/usr/bin/sox', 'sox']),
+    ]);
+
+    const installedVoices = scanInstalledPiperVoices();
+    const piperInstalled = piper.method !== 'none';
+    const readyForLiveTts =
+      !isLive ||
+      (piperInstalled && installedVoices.length > 0) ||
+      Boolean(espeakPath);
+
+    return {
+      isLiveMode: isLive,
+      piperInstalled,
+      piperPath: piper.commandPath,
+      piperMethod: piper.method,
+      espeakInstalled: Boolean(espeakPath),
+      espeakPath,
+      ffmpegInstalled: Boolean(ffmpegPath),
+      soxInstalled: Boolean(soxPath),
+      announcementsDir: annDir,
+      announcementsDirWritable: annDirWritable,
+      installedVoicesCount: installedVoices.length,
+      readyForLiveTts,
+    };
   };
 
   const processRawAudioToAsterisk = async (opts: {
@@ -1357,8 +1435,8 @@ export function registerAnnouncementAndUserRoutes(
       throw new Error('Invalid announcement output filename.');
     }
 
-    const ffmpegBin = await findBinary(['ffmpeg', '/usr/bin/ffmpeg']);
-    const soxBin = await findBinary(['sox', '/usr/bin/sox']);
+    const soxBin = await findBinary(['/usr/bin/sox', 'sox']);
+    const ffmpegBin = await findBinary(['/usr/bin/ffmpeg', 'ffmpeg']);
 
     // Live audio processing with sox or ffmpeg when an input file exists and tools are available
     if (opts.inputFilePath && fs.existsSync(opts.inputFilePath) && (soxBin || ffmpegBin)) {
@@ -1369,35 +1447,77 @@ export function registerAnnouncementAndUserRoutes(
 
       try {
         // Step 1: Convert input speech/upload to 8000Hz mono 16-bit PCM WAV (+ optional normalization)
-        if (ffmpegBin) {
-          const filters: string[] = [];
-          if (opts.normalized) {
-            if (opts.normalizationTarget === '-3dB') {
-              filters.push('loudnorm=I=-16:TP=-3:LRA=9');
-            } else if (opts.normalizationTarget === '-6dB') {
-              filters.push('loudnorm=I=-19:TP=-6:LRA=9');
-            } else {
-              filters.push('loudnorm=I=-16:TP=-1.5:LRA=11');
+        const isMp3Input = opts.inputFilePath.toLowerCase().endsWith('.mp3');
+        let speechConverted = false;
+
+        if (soxBin && !isMp3Input) {
+          try {
+            const args = [
+              opts.inputFilePath,
+              '-r',
+              '8000',
+              '-c',
+              '1',
+              '-b',
+              '16',
+              '-e',
+              'signed-integer',
+              tmpSpeechWav,
+            ];
+            if (opts.normalized) {
+              const db =
+                opts.normalizationTarget === '-6dB'
+                  ? '-6'
+                  : opts.normalizationTarget === '-3dB'
+                  ? '-3'
+                  : '-2';
+              args.push('gain', '-n', db);
             }
+            await execFileAsync(soxBin, args, { timeout: 60_000 });
+            if (fs.existsSync(tmpSpeechWav) && fs.statSync(tmpSpeechWav).size > 44) {
+              speechConverted = true;
+            }
+          } catch {
+            speechConverted = false;
           }
-          const args = ['-y', '-i', opts.inputFilePath, '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le'];
-          if (filters.length > 0) {
-            args.push('-af', filters.join(','));
-          }
-          args.push(tmpSpeechWav);
-          await execFileAsync(ffmpegBin, args, { timeout: 60_000 });
-        } else if (soxBin) {
-          const args = [opts.inputFilePath, '-r', '8000', '-c', '1', '-b', '16', '-e', 'signed-integer', tmpSpeechWav];
+        }
+
+        if (!speechConverted && ffmpegBin) {
+          const runFfmpegSpeech = async (filter: string | null) => {
+            const args = ['-y', '-i', opts.inputFilePath!, '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le'];
+            if (filter) {
+              args.push('-af', filter);
+            }
+            args.push(tmpSpeechWav);
+            await execFileAsync(ffmpegBin, args, { timeout: 60_000 });
+          };
+
           if (opts.normalized) {
-            const db =
+            const peakFilter =
               opts.normalizationTarget === '-6dB'
-                ? '-6'
+                ? 'dynaudnorm=p=0.50:m=10'
                 : opts.normalizationTarget === '-3dB'
-                ? '-3'
-                : '-2';
-            args.push('gain', '-n', db);
+                ? 'dynaudnorm=p=0.71:m=10'
+                : 'dynaudnorm=p=0.80:m=10';
+            try {
+              await runFfmpegSpeech(peakFilter);
+            } catch {
+              await runFfmpegSpeech(null);
+            }
+          } else {
+            await runFfmpegSpeech(null);
           }
+          speechConverted = fs.existsSync(tmpSpeechWav) && fs.statSync(tmpSpeechWav).size > 44;
+        }
+
+        if (!speechConverted && soxBin) {
+          const args = [opts.inputFilePath, '-r', '8000', '-c', '1', '-b', '16', '-e', 'signed-integer', tmpSpeechWav];
           await execFileAsync(soxBin, args, { timeout: 60_000 });
+          speechConverted = fs.existsSync(tmpSpeechWav) && fs.statSync(tmpSpeechWav).size > 44;
+        }
+
+        if (!speechConverted) {
+          throw new Error('Audio conversion failed to produce a valid 8 kHz WAV file.');
         }
 
         // Step 2: Optional courtesy chime + 0.5s silence prepended
@@ -1466,21 +1586,45 @@ export function registerAnnouncementAndUserRoutes(
         fs.copyFileSync(finalSourceWav, wavPath);
 
         // Step 3: Encode 8kHz mono G.711 u-law (.ulaw) for Asterisk app_rpt
+        let encodedUlaw = false;
         if (soxBin) {
-          await execFileAsync(
-            soxBin,
-            [wavPath, '-t', 'raw', '-r', '8000', '-c', '1', '-e', 'mu-law', ulawPath],
-            { timeout: 30_000 }
-          );
-        } else if (ffmpegBin) {
+          try {
+            await execFileAsync(
+              soxBin,
+              [wavPath, '-t', 'raw', '-r', '8000', '-c', '1', '-e', 'mu-law', ulawPath],
+              { timeout: 30_000 }
+            );
+            encodedUlaw = fs.existsSync(ulawPath) && fs.statSync(ulawPath).size > 0;
+          } catch {
+            encodedUlaw = false;
+          }
+        }
+        if (!encodedUlaw && ffmpegBin) {
           await execFileAsync(
             ffmpegBin,
             ['-y', '-i', wavPath, '-ar', '8000', '-ac', '1', '-f', 'mulaw', '-c:a', 'pcm_mulaw', ulawPath],
             { timeout: 30_000 }
           );
+          encodedUlaw = fs.existsSync(ulawPath) && fs.statSync(ulawPath).size > 0;
         }
 
         const wavBuf = fs.readFileSync(wavPath);
+        if (!encodedUlaw && wavBuf.length > 44) {
+          const pcmCount = Math.floor((wavBuf.length - 44) / 2);
+          const pcm = new Int16Array(pcmCount);
+          for (let i = 0; i < pcmCount; i++) {
+            pcm[i] = wavBuf.readInt16LE(44 + i * 2);
+          }
+          fs.writeFileSync(ulawPath, encodeUlawFromPcm16(pcm));
+        }
+
+        try {
+          fs.chmodSync(wavPath, 0o644);
+          fs.chmodSync(ulawPath, 0o644);
+        } catch {
+          // Non-fatal
+        }
+
         const sha256 = crypto.createHash('sha256').update(wavBuf).digest('hex');
         return {
           wavPath,
@@ -1536,6 +1680,12 @@ export function registerAnnouncementAndUserRoutes(
 
     fs.writeFileSync(wavPath, wavBuf);
     fs.writeFileSync(ulawPath, ulawBuf);
+    try {
+      fs.chmodSync(wavPath, 0o644);
+      fs.chmodSync(ulawPath, 0o644);
+    } catch {
+      // Non-fatal
+    }
     const sha256 = crypto.createHash('sha256').update(wavBuf).digest('hex');
     return {
       wavPath,
@@ -1546,6 +1696,13 @@ export function registerAnnouncementAndUserRoutes(
     };
   };
 
+  class TtsSetupRequiredError extends Error {
+    constructor(message: string) {
+      super(message);
+      this.name = 'TtsSetupRequiredError';
+    }
+  }
+
   const synthesizeTtsAudio = async (opts: {
     text: string;
     voiceModel: string;
@@ -1554,19 +1711,56 @@ export function registerAnnouncementAndUserRoutes(
     normalizationTarget: NormalizationTarget;
     courtesyTone: CourtesyToneType;
     customToneFilename?: string;
-  }) => {
-    const piperBin = await findBinary(['piper', '/opt/piper/piper', '/usr/local/bin/piper', '/usr/bin/piper']);
+  }): Promise<{
+    wavPath: string;
+    ulawPath: string;
+    durationSec: number;
+    sizeBytes: number;
+    sha256: string;
+    engineUsed: string;
+  }> => {
+    const isLive = deps.isLiveMode();
+    const piper = await detectPiperRuntime();
     const installed = scanInstalledPiperVoices();
-    const voice = installed.find((v) => v.modelName === opts.voiceModel);
+    const voice =
+      installed.find((v) => v.modelName === opts.voiceModel) ??
+      installed.find((v) => fs.existsSync(v.onnxPath));
 
-    let rawPiperWav: string | null = null;
-    if (piperBin && voice && fs.existsSync(voice.onnxPath)) {
+    let rawSpeechWav: string | null = null;
+    let engineUsed = 'Sandbox Preview';
+
+    if (piper.method !== 'none' && piper.commandPath && voice && fs.existsSync(voice.onnxPath)) {
       const annDir = getAnnouncementsDir();
       ensureDir(annDir);
-      rawPiperWav = path.join(annDir, `.tmp_piper_${opts.outputBaseName}_${Date.now()}.wav`);
+      rawSpeechWav = path.join(annDir, `.tmp_piper_${opts.outputBaseName}_${Date.now()}.wav`);
+
+      const piperDir = path.dirname(piper.commandPath);
+      const piperArgs: string[] = [];
+      if (piper.method === 'python-module') {
+        piperArgs.push('-m', 'piper');
+      }
+      piperArgs.push('--model', voice.onnxPath);
+      if (voice.jsonPath && fs.existsSync(voice.jsonPath)) {
+        piperArgs.push('--config', voice.jsonPath);
+      }
+      const espeakDataDir = path.join(piperDir, 'espeak-ng-data');
+      if (fs.existsSync(espeakDataDir)) {
+        piperArgs.push('--espeak_data', espeakDataDir);
+      }
+      piperArgs.push('--output_file', rawSpeechWav);
+
+      const ldPath = [piperDir, '/opt/piper', process.env.LD_LIBRARY_PATH]
+        .filter(Boolean)
+        .join(':');
+
       await new Promise<void>((resolve, reject) => {
-        const child = spawn(piperBin, ['--model', voice.onnxPath, '--output_file', rawPiperWav!], {
+        const child = spawn(piper.commandPath!, piperArgs, {
           shell: false,
+          cwd: fs.existsSync(piperDir) ? piperDir : undefined,
+          env: {
+            ...process.env,
+            LD_LIBRARY_PATH: ldPath,
+          },
           stdio: ['pipe', 'ignore', 'pipe'],
         });
         let stderr = '';
@@ -1576,16 +1770,46 @@ export function registerAnnouncementAndUserRoutes(
         child.on('error', reject);
         child.on('close', (code) => {
           if (code === 0) resolve();
-          else reject(new Error(`piper exited with code ${code}: ${stderr.slice(0, 240)}`));
+          else reject(new Error(`piper exited with code ${code}: ${stderr.slice(0, 300)}`));
         });
         child.stdin?.write(opts.text + '\n');
         child.stdin?.end();
       });
+
+      if (!fs.existsSync(rawSpeechWav) || fs.statSync(rawSpeechWav).size <= 44) {
+        throw new Error('Piper completed without writing valid WAV audio. Verify the selected .onnx voice model and .onnx.json config file.');
+      }
+      engineUsed = `Piper TTS (${voice.modelName})`;
+    } else if (isLive) {
+      const espeakBin = await findBinary(['/usr/bin/espeak-ng', 'espeak-ng', '/usr/bin/espeak', 'espeak']);
+      if (espeakBin) {
+        const annDir = getAnnouncementsDir();
+        ensureDir(annDir);
+        rawSpeechWav = path.join(annDir, `.tmp_espeak_${opts.outputBaseName}_${Date.now()}.wav`);
+        await execFileAsync(espeakBin, ['-s', '155', '-w', rawSpeechWav, opts.text], {
+          timeout: 30_000,
+        });
+        if (!fs.existsSync(rawSpeechWav) || fs.statSync(rawSpeechWav).size <= 44) {
+          throw new Error('espeak-ng failed to synthesize audio output.');
+        }
+        engineUsed =
+          piper.method !== 'none'
+            ? 'espeak-ng fallback (download a Piper voice in Tab 4 for neural voices)'
+            : 'espeak-ng fallback (click Install Piper TTS for neural voices)';
+      } else if (piper.method === 'none') {
+        throw new TtsSetupRequiredError(
+          'Piper TTS is not installed on this server yet. Click "Install Piper TTS + Default Voice" above to install Piper, sox/ffmpeg, and a voice model automatically.'
+        );
+      } else {
+        throw new TtsSetupRequiredError(
+          `Piper TTS is installed, but no voice model (.onnx) was found in ${store.piperVoicesDir || getDefaultPiperVoicesDir()}. Open Tab 4 (Piper Voice Manager) to download a voice.`
+        );
+      }
     }
 
     try {
-      return await processRawAudioToAsterisk({
-        inputFilePath: rawPiperWav,
+      const processed = await processRawAudioToAsterisk({
+        inputFilePath: rawSpeechWav,
         fallbackText: opts.text,
         outputBaseName: opts.outputBaseName,
         normalized: opts.normalized,
@@ -1593,10 +1817,14 @@ export function registerAnnouncementAndUserRoutes(
         courtesyTone: opts.courtesyTone,
         customToneFilename: opts.customToneFilename,
       });
+      return {
+        ...processed,
+        engineUsed,
+      };
     } finally {
-      if (rawPiperWav) {
+      if (rawSpeechWav) {
         try {
-          if (fs.existsSync(rawPiperWav)) fs.unlinkSync(rawPiperWav);
+          if (fs.existsSync(rawSpeechWav)) fs.unlinkSync(rawSpeechWav);
         } catch {
           // Ignore cleanup failure
         }
@@ -2271,7 +2499,7 @@ export function registerAnnouncementAndUserRoutes(
   // 3. Announcement Manager State, Nodes, Library & Audio Endpoints
   // ==========================================================================
 
-  app.get('/api/announcements/state', (req, res) => {
+  app.get('/api/announcements/state', async (req, res) => {
     const session = requireAnnouncementUser(req, res);
     if (!session) return;
 
@@ -2284,6 +2512,8 @@ export function registerAnnouncementAndUserRoutes(
       session.role === 'admin' || session.allowAllNodes
         ? store.schedules
         : store.schedules.filter((s) => s.targetNodes.some((k) => allowedSet.has(k)));
+
+    const engineStatus = await probeTtsEngineStatus();
 
     const payload: AnnouncementStateResponse = {
       mode: deps.isLiveMode() ? 'live-debian' : 'workbench',
@@ -2312,6 +2542,7 @@ export function registerAnnouncementAndUserRoutes(
       },
       canManageSync: session.role === 'admin',
       canUseCustomNode: session.role === 'admin' || session.allowAllNodes,
+      engineStatus,
     };
 
     res.json(payload);
@@ -2425,9 +2656,172 @@ export function registerAnnouncementAndUserRoutes(
       else store.announcements.unshift(record);
       persistStore();
 
-      res.status(201).json({ announcement: record });
+      res.status(201).json({ announcement: record, engineUsed: processed.engineUsed });
     } catch (err) {
+      if (err instanceof TtsSetupRequiredError) {
+        res.status(400).json({ error: err.message, setupRequired: true });
+        return;
+      }
       res.status(500).json({ error: `TTS generation failed: ${(err as Error).message}` });
+    }
+  });
+
+  // Admin-only 1-Click Piper TTS Engine + Audio Tools + Default Voice Installer (Live Debian 13)
+  app.post('/api/announcements/tts/install-engine', async (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+
+    const steps: string[] = [];
+    const voicesDir = store.piperVoicesDir || getDefaultPiperVoicesDir();
+    const annDir = getAnnouncementsDir();
+
+    if (!deps.isLiveMode()) {
+      const engineStatus = await probeTtsEngineStatus();
+      res.json({
+        ok: true,
+        message: 'Workbench sandbox mode already includes interactive TTS audio synthesis.',
+        steps: ['Workbench preview synthesis active (no Debian packages required).'],
+        engineStatus,
+      });
+      return;
+    }
+
+    try {
+      ensureDir(annDir);
+      ensureDir(voicesDir);
+      try {
+        fs.chmodSync(annDir, 0o755);
+      } catch {
+        // Non-fatal
+      }
+
+      // Step 1: Ensure sox, ffmpeg, espeak-ng, tar, python3-venv are available
+      const needApt: string[] = [];
+      if (!(await findBinary(['/usr/bin/sox', 'sox']))) needApt.push('sox');
+      if (!(await findBinary(['/usr/bin/ffmpeg', 'ffmpeg']))) needApt.push('ffmpeg');
+      if (!(await findBinary(['/usr/bin/espeak-ng', 'espeak-ng']))) needApt.push('espeak-ng');
+      if (needApt.length > 0) {
+        steps.push(`Installing Debian packages: ${needApt.join(', ')}...`);
+        await execFileAsync('apt-get', ['update', '-qq'], {
+          timeout: 90_000,
+          env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
+        }).catch(() => {});
+        await execFileAsync('apt-get', ['install', '-y', '-qq', ...needApt], {
+          timeout: 180_000,
+          env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
+        });
+        steps.push(`Installed ${needApt.join(', ')}.`);
+      }
+
+      // Step 2: Install Piper binary if not already present
+      let piper = await detectPiperRuntime();
+      if (piper.method === 'none') {
+        const archMap: Record<string, string> = {
+          x64: 'x86_64',
+          arm64: 'aarch64',
+          arm: 'armv7l',
+        };
+        const piperArch = archMap[process.arch];
+
+        if (piperArch) {
+          const releaseUrl = `https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_${piperArch}.tar.gz`;
+          const tmpTar = path.join('/tmp', `piper_${piperArch}_${Date.now()}.tar.gz`);
+          try {
+            steps.push(`Downloading official Piper TTS binary (${piperArch})...`);
+            const dl = await fetch(releaseUrl, {
+              redirect: 'follow',
+              signal: AbortSignal.timeout(180_000),
+            });
+            if (!dl.ok) {
+              throw new Error(`HTTP ${dl.status} downloading Piper release tarball`);
+            }
+            const buf = Buffer.from(await dl.arrayBuffer());
+            if (buf.byteLength < 1024 * 100) {
+              throw new Error('Downloaded Piper archive was unexpectedly small.');
+            }
+            fs.writeFileSync(tmpTar, buf);
+            ensureDir('/opt');
+            await execFileAsync('tar', ['-xzf', tmpTar, '-C', '/opt'], { timeout: 60_000 });
+            if (fs.existsSync('/opt/piper/piper')) {
+              fs.chmodSync('/opt/piper/piper', 0o755);
+              const wrapper = `#!/usr/bin/env bash\nexport LD_LIBRARY_PATH="/opt/piper:\${LD_LIBRARY_PATH:-}"\nexec /opt/piper/piper "$@"\n`;
+              fs.writeFileSync('/usr/local/bin/piper', wrapper, { mode: 0o755 });
+              steps.push('Installed Piper TTS into /opt/piper/piper and /usr/local/bin/piper.');
+            }
+          } catch (tarErr) {
+            steps.push(`Official Piper tarball install failed (${(tarErr as Error).message}); trying Python venv fallback...`);
+            await execFileAsync('apt-get', ['install', '-y', '-qq', 'python3-venv', 'python3-pip'], {
+              timeout: 120_000,
+              env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
+            }).catch(() => {});
+            ensureDir('/opt/piper');
+            await execFileAsync('python3', ['-m', 'venv', '/opt/piper/venv'], { timeout: 60_000 });
+            await execFileAsync('/opt/piper/venv/bin/pip', ['install', '--no-cache-dir', 'piper-tts'], {
+              timeout: 240_000,
+            });
+            if (fs.existsSync('/opt/piper/venv/bin/piper')) {
+              const wrapper = `#!/usr/bin/env bash\nexec /opt/piper/venv/bin/piper "$@"\n`;
+              fs.writeFileSync('/usr/local/bin/piper', wrapper, { mode: 0o755 });
+              steps.push('Installed piper-tts into /opt/piper/venv/bin/piper.');
+            }
+          } finally {
+            try {
+              if (fs.existsSync(tmpTar)) fs.unlinkSync(tmpTar);
+            } catch {
+              // Ignore
+            }
+          }
+        }
+        piper = await detectPiperRuntime();
+      } else {
+        steps.push(`Piper TTS already installed at ${piper.commandPath}.`);
+      }
+
+      // Step 3: Download default en_US-lessac-medium voice if no voice models are installed yet
+      if (scanInstalledPiperVoices().length === 0) {
+        const defaultVoice = PIPER_OFFICIAL_CATALOG.find((v) => v.modelName === 'en_US-lessac-medium');
+        if (defaultVoice) {
+          const onnxTarget = resolveSafeChildPath(voicesDir, `${defaultVoice.modelName}.onnx`);
+          const jsonTarget = resolveSafeChildPath(voicesDir, `${defaultVoice.modelName}.onnx.json`);
+          if (onnxTarget && jsonTarget) {
+            steps.push(`Downloading default voice model ${defaultVoice.modelName}...`);
+            const fetchTo = async (urlStr: string, dest: string) => {
+              const r = await fetch(urlStr, { redirect: 'follow', signal: AbortSignal.timeout(180_000) });
+              if (!r.ok) throw new Error(`HTTP ${r.status} downloading ${path.basename(dest)}`);
+              const ab = await r.arrayBuffer();
+              const tmp = `${dest}.${Date.now()}.tmp`;
+              fs.writeFileSync(tmp, Buffer.from(ab));
+              fs.renameSync(tmp, dest);
+            };
+            await fetchTo(defaultVoice.jsonUrl, jsonTarget);
+            await fetchTo(defaultVoice.onnxUrl, onnxTarget);
+            steps.push(`Installed voice model ${defaultVoice.modelName} into ${voicesDir}.`);
+          }
+        }
+      }
+
+      const engineStatus = await probeTtsEngineStatus();
+      deps.appendConsoleLog(
+        'dvswitch-webgui.service',
+        'INFO',
+        `Admin "${admin.username}" ran Piper TTS Engine installer (${engineStatus.piperInstalled ? engineStatus.piperPath : 'espeak-ng fallback'}, ${engineStatus.installedVoicesCount} voice(s)).`
+      );
+      res.json({
+        ok: engineStatus.readyForLiveTts,
+        message: engineStatus.piperInstalled
+          ? `Piper TTS is ready (${engineStatus.installedVoicesCount} voice model(s) installed).`
+          : 'Audio packages installed; espeak-ng fallback is active.',
+        steps,
+        engineStatus,
+      });
+    } catch (err) {
+      const engineStatus = await probeTtsEngineStatus();
+      res.status(500).json({
+        ok: false,
+        error: `Piper TTS installation failed: ${(err as Error).message}`,
+        steps,
+        engineStatus,
+      });
     }
   });
 

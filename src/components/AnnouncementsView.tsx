@@ -123,7 +123,11 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
   const [customToneFile, setCustomToneFile] = useState('');
   const [uploadingTone, setUploadingTone] = useState(false);
   const [creatingAudio, setCreatingAudio] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
   const [lastCreatedAudio, setLastCreatedAudio] = useState<AnnouncementAudioItem | null>(null);
+  const [lastCreatedEngine, setLastCreatedEngine] = useState<string | null>(null);
+  const [installingEngine, setInstallingEngine] = useState(false);
+  const [engineInstallSteps, setEngineInstallSteps] = useState<string[]>([]);
 
   // Tab 2: Broadcast & Library state
   const [broadcastSelectedNodes, setBroadcastSelectedNodes] = useState<string[]>([]);
@@ -342,14 +346,52 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
     }
   };
 
+  const handleInstallTtsEngine = async () => {
+    setInstallingEngine(true);
+    setError(null);
+    setCreateError(null);
+    setEngineInstallSteps(['Installing Piper TTS engine, sox/ffmpeg, and default voice model…']);
+    try {
+      const res = await authFetch('/api/announcements/tts/install-engine', {
+        method: 'POST',
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+        error?: string;
+        steps?: string[];
+      };
+      if (Array.isArray(data.steps) && data.steps.length > 0) {
+        setEngineInstallSteps(data.steps);
+      }
+      if (!res.ok || !data.ok) {
+        const msg = data.error || data.message || 'Piper TTS engine installation failed.';
+        setError(msg);
+        setCreateError(msg);
+        return;
+      }
+      onNotice?.(data.message || 'Piper TTS engine installed and ready.');
+      await loadAll(true);
+    } catch (err) {
+      const msg = (err as Error).message || 'Unable to reach backend to install Piper TTS.';
+      setError(msg);
+      setCreateError(msg);
+    } finally {
+      setInstallingEngine(false);
+    }
+  };
+
   const handleCreateOrUpload = async (e: React.FormEvent) => {
     e.preventDefault();
     setCreatingAudio(true);
     setError(null);
+    setCreateError(null);
     try {
       if (createMode === 'tts') {
         if (!ttsText.trim()) {
-          setError('Enter the announcement script text to synthesize.');
+          const msg = 'Enter the announcement script text to synthesize.';
+          setError(msg);
+          setCreateError(msg);
           return;
         }
         const res = await authFetch('/api/announcements/tts', {
@@ -368,13 +410,17 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
         });
         const data = (await res.json().catch(() => ({}))) as {
           announcement?: AnnouncementAudioItem;
+          engineUsed?: string;
           error?: string;
         };
         if (!res.ok || !data.announcement) {
-          setError(data.error || 'Failed to generate TTS announcement.');
+          const msg = data.error || 'Failed to generate TTS announcement.';
+          setError(msg);
+          setCreateError(msg);
           return;
         }
         setLastCreatedAudio(data.announcement);
+        setLastCreatedEngine(data.engineUsed || null);
         setTtsText('');
         setOutputFilename('');
         setOutputTitle('');
@@ -382,7 +428,9 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
         await loadAll(true);
       } else {
         if (!uploadFile) {
-          setError('Select a .wav or .mp3 audio file to upload.');
+          const msg = 'Select a .wav or .mp3 audio file to upload.';
+          setError(msg);
+          setCreateError(msg);
           return;
         }
         const dataBase64 = await fileToBase64(uploadFile);
@@ -405,10 +453,13 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
           error?: string;
         };
         if (!res.ok || !data.announcement) {
-          setError(data.error || 'Failed to process uploaded audio.');
+          const msg = data.error || 'Failed to process uploaded audio.';
+          setError(msg);
+          setCreateError(msg);
           return;
         }
         setLastCreatedAudio(data.announcement);
+        setLastCreatedEngine('Uploaded Audio');
         setUploadFile(null);
         setOutputFilename('');
         setOutputTitle('');
@@ -416,7 +467,9 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
         await loadAll(true);
       }
     } catch (err) {
-      setError((err as Error).message || 'Unexpected error saving announcement.');
+      const msg = (err as Error).message || 'Unexpected error saving announcement.';
+      setError(msg);
+      setCreateError(msg);
     } finally {
       setCreatingAudio(false);
     }
@@ -1069,6 +1122,68 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
          ==================================================================== */}
       {activeTab === 'create' && (
         <form onSubmit={(e) => void handleCreateOrUpload(e)} className="space-y-5">
+          {/* Live Debian TTS Engine Readiness Banner */}
+          {createMode === 'tts' &&
+            stateData?.engineStatus?.isLiveMode &&
+            (!stateData.engineStatus.piperInstalled ||
+              stateData.engineStatus.installedVoicesCount === 0 ||
+              (!stateData.engineStatus.soxInstalled && !stateData.engineStatus.ffmpegInstalled)) && (
+              <div className="rounded-md border border-[#F59E0B]/40 bg-[#231B0E] p-4 space-y-2.5 text-xs text-[#FDE68A]">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#F59E0B]" />
+                    <div className="space-y-1">
+                      <div className="font-semibold text-[#FEF3C7]">
+                        {!stateData.engineStatus.piperInstalled
+                          ? 'Piper TTS Engine Is Not Installed on This Server Yet'
+                          : stateData.engineStatus.installedVoicesCount === 0
+                          ? 'No Piper Voice Model Installed Yet'
+                          : 'Audio Conversion Tools (sox / ffmpeg) Recommended'}
+                      </div>
+                      <p className="text-[11px] text-[#FDE68A]/90">
+                        Piper: <strong>{stateData.engineStatus.piperInstalled ? stateData.engineStatus.piperPath : 'Not Found'}</strong> ·
+                        Voices: <strong>{stateData.engineStatus.installedVoicesCount}</strong> ·
+                        sox: <strong>{stateData.engineStatus.soxInstalled ? 'OK' : 'Missing'}</strong> ·
+                        ffmpeg: <strong>{stateData.engineStatus.ffmpegInstalled ? 'OK' : 'Missing'}</strong> ·
+                        espeak-ng fallback: <strong>{stateData.engineStatus.espeakInstalled ? 'Available' : 'Not Installed'}</strong>
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {role === 'admin' && (
+                      <button
+                        type="button"
+                        disabled={installingEngine}
+                        onClick={() => void handleInstallTtsEngine()}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-[#F59E0B] px-3 py-1.5 text-xs font-semibold text-[#0B0F14] hover:bg-[#D97706] disabled:opacity-50 cursor-pointer"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>
+                          {installingEngine
+                            ? 'Installing Piper TTS…'
+                            : 'Install Piper TTS + Default Voice'}
+                        </span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('voices')}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/50 bg-[#0B0F14] px-3 py-1.5 text-xs font-medium text-[#FEF3C7] hover:border-[#F59E0B] cursor-pointer"
+                    >
+                      <span>Open Voice Manager</span>
+                    </button>
+                  </div>
+                </div>
+                {engineInstallSteps.length > 0 && (
+                  <div className="rounded border border-[#F59E0B]/20 bg-[#0B0F14] px-3 py-2 font-mono text-[11px] text-[#CBD5E1] space-y-0.5">
+                    {engineInstallSteps.map((line, i) => (
+                      <div key={i}>{line}</div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
           {/* Source Selector */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <button
@@ -1333,9 +1448,15 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                 Format: 8000 Hz · Mono · 16-bit PCM .wav + .ulaw
               </div>
 
+              {createError && (
+                <div className="rounded-md border border-[#EF4444]/40 bg-[#2A1418] px-3 py-2 text-[11px] text-[#FCA5A5]">
+                  {createError}
+                </div>
+              )}
+
               <button
                 type="submit"
-                disabled={creatingAudio}
+                disabled={creatingAudio || installingEngine}
                 className="flex w-full items-center justify-center gap-2 rounded-md bg-[#0284C7] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
               >
                 <Save className="h-3.5 w-3.5" />
@@ -1356,6 +1477,11 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                 Saved <span className="font-mono font-semibold text-[#EEF2F6]">{lastCreatedAudio.filename}.wav</span>{' '}
                 &amp; <span className="font-mono">{lastCreatedAudio.filename}.ulaw</span> ({lastCreatedAudio.durationSec}s ·{' '}
                 {formatBytes(lastCreatedAudio.sizeBytes)})
+                {lastCreatedEngine && (
+                  <span className="ml-2 font-mono text-[11px] text-[#A7F3D0]">
+                    via {lastCreatedEngine}
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-2">
                 <button
