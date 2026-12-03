@@ -8925,6 +8925,7 @@ async function startServer() {
     const body = req.body as {
       groupName?: string;
       linkType?: 'asl-hub' | 'direct-usrp';
+      linkAslNode?: string;
       linkPublicAslNode?: string;
       legs?: Array<{
         mode?: string;
@@ -8952,17 +8953,28 @@ async function startServer() {
       return;
     }
 
+    const targetAslNode = String(body?.linkAslNode ?? body?.linkPublicAslNode ?? '')
+      .replace(/\D/g, '')
+      .slice(0, 7);
     const linkType: 'asl-hub' | 'direct-usrp' =
-      body?.linkType === 'direct-usrp' && validLegs.length === 2 ? 'direct-usrp' : 'asl-hub';
+      !targetAslNode && body?.linkType === 'direct-usrp' && validLegs.length === 2
+        ? 'direct-usrp'
+        : 'asl-hub';
+    const existingLocalAslNumbers = new Set(
+      getAllStarNodes(state.allstar)
+        .map((n) => n.nodeNumber.replace(/\D/g, '').trim())
+        .filter(Boolean)
+    );
+    const targetIsLocalAslNode = Boolean(targetAslNode && existingLocalAslNumbers.has(targetAslNode));
     const groupId = `xmode-${Date.now().toString(36)}`;
-    const modeListLabel = validLegs.map((l) => String(l.mode).toUpperCase()).join(' ↔ ');
+    const modeListLabel = [
+      ...validLegs.map((l) => String(l.mode).toUpperCase()),
+      ...(targetAslNode ? [`ASL ${targetAslNode}`] : []),
+    ].join(' ↔ ');
     const groupName =
       typeof body?.groupName === 'string' && body.groupName.trim()
         ? body.groupName.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 48)
         : `Cross-Mode ${modeListLabel}`;
-    const publicLinkNode = String(body?.linkPublicAslNode ?? '')
-      .replace(/\D/g, '')
-      .slice(0, 7);
 
     const modePortDefaults: Record<
       DigitalMode,
@@ -9080,10 +9092,14 @@ async function startServer() {
       } else {
         const nextPrivateNode = suggestNextPrivateAslNode(state.allstar, state.bridges, 1001, 1899);
         aslNodeNumber = nextPrivateNode;
-        if (i === 0) {
+        if (targetIsLocalAslNode && targetAslNode) {
+          // Local ASL node acts directly as the conference hub for all digital legs
+          hubNodeNumber = targetAslNode;
+          startupMacro = `*73${targetAslNode}`;
+        } else if (i === 0) {
           hubNodeNumber = nextPrivateNode;
-          if (publicLinkNode) {
-            startupMacro = `*73${publicLinkNode}`;
+          if (targetAslNode) {
+            startupMacro = `*73${targetAslNode}`;
           }
         } else {
           startupMacro = `*73${hubNodeNumber}`;
@@ -9259,11 +9275,11 @@ async function startServer() {
           // startup_macro will also link automatically on Asterisk startup
         }
       }
-      if (publicLinkNode) {
+      if (targetAslNode && !targetIsLocalAslNode) {
         try {
           await execFileAsync(
             'asterisk',
-            ['-rx', `rpt cmd ${hubNodeNumber} ilink 13 ${publicLinkNode}`],
+            ['-rx', `rpt cmd ${hubNodeNumber} ilink 13 ${targetAslNode}`],
             { timeout: 6000 }
           );
         } catch {
@@ -9278,7 +9294,7 @@ async function startServer() {
       `Created multi-mode cross-bridge "${groupName}" (${modeListLabel}, ${
         linkType === 'direct-usrp'
           ? `Direct USRP ${directPair?.usrpTxPort}/${directPair?.usrpRxPort}`
-          : `ASL3 Hub Node ${hubNodeNumber}`
+          : `ASL3 Hub Node ${hubNodeNumber}${targetAslNode && !targetIsLocalAslNode ? ` → Remote ASL ${targetAslNode}` : ''}`
       })`
     );
     persistState();
@@ -9289,6 +9305,7 @@ async function startServer() {
       groupName,
       linkType,
       hubNodeNumber: hubNodeNumber || null,
+      linkedAslNode: targetAslNode || null,
       bridges: createdBridges,
       createdNodes,
       startedUnits,

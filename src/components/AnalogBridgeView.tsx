@@ -270,7 +270,9 @@ export function AnalogBridgeView({
   const [crossSelectedModes, setCrossSelectedModes] = useState<DigitalMode[]>(['DMR', 'YSF']);
   const [crossGroupName, setCrossGroupName] = useState('');
   const [crossLinkType, setCrossLinkType] = useState<'asl-hub' | 'direct-usrp'>('asl-hub');
-  const [crossPublicAslNode, setCrossPublicAslNode] = useState('');
+  const [crossBridgeToAsl, setCrossBridgeToAsl] = useState(false);
+  const [crossAslNodeSelection, setCrossAslNodeSelection] = useState('');
+  const [crossCustomAslNode, setCrossCustomAslNode] = useState('');
   const [crossLegDrafts, setCrossLegDrafts] = useState<Record<DigitalMode, CrossModeLegDraft>>(() => {
     const bmPass = station.brandmeisterPassword?.trim() || 'passw0rd';
     return {
@@ -1417,7 +1419,16 @@ export function AnalogBridgeView({
     setCrossSelectedModes(initialModes);
     setCrossGroupName('');
     setCrossLinkType(localAslEnabled ? 'asl-hub' : 'direct-usrp');
-    setCrossPublicAslNode('');
+    setCrossBridgeToAsl(false);
+    const configuredNodes = localAslNodes.filter((n) => {
+      const num = Number(n.nodeNumber.replace(/\D/g, ''));
+      return Number.isInteger(num) && num > 0;
+    });
+    const preferredNode =
+      configuredNodes.find((n) => Number(n.nodeNumber.replace(/\D/g, '')) >= 2000) ??
+      configuredNodes[0];
+    setCrossAslNodeSelection(preferredNode ? preferredNode.nodeNumber.replace(/\D/g, '') : '__custom__');
+    setCrossCustomAslNode('');
     setCrossModeError(null);
     setCrossLegDrafts((prev) => ({
       ...prev,
@@ -1452,6 +1463,17 @@ export function AnalogBridgeView({
     });
   };
 
+  const toggleCrossBridgeToAsl = () => {
+    setCrossModeError(null);
+    setCrossBridgeToAsl((prev) => {
+      const next = !prev;
+      if (next) {
+        setCrossLinkType('asl-hub');
+      }
+      return next;
+    });
+  };
+
   const updateCrossLegDraft = (mode: DigitalMode, patch: Partial<CrossModeLegDraft>) => {
     setCrossLegDrafts((prev) => ({
       ...prev,
@@ -1462,13 +1484,23 @@ export function AnalogBridgeView({
     }));
   };
 
+  const resolvedCrossAslNode = crossBridgeToAsl
+    ? (crossAslNodeSelection === '__custom__' ? crossCustomAslNode : crossAslNodeSelection)
+        .replace(/\D/g, '')
+        .trim()
+    : '';
+
   const handleSubmitCrossMode = async (e: React.FormEvent) => {
     e.preventDefault();
     if (crossSelectedModes.length < 2) {
       setCrossModeError('Select at least 2 digital modes to bridge together.');
       return;
     }
-    if (crossLinkType === 'direct-usrp' && crossSelectedModes.length !== 2) {
+    if (crossBridgeToAsl && !resolvedCrossAslNode) {
+      setCrossModeError('Select a configured AllStarLink node or enter a target ASL node number.');
+      return;
+    }
+    if (!crossBridgeToAsl && crossLinkType === 'direct-usrp' && crossSelectedModes.length !== 2) {
       setCrossModeError(
         'Direct USRP Loopback links exactly 2 digital modes. Switch to Local ASL3 Conference Hub to bridge 3 or more modes.'
       );
@@ -1478,11 +1510,13 @@ export function AnalogBridgeView({
     setCreatingCrossMode(true);
     setCrossModeError(null);
     try {
+      const effectiveLinkType: 'asl-hub' | 'direct-usrp' = crossBridgeToAsl
+        ? 'asl-hub'
+        : crossLinkType;
       const payload = {
         groupName: crossGroupName.trim() || undefined,
-        linkType: crossLinkType,
-        linkPublicAslNode:
-          crossLinkType === 'asl-hub' ? crossPublicAslNode.replace(/\D/g, '').trim() || undefined : undefined,
+        linkType: effectiveLinkType,
+        linkAslNode: resolvedCrossAslNode || undefined,
         legs: crossSelectedModes.map((mode) => {
           const leg = crossLegDrafts[mode];
           const defaults = MODE_PORT_DEFAULTS[mode];
@@ -1531,15 +1565,25 @@ export function AnalogBridgeView({
   const renderCrossModeModal = () => {
     if (!showCrossModeModal) return null;
 
+    const summaryEndpoints = [
+      ...crossSelectedModes,
+      ...(resolvedCrossAslNode ? [`ASL ${resolvedCrossAslNode}`] : crossBridgeToAsl ? ['ASL'] : []),
+    ];
     const autoGroupLabel =
       crossSelectedModes.length >= 2
-        ? `Cross-Mode ${crossSelectedModes.join(' ↔ ')}`
+        ? `Cross-Mode ${summaryEndpoints.join(' ↔ ')}`
         : 'Cross-Mode Bridge';
 
-    const publicAslNodeCandidates = localAslNodes.filter((n) => {
+    const configuredAslNodeCandidates = localAslNodes.filter((n) => {
       const num = Number(n.nodeNumber.replace(/\D/g, ''));
-      return Number.isInteger(num) && num >= 2000;
+      return Number.isInteger(num) && num > 0;
     });
+    const isTargetLocalAslNode = Boolean(
+      resolvedCrossAslNode &&
+        configuredAslNodeCandidates.some(
+          (n) => n.nodeNumber.replace(/\D/g, '').trim() === resolvedCrossAslNode
+        )
+    );
 
     return (
       <div
@@ -1581,19 +1625,19 @@ export function AnalogBridgeView({
               </div>
             )}
 
-            {/* Step 1: Select Digital Modes */}
+            {/* Step 1: Select Digital Modes & Optional ASL Node */}
             <div className="rounded-md border border-[#222B38] bg-[#0B0F14] p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <div className="text-xs font-semibold text-[#EEF2F6]">
-                    Step 1 — Pick Digital Modes to Bridge Together
+                    Step 1 — Pick Digital Modes &amp; AllStarLink Node to Bridge Together
                   </div>
                   <div className="text-[11px] text-[#94A3B8]">
-                    Choose 2 or more modes. Each mode gets its own dedicated Analog_Bridge leg with automatic conflict-free TLV, USRP, and vocoder ports.
+                    Choose 2 or more digital modes, and optionally include an AllStarLink (ASL) node in the bridge.
                   </div>
                 </div>
                 <span className="font-mono text-[11px] text-[#38BDF8]">
-                  {crossSelectedModes.length} selected
+                  {crossSelectedModes.length} digital{crossBridgeToAsl ? ' + ASL' : ''}
                 </span>
               </div>
 
@@ -1627,13 +1671,42 @@ export function AnalogBridgeView({
                     </button>
                   );
                 })}
+
+                <button
+                  type="button"
+                  onClick={toggleCrossBridgeToAsl}
+                  className={`flex items-center justify-between rounded-md border px-3 py-2.5 text-left transition-colors cursor-pointer sm:col-span-3 ${
+                    crossBridgeToAsl
+                      ? 'border-[#22C55E] bg-[#0D2118] text-[#EEF2F6]'
+                      : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:border-[#334155] hover:text-[#CBD5E1]'
+                  }`}
+                >
+                  <div>
+                    <div className="font-mono text-xs font-semibold">
+                      AllStarLink (ASL) Node
+                      {resolvedCrossAslNode ? ` · Node ${resolvedCrossAslNode}` : ''}
+                    </div>
+                    <div className="text-[11px] text-[#94A3B8]">
+                      Bridge all selected digital modes directly to a local or remote AllStarLink node
+                    </div>
+                  </div>
+                  <span
+                    className={`flex h-4 w-4 items-center justify-center rounded border ${
+                      crossBridgeToAsl
+                        ? 'border-[#22C55E] bg-[#22C55E] text-[#0B0F14]'
+                        : 'border-[#334155] bg-[#0B0F14]'
+                    }`}
+                  >
+                    {crossBridgeToAsl && <Check className="h-3 w-3 stroke-[3]" />}
+                  </span>
+                </button>
               </div>
             </div>
 
             {/* Step 2: Cross-Mode Linking Architecture */}
             <div className="rounded-md border border-[#222B38] bg-[#0B0F14] p-4 space-y-3">
               <div className="text-xs font-semibold text-[#EEF2F6]">
-                Step 2 — Group Name &amp; Inter-Mode Audio Linking
+                Step 2 — Group Name, ASL Node Target &amp; Inter-Mode Audio Linking
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
@@ -1651,64 +1724,110 @@ export function AnalogBridgeView({
                 <div>
                   <label className="block text-[11px] text-[#94A3B8]">Audio Linking Method</label>
                   <select
-                    value={crossLinkType}
+                    value={crossBridgeToAsl ? 'asl-hub' : crossLinkType}
                     onChange={(e) =>
                       setCrossLinkType(e.target.value as 'asl-hub' | 'direct-usrp')
                     }
                     className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                   >
                     <option value="asl-hub">
-                      Local ASL3 Conference Hub (2–6 modes · auto *73 link)
+                      Local ASL3 Conference Hub (2–6 modes + ASL · auto *73 link)
                     </option>
-                    <option value="direct-usrp" disabled={crossSelectedModes.length !== 2}>
-                      Direct USRP Loopback (2 modes only · no Asterisk required)
+                    <option
+                      value="direct-usrp"
+                      disabled={crossSelectedModes.length !== 2 || crossBridgeToAsl}
+                    >
+                      Direct USRP Loopback (2 digital modes only · no ASL node)
                     </option>
                   </select>
                 </div>
               </div>
 
-              {crossLinkType === 'asl-hub' && (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 pt-1">
-                  <div>
-                    <label className="block text-[11px] text-[#94A3B8]">
-                      Also Link Public ASL Node # (Optional)
-                    </label>
-                    {publicAslNodeCandidates.length > 0 ? (
+              {crossBridgeToAsl && (
+                <div className="rounded-md border border-[#22C55E]/35 bg-[#0D1A15] p-3.5 space-y-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="block text-[11px] text-[#86EFAC]">
+                        Target AllStarLink (ASL) Node
+                      </label>
                       <select
-                        value={crossPublicAslNode}
-                        onChange={(e) => setCrossPublicAslNode(e.target.value)}
-                        className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                        value={crossAslNodeSelection}
+                        onChange={(e) => {
+                          setCrossAslNodeSelection(e.target.value);
+                          setCrossModeError(null);
+                        }}
+                        className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#22C55E] focus:outline-none"
                       >
-                        <option value="">None (Digital modes bridged privately)</option>
-                        {publicAslNodeCandidates.map((n) => (
-                          <option key={n.nodeNumber} value={n.nodeNumber}>
-                            Node {n.nodeNumber}
-                            {n.label ? ` — ${n.label}` : ''}
-                          </option>
-                        ))}
+                        {configuredAslNodeCandidates.map((n) => {
+                          const clean = n.nodeNumber.replace(/\D/g, '').trim();
+                          const isPublic = Number(clean) >= 2000;
+                          return (
+                            <option key={n.id} value={clean}>
+                              Node {clean} ({isPublic ? 'Public' : 'Private'} · {n.rxChannel})
+                              {n.label ? ` — ${n.label}` : ''}
+                            </option>
+                          );
+                        })}
+                        <option value="__custom__">Enter Custom / Remote ASL Node #…</option>
                       </select>
+                    </div>
+
+                    {crossAslNodeSelection === '__custom__' ? (
+                      <div>
+                        <label className="block text-[11px] text-[#86EFAC]">
+                          Custom / Remote ASL Node #
+                        </label>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          value={crossCustomAslNode}
+                          onChange={(e) => {
+                            setCrossCustomAslNode(e.target.value.replace(/\D/g, '').slice(0, 7));
+                            setCrossModeError(null);
+                          }}
+                          placeholder="e.g. 20803 or 2061"
+                          className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#22C55E] focus:outline-none"
+                        />
+                      </div>
                     ) : (
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        value={crossPublicAslNode}
-                        onChange={(e) =>
-                          setCrossPublicAslNode(e.target.value.replace(/\D/g, '').slice(0, 7))
-                        }
-                        placeholder="e.g. 54321 (leave blank for digital-only)"
-                        className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                      />
+                      <div className="flex items-end">
+                        <div className="w-full rounded-md border border-[#1E2734] bg-[#0B0F14] px-3 py-2 text-[11px] text-[#94A3B8]">
+                          Local ASL node{' '}
+                          <span className="font-mono text-[#86EFAC]">{resolvedCrossAslNode}</span>{' '}
+                          will act as the conference hub — every digital mode leg connects directly to it via{' '}
+                          <span className="font-mono text-[#38BDF8]">*73{resolvedCrossAslNode}</span>.
+                        </div>
+                      </div>
                     )}
                   </div>
-                  <div className="flex items-end">
-                    <div className="w-full rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2 text-[11px] text-[#94A3B8]">
-                      Creates one private USRP ASL node per mode and automatically connects all spoke modes to the hub leg via permanent transceive (<span className="font-mono text-[#38BDF8]">*73</span>).
+
+                  {crossAslNodeSelection === '__custom__' && resolvedCrossAslNode && (
+                    <div className="text-[11px] text-[#94A3B8]">
+                      {isTargetLocalAslNode ? (
+                        <>
+                          Local ASL node{' '}
+                          <span className="font-mono text-[#86EFAC]">{resolvedCrossAslNode}</span>{' '}
+                          will act as the conference hub for all selected digital modes (<span className="font-mono text-[#38BDF8]">*73{resolvedCrossAslNode}</span>).
+                        </>
+                      ) : (
+                        <>
+                          Leg 1&apos;s private ASL hub links out to remote ASL node{' '}
+                          <span className="font-mono text-[#86EFAC]">{resolvedCrossAslNode}</span>{' '}
+                          via <span className="font-mono text-[#38BDF8]">*73{resolvedCrossAslNode}</span> while all other digital legs link to the hub.
+                        </>
+                      )}
                     </div>
-                  </div>
+                  )}
                 </div>
               )}
 
-              {crossLinkType === 'direct-usrp' && (
+              {!crossBridgeToAsl && crossLinkType === 'asl-hub' && (
+                <div className="rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2 text-[11px] text-[#94A3B8]">
+                  Creates one private USRP ASL node per digital mode and automatically connects all spoke modes to the hub leg via permanent transceive (<span className="font-mono text-[#38BDF8]">*73</span>). Toggle <span className="text-[#CBD5E1]">AllStarLink (ASL) Node</span> in Step 1 if you also want to bridge into an ASL node.
+                </div>
+              )}
+
+              {!crossBridgeToAsl && crossLinkType === 'direct-usrp' && (
                 <div className="rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2 text-[11px] text-[#94A3B8]">
                   Crosses USRP TX/RX UDP ports directly between{' '}
                   <span className="font-mono text-[#38BDF8]">{crossSelectedModes[0]}</span> and{' '}
@@ -1971,7 +2090,7 @@ export function AnalogBridgeView({
                 <span>
                   {creatingCrossMode
                     ? 'Creating Cross-Mode Bridge…'
-                    : `Create ${crossSelectedModes.length}-Mode Bridge (${crossSelectedModes.join(' ↔ ') || 'Pick 2+'})`}
+                    : `Create Cross-Mode Bridge (${summaryEndpoints.join(' ↔ ') || 'Pick 2+'})`}
                 </span>
               </button>
             </div>
