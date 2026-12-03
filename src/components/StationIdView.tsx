@@ -16,6 +16,7 @@ import type {
   ZipLookupResult,
 } from '../types/dvswitch';
 import { authFetch } from '../lib/auth';
+import { formatConsoleTitle } from '../lib/consoleTitle';
 
 interface StationIdViewProps {
   station: StationIdentity;
@@ -47,6 +48,7 @@ export function StationIdView({
 }: StationIdViewProps) {
   const [draft, setDraft] = useState<StationIdentity>({
     ...station,
+    clubName: station.clubName ?? '',
     nxdnId: station.nxdnId ?? '',
     ysfSuffix: station.ysfSuffix ?? 'RPT',
     zipCode: station.zipCode ?? '',
@@ -77,6 +79,7 @@ export function StationIdView({
   useEffect(() => {
     setDraft({
       ...station,
+      clubName: station.clubName ?? '',
       nxdnId: station.nxdnId ?? '',
       ysfSuffix: station.ysfSuffix ?? 'RPT',
       zipCode: station.zipCode ?? '',
@@ -87,6 +90,7 @@ export function StationIdView({
 
   const isDirty = useMemo(
     () =>
+      (draft.clubName ?? '') !== (station.clubName ?? '') ||
       draft.callsign !== station.callsign ||
       draft.dmrId !== station.dmrId ||
       (draft.nxdnId ?? '') !== (station.nxdnId ?? '') ||
@@ -101,6 +105,7 @@ export function StationIdView({
     [draft, station]
   );
 
+  const previewConsoleTitle = formatConsoleTitle(draft.clubName);
   const cleanCallsign = draft.callsign.trim().toUpperCase() || 'N0CALL';
   const cleanYsfSuffix = (draft.ysfSuffix ?? '').trim().toUpperCase();
   const computedYsfCallsign = cleanYsfSuffix
@@ -254,6 +259,7 @@ export function StationIdView({
     try {
       await onSaveStation({
         ...draft,
+        clubName: (draft.clubName ?? '').trim().slice(0, 48),
         callsign: draft.callsign.trim().toUpperCase(),
         dmrId: draft.dmrId.replace(/\D/g, ''),
         nxdnId: (draft.nxdnId ?? '').replace(/\D/g, ''),
@@ -272,6 +278,7 @@ export function StationIdView({
   const handleRevert = () => {
     setDraft({
       ...station,
+      clubName: station.clubName ?? '',
       nxdnId: station.nxdnId ?? '',
       ysfSuffix: station.ysfSuffix ?? 'RPT',
       zipCode: station.zipCode ?? '',
@@ -390,6 +397,41 @@ export function StationIdView({
             <span>{formError}</span>
           </div>
         )}
+
+        {/* Console Identification: Club / Group Name */}
+        <div className="rounded-md border border-[#1E2734] bg-[#0D1219] p-4">
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-3 md:items-end">
+            <div className="md:col-span-2">
+              <label htmlFor="station-club-name" className="block text-xs text-[#94A3B8]">
+                Club / Group Name{' '}
+                <span className="text-[#64748B]">(Optional — Console &amp; Browser Tab Title)</span>
+              </label>
+              <input
+                id="station-club-name"
+                type="text"
+                value={draft.clubName ?? ''}
+                onChange={(e) => {
+                  setSavedFeedback(false);
+                  setDraft({ ...draft, clubName: e.target.value.slice(0, 48) });
+                }}
+                placeholder="e.g. GTARC"
+                maxLength={48}
+                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              />
+              <p className="mt-1 text-[11px] text-[#64748B]">
+                Identifies this console in your browser tab, login screen, and navigation header. Leave blank for the default DVSwitch Console title.
+              </p>
+            </div>
+            <div className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3.5 py-2.5">
+              <div className="text-[10px] uppercase tracking-wider text-[#64748B]">
+                Browser Tab Preview
+              </div>
+              <div className="mt-1 truncate font-mono text-xs font-semibold text-[#38BDF8]">
+                {previewConsoleTitle}
+              </div>
+            </div>
+          </div>
+        </div>
 
         {/* Row 1: Callsign (with RadioID Auto-Lookup) + Digital IDs & Suffixes */}
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-6">
@@ -700,6 +742,9 @@ export function StationIdView({
 
         {/* Summary Strip */}
         <div className="flex flex-wrap items-center gap-x-6 gap-y-1.5 rounded-md border border-[#1E2734] bg-[#0B0F14] px-4 py-2.5 font-mono text-xs tabular-nums">
+          <span className="text-[#94A3B8]">
+            Console: <strong className="text-[#38BDF8]">{previewConsoleTitle}</strong>
+          </span>
           <span className="text-[#94A3B8]">
             Station: <strong className="text-[#EEF2F6]">{cleanCallsign}</strong>
           </span>

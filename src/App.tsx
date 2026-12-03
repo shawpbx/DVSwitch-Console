@@ -53,6 +53,7 @@ import { YsfReflectorView } from './components/YsfReflectorView';
 import { InstallerView } from './components/InstallerView';
 import { ServicesLogsView } from './components/ServicesLogsView';
 import { StationIdView } from './components/StationIdView';
+import { formatConsoleTitle } from './lib/consoleTitle';
 import { ConfigFilesView } from './components/ConfigFilesView';
 import { LoginView } from './components/LoginView';
 import { AnnouncementsView } from './components/AnnouncementsView';
@@ -483,6 +484,7 @@ export default function App() {
       allowedNodes: result.allowedNodes,
       allowAllNodes: result.allowAllNodes,
       stationConfigured: result.stationConfigured,
+      clubName: prev?.clubName ?? '',
     }));
     if (result.role === 'announcement_manager') {
       setActiveTab('announcements');
@@ -538,7 +540,9 @@ export default function App() {
     const wasUnconfigured = !snapshot?.station.configured;
     const updated = (await res.json()) as StationIdentity;
     setSnapshot((prev) => (prev ? { ...prev, station: updated } : prev));
-    setAuthStatus((prev) => (prev ? { ...prev, stationConfigured: true } : prev));
+    setAuthStatus((prev) =>
+      prev ? { ...prev, stationConfigured: true, clubName: updated.clubName ?? '' } : prev
+    );
     if (wasUnconfigured) {
       setOnboardingInstallerStep(true);
     }
@@ -1141,6 +1145,13 @@ export default function App() {
   const activeStreamCount = streams.filter((s) => s.state !== 'idle').length;
   const runningServices =
     snapshot?.services.filter((s) => s.status === 'running').length ?? 0;
+  const consoleTitle = formatConsoleTitle(
+    snapshot?.station.clubName ?? authStatus?.clubName
+  );
+
+  useEffect(() => {
+    document.title = consoleTitle;
+  }, [consoleTitle]);
 
   if (authLoading) {
     return (
@@ -1176,6 +1187,7 @@ export default function App() {
       <LoginView
         needsSetup={authStatus.needsSetup}
         envManaged={authStatus.envManaged}
+        consoleTitle={consoleTitle}
         onAuthenticated={handleAuthenticated}
       />
     );
@@ -1188,7 +1200,7 @@ export default function App() {
         <header className="flex h-14 items-center justify-between gap-4 border-b border-[#222B38] bg-[#0E131A] px-6 shrink-0">
           <div className="flex items-center gap-2 text-sm min-w-0">
             <span className="font-display font-bold text-[#EEF2F6] whitespace-nowrap">
-              DVSwitch Console
+              {consoleTitle}
             </span>
             <span className="text-[#475569]">/</span>
             <span className="font-medium text-[#38BDF8] truncate">
@@ -1231,7 +1243,7 @@ export default function App() {
         <header className="flex h-14 items-center justify-between gap-4 border-b border-[#222B38] bg-[#0E131A] px-6 shrink-0">
           <div className="flex items-center gap-2 text-sm min-w-0">
             <span className="font-display font-bold text-[#EEF2F6] whitespace-nowrap">
-              DVSwitch Console
+              {consoleTitle}
             </span>
             <span className="text-[#475569]">/</span>
             <span className="font-medium text-[#38BDF8] truncate">
@@ -1289,8 +1301,11 @@ export default function App() {
       {/* Desktop Sidebar Navigation (252px) */}
       <aside className="hidden lg:flex lg:w-[252px] lg:shrink-0 lg:flex-col border-r border-[#222B38] bg-[#0E131A]">
         <div className="flex h-14 items-center px-5 border-b border-[#222B38]">
-          <span className="font-display text-base font-bold tracking-tight text-[#EEF2F6] whitespace-nowrap">
-            DVSwitch Console
+          <span
+            title={consoleTitle}
+            className="font-display text-base font-bold tracking-tight text-[#EEF2F6] truncate"
+          >
+            {consoleTitle}
           </span>
         </div>
 
@@ -1551,8 +1566,11 @@ export default function App() {
           />
           <aside className="relative z-50 flex w-64 flex-col bg-[#0E131A] border-r border-[#222B38]">
             <div className="flex h-14 items-center justify-between px-5 border-b border-[#222B38]">
-              <span className="font-display text-base font-bold text-[#EEF2F6]">
-                DVSwitch Console
+              <span
+                title={consoleTitle}
+                className="font-display text-base font-bold text-[#EEF2F6] truncate"
+              >
+                {consoleTitle}
               </span>
               <button
                 type="button"

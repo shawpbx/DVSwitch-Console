@@ -9,6 +9,7 @@ export type ServiceStatus = 'running' | 'stopped' | 'restarting' | 'error';
 export type StreamState = 'idle' | 'rx' | 'tx' | 'transcoding';
 
 export interface StationIdentity {
+  clubName?: string;
   callsign: string;
   dmrId: string;
   nxdnId?: string;
@@ -47,6 +48,7 @@ export interface AuthStatusResponse {
   allowedNodes: string[];
   allowAllNodes: boolean;
   stationConfigured: boolean;
+  clubName?: string;
 }
 
 export interface CallsignRadioIdEntry {

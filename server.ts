@@ -5474,6 +5474,7 @@ async function startServer() {
       allowedNodes: session?.allowedNodes ?? [],
       allowAllNodes: session?.allowAllNodes ?? false,
       stationConfigured: session ? isStationConfigured(state.station) : false,
+      clubName: state.station.clubName ?? '',
     };
     res.json(payload);
   });
@@ -9023,6 +9024,10 @@ async function startServer() {
 
     const next: StationIdentity = {
       ...state.station,
+      clubName:
+        typeof body.clubName === 'string'
+          ? body.clubName.replace(/[\r\n\t\0]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 48)
+          : state.station.clubName ?? '',
       callsign: nextCallsign,
       dmrId: nextDmrId,
       nxdnId:

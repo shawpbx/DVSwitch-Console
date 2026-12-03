@@ -6,6 +6,7 @@ import { setAuthToken } from '../lib/auth';
 interface LoginViewProps {
   needsSetup: boolean;
   envManaged: boolean;
+  consoleTitle?: string;
   onAuthenticated: (result: {
     username: string;
     role: ConsoleUserRole;
@@ -18,6 +19,7 @@ interface LoginViewProps {
 export function LoginView({
   needsSetup,
   envManaged,
+  consoleTitle = 'DVSwitch Console',
   onAuthenticated,
 }: LoginViewProps) {
   const [username, setUsername] = useState('admin');
@@ -103,7 +105,7 @@ export function LoginView({
           </div>
           <div>
             <h1 className="font-display text-lg font-bold tracking-tight text-[#EEF2F6]">
-              DVSwitch Console
+              {consoleTitle}
             </h1>
             <p className="font-mono text-xs text-[#94A3B8]">
               Digital Voice Bridge &amp; AllStarLink 3 Controller
