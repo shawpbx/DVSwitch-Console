@@ -1,11 +1,18 @@
 import { useState } from 'react';
 import { Eye, EyeOff, KeyRound, Lock, Radio, ShieldCheck, UserPlus } from 'lucide-react';
+import type { ConsoleUserRole } from '../types/dvswitch';
 import { setAuthToken } from '../lib/auth';
 
 interface LoginViewProps {
   needsSetup: boolean;
   envManaged: boolean;
-  onAuthenticated: (result: { username: string; stationConfigured: boolean }) => void;
+  onAuthenticated: (result: {
+    username: string;
+    role: ConsoleUserRole;
+    allowedNodes: string[];
+    allowAllNodes: boolean;
+    stationConfigured: boolean;
+  }) => void;
 }
 
 export function LoginView({
@@ -57,6 +64,9 @@ export function LoginView({
       const body = (await res.json().catch(() => ({}))) as {
         token?: string;
         username?: string;
+        role?: ConsoleUserRole;
+        allowedNodes?: string[];
+        allowAllNodes?: boolean;
         stationConfigured?: boolean;
         error?: string;
       };
@@ -71,6 +81,9 @@ export function LoginView({
       setConfirmPassword('');
       onAuthenticated({
         username: body.username ?? cleanUser,
+        role: body.role === 'announcement_manager' ? 'announcement_manager' : 'admin',
+        allowedNodes: Array.isArray(body.allowedNodes) ? body.allowedNodes : [],
+        allowAllNodes: Boolean(body.allowAllNodes),
         stationConfigured: Boolean(body.stationConfigured),
       });
     } catch {
@@ -122,7 +135,7 @@ export function LoginView({
                 ? 'Set an administrator username and password to secure this DVSwitch console before configuring your station.'
                 : envManaged
                 ? 'Authentication is managed by the server DVSWITCH_ADMIN_PASSWORD environment variable.'
-                : 'Sign in with your console administrator credentials to access bridges, audio monitors, and system settings.'}
+                : 'Sign in with your Administrator or Announcement Manager credentials.'}
             </p>
           </div>
 

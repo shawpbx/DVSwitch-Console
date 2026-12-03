@@ -173,6 +173,7 @@ import {
   verifyPassword,
   type ConsoleUserRole,
 } from './src/lib/userStore.ts';
+import { registerAnnouncementAndUserRoutes } from './src/lib/announcementsEngine.ts';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -907,6 +908,9 @@ interface StoredAuthRecord {
 interface ActiveSession {
   username: string;
   role: ConsoleUserRole;
+  allowedNodes: string[];
+  allowAllNodes: boolean;
+  passwordHashFingerprint: string;
   authSource: 'env' | 'store';
   createdAt: number;
   expiresAt: number;
@@ -919,10 +923,24 @@ const MAX_LOGIN_FAILURES = 15;
 const activeSessions = new Map<string, ActiveSession>();
 const loginFailures = new Map<string, { count: number; resetAt: number }>();
 
+function hashFingerprint(raw: string): string {
+  return crypto.createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 24);
+}
+
+function revokeSessionsForUser(username: string): void {
+  const needle = username.trim().toLowerCase();
+  for (const [token, sess] of activeSessions.entries()) {
+    if (sess.username.toLowerCase() === needle) {
+      activeSessions.delete(token);
+    }
+  }
+}
+
 function createSession(
   username: string,
   role: ConsoleUserRole = 'admin',
-  authSource: 'env' | 'store' = 'store'
+  authSource: 'env' | 'store' = 'store',
+  options?: { allowedNodes?: string[]; allowAllNodes?: boolean; passwordHash?: string }
 ): string {
   const now = Date.now();
   // Prune expired sessions
@@ -935,6 +953,9 @@ function createSession(
   activeSessions.set(token, {
     username,
     role,
+    allowedNodes: role === 'admin' ? [] : [...(options?.allowedNodes ?? [])],
+    allowAllNodes: role === 'admin' ? true : Boolean(options?.allowAllNodes),
+    passwordHashFingerprint: options?.passwordHash ? hashFingerprint(options.passwordHash) : '',
     authSource,
     createdAt: now,
     expiresAt: now + SESSION_TTL_MS,
@@ -961,15 +982,21 @@ function getSessionFromRequest(req: express.Request): ActiveSession | null {
   if (session.authSource === 'store') {
     const users = loadUsersFile(USERS_FILE);
     const user = findUserByUsername(users, session.username);
-    if (!user) {
+    if (!user || user.status === 'disabled') {
       activeSessions.delete(token);
       return null;
     }
-    const updatedMs = Date.parse(user.updatedAt);
-    if (Number.isFinite(updatedMs) && updatedMs > session.createdAt) {
+    if (
+      session.passwordHashFingerprint &&
+      hashFingerprint(user.passwordHash) !== session.passwordHashFingerprint
+    ) {
       activeSessions.delete(token);
       return null;
     }
+    // Live-sync role & node permissions if updated by an Admin
+    session.role = user.role;
+    session.allowedNodes = user.role === 'admin' ? [] : [...user.allowedNodes];
+    session.allowAllNodes = user.role === 'admin' ? true : Boolean(user.allowAllNodes);
   }
   return session;
 }
@@ -5369,6 +5396,8 @@ async function startOrReloadHttpsListener(
 
 async function startServer() {
   const app = express();
+  app.use('/api/announcements/upload', express.json({ limit: '24mb' }));
+  app.use('/api/announcements/custom-tones', express.json({ limit: '4mb' }));
   app.use(express.json({ limit: '1mb' }));
 
   // Baseline security headers & optional HTTP -> HTTPS redirect
@@ -5436,6 +5465,9 @@ async function startServer() {
       needsSetup,
       envManaged,
       username: session?.username ?? null,
+      role: session?.role ?? null,
+      allowedNodes: session?.allowedNodes ?? [],
+      allowAllNodes: session?.allowAllNodes ?? false,
       stationConfigured: session ? isStationConfigured(state.station) : false,
     };
     res.json(payload);
@@ -5468,15 +5500,25 @@ async function startServer() {
     }
 
     try {
-      const created = addUser(USERS_FILE, username, password, 'admin');
+      const created = addUser(USERS_FILE, username, password, 'admin', {
+        status: 'active',
+        allowAllNodes: true,
+      });
       state.auth = null;
       persistState();
 
-      const token = createSession(created.username, created.role, 'store');
+      const token = createSession(created.username, created.role, 'store', {
+        allowedNodes: created.allowedNodes,
+        allowAllNodes: created.allowAllNodes,
+        passwordHash: created.passwordHash,
+      });
       appendLog('mmdvm_bridge.service', 'INFO', `Initialized console admin account (${created.username})`);
       res.status(201).json({
         token,
         username: created.username,
+        role: created.role,
+        allowedNodes: created.allowedNodes,
+        allowAllNodes: created.allowAllNodes,
         stationConfigured: isStationConfigured(state.station),
       });
     } catch (err) {
@@ -5513,10 +5555,13 @@ async function startServer() {
         return;
       }
       clearLoginFailures(clientKey);
-      const token = createSession(envUser, 'admin', 'env');
+      const token = createSession(envUser, 'admin', 'env', { allowAllNodes: true });
       res.json({
         token,
         username: envUser,
+        role: 'admin',
+        allowedNodes: [],
+        allowAllNodes: true,
         stationConfigured: isStationConfigured(state.station),
       });
       return;
@@ -5537,11 +5582,23 @@ async function startServer() {
       return;
     }
 
+    if (matchedUser.status === 'disabled') {
+      res.status(403).json({ error: 'This user account has been disabled by an administrator.' });
+      return;
+    }
+
     clearLoginFailures(clientKey);
-    const token = createSession(matchedUser.username, matchedUser.role, 'store');
+    const token = createSession(matchedUser.username, matchedUser.role, 'store', {
+      allowedNodes: matchedUser.allowedNodes,
+      allowAllNodes: matchedUser.allowAllNodes,
+      passwordHash: matchedUser.passwordHash,
+    });
     res.json({
       token,
       username: matchedUser.username,
+      role: matchedUser.role,
+      allowedNodes: matchedUser.allowedNodes,
+      allowAllNodes: matchedUser.allowAllNodes,
       stationConfigured: isStationConfigured(state.station),
     });
   });
@@ -5554,14 +5611,46 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // Require valid Bearer session for all remaining /api/* routes
+  // Require valid Bearer session for all remaining /api/* routes (except Pairing-Token Satellite sync routes)
+  // and restrict Announcement Manager accounts strictly to /api/announcements/* & /api/auth/*.
   app.use('/api', (req, res, next) => {
+    if (
+      req.path === '/announcements/sync/heartbeat' ||
+      req.path === '/announcements/sync/manifest' ||
+      req.path.startsWith('/announcements/sync/audio/')
+    ) {
+      next();
+      return;
+    }
     const session = getSessionFromRequest(req);
     if (!session) {
       res.status(401).json({ error: 'Authentication required' });
       return;
     }
+    if (
+      session.role === 'announcement_manager' &&
+      !req.path.startsWith('/announcements/') &&
+      !req.path.startsWith('/auth/')
+    ) {
+      res.status(403).json({
+        error: 'Forbidden: Announcement Manager users can only access the Announcement Manager module.',
+      });
+      return;
+    }
     next();
+  });
+
+  // Register User Management (/api/users/*) and Announcement Manager (/api/announcements/*) routes
+  registerAnnouncementAndUserRoutes(app, {
+    rootDir: __dirname,
+    usersFile: USERS_FILE,
+    isLiveMode: () => hostEnv.mode === 'live-debian',
+    getLocalAllStarConfig: () => state.allstar,
+    getHostLocalIp: () => hostEnv.localIp,
+    getWebGuiPort: () => state.installer.webGuiPort || PORT,
+    getSession: (req) => getSessionFromRequest(req),
+    revokeUserSessions: (username) => revokeSessionsForUser(username),
+    appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
   });
 
   // --------------------------------------------------------------------------

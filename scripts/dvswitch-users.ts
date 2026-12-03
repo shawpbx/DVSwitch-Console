@@ -201,17 +201,23 @@ function parseFlags(args: string[]): {
       passwordStdin = true;
     } else if (arg === '--role' || arg === '-r') {
       const next = (args[i + 1] ?? '').toLowerCase();
-      if (next !== 'admin' && next !== 'operator') {
-        throw new Error('Role must be "admin" or "operator".');
+      if (next === 'admin') {
+        role = 'admin';
+      } else if (next === 'announcement_manager' || next === 'operator') {
+        role = 'announcement_manager';
+      } else {
+        throw new Error('Role must be "admin" or "announcement_manager".');
       }
-      role = next;
       i += 1;
     } else if (arg.startsWith('--role=')) {
       const val = arg.slice('--role='.length).toLowerCase();
-      if (val !== 'admin' && val !== 'operator') {
-        throw new Error('Role must be "admin" or "operator".');
+      if (val === 'admin') {
+        role = 'admin';
+      } else if (val === 'announcement_manager' || val === 'operator') {
+        role = 'announcement_manager';
+      } else {
+        throw new Error('Role must be "admin" or "announcement_manager".');
       }
-      role = val;
     } else if (arg === '--clear') {
       clear = true;
     } else if (arg.startsWith('-')) {
@@ -316,7 +322,7 @@ async function main(): Promise<void> {
     case 'create': {
       const username = positional[0];
       if (!username) {
-        throw new Error('Usage: npm run users -- add <username> [--role admin|operator]');
+        throw new Error('Usage: npm run users -- add <username> [--role admin|announcement_manager]');
       }
       const userErr = validateUsername(username);
       if (userErr) throw new Error(userErr);
@@ -326,7 +332,7 @@ async function main(): Promise<void> {
         passwordStdin,
         `Password for ${username}`
       );
-      const created = addUser(USERS_FILE, username, newPassword, role ?? 'operator');
+      const created = addUser(USERS_FILE, username, newPassword, role ?? 'announcement_manager');
       console.log(`Added user "${created.username}" (role: ${created.role}).`);
       return;
     }

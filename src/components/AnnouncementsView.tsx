@@ -1,0 +1,2692 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  CalendarClock,
+  Check,
+  Copy,
+  Download,
+  Edit3,
+  FileAudio,
+  FolderOpen,
+  Globe,
+  Megaphone,
+  Mic,
+  Pause,
+  Play,
+  Plus,
+  Radio,
+  RefreshCw,
+  RotateCw,
+  Save,
+  Search,
+  Server,
+  ShieldCheck,
+  Sliders,
+  Trash2,
+  Upload,
+  Volume2,
+  Wifi,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import type {
+  AnnouncementAudioItem,
+  AnnouncementExpirationAction,
+  AnnouncementPlaybackMode,
+  AnnouncementPlaybackResult,
+  AnnouncementSchedule,
+  AnnouncementStateResponse,
+  CompositeNodeTarget,
+  CourtesyToneType,
+  NormalizationTarget,
+  PiperCatalogVoice,
+  PiperInstalledVoice,
+  RemoteSiteRegistration,
+} from '../types/dvswitch';
+import { authFetch } from '../lib/auth';
+
+type AnnouncementTab = 'create' | 'library' | 'schedules' | 'voices' | 'sync';
+
+interface AnnouncementsViewProps {
+  username: string | null;
+  role: 'admin' | 'announcement_manager';
+  onNotice?: (message: string) => void;
+}
+
+const DAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+const COURTESY_TONE_LABELS: Record<CourtesyToneType, string> = {
+  none: 'None',
+  soft_two_tone: 'Soft Two-Tone Chime',
+  repeater_beep: 'Repeater Alert Beep',
+  nws_weather: 'NWS Weather Alert Tone',
+  custom: 'Custom Tone File',
+};
+
+const NORM_LABELS: Record<NormalizationTarget, string> = {
+  broadcast: 'Standard Broadcast',
+  '-3dB': '-3 dB Peak',
+  '-6dB': '-6 dB Peak',
+};
+
+function sanitizeClientFilename(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/\.(wav|mp3|ulaw)$/i, '')
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[_-]+|[_-]+$/g, '')
+    .slice(0, 64);
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(new Error('Failed to read selected file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export function AnnouncementsView({ username, role, onNotice }: AnnouncementsViewProps) {
+  const [activeTab, setActiveTab] = useState<AnnouncementTab>('create');
+  const [stateData, setStateData] = useState<AnnouncementStateResponse | null>(null);
+  const [installedVoices, setInstalledVoices] = useState<PiperInstalledVoice[]>([]);
+  const [catalogVoices, setCatalogVoices] = useState<PiperCatalogVoice[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // Audio browser preview player
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const previewUrlRef = useRef<string | null>(null);
+  const [playingAudioKey, setPlayingAudioKey] = useState<string | null>(null);
+
+  // Tab 1: Create / Upload state
+  const [createMode, setCreateMode] = useState<'tts' | 'upload'>('tts');
+  const [ttsText, setTtsText] = useState('');
+  const [outputFilename, setOutputFilename] = useState('');
+  const [outputTitle, setOutputTitle] = useState('');
+  const [selectedVoice, setSelectedVoice] = useState('');
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [normalizeEnabled, setNormalizeEnabled] = useState(true);
+  const [normTarget, setNormTarget] = useState<NormalizationTarget>('broadcast');
+  const [courtesyTone, setCourtesyTone] = useState<CourtesyToneType>('soft_two_tone');
+  const [customToneFile, setCustomToneFile] = useState('');
+  const [uploadingTone, setUploadingTone] = useState(false);
+  const [creatingAudio, setCreatingAudio] = useState(false);
+  const [lastCreatedAudio, setLastCreatedAudio] = useState<AnnouncementAudioItem | null>(null);
+
+  // Tab 2: Broadcast & Library state
+  const [broadcastSelectedNodes, setBroadcastSelectedNodes] = useState<string[]>([]);
+  const [broadcastCustomNode, setBroadcastCustomNode] = useState('');
+  const [broadcastPlaybackMode, setBroadcastPlaybackMode] = useState<AnnouncementPlaybackMode>('localplay');
+  const [playingId, setPlayingId] = useState<string | null>(null);
+  const [lastPlaybackResult, setLastPlaybackResult] = useState<AnnouncementPlaybackResult | null>(null);
+  const [confirmDeleteAnnId, setConfirmDeleteAnnId] = useState<string | null>(null);
+
+  // Tab 3: Schedules & Expirations state
+  const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
+  const [schedAudioId, setSchedAudioId] = useState('');
+  const [schedTargetNodes, setSchedTargetNodes] = useState<string[]>([]);
+  const [schedPlaybackMode, setSchedPlaybackMode] = useState<AnnouncementPlaybackMode>('localplay');
+  const [schedType, setSchedType] = useState<'recurring' | 'onetime'>('recurring');
+  const [schedDays, setSchedDays] = useState<number[]>([0, 1, 2, 3, 4, 5, 6]);
+  const [schedHour, setSchedHour] = useState(19);
+  const [schedMinute, setSchedMinute] = useState(0);
+  const [schedOneTimeAt, setSchedOneTimeAt] = useState('');
+  const [schedExpirationAction, setSchedExpirationAction] = useState<AnnouncementExpirationAction>('none');
+  const [schedExpiresAt, setSchedExpiresAt] = useState('');
+  const [savingSchedule, setSavingSchedule] = useState(false);
+
+  // Tab 4: Piper Voice Manager state
+  const [voicesDirInput, setVoicesDirInput] = useState('');
+  const [voiceSearch, setVoiceSearch] = useState('');
+  const [voiceLocaleFilter, setVoiceLocaleFilter] = useState('all');
+  const [downloadingModel, setDownloadingModel] = useState<string | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState(0);
+  const [customOnnxUrl, setCustomOnnxUrl] = useState('');
+  const [customJsonUrl, setCustomJsonUrl] = useState('');
+  const [customModelName, setCustomModelName] = useState('');
+  const [testingVoiceModel, setTestingVoiceModel] = useState<string | null>(null);
+
+  // Tab 5: Node Sync state
+  const [primaryUrlDraft, setPrimaryUrlDraft] = useState('');
+  const [newSiteName, setNewSiteName] = useState('');
+  const [newSiteManualNodesText, setNewSiteManualNodesText] = useState('');
+  const [addingSite, setAddingSite] = useState(false);
+  const [editingSite, setEditingSite] = useState<RemoteSiteRegistration | null>(null);
+  const [editSiteName, setEditSiteName] = useState('');
+  const [editSiteNodesText, setEditSiteNodesText] = useState('');
+  const [copiedSiteId, setCopiedSiteId] = useState<string | null>(null);
+
+  // Satellite form state
+  const [satPrimaryUrl, setSatPrimaryUrl] = useState('');
+  const [satPairingToken, setSatPairingToken] = useState('');
+  const [satSelectedLocalNodes, setSatSelectedLocalNodes] = useState<string[]>([]);
+  const [satPollInterval, setSatPollInterval] = useState(10);
+  const [testingSatSync, setTestingSatSync] = useState(false);
+
+  const loadAll = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
+    setError(null);
+    try {
+      const [stateRes, voicesRes] = await Promise.all([
+        authFetch('/api/announcements/state', { cache: 'no-store' }),
+        authFetch('/api/announcements/voices', { cache: 'no-store' }),
+      ]);
+      const stateBody = (await stateRes.json().catch(() => ({}))) as AnnouncementStateResponse & {
+        error?: string;
+      };
+      if (!stateRes.ok) {
+        throw new Error(stateBody.error || `HTTP ${stateRes.status}`);
+      }
+      setStateData(stateBody);
+      setPrimaryUrlDraft((prev) => prev || stateBody.sync.primaryPublicUrl || '');
+      setVoicesDirInput((prev) => prev || stateBody.piperVoicesDir || '');
+      setSatPrimaryUrl(stateBody.sync.satellite.primaryUrl || '');
+      setSatPairingToken(stateBody.sync.satellite.pairingToken || '');
+      setSatPollInterval(stateBody.sync.satellite.pollIntervalSec || 10);
+      setSatSelectedLocalNodes(
+        stateBody.sync.satellite.selectedLocalNodes.length > 0
+          ? stateBody.sync.satellite.selectedLocalNodes
+          : stateBody.localDiscoveredNodes.map((n) => n.node)
+      );
+
+      // Keep selected broadcast nodes valid
+      const allowedKeys = new Set(stateBody.nodes.map((n) => n.key));
+      setBroadcastSelectedNodes((prev) => {
+        const kept = prev.filter((k) => allowedKeys.has(k));
+        return kept.length > 0 ? kept : stateBody.nodes.slice(0, 1).map((n) => n.key);
+      });
+      setSchedAudioId((prev) =>
+        prev && stateBody.announcements.some((a) => a.id === prev)
+          ? prev
+          : stateBody.announcements[0]?.id ?? ''
+      );
+
+      if (voicesRes.ok) {
+        const vBody = (await voicesRes.json()) as {
+          voicesDir: string;
+          installed: PiperInstalledVoice[];
+          catalog: PiperCatalogVoice[];
+        };
+        setInstalledVoices(vBody.installed ?? []);
+        setCatalogVoices(vBody.catalog ?? []);
+        setSelectedVoice((prev) =>
+          prev && (vBody.installed ?? []).some((v) => v.modelName === prev)
+            ? prev
+            : vBody.installed?.[0]?.modelName ?? ''
+        );
+      }
+    } catch (err) {
+      setError((err as Error).message || 'Unable to load Announcement Manager.');
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAll(false);
+    return () => {
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+      }
+    };
+  }, [loadAll]);
+
+  const nodesBySite = useMemo(() => {
+    const groups = new Map<
+      string,
+      { siteId: string; siteName: string; isLocal: boolean; online: boolean; lastSeen?: string | null; nodes: CompositeNodeTarget[] }
+    >();
+    for (const node of stateData?.nodes ?? []) {
+      let g = groups.get(node.siteId);
+      if (!g) {
+        g = {
+          siteId: node.siteId,
+          siteName: node.siteName,
+          isLocal: node.isLocal,
+          online: node.online,
+          lastSeen: node.lastSeen,
+          nodes: [],
+        };
+        groups.set(node.siteId, g);
+      }
+      g.nodes.push(node);
+    }
+    return Array.from(groups.values());
+  }, [stateData?.nodes]);
+
+  const nodeLookup = useMemo(() => {
+    const map = new Map<string, CompositeNodeTarget>();
+    for (const n of stateData?.nodes ?? []) map.set(n.key, n);
+    return map;
+  }, [stateData?.nodes]);
+
+  const formatNodeBadge = (key: string): string => {
+    const n = nodeLookup.get(key);
+    if (n) return `${n.nodeNumber} (${n.slug}) — [${n.siteName}]`;
+    return key;
+  };
+
+  // Browser audio preview helper (uses authenticated Bearer fetch -> Blob URL)
+  const playPreviewAudio = async (key: string, url: string, postBody?: Record<string, unknown>) => {
+    if (playingAudioKey === key) {
+      audioRef.current?.pause();
+      setPlayingAudioKey(null);
+      return;
+    }
+    try {
+      const res = await authFetch(url, {
+        method: postBody ? 'POST' : 'GET',
+        headers: postBody ? { 'Content-Type': 'application/json' } : undefined,
+        body: postBody ? JSON.stringify(postBody) : undefined,
+      });
+      if (!res.ok) {
+        onNotice?.('Unable to preview audio file.');
+        return;
+      }
+      const blob = await res.blob();
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+      }
+      const objUrl = URL.createObjectURL(blob);
+      previewUrlRef.current = objUrl;
+      if (!audioRef.current) {
+        audioRef.current = new Audio();
+      }
+      audioRef.current.src = objUrl;
+      audioRef.current.onended = () => setPlayingAudioKey(null);
+      audioRef.current.onerror = () => setPlayingAudioKey(null);
+      setPlayingAudioKey(key);
+      await audioRef.current.play();
+    } catch {
+      setPlayingAudioKey(null);
+      onNotice?.('Browser audio playback failed.');
+    }
+  };
+
+  // ==========================================================================
+  // Tab 1 Handlers: Create TTS / Upload Audio / Custom Chime
+  // ==========================================================================
+
+  const handleUploadCustomTone = async (file: File) => {
+    setUploadingTone(true);
+    try {
+      const dataBase64 = await fileToBase64(file);
+      const res = await authFetch('/api/announcements/custom-tones', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ originalName: file.name, dataBase64 }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { filename?: string; error?: string };
+      if (!res.ok || !data.filename) {
+        onNotice?.(data.error || 'Failed to upload custom tone.');
+        return;
+      }
+      setCustomToneFile(data.filename);
+      setCourtesyTone('custom');
+      onNotice?.(`Uploaded custom courtesy tone "${data.filename}".`);
+      await loadAll(true);
+    } finally {
+      setUploadingTone(false);
+    }
+  };
+
+  const handleCreateOrUpload = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreatingAudio(true);
+    setError(null);
+    try {
+      if (createMode === 'tts') {
+        if (!ttsText.trim()) {
+          setError('Enter the announcement script text to synthesize.');
+          return;
+        }
+        const res = await authFetch('/api/announcements/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: ttsText.trim(),
+            filename: outputFilename.trim() || undefined,
+            title: outputTitle.trim() || undefined,
+            voiceModel: selectedVoice || undefined,
+            normalized: normalizeEnabled,
+            normalizationTarget: normTarget,
+            courtesyTone,
+            customToneFilename: courtesyTone === 'custom' ? customToneFile : undefined,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          announcement?: AnnouncementAudioItem;
+          error?: string;
+        };
+        if (!res.ok || !data.announcement) {
+          setError(data.error || 'Failed to generate TTS announcement.');
+          return;
+        }
+        setLastCreatedAudio(data.announcement);
+        setTtsText('');
+        setOutputFilename('');
+        setOutputTitle('');
+        onNotice?.(`Generated "${data.announcement.filename}.wav" & ".ulaw" (8 kHz mono).`);
+        await loadAll(true);
+      } else {
+        if (!uploadFile) {
+          setError('Select a .wav or .mp3 audio file to upload.');
+          return;
+        }
+        const dataBase64 = await fileToBase64(uploadFile);
+        const res = await authFetch('/api/announcements/upload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            originalName: uploadFile.name,
+            filename: outputFilename.trim() || undefined,
+            title: outputTitle.trim() || undefined,
+            dataBase64,
+            normalized: normalizeEnabled,
+            normalizationTarget: normTarget,
+            courtesyTone,
+            customToneFilename: courtesyTone === 'custom' ? customToneFile : undefined,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          announcement?: AnnouncementAudioItem;
+          error?: string;
+        };
+        if (!res.ok || !data.announcement) {
+          setError(data.error || 'Failed to process uploaded audio.');
+          return;
+        }
+        setLastCreatedAudio(data.announcement);
+        setUploadFile(null);
+        setOutputFilename('');
+        setOutputTitle('');
+        onNotice?.(`Processed & saved "${data.announcement.filename}.wav" & ".ulaw".`);
+        await loadAll(true);
+      }
+    } catch (err) {
+      setError((err as Error).message || 'Unexpected error saving announcement.');
+    } finally {
+      setCreatingAudio(false);
+    }
+  };
+
+  // ==========================================================================
+  // Tab 2 Handlers: Play Now, Toggle Status, Delete
+  // ==========================================================================
+
+  const handlePlayNow = async (item: AnnouncementAudioItem) => {
+    if (broadcastSelectedNodes.length === 0 && !broadcastCustomNode.trim()) {
+      onNotice?.('Select at least one target ASL node above before broadcasting.');
+      return;
+    }
+    setPlayingId(item.id);
+    setLastPlaybackResult(null);
+    try {
+      const res = await authFetch('/api/announcements/play', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioId: item.id,
+          targetNodes: broadcastSelectedNodes,
+          customLocalNode: stateData?.canUseCustomNode ? broadcastCustomNode.trim() : undefined,
+          playbackMode: broadcastPlaybackMode,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as AnnouncementPlaybackResult & {
+        error?: string;
+      };
+      if (!res.ok) {
+        onNotice?.(data.error || 'Broadcast failed.');
+        return;
+      }
+      setLastPlaybackResult(data);
+      const localCount = data.executedLocal.length;
+      const remoteCount = data.queuedRemote.length;
+      onNotice?.(
+        `Broadcast "${item.filename}" (${broadcastPlaybackMode}): ${localCount} local node(s) played, ${remoteCount} remote Satellite node(s) queued.`
+      );
+      await loadAll(true);
+    } finally {
+      setPlayingId(null);
+    }
+  };
+
+  const handleToggleAnnouncementStatus = async (item: AnnouncementAudioItem) => {
+    const nextStatus = item.status === 'active' ? 'disabled' : 'active';
+    const res = await authFetch(`/api/announcements/${encodeURIComponent(item.id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: nextStatus }),
+    });
+    if (res.ok) {
+      onNotice?.(`${nextStatus === 'active' ? 'Enabled' : 'Disabled'} "${item.filename}".`);
+      await loadAll(true);
+    }
+  };
+
+  const handleDeleteAnnouncement = async (item: AnnouncementAudioItem) => {
+    const res = await authFetch(`/api/announcements/${encodeURIComponent(item.id)}`, {
+      method: 'DELETE',
+    });
+    if (res.ok) {
+      setConfirmDeleteAnnId(null);
+      onNotice?.(`Deleted "${item.filename}" and any linked schedules.`);
+      await loadAll(true);
+    }
+  };
+
+  // ==========================================================================
+  // Tab 3 Handlers: Schedule CRUD
+  // ==========================================================================
+
+  const resetScheduleForm = () => {
+    setEditingScheduleId(null);
+    setSchedAudioId(stateData?.announcements[0]?.id ?? '');
+    setSchedTargetNodes([]);
+    setSchedPlaybackMode('localplay');
+    setSchedType('recurring');
+    setSchedDays([0, 1, 2, 3, 4, 5, 6]);
+    setSchedHour(19);
+    setSchedMinute(0);
+    setSchedOneTimeAt('');
+    setSchedExpirationAction('none');
+    setSchedExpiresAt('');
+  };
+
+  const startEditSchedule = (sched: AnnouncementSchedule) => {
+    setEditingScheduleId(sched.id);
+    setSchedAudioId(sched.audioId);
+    setSchedTargetNodes([...sched.targetNodes]);
+    setSchedPlaybackMode(sched.playbackMode);
+    setSchedType(sched.scheduleType);
+    setSchedDays([...sched.daysOfWeek]);
+    setSchedHour(sched.hour);
+    setSchedMinute(sched.minute);
+    setSchedOneTimeAt(sched.oneTimeAt ? sched.oneTimeAt.slice(0, 16) : '');
+    setSchedExpirationAction(sched.expirationAction);
+    setSchedExpiresAt(sched.expiresAt ? sched.expiresAt.slice(0, 16) : '');
+  };
+
+  const handleSaveSchedule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!schedAudioId) {
+      onNotice?.('Select a saved announcement audio file.');
+      return;
+    }
+    if (schedTargetNodes.length === 0) {
+      onNotice?.('Select at least one target ASL node.');
+      return;
+    }
+    setSavingSchedule(true);
+    try {
+      const endpoint = editingScheduleId
+        ? `/api/announcements/schedules/${encodeURIComponent(editingScheduleId)}`
+        : '/api/announcements/schedules';
+      const method = editingScheduleId ? 'PUT' : 'POST';
+      const res = await authFetch(endpoint, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioId: schedAudioId,
+          targetNodes: schedTargetNodes,
+          playbackMode: schedPlaybackMode,
+          scheduleType: schedType,
+          daysOfWeek: schedDays,
+          hour: schedHour,
+          minute: schedMinute,
+          oneTimeAt: schedType === 'onetime' && schedOneTimeAt ? new Date(schedOneTimeAt).toISOString() : null,
+          expirationAction: schedExpirationAction,
+          expiresAt:
+            schedExpirationAction !== 'none' && schedExpiresAt
+              ? new Date(schedExpiresAt).toISOString()
+              : null,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        onNotice?.(data.error || 'Unable to save schedule.');
+        return;
+      }
+      onNotice?.(editingScheduleId ? 'Updated scheduled announcement.' : 'Created scheduled announcement & updated crontab.');
+      resetScheduleForm();
+      await loadAll(true);
+    } finally {
+      setSavingSchedule(false);
+    }
+  };
+
+  const handleToggleScheduleStatus = async (sched: AnnouncementSchedule) => {
+    const nextStatus = sched.status === 'active' ? 'disabled' : 'active';
+    const res = await authFetch(`/api/announcements/schedules/${encodeURIComponent(sched.id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: nextStatus }),
+    });
+    if (res.ok) {
+      onNotice?.(`${nextStatus === 'active' ? 'Enabled' : 'Disabled'} schedule for "${sched.audioTitle}".`);
+      await loadAll(true);
+    }
+  };
+
+  const handleDeleteSchedule = async (sched: AnnouncementSchedule) => {
+    const res = await authFetch(`/api/announcements/schedules/${encodeURIComponent(sched.id)}`, {
+      method: 'DELETE',
+    });
+    if (res.ok) {
+      onNotice?.(`Deleted schedule for "${sched.audioTitle}".`);
+      await loadAll(true);
+    }
+  };
+
+  // ==========================================================================
+  // Tab 4 Handlers: Piper Voice Manager
+  // ==========================================================================
+
+  const handleDownloadVoice = async (opts: {
+    modelName?: string;
+    onnxUrl?: string;
+    jsonUrl?: string;
+  }) => {
+    const label = opts.modelName || 'custom';
+    setDownloadingModel(label);
+    setDownloadProgress(18);
+    const timer = window.setInterval(() => {
+      setDownloadProgress((p) => (p < 88 ? p + 12 : p));
+    }, 350);
+    try {
+      const res = await authFetch('/api/announcements/voices/download', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(opts),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string; installed?: PiperInstalledVoice[] };
+      if (!res.ok) {
+        onNotice?.(data.error || 'Voice download failed.');
+        return;
+      }
+      setDownloadProgress(100);
+      setCustomOnnxUrl('');
+      setCustomJsonUrl('');
+      setCustomModelName('');
+      onNotice?.(`Downloaded & verified Piper voice "${label}" (.onnx + .onnx.json).`);
+      await loadAll(true);
+    } finally {
+      window.clearInterval(timer);
+      window.setTimeout(() => {
+        setDownloadingModel(null);
+        setDownloadProgress(0);
+      }, 450);
+    }
+  };
+
+  const handleDeleteVoice = async (modelName: string) => {
+    const res = await authFetch(`/api/announcements/voices/${encodeURIComponent(modelName)}`, {
+      method: 'DELETE',
+    });
+    if (res.ok) {
+      onNotice?.(`Removed Piper voice "${modelName}".`);
+      await loadAll(true);
+    }
+  };
+
+  const handleSaveVoicesDir = async () => {
+    const res = await authFetch('/api/announcements/voices/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ voicesDir: voicesDirInput.trim() }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    if (!res.ok) {
+      onNotice?.(data.error || 'Unable to update Piper voices directory.');
+      return;
+    }
+    onNotice?.('Updated Piper voices directory path.');
+    await loadAll(true);
+  };
+
+  const filteredCatalog = useMemo(() => {
+    const q = voiceSearch.trim().toLowerCase();
+    return catalogVoices.filter((v) => {
+      if (voiceLocaleFilter !== 'all' && v.locale !== voiceLocaleFilter) return false;
+      if (!q) return true;
+      return (
+        v.modelName.toLowerCase().includes(q) ||
+        v.voiceName.toLowerCase().includes(q) ||
+        v.languageLabel.toLowerCase().includes(q) ||
+        v.quality.toLowerCase().includes(q)
+      );
+    });
+  }, [catalogVoices, voiceLocaleFilter, voiceSearch]);
+
+  const availableLocales = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of catalogVoices) map.set(c.locale, c.languageLabel);
+    return Array.from(map.entries());
+  }, [catalogVoices]);
+
+  // ==========================================================================
+  // Tab 5 Handlers: Primary / Satellite Multi-Site Sync
+  // ==========================================================================
+
+  const parseManualNodesText = (raw: string) => {
+    return raw
+      .split(/[\n,]+/)
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .map((entry) => {
+        const [nodePart, slugPart] = entry.split(/[:/|\s]+/);
+        const node = (nodePart ?? '').replace(/\D/g, '');
+        const slug = (slugPart ?? `node_${node}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+        return { node, slug };
+      })
+      .filter((x) => x.node.length > 0);
+  };
+
+  const handleSwitchSyncMode = async (mode: 'primary' | 'satellite') => {
+    const res = await authFetch('/api/announcements/sync/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode, primaryPublicUrl: primaryUrlDraft.trim() || undefined }),
+    });
+    if (res.ok) {
+      onNotice?.(`Switched Console Sync to ${mode === 'primary' ? 'Primary (Hub)' : 'Satellite (Pull)'} mode.`);
+      await loadAll(true);
+    }
+  };
+
+  const handleSavePrimaryUrl = async () => {
+    const res = await authFetch('/api/announcements/sync/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ primaryPublicUrl: primaryUrlDraft.trim() }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    if (!res.ok) {
+      onNotice?.(data.error || 'Invalid Primary URL.');
+      return;
+    }
+    onNotice?.('Saved Primary Console URL for Satellite pairing.');
+    await loadAll(true);
+  };
+
+  const handleAddSite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newSiteName.trim()) {
+      onNotice?.('Enter a friendly Site Name (e.g. "Elsinore Peak").');
+      return;
+    }
+    setAddingSite(true);
+    try {
+      const manualNodes = parseManualNodesText(newSiteManualNodesText);
+      const res = await authFetch('/api/announcements/sync/sites', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ siteName: newSiteName.trim(), manualNodes }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { site?: RemoteSiteRegistration; error?: string };
+      if (!res.ok || !data.site) {
+        onNotice?.(data.error || 'Unable to register remote site.');
+        return;
+      }
+      setNewSiteName('');
+      setNewSiteManualNodesText('');
+      onNotice?.(`Registered site "${data.site.siteName}" (${data.site.siteId}) with fresh Pairing Token.`);
+      await loadAll(true);
+    } finally {
+      setAddingSite(false);
+    }
+  };
+
+  const handleSaveEditedSite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingSite) return;
+    const manualNodes = parseManualNodesText(editSiteNodesText);
+    const res = await authFetch(`/api/announcements/sync/sites/${encodeURIComponent(editingSite.siteId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ siteName: editSiteName.trim(), manualNodes }),
+    });
+    if (res.ok) {
+      setEditingSite(null);
+      onNotice?.(`Updated site "${editSiteName.trim()}".`);
+      await loadAll(true);
+    }
+  };
+
+  const handleRotateSiteToken = async (site: RemoteSiteRegistration) => {
+    const res = await authFetch(
+      `/api/announcements/sync/sites/${encodeURIComponent(site.siteId)}/rotate-token`,
+      { method: 'POST' }
+    );
+    if (res.ok) {
+      onNotice?.(`Rotated Pairing Token for "${site.siteName}".`);
+      await loadAll(true);
+    }
+  };
+
+  const handleDeleteSite = async (site: RemoteSiteRegistration) => {
+    const res = await authFetch(`/api/announcements/sync/sites/${encodeURIComponent(site.siteId)}`, {
+      method: 'DELETE',
+    });
+    if (res.ok) {
+      onNotice?.(`Removed remote site "${site.siteName}".`);
+      await loadAll(true);
+    }
+  };
+
+  const copyPairingBundle = async (site: RemoteSiteRegistration) => {
+    const primaryUrl = stateData?.sync.primaryPublicUrl || window.location.origin;
+    const text = `Primary URL: ${primaryUrl}\nSite ID: ${site.siteId}\nPairing Token: ${site.pairingToken}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedSiteId(site.siteId);
+      onNotice?.(`Copied Primary URL & Pairing Token for "${site.siteName}".`);
+      window.setTimeout(() => setCopiedSiteId(null), 2000);
+    } catch {
+      onNotice?.('Copy failed — select and copy manually.');
+    }
+  };
+
+  const handleTestAndSaveSatellite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTestingSatSync(true);
+    try {
+      const res = await authFetch('/api/announcements/sync/test-connection', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          primaryUrl: satPrimaryUrl.trim(),
+          pairingToken: satPairingToken.trim(),
+          selectedLocalNodes: satSelectedLocalNodes,
+          pollIntervalSec: satPollInterval,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        onNotice?.(data.error || 'Satellite connection test failed.');
+      } else {
+        onNotice?.('Satellite connected to Primary Console and synced successfully.');
+      }
+      await loadAll(true);
+    } finally {
+      setTestingSatSync(false);
+    }
+  };
+
+  // ==========================================================================
+  // Reusable Site-Grouped Multi-Node Checkbox Selector
+  // ==========================================================================
+
+  const renderGroupedNodeSelector = (
+    selectedKeys: string[],
+    onChange: (next: string[]) => void,
+    label: string
+  ) => {
+    const allKeys = (stateData?.nodes ?? []).map((n) => n.key);
+    const allSelected = allKeys.length > 0 && allKeys.every((k) => selectedKeys.includes(k));
+
+    const toggleKey = (key: string) => {
+      onChange(
+        selectedKeys.includes(key)
+          ? selectedKeys.filter((k) => k !== key)
+          : [...selectedKeys, key]
+      );
+    };
+
+    const toggleSite = (nodes: CompositeNodeTarget[]) => {
+      const keys = nodes.map((n) => n.key);
+      const siteAll = keys.every((k) => selectedKeys.includes(k));
+      if (siteAll) {
+        onChange(selectedKeys.filter((k) => !keys.includes(k)));
+      } else {
+        onChange(Array.from(new Set([...selectedKeys, ...keys])));
+      }
+    };
+
+    return (
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-[#EEF2F6]">
+            {label}{' '}
+            <span className="font-mono font-normal text-[#38BDF8]">
+              ({selectedKeys.length}/{allKeys.length} selected)
+            </span>
+          </span>
+          {allKeys.length > 0 && (
+            <button
+              type="button"
+              onClick={() => onChange(allSelected ? [] : allKeys)}
+              className="rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1 text-[11px] font-medium text-[#38BDF8] hover:border-[#38BDF8] cursor-pointer"
+            >
+              {allSelected ? 'Clear All' : 'Select All Allowed Nodes'}
+            </button>
+          )}
+        </div>
+
+        {nodesBySite.length === 0 ? (
+          <div className="rounded-md border border-dashed border-[#2A3544] bg-[#0B0F14] px-4 py-4 text-xs text-[#94A3B8]">
+            No ASL nodes are currently assigned to your account. Contact a console administrator to assign allowed nodes.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+            {nodesBySite.map((group) => {
+              const siteAll = group.nodes.every((n) => selectedKeys.includes(n.key));
+              return (
+                <div
+                  key={group.siteId}
+                  className="rounded-md border border-[#222B38] bg-[#0B0F14] p-3 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2 border-b border-[#1E2734] pb-1.5">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          group.online ? 'bg-[#22C55E]' : 'bg-[#EF4444]'
+                        }`}
+                      />
+                      <span className="text-xs font-semibold text-[#EEF2F6] truncate">
+                        {group.siteName}
+                      </span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                          group.online
+                            ? 'bg-[#0D2118] text-[#86EFAC]'
+                            : 'bg-[#2A1418] text-[#FCA5A5]'
+                        }`}
+                      >
+                        {group.isLocal ? 'Primary' : group.online ? 'Online' : 'Offline'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => toggleSite(group.nodes)}
+                      className="text-[11px] text-[#38BDF8] hover:underline shrink-0 cursor-pointer"
+                    >
+                      {siteAll ? 'Clear' : 'All'}
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    {group.nodes.map((node) => {
+                      const checked = selectedKeys.includes(node.key);
+                      return (
+                        <button
+                          key={node.key}
+                          type="button"
+                          onClick={() => toggleKey(node.key)}
+                          className={`flex w-full items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+                            checked
+                              ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                              : 'border-[#1E2734] bg-[#11161D] text-[#94A3B8] hover:border-[#334155]'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono text-xs font-medium truncate">
+                              {node.nodeNumber} ({node.slug}) — [{node.siteName}]
+                            </div>
+                            <div className="font-mono text-[10px] text-[#64748B] truncate">
+                              Key: {node.key}
+                            </div>
+                          </div>
+                          <span
+                            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                              checked
+                                ? 'border-[#38BDF8] bg-[#38BDF8] text-[#0B0F14]'
+                                : 'border-[#334155] bg-[#0B0F14]'
+                            }`}
+                          >
+                            {checked && <Check className="h-3 w-3 stroke-[3]" />}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  // ==========================================================================
+  // Main Render
+  // ==========================================================================
+
+  const TABS: { id: AnnouncementTab; label: string; icon: typeof Megaphone }[] = [
+    { id: 'create', label: '1. Create / Upload', icon: Mic },
+    { id: 'library', label: '2. Library & Broadcast', icon: Volume2 },
+    { id: 'schedules', label: '3. Schedules & Expirations', icon: CalendarClock },
+    { id: 'voices', label: '4. Piper Voice Manager', icon: Sliders },
+    { id: 'sync', label: '5. Node Sync', icon: Globe },
+  ];
+
+  const previewFilename = sanitizeClientFilename(
+    outputFilename || (createMode === 'tts' ? ttsText.slice(0, 32) : uploadFile?.name || '')
+  );
+
+  return (
+    <div className="space-y-5">
+      {/* Header Banner */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#222B38] bg-[#11161D] px-5 py-4">
+        <div className="flex items-center gap-3">
+          <div className="flex h-9 w-9 items-center justify-center rounded-md border border-[#38BDF8]/30 bg-[#0F2436] text-[#38BDF8]">
+            <Megaphone className="h-4.5 w-4.5" />
+          </div>
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-semibold text-[#EEF2F6]">
+                Announcement Manager (AllStarLink 3)
+              </h2>
+              <span className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[10px] text-[#38BDF8]">
+                {stateData?.sync.mode === 'satellite' ? 'Satellite (Pull) Mode' : 'Primary (Hub) Mode'}
+              </span>
+              <span className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[10px] text-[#94A3B8]">
+                {role === 'admin' ? 'Admin' : `Scoped Operator (${username ?? ''})`}
+              </span>
+            </div>
+            <p className="mt-0.5 text-xs text-[#94A3B8]">
+              Piper TTS synthesis, audio normalization &amp; courtesy chimes, multi-site duplicate private node broadcasting, and cron scheduling with auto-expiration.
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadAll(false)}
+          className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <span>Refresh</span>
+        </button>
+      </div>
+
+      {/* Satellite Mode Status Banner */}
+      {stateData?.sync.mode === 'satellite' && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#F59E0B]/40 bg-[#231B0E] px-4 py-3 text-xs text-[#FDE68A]">
+          <div className="flex items-center gap-2.5">
+            <Wifi className="h-4 w-4 shrink-0 text-[#F59E0B]" />
+            <span>
+              <strong>Satellite Mode Active:</strong> Announcements and schedules are automatically synced from{' '}
+              <span className="font-mono text-[#FEF3C7]">
+                {stateData.sync.satellite.primaryUrl || 'Primary Console'}
+              </span>{' '}
+              into local crontab so scheduled playback survives internet outages. Local manual playback tests remain available.
+            </span>
+          </div>
+          <span className="font-mono text-[11px] uppercase">
+            {stateData.sync.satellite.connectionStatus}
+          </span>
+        </div>
+      )}
+
+      {error && (
+        <div className="flex items-center gap-2 rounded-md border border-[#EF4444]/40 bg-[#2A1418] px-4 py-3 text-xs text-[#FCA5A5]">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-[#EF4444]" />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {/* 5-Tab Navigation Bar */}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-[#222B38] pb-3">
+        {TABS.map((tab) => {
+          const Icon = tab.icon;
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                setActiveTab(tab.id);
+                setError(null);
+              }}
+              className={`inline-flex items-center gap-2 rounded-md px-3.5 py-2 text-xs font-medium transition-colors cursor-pointer ${
+                active
+                  ? 'border border-[#38BDF8]/50 bg-[#0F2436] text-[#EEF2F6]'
+                  : 'border border-transparent bg-[#11161D] text-[#94A3B8] hover:border-[#222B38] hover:text-[#EEF2F6]'
+              }`}
+            >
+              <Icon className={`h-3.5 w-3.5 ${active ? 'text-[#38BDF8]' : 'text-[#64748B]'}`} />
+              <span>{tab.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* ====================================================================
+          TAB 1: CREATE / UPLOAD ANNOUNCEMENT
+         ==================================================================== */}
+      {activeTab === 'create' && (
+        <form onSubmit={(e) => void handleCreateOrUpload(e)} className="space-y-5">
+          {/* Source Selector */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <button
+              type="button"
+              onClick={() => setCreateMode('tts')}
+              className={`flex items-center gap-3 rounded-md border p-4 text-left transition-colors cursor-pointer ${
+                createMode === 'tts'
+                  ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                  : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:border-[#334155]'
+              }`}
+            >
+              <Mic className="h-5 w-5 shrink-0 text-[#38BDF8]" />
+              <div>
+                <div className="text-xs font-semibold">Option A — Create via Text-to-Speech (Piper TTS)</div>
+                <div className="text-[11px] text-[#94A3B8]">
+                  Synthesize spoken repeater announcements using local Piper neural voices
+                </div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setCreateMode('upload')}
+              className={`flex items-center gap-3 rounded-md border p-4 text-left transition-colors cursor-pointer ${
+                createMode === 'upload'
+                  ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                  : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:border-[#334155]'
+              }`}
+            >
+              <Upload className="h-5 w-5 shrink-0 text-[#38BDF8]" />
+              <div>
+                <div className="text-xs font-semibold">Option B — Upload Custom Audio (.mp3 / .wav)</div>
+                <div className="text-[11px] text-[#94A3B8]">
+                  Convert recorded audio into 8 kHz mono 16-bit PCM .wav &amp; .ulaw for ASL3
+                </div>
+              </div>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
+            {/* Primary Input Card */}
+            <div className="lg:col-span-2 rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
+              {createMode === 'tts' ? (
+                <>
+                  <div>
+                    <label className="block text-xs font-medium text-[#CBD5E1]">
+                      Announcement Script
+                    </label>
+                    <textarea
+                      rows={5}
+                      value={ttsText}
+                      onChange={(e) => setTtsText(e.target.value)}
+                      placeholder="Attention all stations. The weekly club net begins tonight at 1900 local time..."
+                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2.5 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-xs font-medium text-[#CBD5E1]">
+                        Piper TTS Voice Model
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('voices')}
+                        className="text-[11px] font-medium text-[#38BDF8] hover:underline cursor-pointer"
+                      >
+                        + Download More Voices
+                      </button>
+                    </div>
+                    <select
+                      value={selectedVoice}
+                      onChange={(e) => setSelectedVoice(e.target.value)}
+                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    >
+                      {installedVoices.length === 0 ? (
+                        <option value="">No local voices installed — open Tab 4 to download</option>
+                      ) : (
+                        installedVoices.map((v) => (
+                          <option key={v.modelName} value={v.modelName}>
+                            {v.voiceName} ({v.locale} · {v.quality}) — {v.modelName}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+                </>
+              ) : (
+                <div>
+                  <label className="block text-xs font-medium text-[#CBD5E1]">
+                    Upload Custom Audio File (.mp3 or .wav, max 15 MB)
+                  </label>
+                  <div
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setIsDraggingFile(true);
+                    }}
+                    onDragLeave={() => setIsDraggingFile(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setIsDraggingFile(false);
+                      const f = e.dataTransfer.files?.[0];
+                      if (f) {
+                        setUploadFile(f);
+                        if (!outputFilename) setOutputFilename(sanitizeClientFilename(f.name));
+                      }
+                    }}
+                    className={`mt-1.5 flex flex-col items-center justify-center rounded-md border-2 border-dashed p-8 text-center transition-colors ${
+                      isDraggingFile
+                        ? 'border-[#38BDF8] bg-[#0F2436]'
+                        : 'border-[#2A3544] bg-[#0B0F14]'
+                    }`}
+                  >
+                    <FileAudio className="h-8 w-8 text-[#38BDF8]" />
+                    <p className="mt-2 text-xs text-[#EEF2F6]">
+                      {uploadFile
+                        ? `${uploadFile.name} (${formatBytes(uploadFile.size)})`
+                        : 'Drag & drop a .mp3 or .wav file here, or click to browse'}
+                    </p>
+                    <label className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-1.5 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8] cursor-pointer">
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      <span>Choose Audio File</span>
+                      <input
+                        type="file"
+                        accept=".wav,.mp3,audio/wav,audio/mpeg"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0] ?? null;
+                          setUploadFile(f);
+                          if (f && !outputFilename) setOutputFilename(sanitizeClientFilename(f.name));
+                        }}
+                      />
+                    </label>
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-medium text-[#CBD5E1]">
+                    Output Filename (Auto-Sanitized)
+                  </label>
+                  <input
+                    type="text"
+                    value={outputFilename}
+                    onChange={(e) => setOutputFilename(e.target.value)}
+                    placeholder="e.g. weekly_club_net"
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                  <p className="mt-1 font-mono text-[10px] text-[#64748B]">
+                    Output: /etc/asterisk/local/announcements/
+                    <span className="text-[#38BDF8]">{previewFilename || 'announcement'}</span>
+                    .&#123;wav,ulaw&#125;
+                  </p>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#CBD5E1]">
+                    Display Title (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={outputTitle}
+                    onChange={(e) => setOutputTitle(e.target.value)}
+                    placeholder="e.g. Weekly Club Net Reminder"
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Shared Audio Processing Pipeline Card */}
+            <div className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
+              <div className="flex items-center gap-2 border-b border-[#1E2734] pb-2.5 text-xs font-semibold text-[#EEF2F6]">
+                <Sliders className="h-4 w-4 text-[#38BDF8]" />
+                <span>Audio Processing Pipeline</span>
+              </div>
+
+              <div className="space-y-2.5">
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={normalizeEnabled}
+                    onChange={(e) => setNormalizeEnabled(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 accent-[#0284C7]"
+                  />
+                  <div className="text-xs">
+                    <div className="font-medium text-[#EEF2F6]">Volume Normalization</div>
+                    <div className="text-[11px] text-[#94A3B8]">
+                      Match repeater audio levels automatically without clipping
+                    </div>
+                  </div>
+                </label>
+
+                {normalizeEnabled && (
+                  <div>
+                    <label className="block text-[11px] text-[#94A3B8]">
+                      Target Level / Gain
+                    </label>
+                    <select
+                      value={normTarget}
+                      onChange={(e) => setNormTarget(e.target.value as NormalizationTarget)}
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    >
+                      <option value="broadcast">Standard Broadcast (-16 LUFS)</option>
+                      <option value="-3dB">-3 dB Peak Normalization</option>
+                      <option value="-6dB">-6 dB Peak Normalization</option>
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              <div className="border-t border-[#1E2734] pt-3 space-y-2.5">
+                <label className="block text-xs font-medium text-[#CBD5E1]">
+                  Pre-Announcement Courtesy Tone / Chime
+                </label>
+                <select
+                  value={courtesyTone}
+                  onChange={(e) => setCourtesyTone(e.target.value as CourtesyToneType)}
+                  className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  <option value="none">None</option>
+                  <option value="soft_two_tone">Soft Two-Tone Chime (+ 0.5s pause)</option>
+                  <option value="repeater_beep">Repeater Alert Beep (+ 0.5s pause)</option>
+                  <option value="nws_weather">NWS Weather Alert Tone (+ 0.5s pause)</option>
+                  <option value="custom">Custom Tone File</option>
+                </select>
+
+                {courtesyTone === 'custom' && (
+                  <div className="space-y-2 rounded border border-[#1E2734] bg-[#0B0F14] p-2.5">
+                    {(stateData?.customTones?.length ?? 0) > 0 && (
+                      <select
+                        value={customToneFile}
+                        onChange={(e) => setCustomToneFile(e.target.value)}
+                        className="w-full rounded border border-[#222B38] bg-[#11161D] px-2 py-1.5 font-mono text-[11px] text-[#EEF2F6]"
+                      >
+                        <option value="">Select uploaded tone…</option>
+                        {stateData?.customTones.map((t) => (
+                          <option key={t} value={t}>
+                            {t}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    <label className="flex items-center justify-center gap-1.5 rounded border border-dashed border-[#334155] py-1.5 text-[11px] text-[#38BDF8] hover:border-[#38BDF8] cursor-pointer">
+                      <Upload className="h-3 w-3" />
+                      <span>{uploadingTone ? 'Uploading Tone…' : 'Upload Custom .wav/.mp3 Tone'}</span>
+                      <input
+                        type="file"
+                        accept=".wav,.mp3"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) void handleUploadCustomTone(f);
+                        }}
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+
+              <div className="border-t border-[#1E2734] pt-3 text-[11px] text-[#64748B] font-mono">
+                Format: 8000 Hz · Mono · 16-bit PCM .wav + .ulaw
+              </div>
+
+              <button
+                type="submit"
+                disabled={creatingAudio}
+                className="flex w-full items-center justify-center gap-2 rounded-md bg-[#0284C7] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
+              >
+                <Save className="h-3.5 w-3.5" />
+                <span>
+                  {creatingAudio
+                    ? 'Processing Audio…'
+                    : createMode === 'tts'
+                    ? 'Generate & Save Announcement'
+                    : 'Upload, Convert & Save Audio'}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {lastCreatedAudio && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#22C55E]/40 bg-[#0D2118] px-4 py-3 text-xs text-[#86EFAC]">
+              <div>
+                Saved <span className="font-mono font-semibold text-[#EEF2F6]">{lastCreatedAudio.filename}.wav</span>{' '}
+                &amp; <span className="font-mono">{lastCreatedAudio.filename}.ulaw</span> ({lastCreatedAudio.durationSec}s ·{' '}
+                {formatBytes(lastCreatedAudio.sizeBytes)})
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void playPreviewAudio(
+                      `ann-${lastCreatedAudio.id}`,
+                      `/api/announcements/audio/${encodeURIComponent(lastCreatedAudio.filename)}`
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded border border-[#22C55E]/50 bg-[#0B0F14] px-2.5 py-1 text-xs font-medium text-[#EEF2F6] cursor-pointer"
+                >
+                  {playingAudioKey === `ann-${lastCreatedAudio.id}` ? (
+                    <Pause className="h-3 w-3" />
+                  ) : (
+                    <Play className="h-3 w-3" />
+                  )}
+                  <span>Preview</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('library')}
+                  className="inline-flex items-center gap-1 rounded bg-[#22C55E] px-2.5 py-1 text-xs font-semibold text-[#0B0F14] cursor-pointer"
+                >
+                  <span>Go to Broadcast Library</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </form>
+      )}
+
+      {/* ====================================================================
+          TAB 2: SAVED LIBRARY & MULTI-NODE BROADCAST
+         ==================================================================== */}
+      {activeTab === 'library' && (
+        <div className="space-y-5">
+          {/* Multi-Node Broadcast Target Selector & Playback Mode */}
+          <div className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
+            {renderGroupedNodeSelector(
+              broadcastSelectedNodes,
+              setBroadcastSelectedNodes,
+              'Multi-Node Broadcast Target Selector (Composite siteId:nodeNumber)'
+            )}
+
+            <div className="grid grid-cols-1 gap-3 border-t border-[#1E2734] pt-4 md:grid-cols-2">
+              <div>
+                <div className="text-xs font-medium text-[#CBD5E1]">Playback Mode</div>
+                <div className="mt-1.5 grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setBroadcastPlaybackMode('localplay')}
+                    className={`rounded-md border px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
+                      broadcastPlaybackMode === 'localplay'
+                        ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                        : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8]'
+                    }`}
+                  >
+                    <div className="font-semibold">Local Play</div>
+                    <div className="font-mono text-[10px] text-[#94A3B8]">rpt localplay</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBroadcastPlaybackMode('playback')}
+                    className={`rounded-md border px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
+                      broadcastPlaybackMode === 'playback'
+                        ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                        : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8]'
+                    }`}
+                  >
+                    <div className="font-semibold">Global Playback</div>
+                    <div className="font-mono text-[10px] text-[#94A3B8]">rpt playback (linked)</div>
+                  </button>
+                </div>
+              </div>
+
+              {stateData?.canUseCustomNode && (
+                <div>
+                  <label className="block text-xs font-medium text-[#CBD5E1]">
+                    Custom Local ASL Node # (Optional · Admin / All-Nodes)
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={broadcastCustomNode}
+                    onChange={(e) => setBroadcastCustomNode(e.target.value.replace(/\D/g, '').slice(0, 7))}
+                    placeholder="e.g. 20803 (adds local:20803 to broadcast)"
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+              )}
+            </div>
+
+            {lastPlaybackResult && (
+              <div className="rounded-md border border-[#38BDF8]/30 bg-[#0B0F14] p-3 text-xs space-y-1.5">
+                <div className="font-semibold text-[#38BDF8]">
+                  Broadcast Dispatch Summary — {lastPlaybackResult.audioFilename} ({lastPlaybackResult.playbackMode})
+                </div>
+                {lastPlaybackResult.executedLocal.map((loc) => (
+                  <div key={loc.key} className="font-mono text-[11px] text-[#86EFAC]">
+                    ✓ Local [{loc.key}]: {loc.output}
+                  </div>
+                ))}
+                {lastPlaybackResult.queuedRemote.map((rem) => (
+                  <div key={rem.commandId} className="font-mono text-[11px] text-[#38BDF8]">
+                    ⇢ Queued for Satellite {rem.siteName} ({rem.key}) — will execute on next heartbeat
+                  </div>
+                ))}
+                {lastPlaybackResult.errors.map((errMsg, i) => (
+                  <div key={i} className="font-mono text-[11px] text-[#FCA5A5]">
+                    ✕ {errMsg}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Saved Announcements Table */}
+          <div className="overflow-hidden rounded-md border border-[#222B38] bg-[#11161D]">
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#222B38] bg-[#0E131A] text-[#94A3B8]">
+                    <th className="px-4 py-3 font-medium">Announcement / Filename</th>
+                    <th className="px-4 py-3 font-medium">Duration</th>
+                    <th className="px-4 py-3 font-medium">Processing</th>
+                    <th className="px-4 py-3 font-medium">Created</th>
+                    <th className="px-4 py-3 font-medium">Status</th>
+                    <th className="px-4 py-3 text-right font-medium">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#1E2734]">
+                  {(stateData?.announcements ?? []).length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-[#94A3B8]">
+                        No saved announcements yet. Use Tab 1 to create a Piper TTS announcement or upload custom audio.
+                      </td>
+                    </tr>
+                  ) : (
+                    (stateData?.announcements ?? []).map((item) => {
+                      const isPreviewing = playingAudioKey === `ann-${item.id}`;
+                      return (
+                        <tr key={item.id} className="hover:bg-[#151C26]">
+                          <td className="px-4 py-3">
+                            <div className="font-semibold text-[#EEF2F6]">{item.title}</div>
+                            <div className="font-mono text-[11px] text-[#64748B]">
+                              {item.filename}.&#123;wav,ulaw&#125; · {formatBytes(item.sizeBytes)}
+                              {item.voiceModel ? ` · ${item.voiceModel}` : ' · upload'}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 font-mono text-[#CBD5E1] tabular-nums">
+                            {item.durationSec.toFixed(1)}s
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="flex flex-wrap gap-1">
+                              {item.normalized && (
+                                <span className="rounded border border-[#38BDF8]/30 bg-[#0F2436] px-1.5 py-0.5 font-mono text-[10px] text-[#38BDF8]">
+                                  Normalized ({NORM_LABELS[item.normalizationTarget]})
+                                </span>
+                              )}
+                              {item.courtesyTone !== 'none' && (
+                                <span className="rounded border border-[#22C55E]/30 bg-[#0D2118] px-1.5 py-0.5 font-mono text-[10px] text-[#86EFAC]">
+                                  Chime: {COURTESY_TONE_LABELS[item.courtesyTone]}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 font-mono text-[11px] text-[#64748B] whitespace-nowrap">
+                            {new Date(item.createdAt).toLocaleDateString()}
+                          </td>
+                          <td className="px-4 py-3">
+                            {item.status === 'active' ? (
+                              <span className="inline-flex items-center gap-1.5 rounded border border-[#22C55E]/30 bg-[#0D2118] px-2 py-0.5 font-mono text-[10px] text-[#86EFAC]">
+                                Active
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1.5 rounded border border-[#64748B]/40 bg-[#1A222E] px-2 py-0.5 font-mono text-[10px] text-[#94A3B8]">
+                                Disabled
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={item.status !== 'active' || playingId === item.id}
+                                onClick={() => void handlePlayNow(item)}
+                                className="inline-flex items-center gap-1 rounded bg-[#0284C7] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0369A1] disabled:opacity-40 cursor-pointer"
+                              >
+                                <Radio className="h-3 w-3" />
+                                <span>{playingId === item.id ? 'Sending…' : 'Play Now'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void playPreviewAudio(
+                                    `ann-${item.id}`,
+                                    `/api/announcements/audio/${encodeURIComponent(item.filename)}`
+                                  )
+                                }
+                                title="Preview in Browser"
+                                className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                              >
+                                {isPreviewing ? (
+                                  <Pause className="h-3 w-3 text-[#38BDF8]" />
+                                ) : (
+                                  <Play className="h-3 w-3 text-[#38BDF8]" />
+                                )}
+                                <span>{isPreviewing ? 'Stop' : 'Preview'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleAnnouncementStatus(item)}
+                                className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-[#F59E0B] cursor-pointer"
+                              >
+                                {item.status === 'active' ? 'Disable' : 'Enable'}
+                              </button>
+                              {confirmDeleteAnnId === item.id ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteAnnouncement(item)}
+                                  className="rounded bg-[#DC2626] px-2 py-1 text-[11px] font-semibold text-white cursor-pointer"
+                                >
+                                  Confirm
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteAnnId(item.id)}
+                                  title="Delete announcement & linked schedules"
+                                  className="rounded border border-[#222B38] bg-[#0B0F14] p-1 text-[#94A3B8] hover:border-[#EF4444] hover:text-[#FCA5A5] cursor-pointer"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ====================================================================
+          TAB 3: SCHEDULED PLAYBACK & EXPIRATIONS (CRON)
+         ==================================================================== */}
+      {activeTab === 'schedules' && (
+        <div className="space-y-5">
+          <form
+            onSubmit={(e) => void handleSaveSchedule(e)}
+            className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-[#1E2734] pb-2.5">
+              <div className="text-xs font-semibold text-[#EEF2F6]">
+                {editingScheduleId ? 'Edit Scheduled Playback Job' : 'Create Scheduled Announcement (Cron)'}
+              </div>
+              {editingScheduleId && (
+                <button
+                  type="button"
+                  onClick={resetScheduleForm}
+                  className="text-xs text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
+                >
+                  Cancel Edit
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 gap-3.5 md:grid-cols-3">
+              <div>
+                <label className="block text-xs text-[#94A3B8]">Saved Audio File</label>
+                <select
+                  value={schedAudioId}
+                  onChange={(e) => setSchedAudioId(e.target.value)}
+                  className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  {(stateData?.announcements ?? []).map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.title} ({a.filename})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs text-[#94A3B8]">Playback Mode</label>
+                <select
+                  value={schedPlaybackMode}
+                  onChange={(e) => setSchedPlaybackMode(e.target.value as AnnouncementPlaybackMode)}
+                  className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  <option value="localplay">Local Play (rpt localplay)</option>
+                  <option value="playback">Global Playback (rpt playback)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs text-[#94A3B8]">Schedule Type</label>
+                <select
+                  value={schedType}
+                  onChange={(e) => setSchedType(e.target.value as 'recurring' | 'onetime')}
+                  className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  <option value="recurring">Recurring (Days of Week + Time)</option>
+                  <option value="onetime">One-Time Date / Time</option>
+                </select>
+              </div>
+            </div>
+
+            {schedType === 'recurring' ? (
+              <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+                <div>
+                  <label className="block text-xs text-[#94A3B8]">Days of the Week</label>
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    {DAY_LABELS.map((day, idx) => {
+                      const picked = schedDays.includes(idx);
+                      return (
+                        <button
+                          key={day}
+                          type="button"
+                          onClick={() =>
+                            setSchedDays((prev) =>
+                              prev.includes(idx)
+                                ? prev.filter((d) => d !== idx)
+                                : [...prev, idx].sort((a, b) => a - b)
+                            )
+                          }
+                          className={`rounded border px-2.5 py-1 font-mono text-xs cursor-pointer ${
+                            picked
+                              ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                              : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8]'
+                          }`}
+                        >
+                          {day}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="flex items-end gap-3">
+                  <div>
+                    <label className="block text-xs text-[#94A3B8]">Hour (0–23)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={23}
+                      value={schedHour}
+                      onChange={(e) => setSchedHour(Math.max(0, Math.min(23, Number(e.target.value) || 0)))}
+                      className="mt-1 w-24 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-[#94A3B8]">Minute (0–59)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={59}
+                      value={schedMinute}
+                      onChange={(e) => setSchedMinute(Math.max(0, Math.min(59, Number(e.target.value) || 0)))}
+                      className="mt-1 w-24 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6]"
+                    />
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div>
+                <label className="block text-xs text-[#94A3B8]">One-Time Play Date &amp; Time</label>
+                <input
+                  type="datetime-local"
+                  value={schedOneTimeAt}
+                  onChange={(e) => setSchedOneTimeAt(e.target.value)}
+                  className="mt-1 w-full max-w-xs rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6]"
+                />
+              </div>
+            )}
+
+            {/* Target ASL Nodes */}
+            <div className="border-t border-[#1E2734] pt-4">
+              {renderGroupedNodeSelector(
+                schedTargetNodes,
+                setSchedTargetNodes,
+                'Target ASL Nodes for Schedule'
+              )}
+            </div>
+
+            {/* Expiration Rules */}
+            <div className="grid grid-cols-1 gap-3.5 border-t border-[#1E2734] pt-4 md:grid-cols-2">
+              <div>
+                <label className="block text-xs text-[#94A3B8]">
+                  Expiration Rule (Optional)
+                </label>
+                <select
+                  value={schedExpirationAction}
+                  onChange={(e) =>
+                    setSchedExpirationAction(e.target.value as AnnouncementExpirationAction)
+                  }
+                  className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6]"
+                >
+                  <option value="none">None (Keep Active)</option>
+                  <option value="disable">Disable Schedule &amp; Audio After Date/Time</option>
+                  <option value="delete">Delete Schedule &amp; Audio File After Date/Time</option>
+                </select>
+              </div>
+              {schedExpirationAction !== 'none' && (
+                <div>
+                  <label className="block text-xs text-[#94A3B8]">Expires At</label>
+                  <input
+                    type="datetime-local"
+                    value={schedExpiresAt}
+                    onChange={(e) => setSchedExpiresAt(e.target.value)}
+                    required
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6]"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end pt-2">
+              <button
+                type="submit"
+                disabled={savingSchedule}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
+              >
+                <CalendarClock className="h-3.5 w-3.5" />
+                <span>
+                  {savingSchedule
+                    ? 'Saving Schedule…'
+                    : editingScheduleId
+                    ? 'Update Schedule'
+                    : 'Create Schedule'}
+                </span>
+              </button>
+            </div>
+          </form>
+
+          {/* Scheduled Jobs Table */}
+          <div className="overflow-hidden rounded-md border border-[#222B38] bg-[#11161D]">
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#222B38] bg-[#0E131A] text-[#94A3B8]">
+                    <th className="px-4 py-3 font-medium">Audio</th>
+                    <th className="px-4 py-3 font-medium">Target Nodes</th>
+                    <th className="px-4 py-3 font-medium">Mode</th>
+                    <th className="px-4 py-3 font-medium">Schedule</th>
+                    <th className="px-4 py-3 font-medium">Expiration</th>
+                    <th className="px-4 py-3 font-medium">Status</th>
+                    <th className="px-4 py-3 text-right font-medium">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#1E2734]">
+                  {(stateData?.schedules ?? []).length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-8 text-center text-[#94A3B8]">
+                        No scheduled announcements configured for your allowed nodes.
+                      </td>
+                    </tr>
+                  ) : (
+                    (stateData?.schedules ?? []).map((sched) => (
+                      <tr key={sched.id} className="hover:bg-[#151C26]">
+                        <td className="px-4 py-3">
+                          <div className="font-semibold text-[#EEF2F6]">{sched.audioTitle}</div>
+                          <div className="font-mono text-[10px] text-[#64748B]">{sched.audioFilename}</div>
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="flex flex-wrap gap-1">
+                            {sched.targetNodes.map((k) => (
+                              <span
+                                key={k}
+                                className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[10px] text-[#CBD5E1]"
+                              >
+                                {formatNodeBadge(k)}
+                              </span>
+                            ))}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 font-mono text-[11px] text-[#38BDF8]">
+                          {sched.playbackMode === 'playback' ? 'Global' : 'Local'}
+                        </td>
+                        <td className="px-4 py-3 font-mono text-[11px] text-[#CBD5E1] whitespace-nowrap">
+                          {sched.scheduleType === 'onetime' && sched.oneTimeAt
+                            ? `Once: ${new Date(sched.oneTimeAt).toLocaleString()}`
+                            : `${
+                                sched.daysOfWeek.length === 7
+                                  ? 'Daily'
+                                  : sched.daysOfWeek.map((d) => DAY_LABELS[d]).join(', ')
+                              } @ ${String(sched.hour).padStart(2, '0')}:${String(sched.minute).padStart(2, '0')}`}
+                        </td>
+                        <td className="px-4 py-3 text-[11px] text-[#94A3B8]">
+                          {sched.expirationAction === 'none' || !sched.expiresAt ? (
+                            'None'
+                          ) : (
+                            <div>
+                              <div className="font-mono text-[#FDE68A]">
+                                {sched.expirationAction === 'delete' ? 'Delete' : 'Disable'} after
+                              </div>
+                              <div className="font-mono text-[10px]">
+                                {new Date(sched.expiresAt).toLocaleString()}
+                              </div>
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          {sched.status === 'active' ? (
+                            <span className="rounded border border-[#22C55E]/30 bg-[#0D2118] px-2 py-0.5 font-mono text-[10px] text-[#86EFAC]">
+                              Active
+                            </span>
+                          ) : sched.status === 'expired_disabled' ? (
+                            <span className="rounded border border-[#F59E0B]/40 bg-[#231B0E] px-2 py-0.5 font-mono text-[10px] text-[#FDE68A]">
+                              Expired-Disabled
+                            </span>
+                          ) : (
+                            <span className="rounded border border-[#64748B]/40 bg-[#1A222E] px-2 py-0.5 font-mono text-[10px] text-[#94A3B8]">
+                              Disabled
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => startEditSchedule(sched)}
+                              className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleScheduleStatus(sched)}
+                              className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-[#F59E0B] cursor-pointer"
+                            >
+                              {sched.status === 'active' ? 'Disable' : 'Enable'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteSchedule(sched)}
+                              className="rounded border border-[#222B38] bg-[#0B0F14] p-1 text-[#94A3B8] hover:border-[#EF4444] hover:text-[#FCA5A5] cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ====================================================================
+          TAB 4: PIPER VOICE MANAGER
+         ==================================================================== */}
+      {activeTab === 'voices' && (
+        <div className="space-y-5">
+          {/* Local Voices Directory Path */}
+          <div className="rounded-md border border-[#222B38] bg-[#11161D] p-4 flex flex-wrap items-end justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <label className="block text-xs text-[#94A3B8]">
+                Local Piper Voices Directory (.onnx &amp; .onnx.json models)
+              </label>
+              <input
+                type="text"
+                value={voicesDirInput}
+                disabled={role !== 'admin'}
+                onChange={(e) => setVoicesDirInput(e.target.value)}
+                placeholder="/opt/piper/voices"
+                className="mt-1 w-full max-w-lg rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-xs text-[#EEF2F6] disabled:opacity-60"
+              />
+            </div>
+            {role === 'admin' && (
+              <button
+                type="button"
+                onClick={() => void handleSaveVoicesDir()}
+                className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8] cursor-pointer"
+              >
+                Save Directory Path
+              </button>
+            )}
+          </div>
+
+          {/* Installed Voices Table */}
+          <div className="rounded-md border border-[#222B38] bg-[#11161D] overflow-hidden">
+            <div className="border-b border-[#222B38] bg-[#0E131A] px-4 py-3 text-xs font-semibold text-[#EEF2F6]">
+              Installed Local Piper Voices ({installedVoices.length})
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#1E2734] text-[#94A3B8]">
+                    <th className="px-4 py-2.5 font-medium">Voice Name</th>
+                    <th className="px-4 py-2.5 font-medium">Locale</th>
+                    <th className="px-4 py-2.5 font-medium">Quality</th>
+                    <th className="px-4 py-2.5 font-medium">File Size</th>
+                    <th className="px-4 py-2.5 text-right font-medium">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#1E2734]">
+                  {installedVoices.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-4 py-6 text-center text-[#94A3B8]">
+                        No Piper .onnx voice models found in this directory. Download one below.
+                      </td>
+                    </tr>
+                  ) : (
+                    installedVoices.map((v) => {
+                      const isTesting = playingAudioKey === `voice-${v.modelName}`;
+                      return (
+                        <tr key={v.modelName} className="hover:bg-[#151C26]">
+                          <td className="px-4 py-2.5">
+                            <div className="font-semibold text-[#EEF2F6]">{v.voiceName}</div>
+                            <div className="font-mono text-[10px] text-[#64748B]">{v.modelName}</div>
+                          </td>
+                          <td className="px-4 py-2.5 font-mono text-[#CBD5E1]">{v.locale}</td>
+                          <td className="px-4 py-2.5">
+                            <span className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[10px] text-[#38BDF8]">
+                              {v.quality}
+                            </span>
+                          </td>
+                          <td className="px-4 py-2.5 font-mono text-[#94A3B8] tabular-nums">
+                            {formatBytes(v.sizeBytes)}
+                          </td>
+                          <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={testingVoiceModel === v.modelName}
+                                onClick={async () => {
+                                  setTestingVoiceModel(v.modelName);
+                                  await playPreviewAudio(
+                                    `voice-${v.modelName}`,
+                                    '/api/announcements/voices/test',
+                                    { modelName: v.modelName }
+                                  );
+                                  setTestingVoiceModel(null);
+                                }}
+                                className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1 text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                              >
+                                {isTesting ? (
+                                  <Pause className="h-3 w-3 text-[#38BDF8]" />
+                                ) : (
+                                  <Play className="h-3 w-3 text-[#38BDF8]" />
+                                )}
+                                <span>{isTesting ? 'Stop' : 'Test Sample'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteVoice(v.modelName)}
+                                className="rounded border border-[#222B38] bg-[#0B0F14] p-1 text-[#94A3B8] hover:border-[#EF4444] hover:text-[#FCA5A5] cursor-pointer"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Download Progress Bar */}
+          {downloadingModel && (
+            <div className="rounded-md border border-[#38BDF8]/40 bg-[#0F2436] p-4 space-y-2">
+              <div className="flex items-center justify-between text-xs text-[#EEF2F6]">
+                <span>Downloading &amp; verifying {downloadingModel} (.onnx + .onnx.json)…</span>
+                <span className="font-mono text-[#38BDF8]">{downloadProgress}%</span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-[#0B0F14]">
+                <div
+                  className="h-full bg-[#38BDF8] transition-all duration-300"
+                  style={{ width: `${downloadProgress}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Download Official Piper Voices Catalog */}
+          <div className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-semibold text-[#EEF2F6]">
+                  Download New Piper Voices (Official Hugging Face rhasspy/piper-voices)
+                </div>
+                <div className="text-[11px] text-[#94A3B8]">
+                  Downloads both the .onnx model and .onnx.json config directly into your Piper voices directory.
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748B]" />
+                  <input
+                    type="text"
+                    value={voiceSearch}
+                    onChange={(e) => setVoiceSearch(e.target.value)}
+                    placeholder="Search voices…"
+                    className="rounded-md border border-[#222B38] bg-[#0B0F14] py-1.5 pl-8 pr-3 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+                <select
+                  value={voiceLocaleFilter}
+                  onChange={(e) => setVoiceLocaleFilter(e.target.value)}
+                  className="rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-xs text-[#EEF2F6]"
+                >
+                  <option value="all">All Languages / Accents</option>
+                  {availableLocales.map(([loc, lbl]) => (
+                    <option key={loc} value={loc}>
+                      {lbl} ({loc})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+              {filteredCatalog.map((c) => (
+                <div
+                  key={c.modelName}
+                  className="flex flex-col justify-between rounded-md border border-[#1E2734] bg-[#0B0F14] p-3.5 space-y-2.5"
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[#EEF2F6]">{c.voiceName}</span>
+                      <span className="rounded border border-[#222B38] bg-[#11161D] px-1.5 py-0.5 font-mono text-[10px] text-[#38BDF8]">
+                        {c.quality}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[#94A3B8]">
+                      {c.languageLabel} · {c.sizeMb.toFixed(1)} MB
+                    </div>
+                    <div className="mt-1 font-mono text-[10px] text-[#64748B] truncate">
+                      {c.modelName}
+                    </div>
+                  </div>
+                  {c.installed ? (
+                    <div className="inline-flex items-center gap-1 text-[11px] font-medium text-[#22C55E]">
+                      <Check className="h-3.5 w-3.5" />
+                      <span>Installed</span>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={Boolean(downloadingModel)}
+                      onClick={() => void handleDownloadVoice({ modelName: c.modelName })}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#38BDF8]/40 bg-[#0F2436] px-3 py-1.5 text-xs font-medium text-[#38BDF8] hover:bg-[#0284C7] hover:text-white disabled:opacity-40 cursor-pointer"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>Download</span>
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Custom Voice URL Pair Downloader */}
+          <div className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-3">
+            <div className="text-xs font-semibold text-[#EEF2F6]">
+              Custom Voice URL (Community / Custom Piper .onnx + .onnx.json)
+            </div>
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+              <div>
+                <label className="block text-[11px] text-[#94A3B8]">.onnx Model URL</label>
+                <input
+                  type="url"
+                  value={customOnnxUrl}
+                  onChange={(e) => setCustomOnnxUrl(e.target.value)}
+                  placeholder="https://huggingface.co/.../model.onnx"
+                  className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-xs text-[#EEF2F6]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#94A3B8]">.onnx.json Config URL</label>
+                <input
+                  type="url"
+                  value={customJsonUrl}
+                  onChange={(e) => setCustomJsonUrl(e.target.value)}
+                  placeholder="https://huggingface.co/.../model.onnx.json"
+                  className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-xs text-[#EEF2F6]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#94A3B8]">Model Name (Optional)</label>
+                <input
+                  type="text"
+                  value={customModelName}
+                  onChange={(e) => setCustomModelName(e.target.value)}
+                  placeholder="e.g. en_US-custom-medium"
+                  className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-xs text-[#EEF2F6]"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={Boolean(downloadingModel) || !customOnnxUrl.trim()}
+                onClick={() =>
+                  void handleDownloadVoice({
+                    modelName: customModelName.trim() || undefined,
+                    onnxUrl: customOnnxUrl.trim(),
+                    jsonUrl: customJsonUrl.trim() || undefined,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-40 cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Download Custom Voice Pair</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ====================================================================
+          TAB 5: NODE SYNC (PRIMARY HUB / SATELLITE PULL)
+         ==================================================================== */}
+      {activeTab === 'sync' && stateData && (
+        <div className="space-y-5">
+          {!stateData.canManageSync ? (
+            /* Announcement Manager Read-Only Sync Status View */
+            <div className="space-y-4">
+              <div className="rounded-md border border-[#222B38] bg-[#11161D] p-4 flex items-center gap-3 text-xs text-[#94A3B8]">
+                <ShieldCheck className="h-4 w-4 shrink-0 text-[#38BDF8]" />
+                <span>
+                  Read-only multi-site sync status for your assigned sites and nodes. Only Admin accounts can modify pairing tokens, site registrations, or Primary/Satellite sync modes.
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {stateData.sync.sites.length === 0 ? (
+                  <div className="rounded-md border border-[#222B38] bg-[#11161D] p-5 text-xs text-[#94A3B8]">
+                    No remote Satellite sites are assigned to your account.
+                  </div>
+                ) : (
+                  stateData.sync.sites.map((site) => (
+                    <div
+                      key={site.siteId}
+                      className="rounded-md border border-[#222B38] bg-[#11161D] p-4 space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-semibold text-[#EEF2F6]">{site.siteName}</div>
+                          <div className="font-mono text-[10px] text-[#64748B]">{site.siteId}</div>
+                        </div>
+                        <span
+                          className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[10px] ${
+                            site.online
+                              ? 'bg-[#0D2118] text-[#86EFAC]'
+                              : 'bg-[#2A1418] text-[#FCA5A5]'
+                          }`}
+                        >
+                          {site.online ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
+                          {site.online ? 'Online' : 'Offline'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[#94A3B8]">
+                        Last Seen: <span className="font-mono text-[#CBD5E1]">{site.lastSeen ? new Date(site.lastSeen).toLocaleString() : 'Never'}</span>
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {[...site.discoveredNodes, ...site.manualNodes].map((n) => (
+                          <span
+                            key={`${site.siteId}-${n.node}`}
+                            className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[10px] text-[#CBD5E1]"
+                          >
+                            {n.node} ({n.slug})
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          ) : (
+            /* Admin Full Primary Hub / Satellite Mode Controls */
+            <>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <button
+                  type="button"
+                  onClick={() => void handleSwitchSyncMode('primary')}
+                  className={`flex items-center gap-3 rounded-md border p-4 text-left cursor-pointer ${
+                    stateData.sync.mode === 'primary'
+                      ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                      : 'border-[#222B38] bg-[#11161D] text-[#94A3B8]'
+                  }`}
+                >
+                  <Server className="h-5 w-5 shrink-0 text-[#38BDF8]" />
+                  <div>
+                    <div className="text-xs font-semibold">Primary (Hub) Mode</div>
+                    <div className="text-[11px] text-[#94A3B8]">
+                      Register firewalled Satellite sites, issue Pairing Tokens, and dispatch multi-site broadcasts
+                    </div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleSwitchSyncMode('satellite')}
+                  className={`flex items-center gap-3 rounded-md border p-4 text-left cursor-pointer ${
+                    stateData.sync.mode === 'satellite'
+                      ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                      : 'border-[#222B38] bg-[#11161D] text-[#94A3B8]'
+                  }`}
+                >
+                  <Globe className="h-5 w-5 shrink-0 text-[#38BDF8]" />
+                  <div>
+                    <div className="text-xs font-semibold">Satellite (Pull) Mode</div>
+                    <div className="text-[11px] text-[#94A3B8]">
+                      For servers behind NAT/firewalls — polls Primary over outbound HTTPS (no port forwarding)
+                    </div>
+                  </div>
+                </button>
+              </div>
+
+              {stateData.sync.mode === 'primary' ? (
+                <div className="space-y-5">
+                  {/* Primary Public URL + Register New Site */}
+                  <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+                    <div className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-3">
+                      <div className="text-xs font-semibold text-[#EEF2F6]">
+                        Primary Console Reachable URL (for Satellite Pairing)
+                      </div>
+                      <p className="text-[11px] text-[#94A3B8]">
+                        Included in one-click Pairing Bundles copied for remote Satellite consoles.
+                      </p>
+                      <div className="flex gap-2">
+                        <input
+                          type="url"
+                          value={primaryUrlDraft}
+                          onChange={(e) => setPrimaryUrlDraft(e.target.value)}
+                          placeholder="https://hub.example.org:8443"
+                          className="min-w-0 flex-1 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleSavePrimaryUrl()}
+                          className="rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0369A1] cursor-pointer"
+                        >
+                          Save URL
+                        </button>
+                      </div>
+                    </div>
+
+                    <form
+                      onSubmit={(e) => void handleAddSite(e)}
+                      className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-3"
+                    >
+                      <div className="text-xs font-semibold text-[#EEF2F6]">
+                        Register New Remote Satellite Site
+                      </div>
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        <div>
+                          <label className="block text-[11px] text-[#94A3B8]">Friendly Site Name</label>
+                          <input
+                            type="text"
+                            value={newSiteName}
+                            onChange={(e) => setNewSiteName(e.target.value)}
+                            placeholder="e.g. Santiago Peak"
+                            className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs text-[#EEF2F6]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-[#94A3B8]">
+                            Optional Nodes (node:slug, comma-separated)
+                          </label>
+                          <input
+                            type="text"
+                            value={newSiteManualNodesText}
+                            onChange={(e) => setNewSiteManualNodesText(e.target.value)}
+                            placeholder="1999:dmr_bridge, 1001:p25_link"
+                            className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-xs text-[#EEF2F6]"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex justify-end">
+                        <button
+                          type="submit"
+                          disabled={addingSite}
+                          className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          <span>{addingSite ? 'Registering…' : 'Register Site & Generate Token'}</span>
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+
+                  {/* Registered Satellite Sites Live Status Table */}
+                  <div className="overflow-hidden rounded-md border border-[#222B38] bg-[#11161D]">
+                    <div className="border-b border-[#222B38] bg-[#0E131A] px-4 py-3 text-xs font-semibold text-[#EEF2F6]">
+                      Registered Remote Satellite Sites ({stateData.sync.sites.length})
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full border-collapse text-left text-xs">
+                        <thead>
+                          <tr className="border-b border-[#1E2734] text-[#94A3B8]">
+                            <th className="px-4 py-2.5 font-medium">Site Name &amp; ID</th>
+                            <th className="px-4 py-2.5 font-medium">Status / Last Seen</th>
+                            <th className="px-4 py-2.5 font-medium">Discovered &amp; Manual Nodes</th>
+                            <th className="px-4 py-2.5 font-medium">Pairing Token</th>
+                            <th className="px-4 py-2.5 text-right font-medium">Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#1E2734]">
+                          {stateData.sync.sites.length === 0 ? (
+                            <tr>
+                              <td colSpan={5} className="px-4 py-6 text-center text-[#94A3B8]">
+                                No remote Satellite sites registered yet.
+                              </td>
+                            </tr>
+                          ) : (
+                            stateData.sync.sites.map((site) => {
+                              const allSiteNodes = [...site.discoveredNodes, ...site.manualNodes];
+                              return (
+                                <tr key={site.siteId} className="hover:bg-[#151C26]">
+                                  <td className="px-4 py-3">
+                                    <div className="font-semibold text-[#EEF2F6]">{site.siteName}</div>
+                                    <div className="font-mono text-[10px] text-[#64748B]">{site.siteId}</div>
+                                  </td>
+                                  <td className="px-4 py-3 whitespace-nowrap">
+                                    <div className="flex items-center gap-1.5">
+                                      <span
+                                        className={`h-2 w-2 rounded-full ${
+                                          site.online ? 'bg-[#22C55E]' : 'bg-[#EF4444]'
+                                        }`}
+                                      />
+                                      <span className={site.online ? 'text-[#86EFAC]' : 'text-[#FCA5A5]'}>
+                                        {site.online ? 'Online' : 'Offline'} ({site.syncState})
+                                      </span>
+                                    </div>
+                                    <div className="mt-0.5 font-mono text-[10px] text-[#64748B]">
+                                      {site.lastSeen ? new Date(site.lastSeen).toLocaleString() : 'Awaiting heartbeat'}
+                                    </div>
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    {allSiteNodes.length === 0 ? (
+                                      <span className="text-[11px] text-[#64748B]">
+                                        Auto-populates on first heartbeat
+                                      </span>
+                                    ) : (
+                                      <div className="flex flex-wrap gap-1">
+                                        {allSiteNodes.map((n, idx) => (
+                                          <span
+                                            key={`${site.siteId}-${n.node}-${idx}`}
+                                            className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[10px] text-[#CBD5E1]"
+                                          >
+                                            {n.node} ({n.slug})
+                                          </span>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    <div className="flex items-center gap-1.5">
+                                      <code className="rounded bg-[#0B0F14] px-2 py-0.5 font-mono text-[10px] text-[#38BDF8]">
+                                        {site.pairingToken.slice(0, 14)}…
+                                      </code>
+                                      <button
+                                        type="button"
+                                        onClick={() => void copyPairingBundle(site)}
+                                        className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 text-[10px] text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                                      >
+                                        {copiedSiteId === site.siteId ? (
+                                          <Check className="h-3 w-3 text-[#22C55E]" />
+                                        ) : (
+                                          <Copy className="h-3 w-3" />
+                                        )}
+                                        <span>{copiedSiteId === site.siteId ? 'Copied' : 'Copy'}</span>
+                                      </button>
+                                    </div>
+                                  </td>
+                                  <td className="px-4 py-3 text-right whitespace-nowrap">
+                                    <div className="inline-flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingSite(site);
+                                          setEditSiteName(site.siteName);
+                                          setEditSiteNodesText(
+                                            site.manualNodes.map((n) => `${n.node}:${n.slug}`).join(', ')
+                                          );
+                                        }}
+                                        title="Edit Site & Manual Nodes"
+                                        className="rounded border border-[#222B38] bg-[#0B0F14] p-1 text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                                      >
+                                        <Edit3 className="h-3.5 w-3.5" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleRotateSiteToken(site)}
+                                        title="Rotate Pairing Token"
+                                        className="rounded border border-[#222B38] bg-[#0B0F14] p-1 text-[#CBD5E1] hover:border-[#F59E0B] cursor-pointer"
+                                      >
+                                        <RotateCw className="h-3.5 w-3.5" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleDeleteSite(site)}
+                                        title="Delete Site"
+                                        className="rounded border border-[#222B38] bg-[#0B0F14] p-1 text-[#94A3B8] hover:border-[#EF4444] hover:text-[#FCA5A5] cursor-pointer"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                /* Satellite (Pull) Mode Configuration Form */
+                <form
+                  onSubmit={(e) => void handleTestAndSaveSatellite(e)}
+                  className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4"
+                >
+                  <div className="text-xs font-semibold text-[#EEF2F6]">
+                    Satellite Pull Configuration (Outbound HTTPS — No Router Port Forwarding)
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3.5 md:grid-cols-3">
+                    <div>
+                      <label className="block text-xs text-[#94A3B8]">Primary Console URL</label>
+                      <input
+                        type="url"
+                        required
+                        value={satPrimaryUrl}
+                        onChange={(e) => setSatPrimaryUrl(e.target.value)}
+                        placeholder="https://hub.example.org:8443"
+                        className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-[#94A3B8]">Pairing Token</label>
+                      <input
+                        type="text"
+                        required
+                        value={satPairingToken}
+                        onChange={(e) => setSatPairingToken(e.target.value)}
+                        placeholder="dvs_pair_..."
+                        className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-[#94A3B8]">Poll Interval (Seconds)</label>
+                      <input
+                        type="number"
+                        min={5}
+                        max={300}
+                        value={satPollInterval}
+                        onChange={(e) => setSatPollInterval(Math.max(5, Number(e.target.value) || 10))}
+                        className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6]"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="text-xs text-[#94A3B8]">
+                      Local ASL Nodes to Report &amp; Sync (Auto-discovered from /etc/asterisk/rpt.d/*.conf)
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap gap-2">
+                      {stateData.localDiscoveredNodes.map((n) => {
+                        const checked = satSelectedLocalNodes.includes(n.node);
+                        return (
+                          <button
+                            key={n.node}
+                            type="button"
+                            onClick={() =>
+                              setSatSelectedLocalNodes((prev) =>
+                                prev.includes(n.node)
+                                  ? prev.filter((x) => x !== n.node)
+                                  : [...prev, n.node]
+                              )
+                            }
+                            className={`rounded border px-3 py-1.5 font-mono text-xs cursor-pointer ${
+                              checked
+                                ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                                : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8]'
+                            }`}
+                          >
+                            {n.node} ({n.slug})
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#1E2734] pt-3">
+                    <div className="font-mono text-[11px] text-[#94A3B8]">
+                      Status:{' '}
+                      <span
+                        className={
+                          stateData.sync.satellite.connectionStatus === 'connected'
+                            ? 'text-[#22C55E]'
+                            : stateData.sync.satellite.connectionStatus === 'error'
+                            ? 'text-[#EF4444]'
+                            : 'text-[#94A3B8]'
+                        }
+                      >
+                        {stateData.sync.satellite.connectionStatus.toUpperCase()}
+                      </span>
+                      {stateData.sync.satellite.assignedSiteName && (
+                        <> · Paired as {stateData.sync.satellite.assignedSiteName}</>
+                      )}
+                      {stateData.sync.satellite.lastError && (
+                        <span className="ml-2 text-[#FCA5A5]">({stateData.sync.satellite.lastError})</span>
+                      )}
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={testingSatSync}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
+                    >
+                      <Wifi className="h-3.5 w-3.5" />
+                      <span>{testingSatSync ? 'Testing & Syncing…' : 'Test & Save Connection'}</span>
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {/* Live Sync Activity Log */}
+              <div className="rounded-md border border-[#222B38] bg-[#11161D] overflow-hidden">
+                <div className="border-b border-[#222B38] bg-[#0E131A] px-4 py-2.5 text-xs font-semibold text-[#EEF2F6]">
+                  Live Sync Activity Log
+                </div>
+                <div className="max-h-56 overflow-y-auto divide-y divide-[#1A222E] font-mono text-[11px]">
+                  {stateData.sync.activityLog.length === 0 ? (
+                    <div className="px-4 py-4 text-[#64748B]">No sync events recorded yet.</div>
+                  ) : (
+                    stateData.sync.activityLog.map((entry) => (
+                      <div key={entry.id} className="flex items-start gap-2.5 px-4 py-2">
+                        <span className="text-[#64748B] shrink-0">
+                          {new Date(entry.timestamp).toLocaleTimeString()}
+                        </span>
+                        <span
+                          className={`shrink-0 ${
+                            entry.level === 'ERROR'
+                              ? 'text-[#EF4444]'
+                              : entry.level === 'WARN'
+                              ? 'text-[#F59E0B]'
+                              : 'text-[#38BDF8]'
+                          }`}
+                        >
+                          [{entry.level}]
+                        </span>
+                        <span className="text-[#CBD5E1]">{entry.message}</span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Edit Remote Site Modal */}
+      {editingSite && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <form
+            onSubmit={(e) => void handleSaveEditedSite(e)}
+            className="w-full max-w-md rounded-lg border border-[#2A3544] bg-[#11161D] p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-[#222B38] pb-3">
+              <span className="text-sm font-semibold text-[#EEF2F6]">
+                Edit Site — {editingSite.siteId}
+              </span>
+              <button
+                type="button"
+                onClick={() => setEditingSite(null)}
+                className="text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div>
+              <label className="block text-xs text-[#94A3B8]">Friendly Site Name</label>
+              <input
+                type="text"
+                value={editSiteName}
+                onChange={(e) => setEditSiteName(e.target.value)}
+                required
+                className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6]"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-[#94A3B8]">
+                Manual Nodes (node:slug, comma-separated)
+              </label>
+              <input
+                type="text"
+                value={editSiteNodesText}
+                onChange={(e) => setEditSiteNodesText(e.target.value)}
+                placeholder="1999:dmr_bridge, 1001:p25_link"
+                className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6]"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingSite(null)}
+                className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs text-[#CBD5E1] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rounded-md bg-[#0284C7] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0369A1] cursor-pointer"
+              >
+                Save Site
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -7,6 +7,7 @@ import {
   Globe,
   Link2,
   LogOut,
+  Megaphone,
   Menu,
   Mic,
   Network,
@@ -17,6 +18,7 @@ import {
   Settings,
   SlidersHorizontal,
   TerminalSquare,
+  Users,
   X,
 } from 'lucide-react';
 import type {
@@ -26,6 +28,7 @@ import type {
   AuthStatusResponse,
   BridgeConfig,
   ConsoleSnapshot,
+  ConsoleUserRole,
   DeployConfigResult,
   HeardEntry,
   InstallerOptions,
@@ -52,6 +55,8 @@ import { ServicesLogsView } from './components/ServicesLogsView';
 import { StationIdView } from './components/StationIdView';
 import { ConfigFilesView } from './components/ConfigFilesView';
 import { LoginView } from './components/LoginView';
+import { AnnouncementsView } from './components/AnnouncementsView';
+import { UsersRolesView } from './components/UsersRolesView';
 import {
   DEFAULT_QX18B_CONFIG,
   getBridgeInstanceSlug,
@@ -68,12 +73,14 @@ type PrimaryTab =
   | 'analog-reflector'
   | 'analog-bridge'
   | 'asl-config'
-  | 'asl-connections';
+  | 'asl-connections'
+  | 'announcements';
 
 type AslConfigSubTab = AslConfigSection | 'sa818' | 'qx18b';
 
 type AdvancedSubTab =
   | 'station-id'
+  | 'users'
   | 'analog-reflector'
   | 'p25-reflector'
   | 'ysf-reflector'
@@ -118,6 +125,12 @@ const PRIMARY_NAV_ITEMS: {
     label: 'ASL Connections',
     breadcrumb: 'AllStarLink Active Node Connections',
     icon: Link2,
+  },
+  {
+    id: 'announcements',
+    label: 'Announcements',
+    breadcrumb: 'Announcement Manager (AllStarLink 3)',
+    icon: Megaphone,
   },
 ];
 
@@ -170,6 +183,12 @@ const ADVANCED_SUB_TABS: {
     label: 'Station ID',
     breadcrumb: 'Station Identity & Defaults',
     icon: BadgeCheck,
+  },
+  {
+    id: 'users',
+    label: 'Users & Roles',
+    breadcrumb: 'User Management & Role-Based Access Control',
+    icon: Users,
   },
   {
     id: 'analog-reflector',
@@ -283,17 +302,39 @@ export default function App() {
       setStreams([]);
       setAuthStatus((prev) =>
         prev
-          ? { ...prev, authenticated: false, username: null }
+          ? {
+              ...prev,
+              authenticated: false,
+              username: null,
+              role: null,
+              allowedNodes: [],
+              allowAllNodes: false,
+            }
           : {
               authenticated: false,
               needsSetup: false,
               envManaged: false,
               username: null,
+              role: null,
+              allowedNodes: [],
+              allowAllNodes: false,
               stationConfigured: false,
             }
       );
     });
   }, []);
+
+  const userRole: ConsoleUserRole | null = authStatus?.authenticated
+    ? authStatus.role ?? 'admin'
+    : null;
+  const isAnnouncementManager = userRole === 'announcement_manager';
+  const isAdmin = userRole === 'admin';
+
+  useEffect(() => {
+    if (authStatus?.authenticated && isAnnouncementManager) {
+      setActiveTab('announcements');
+    }
+  }, [authStatus?.authenticated, isAnnouncementManager]);
 
   const fetchSnapshot = useCallback(async () => {
     setLoading(true);
@@ -302,7 +343,7 @@ export default function App() {
         headers: { Accept: 'application/json' },
         cache: 'no-store',
       });
-      if (res.status === 401) return;
+      if (res.status === 401 || res.status === 403) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const contentType = res.headers.get('content-type') ?? '';
       if (!contentType.includes('application/json')) {
@@ -329,12 +370,19 @@ export default function App() {
       setStreams([]);
       return;
     }
+    if (!isAdmin) {
+      setSnapshot(null);
+      setStreams([]);
+      setLoading(false);
+      setError(null);
+      return;
+    }
     void fetchSnapshot();
-  }, [authStatus?.authenticated, fetchSnapshot]);
+  }, [authStatus?.authenticated, isAdmin, fetchSnapshot]);
 
   // Authenticated Server-Sent Events stream for real-time audio telemetry, Last Heard, services, and logs
   useEffect(() => {
-    if (!authStatus?.authenticated) return;
+    if (!authStatus?.authenticated || !isAdmin) return;
 
     let cancelled = false;
     let retryTimer: number | null = null;
@@ -417,16 +465,30 @@ export default function App() {
       }
       activeController?.abort();
     };
-  }, [authStatus?.authenticated]);
+  }, [authStatus?.authenticated, isAdmin]);
 
-  const handleAuthenticated = (result: { username: string; stationConfigured: boolean }) => {
+  const handleAuthenticated = (result: {
+    username: string;
+    role: ConsoleUserRole;
+    allowedNodes: string[];
+    allowAllNodes: boolean;
+    stationConfigured: boolean;
+  }) => {
     setAuthStatus((prev) => ({
       authenticated: true,
       needsSetup: false,
       envManaged: prev?.envManaged ?? false,
       username: result.username,
+      role: result.role,
+      allowedNodes: result.allowedNodes,
+      allowAllNodes: result.allowAllNodes,
       stationConfigured: result.stationConfigured,
     }));
+    if (result.role === 'announcement_manager') {
+      setActiveTab('announcements');
+    } else {
+      setActiveTab('monitor');
+    }
   };
 
   const handleLogout = async () => {
@@ -441,12 +503,22 @@ export default function App() {
     setMobileNavOpen(false);
     setAuthStatus((prev) =>
       prev
-        ? { ...prev, authenticated: false, username: null }
+        ? {
+            ...prev,
+            authenticated: false,
+            username: null,
+            role: null,
+            allowedNodes: [],
+            allowAllNodes: false,
+          }
         : {
             authenticated: false,
             needsSetup: false,
             envManaged: false,
             username: null,
+            role: null,
+            allowedNodes: [],
+            allowAllNodes: false,
             stationConfigured: false,
           }
     );
@@ -1109,8 +1181,8 @@ export default function App() {
     );
   }
 
-  // Mandatory Step 1 of 2: Station ID setup gate when Station ID has not been configured yet
-  if (snapshot && !snapshot.station.configured) {
+  // Mandatory Step 1 of 2: Station ID setup gate when Station ID has not been configured yet (Admin only)
+  if (isAdmin && snapshot && !snapshot.station.configured) {
     return (
       <div className="min-h-screen bg-[#0B0F14] text-[#EEF2F6] flex flex-col">
         <header className="flex h-14 items-center justify-between gap-4 border-b border-[#222B38] bg-[#0E131A] px-6 shrink-0">
@@ -1152,8 +1224,8 @@ export default function App() {
     );
   }
 
-  // Mandatory Step 2 of 2: Force user to System Installer after Station ID until Run Full Installer completes
-  if (snapshot && (!snapshot.installer.initialInstallCompleted || onboardingInstallerStep)) {
+  // Mandatory Step 2 of 2: Force user to System Installer after Station ID until Run Full Installer completes (Admin only)
+  if (isAdmin && snapshot && (!snapshot.installer.initialInstallCompleted || onboardingInstallerStep)) {
     return (
       <div className="min-h-screen bg-[#0B0F14] text-[#EEF2F6] flex flex-col">
         <header className="flex h-14 items-center justify-between gap-4 border-b border-[#222B38] bg-[#0E131A] px-6 shrink-0">
@@ -1208,6 +1280,10 @@ export default function App() {
     );
   }
 
+  const visiblePrimaryNavItems = isAnnouncementManager
+    ? PRIMARY_NAV_ITEMS.filter((item) => item.id === 'announcements')
+    : PRIMARY_NAV_ITEMS;
+
   return (
     <div className="min-h-screen bg-[#0B0F14] text-[#EEF2F6] flex">
       {/* Desktop Sidebar Navigation (252px) */}
@@ -1219,7 +1295,7 @@ export default function App() {
         </div>
 
         <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1" aria-label="Primary Workspace">
-          {PRIMARY_NAV_ITEMS.map((item) => {
+          {visiblePrimaryNavItems.map((item) => {
             const Icon = item.icon;
             const active = item.id === activeTab;
             return (
@@ -1352,41 +1428,66 @@ export default function App() {
           })}
         </nav>
 
-        {/* Lower Left Panel: GitHub Updates & Advanced Settings */}
-        <div className="border-t border-[#222B38] px-3 py-3 space-y-1">
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTab('advanced');
-              setAdvancedSubTab('services');
-              setGithubCheckTrigger((n) => n + 1);
-            }}
-            title="Check https://github.com/shawpbx/DVSwitch-Console for updates"
-            className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium text-[#94A3B8] transition-colors hover:bg-[#131922] hover:text-[#EEF2F6] whitespace-nowrap cursor-pointer"
-          >
-            <GitBranch className="h-4 w-4 shrink-0 text-[#38BDF8]" />
-            <span>GitHub Updates</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('advanced')}
-            className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
-              activeTab === 'advanced'
-                ? 'bg-[#17202D] text-[#EEF2F6]'
-                : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
-            }`}
-          >
-            <Settings
-              className={`h-4 w-4 shrink-0 ${
-                activeTab === 'advanced' ? 'text-[#38BDF8]' : 'text-[#64748B]'
+        {/* Lower Left Panel: Admin-only Users & Roles, GitHub Updates & Advanced Settings */}
+        {isAdmin && (
+          <div className="border-t border-[#222B38] px-3 py-3 space-y-1">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('advanced');
+                setAdvancedSubTab('users');
+              }}
+              className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                activeTab === 'advanced' && advancedSubTab === 'users'
+                  ? 'bg-[#17202D] text-[#EEF2F6]'
+                  : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
               }`}
-            />
-            <span>Advanced Settings</span>
-          </button>
-        </div>
+            >
+              <Users
+                className={`h-4 w-4 shrink-0 ${
+                  activeTab === 'advanced' && advancedSubTab === 'users'
+                    ? 'text-[#38BDF8]'
+                    : 'text-[#64748B]'
+                }`}
+              />
+              <span>Users &amp; Roles</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('advanced');
+                setAdvancedSubTab('services');
+                setGithubCheckTrigger((n) => n + 1);
+              }}
+              title="Check https://github.com/shawpbx/DVSwitch-Console for updates"
+              className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium text-[#94A3B8] transition-colors hover:bg-[#131922] hover:text-[#EEF2F6] whitespace-nowrap cursor-pointer"
+            >
+              <GitBranch className="h-4 w-4 shrink-0 text-[#38BDF8]" />
+              <span>GitHub Updates</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('advanced')}
+              className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                activeTab === 'advanced' && advancedSubTab !== 'users'
+                  ? 'bg-[#17202D] text-[#EEF2F6]'
+                  : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+              }`}
+            >
+              <Settings
+                className={`h-4 w-4 shrink-0 ${
+                  activeTab === 'advanced' && advancedSubTab !== 'users'
+                    ? 'text-[#38BDF8]'
+                    : 'text-[#64748B]'
+                }`}
+              />
+              <span>Advanced Settings</span>
+            </button>
+          </div>
+        )}
 
         {/* Quiet Host & Station Summary + Sign Out */}
-        {snapshot && (
+        {isAdmin && snapshot ? (
           <div className="border-t border-[#222B38] px-5 py-4 text-xs space-y-2">
             <div className="flex items-center justify-between gap-2">
               <div className="font-mono text-[#EEF2F6] font-semibold truncate">
@@ -1409,6 +1510,34 @@ export default function App() {
             <div className="font-mono text-[11px] text-[#64748B]">
               Target: Debian 13 ({snapshot.installer.architecture})
             </div>
+          </div>
+        ) : (
+          <div className="border-t border-[#222B38] px-5 py-4 text-xs space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-mono text-[#EEF2F6] font-semibold truncate">
+                {authStatus.username || 'Operator'}
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                title="Sign out"
+                className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#11161D] px-2 py-1 font-mono text-[11px] text-[#94A3B8] hover:border-[#38BDF8] hover:text-[#EEF2F6] shrink-0 cursor-pointer"
+              >
+                <LogOut className="h-3 w-3" />
+                <span>Sign Out</span>
+              </button>
+            </div>
+            <div className="font-mono text-[11px] text-[#38BDF8]">
+              Role: {isAnnouncementManager ? 'Announcement Manager' : 'Admin'}
+            </div>
+            {isAnnouncementManager && (
+              <div className="font-mono text-[11px] text-[#64748B]">
+                Scope:{' '}
+                {authStatus.allowAllNodes
+                  ? 'All Allowed Nodes'
+                  : `${authStatus.allowedNodes.length} assigned node${authStatus.allowedNodes.length === 1 ? '' : 's'}`}
+              </div>
+            )}
           </div>
         )}
       </aside>
@@ -1435,7 +1564,7 @@ export default function App() {
               </button>
             </div>
             <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
-              {PRIMARY_NAV_ITEMS.map((item) => {
+              {visiblePrimaryNavItems.map((item) => {
                 const Icon = item.icon;
                 const active = item.id === activeTab;
                 return (
@@ -1568,38 +1697,60 @@ export default function App() {
               })}
             </nav>
             <div className="border-t border-[#222B38] px-3 py-3 space-y-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab('advanced');
-                  setAdvancedSubTab('services');
-                  setGithubCheckTrigger((n) => n + 1);
-                  setMobileNavOpen(false);
-                }}
-                className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6] cursor-pointer"
-              >
-                <GitBranch className="h-4 w-4 text-[#38BDF8]" />
-                <span>GitHub Updates</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab('advanced');
-                  setMobileNavOpen(false);
-                }}
-                className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium cursor-pointer ${
-                  activeTab === 'advanced'
-                    ? 'bg-[#17202D] text-[#EEF2F6]'
-                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                }`}
-              >
-                <Settings
-                  className={`h-4 w-4 ${
-                    activeTab === 'advanced' ? 'text-[#38BDF8]' : 'text-[#64748B]'
-                  }`}
-                />
-                <span>Advanced Settings</span>
-              </button>
+              {isAdmin && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('advanced');
+                      setAdvancedSubTab('users');
+                      setMobileNavOpen(false);
+                    }}
+                    className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium cursor-pointer ${
+                      activeTab === 'advanced' && advancedSubTab === 'users'
+                        ? 'bg-[#17202D] text-[#EEF2F6]'
+                        : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+                    }`}
+                  >
+                    <Users className="h-4 w-4 text-[#64748B]" />
+                    <span>Users &amp; Roles</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('advanced');
+                      setAdvancedSubTab('services');
+                      setGithubCheckTrigger((n) => n + 1);
+                      setMobileNavOpen(false);
+                    }}
+                    className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6] cursor-pointer"
+                  >
+                    <GitBranch className="h-4 w-4 text-[#38BDF8]" />
+                    <span>GitHub Updates</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('advanced');
+                      setMobileNavOpen(false);
+                    }}
+                    className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium cursor-pointer ${
+                      activeTab === 'advanced' && advancedSubTab !== 'users'
+                        ? 'bg-[#17202D] text-[#EEF2F6]'
+                        : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                    }`}
+                  >
+                    <Settings
+                      className={`h-4 w-4 ${
+                        activeTab === 'advanced' && advancedSubTab !== 'users'
+                          ? 'text-[#38BDF8]'
+                          : 'text-[#64748B]'
+                      }`}
+                    />
+                    <span>Advanced Settings</span>
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 onClick={() => void handleLogout()}
@@ -1628,10 +1779,12 @@ export default function App() {
             </button>
             <div className="flex items-center gap-2 text-sm truncate">
               <span className="font-mono font-semibold text-[#94A3B8] whitespace-nowrap">
-                {snapshot?.station.callsign || 'Station'}
+                {isAnnouncementManager
+                  ? authStatus.username || 'Announcement Manager'
+                  : snapshot?.station.callsign || 'Station'}
               </span>
               <span className="text-[#475569]">/</span>
-              {activeTab === 'advanced' ? (
+              {isAdmin && activeTab === 'advanced' ? (
                 <>
                   <span className="text-[#94A3B8] whitespace-nowrap">Advanced Settings</span>
                   <span className="text-[#475569]">/</span>
@@ -1639,7 +1792,7 @@ export default function App() {
                     {currentAdvancedSub.breadcrumb}
                   </h1>
                 </>
-              ) : activeTab === 'asl-config' ? (
+              ) : isAdmin && activeTab === 'asl-config' ? (
                 <>
                   <span className="text-[#94A3B8] whitespace-nowrap">ASL Configuration</span>
                   <span className="text-[#475569]">/</span>
@@ -1649,7 +1802,9 @@ export default function App() {
                 </>
               ) : (
                 <h1 className="font-semibold text-[#EEF2F6] truncate">
-                  {currentPrimaryNav.breadcrumb}
+                  {isAnnouncementManager
+                    ? 'Announcement Manager (AllStarLink 3)'
+                    : currentPrimaryNav.breadcrumb}
                 </h1>
               )}
             </div>
@@ -1661,22 +1816,40 @@ export default function App() {
                 {notice}
               </span>
             )}
-            <button
-              type="button"
-              disabled={deployingConfigs || !snapshot}
-              onClick={handleDeployConfigs}
-              className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${deployingConfigs ? 'animate-spin' : ''}`} />
-              <span>{deployingConfigs ? 'Saving...' : 'Save & Reload Configs'}</span>
-            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                disabled={deployingConfigs || !snapshot}
+                onClick={handleDeployConfigs}
+                className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${deployingConfigs ? 'animate-spin' : ''}`} />
+                <span>{deployingConfigs ? 'Saving...' : 'Save & Reload Configs'}</span>
+              </button>
+            )}
+            {isAnnouncementManager && (
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span>Sign Out</span>
+              </button>
+            )}
           </div>
         </header>
 
         {/* Main Viewport */}
         <main className="flex-1 overflow-y-auto px-6 py-6">
           <div className="mx-auto max-w-[1280px]">
-            {loading ? (
+            {isAnnouncementManager || activeTab === 'announcements' ? (
+              <AnnouncementsView
+                username={authStatus.username}
+                role={userRole ?? 'announcement_manager'}
+                onNotice={showNotice}
+              />
+            ) : loading ? (
               <div className="space-y-4">
                 <div className="h-12 w-full rounded-md border border-[#222B38] bg-[#11161D] animate-pulse" />
                 <div className="h-64 w-full rounded-md border border-[#222B38] bg-[#11161D] animate-pulse" />
@@ -1902,6 +2075,13 @@ export default function App() {
                       <StationIdView
                         station={snapshot.station}
                         onSaveStation={handleSaveStation}
+                      />
+                    )}
+
+                    {advancedSubTab === 'users' && (
+                      <UsersRolesView
+                        currentUsername={authStatus.username}
+                        onNotice={showNotice}
                       />
                     )}
 

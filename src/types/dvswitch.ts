@@ -25,11 +25,27 @@ export interface StationIdentity {
   configured?: boolean;
 }
 
+export type ConsoleUserRole = 'admin' | 'announcement_manager';
+export type ConsoleUserStatus = 'active' | 'disabled';
+
+export interface ConsoleUserSummary {
+  username: string;
+  role: ConsoleUserRole;
+  status: ConsoleUserStatus;
+  allowedNodes: string[];
+  allowAllNodes: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface AuthStatusResponse {
   needsSetup: boolean;
   envManaged: boolean;
   authenticated: boolean;
   username: string | null;
+  role: ConsoleUserRole | null;
+  allowedNodes: string[];
+  allowAllNodes: boolean;
   stationConfigured: boolean;
 }
 
@@ -728,4 +744,177 @@ export interface ConsoleSnapshot {
 export interface PortConflict {
   port: number;
   usages: { bridgeId: string; bridgeName: string; role: string }[];
+}
+
+// ============================================================================
+// Announcement Manager & Multi-Site Sync Types
+// ============================================================================
+
+export type CourtesyToneType =
+  | 'none'
+  | 'soft_two_tone'
+  | 'repeater_beep'
+  | 'nws_weather'
+  | 'custom';
+
+export type NormalizationTarget = 'broadcast' | '-3dB' | '-6dB';
+
+export type AnnouncementPlaybackMode = 'localplay' | 'playback';
+
+export type AnnouncementExpirationAction = 'none' | 'disable' | 'delete';
+
+export interface DiscoveredAslNode {
+  node: string;
+  slug: string;
+  label?: string;
+  sourceFile?: string;
+  manual?: boolean;
+}
+
+export interface CompositeNodeTarget {
+  /** Composite key: local:<node> or <siteId>:<node> */
+  key: string;
+  siteId: string;
+  siteName: string;
+  isLocal: boolean;
+  nodeNumber: string;
+  slug: string;
+  label: string;
+  online: boolean;
+  lastSeen?: string | null;
+  sourceFile?: string;
+}
+
+export interface AnnouncementAudioItem {
+  id: string;
+  filename: string;
+  title: string;
+  sourceType: 'tts' | 'upload';
+  text?: string;
+  voiceModel?: string;
+  durationSec: number;
+  sizeBytes: number;
+  createdAt: string;
+  updatedAt: string;
+  createdBy: string;
+  normalized: boolean;
+  normalizationTarget: NormalizationTarget;
+  courtesyTone: CourtesyToneType;
+  customToneFilename?: string;
+  status: 'active' | 'disabled';
+  sha256: string;
+  hasWav: boolean;
+  hasUlaw: boolean;
+}
+
+export interface AnnouncementSchedule {
+  id: string;
+  audioId: string;
+  audioFilename: string;
+  audioTitle: string;
+  targetNodes: string[];
+  playbackMode: AnnouncementPlaybackMode;
+  scheduleType: 'recurring' | 'onetime';
+  /** 0 = Sunday .. 6 = Saturday */
+  daysOfWeek: number[];
+  hour: number;
+  minute: number;
+  oneTimeAt?: string | null;
+  expiresAt?: string | null;
+  expirationAction: AnnouncementExpirationAction;
+  status: 'active' | 'disabled' | 'expired_disabled';
+  lastRunAt?: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PiperInstalledVoice {
+  modelName: string;
+  language: string;
+  locale: string;
+  voiceName: string;
+  quality: 'x_low' | 'low' | 'medium' | 'high';
+  sizeBytes: number;
+  onnxPath: string;
+  jsonPath: string;
+  installedAt: string;
+}
+
+export interface PiperCatalogVoice {
+  modelName: string;
+  language: string;
+  locale: string;
+  languageLabel: string;
+  voiceName: string;
+  quality: 'x_low' | 'low' | 'medium' | 'high';
+  sizeMb: number;
+  onnxUrl: string;
+  jsonUrl: string;
+  installed?: boolean;
+}
+
+export interface RemoteSiteRegistration {
+  siteId: string;
+  siteName: string;
+  pairingToken: string;
+  manualNodes: DiscoveredAslNode[];
+  discoveredNodes: DiscoveredAslNode[];
+  online: boolean;
+  lastSeen: string | null;
+  lastSyncAt: string | null;
+  syncState: 'synced' | 'pending' | 'offline';
+  pendingCommandsCount: number;
+  createdAt: string;
+}
+
+export interface SatelliteSyncConfig {
+  primaryUrl: string;
+  pairingToken: string;
+  selectedLocalNodes: string[];
+  pollIntervalSec: number;
+  lastHeartbeatAt: string | null;
+  lastManifestSyncAt: string | null;
+  connectionStatus: 'connected' | 'disconnected' | 'error';
+  lastError?: string | null;
+  assignedSiteId?: string | null;
+  assignedSiteName?: string | null;
+}
+
+export interface SyncActivityLogEntry {
+  id: string;
+  timestamp: string;
+  level: 'INFO' | 'WARN' | 'ERROR';
+  message: string;
+}
+
+export interface AnnouncementSyncConfig {
+  mode: 'primary' | 'satellite';
+  primaryPublicUrl: string;
+  sites: RemoteSiteRegistration[];
+  satellite: SatelliteSyncConfig;
+  activityLog: SyncActivityLogEntry[];
+}
+
+export interface AnnouncementPlaybackResult {
+  ok: boolean;
+  audioFilename: string;
+  playbackMode: AnnouncementPlaybackMode;
+  executedLocal: Array<{ key: string; node: string; command: string; output: string }>;
+  queuedRemote: Array<{ key: string; siteId: string; siteName: string; node: string; commandId: string }>;
+  errors: string[];
+}
+
+export interface AnnouncementStateResponse {
+  mode: 'live-debian' | 'workbench';
+  announcementsDir: string;
+  piperVoicesDir: string;
+  nodes: CompositeNodeTarget[];
+  localDiscoveredNodes: DiscoveredAslNode[];
+  announcements: AnnouncementAudioItem[];
+  schedules: AnnouncementSchedule[];
+  customTones: string[];
+  sync: AnnouncementSyncConfig;
+  canManageSync: boolean;
+  canUseCustomNode: boolean;
 }

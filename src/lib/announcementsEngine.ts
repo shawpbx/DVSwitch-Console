@@ -1,0 +1,3475 @@
+import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type express from 'express';
+import type {
+  AllStarConfig,
+  AnnouncementAudioItem,
+  AnnouncementExpirationAction,
+  AnnouncementPlaybackMode,
+  AnnouncementPlaybackResult,
+  AnnouncementSchedule,
+  AnnouncementStateResponse,
+  AnnouncementSyncConfig,
+  CompositeNodeTarget,
+  CourtesyToneType,
+  DiscoveredAslNode,
+  NormalizationTarget,
+  PiperCatalogVoice,
+  PiperInstalledVoice,
+  RemoteSiteRegistration,
+  SatelliteSyncConfig,
+  SyncActivityLogEntry,
+} from '../types/dvswitch.ts';
+import {
+  addUser,
+  deleteUser,
+  loadUsersFile,
+  normalizeRole,
+  normalizeStatus,
+  sanitizeAllowedNodes,
+  toSafeUserSummary,
+  updateUserRecord,
+  type ConsoleUserRole,
+} from './userStore.ts';
+
+const execFileAsync = promisify(execFile);
+
+export interface AnnouncementAuthSession {
+  username: string;
+  role: ConsoleUserRole;
+  allowedNodes: string[];
+  allowAllNodes: boolean;
+  authSource: 'env' | 'store';
+}
+
+export interface PendingRemoteCommand {
+  id: string;
+  siteId: string;
+  nodeNumber: string;
+  audioFilename: string;
+  playbackMode: AnnouncementPlaybackMode;
+  createdAt: string;
+  requestedBy: string;
+}
+
+interface PersistedAnnouncementStore {
+  version: 1;
+  piperVoicesDir: string;
+  announcements: AnnouncementAudioItem[];
+  schedules: AnnouncementSchedule[];
+  customTones: string[];
+  sync: AnnouncementSyncConfig;
+  pendingCommands: PendingRemoteCommand[];
+  mockInstalledVoices?: PiperInstalledVoice[];
+}
+
+export interface AnnouncementEngineDeps {
+  rootDir: string;
+  usersFile: string;
+  isLiveMode: () => boolean;
+  getLocalAllStarConfig: () => AllStarConfig;
+  getHostLocalIp: () => string;
+  getWebGuiPort: () => number;
+  getSession: (req: express.Request) => AnnouncementAuthSession | null;
+  revokeUserSessions: (username: string) => void;
+  appendConsoleLog: (unit: string, level: 'INFO' | 'WARN' | 'ERROR', message: string) => void;
+}
+
+const SAFE_FILENAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const SAFE_MODEL_NAME_RE = /^[a-zA-Z0-9._-]{3,96}$/;
+const SAFE_SITE_ID_RE = /^[a-z0-9_-]{2,40}$/;
+const SAFE_NODE_RE = /^\d{1,7}$/;
+const COMPOSITE_NODE_RE = /^([a-zA-Z0-9_-]{1,48}):(\d{1,7})$/;
+const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
+const MAX_VOICE_BYTES = 180 * 1024 * 1024;
+
+// Official rhasspy/piper-voices catalog on Hugging Face
+export const PIPER_OFFICIAL_CATALOG: PiperCatalogVoice[] = [
+  {
+    modelName: 'en_US-lessac-medium',
+    language: 'en',
+    locale: 'en_US',
+    languageLabel: 'English (US)',
+    voiceName: 'Lessac',
+    quality: 'medium',
+    sizeMb: 63.2,
+    onnxUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx',
+    jsonUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json',
+  },
+  {
+    modelName: 'en_US-lessac-high',
+    language: 'en',
+    locale: 'en_US',
+    languageLabel: 'English (US)',
+    voiceName: 'Lessac',
+    quality: 'high',
+    sizeMb: 114.0,
+    onnxUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/high/en_US-lessac-high.onnx',
+    jsonUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/high/en_US-lessac-high.onnx.json',
+  },
+  {
+    modelName: 'en_US-ryan-medium',
+    language: 'en',
+    locale: 'en_US',
+    languageLabel: 'English (US)',
+    voiceName: 'Ryan',
+    quality: 'medium',
+    sizeMb: 63.2,
+    onnxUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx',
+    jsonUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx.json',
+  },
+  {
+    modelName: 'en_US-ryan-high',
+    language: 'en',
+    locale: 'en_US',
+    languageLabel: 'English (US)',
+    voiceName: 'Ryan',
+    quality: 'high',
+    sizeMb: 121.0,
+    onnxUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/high/en_US-ryan-high.onnx',
+    jsonUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/high/en_US-ryan-high.onnx.json',
+  },
+  {
+    modelName: 'en_US-amy-medium',
+    language: 'en',
+    locale: 'en_US',
+    languageLabel: 'English (US)',
+    voiceName: 'Amy',
+    quality: 'medium',
+    sizeMb: 63.2,
+    onnxUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx',
+    jsonUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx.json',
+  },
+  {
+    modelName: 'en_US-joe-medium',
+    language: 'en',
+    locale: 'en_US',
+    languageLabel: 'English (US)',
+    voiceName: 'Joe',
+    quality: 'medium',
+    sizeMb: 63.2,
+    onnxUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/joe/medium/en_US-joe-medium.onnx',
+    jsonUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/joe/medium/en_US-joe-medium.onnx.json',
+  },
+  {
+    modelName: 'en_US-kristin-medium',
+    language: 'en',
+    locale: 'en_US',
+    languageLabel: 'English (US)',
+    voiceName: 'Kristin',
+    quality: 'medium',
+    sizeMb: 63.2,
+    onnxUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/kristin/medium/en_US-kristin-medium.onnx',
+    jsonUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/kristin/medium/en_US-kristin-medium.onnx.json',
+  },
+  {
+    modelName: 'en_US-bryce-medium',
+    language: 'en',
+    locale: 'en_US',
+    languageLabel: 'English (US)',
+    voiceName: 'Bryce',
+    quality: 'medium',
+    sizeMb: 63.2,
+    onnxUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/bryce/medium/en_US-bryce-medium.onnx',
+    jsonUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/bryce/medium/en_US-bryce-medium.onnx.json',
+  },
+  {
+    modelName: 'en_US-danny-low',
+    language: 'en',
+    locale: 'en_US',
+    languageLabel: 'English (US)',
+    voiceName: 'Danny',
+    quality: 'low',
+    sizeMb: 63.2,
+    onnxUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/danny/low/en_US-danny-low.onnx',
+    jsonUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/danny/low/en_US-danny-low.onnx.json',
+  },
+  {
+    modelName: 'en_GB-alan-medium',
+    language: 'en',
+    locale: 'en_GB',
+    languageLabel: 'English (UK)',
+    voiceName: 'Alan',
+    quality: 'medium',
+    sizeMb: 63.2,
+    onnxUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium/en_GB-alan-medium.onnx',
+    jsonUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alan/medium/en_GB-alan-medium.onnx.json',
+  },
+  {
+    modelName: 'en_GB-alba-medium',
+    language: 'en',
+    locale: 'en_GB',
+    languageLabel: 'English (UK)',
+    voiceName: 'Alba',
+    quality: 'medium',
+    sizeMb: 63.2,
+    onnxUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alba/medium/en_GB-alba-medium.onnx',
+    jsonUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alba/medium/en_GB-alba-medium.onnx.json',
+  },
+  {
+    modelName: 'en_GB-cori-high',
+    language: 'en',
+    locale: 'en_GB',
+    languageLabel: 'English (UK)',
+    voiceName: 'Cori',
+    quality: 'high',
+    sizeMb: 114.0,
+    onnxUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/cori/high/en_GB-cori-high.onnx',
+    jsonUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/cori/high/en_GB-cori-high.onnx.json',
+  },
+  {
+    modelName: 'es_ES-davefx-medium',
+    language: 'es',
+    locale: 'es_ES',
+    languageLabel: 'Spanish (Spain)',
+    voiceName: 'DaveFX',
+    quality: 'medium',
+    sizeMb: 63.2,
+    onnxUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/es/es_ES/davefx/medium/es_ES-davefx-medium.onnx',
+    jsonUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/es/es_ES/davefx/medium/es_ES-davefx-medium.onnx.json',
+  },
+  {
+    modelName: 'es_MX-ald-medium',
+    language: 'es',
+    locale: 'es_MX',
+    languageLabel: 'Spanish (Mexico)',
+    voiceName: 'Ald',
+    quality: 'medium',
+    sizeMb: 63.2,
+    onnxUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/es/es_MX/ald/medium/es_MX-ald-medium.onnx',
+    jsonUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/es/es_MX/ald/medium/es_MX-ald-medium.onnx.json',
+  },
+  {
+    modelName: 'de_DE-thorsten-medium',
+    language: 'de',
+    locale: 'de_DE',
+    languageLabel: 'German (Germany)',
+    voiceName: 'Thorsten',
+    quality: 'medium',
+    sizeMb: 63.2,
+    onnxUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_DE/thorsten/medium/de_DE-thorsten-medium.onnx',
+    jsonUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_DE/thorsten/medium/de_DE-thorsten-medium.onnx.json',
+  },
+  {
+    modelName: 'fr_FR-siwis-medium',
+    language: 'fr',
+    locale: 'fr_FR',
+    languageLabel: 'French (France)',
+    voiceName: 'Siwis',
+    quality: 'medium',
+    sizeMb: 63.2,
+    onnxUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/fr/fr_FR/siwis/medium/fr_FR-siwis-medium.onnx',
+    jsonUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/fr/fr_FR/siwis/medium/fr_FR-siwis-medium.onnx.json',
+  },
+  {
+    modelName: 'it_IT-riccardo-x_low',
+    language: 'it',
+    locale: 'it_IT',
+    languageLabel: 'Italian (Italy)',
+    voiceName: 'Riccardo',
+    quality: 'x_low',
+    sizeMb: 28.4,
+    onnxUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/it/it_IT/riccardo/x_low/it_IT-riccardo-x_low.onnx',
+    jsonUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/it/it_IT/riccardo/x_low/it_IT-riccardo-x_low.onnx.json',
+  },
+  {
+    modelName: 'pt_BR-faber-medium',
+    language: 'pt',
+    locale: 'pt_BR',
+    languageLabel: 'Portuguese (Brazil)',
+    voiceName: 'Faber',
+    quality: 'medium',
+    sizeMb: 63.2,
+    onnxUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/pt/pt_BR/faber/medium/pt_BR-faber-medium.onnx',
+    jsonUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/pt/pt_BR/faber/medium/pt_BR-faber-medium.onnx.json',
+  },
+];
+
+// ============================================================================
+// Sanitization & Path Confinement Helpers
+// ============================================================================
+
+export function sanitizeAnnouncementFilename(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/\.(wav|mp3|ulaw|gsm|pcm)$/i, '')
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[_-]+|[_-]+$/g, '')
+    .slice(0, 64);
+  return cleaned || `announcement_${Date.now().toString(36)}`;
+}
+
+export function sanitizeSiteId(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[_-]+|[_-]+$/g, '')
+    .slice(0, 32);
+  if (!cleaned || cleaned === 'local') {
+    return `site_${crypto.randomBytes(3).toString('hex')}`;
+  }
+  return cleaned.startsWith('site_') ? cleaned : `site_${cleaned}`;
+}
+
+export function resolveSafeChildPath(baseDir: string, fileName: string): string | null {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, fileName);
+  if (!resolvedTarget.startsWith(resolvedBase + path.sep)) {
+    return null;
+  }
+  return resolvedTarget;
+}
+
+function isPrivateOrReservedIp(ip: string): boolean {
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return true;
+    const [a, b] = parts;
+    if (a === 10) return true; // 10.0.0.0/8
+    if (a === 127) return true; // 127.0.0.0/8 loopback
+    if (a === 0) return true; // 0.0.0.0/8
+    if (a === 169 && b === 254) return true; // link-local & cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a >= 224) return true; // multicast/reserved
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    const lower = ip.toLowerCase();
+    if (
+      lower === '::1' ||
+      lower === '::' ||
+      lower.startsWith('fe80:') ||
+      lower.startsWith('fc') ||
+      lower.startsWith('fd') ||
+      lower.startsWith('::ffff:127.') ||
+      lower.startsWith('::ffff:10.') ||
+      lower.startsWith('::ffff:192.168.') ||
+      lower.startsWith('::ffff:169.254.')
+    ) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+async function validateExternalPublicUrl(rawUrl: string): Promise<{ ok: true; url: URL } | { ok: false; error: string }> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, error: 'Invalid URL format.' };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, error: 'Only http:// and https:// URLs are permitted.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host === 'metadata.google.internal' ||
+    host === '169.254.169.254'
+  ) {
+    return { ok: false, error: 'Loopback, local, and metadata hosts are blocked.' };
+  }
+  if (net.isIP(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      return { ok: false, error: 'Private or loopback IP addresses are not permitted for voice downloads.' };
+    }
+    return { ok: true, url: parsed };
+  }
+  try {
+    const records = await dns.lookup(host, { all: true });
+    if (records.length === 0) {
+      return { ok: false, error: `Could not resolve hostname "${host}".` };
+    }
+    for (const rec of records) {
+      if (isPrivateOrReservedIp(rec.address)) {
+        return { ok: false, error: `Hostname "${host}" resolves to a private or loopback IP address.` };
+      }
+    }
+  } catch {
+    // Allow hostname when DNS is unavailable in isolated sandbox if it is an official huggingface URL
+    if (host !== 'huggingface.co' && !host.endsWith('.huggingface.co')) {
+      return { ok: false, error: `Unable to resolve hostname "${host}".` };
+    }
+  }
+  return { ok: true, url: parsed };
+}
+
+function validateSatellitePrimaryUrl(rawUrl: string): { ok: true; url: URL } | { ok: false; error: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, error: 'Enter a valid Primary Console URL (e.g. https://hub.example.org:8443).' };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, error: 'Primary Console URL must use https:// or http://.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === '169.254.169.254' || host === 'metadata.google.internal' || host === '169.254.170.2') {
+    return { ok: false, error: 'Cloud metadata addresses are not allowed.' };
+  }
+  return { ok: true, url: parsed };
+}
+
+function constantTimeTokenEquals(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const da = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const db = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(da, db);
+}
+
+// ============================================================================
+// Pure Node 8kHz Mono PCM WAV + G.711 u-Law Audio Synthesizer (Chimes + Fallback)
+// ============================================================================
+
+function linear16ToUlawByte(sample: number): number {
+  const BIAS = 0x84;
+  const CLIP = 32635;
+  let sign = 0;
+  let pcm = sample;
+  if (pcm < 0) {
+    sign = 0x80;
+    pcm = -pcm;
+  }
+  if (pcm > CLIP) pcm = CLIP;
+  pcm += BIAS;
+  let exponent = 7;
+  for (let expMask = 0x4000; (pcm & expMask) === 0 && exponent > 0; expMask >>= 1) {
+    exponent -= 1;
+  }
+  const mantissa = (pcm >> (exponent + 3)) & 0x0f;
+  return (~(sign | (exponent << 4) | mantissa)) & 0xff;
+}
+
+function encodePcm16Mono8kWav(samples: Int16Array): Buffer {
+  const sampleRate = 8000;
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const dataSize = samples.length * 2;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write('WAVE', 8);
+  buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(numChannels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(byteRate, 28);
+  buf.writeUInt16LE(blockAlign, 32);
+  buf.writeUInt16LE(bitsPerSample, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(dataSize, 40);
+  for (let i = 0; i < samples.length; i++) {
+    buf.writeInt16LE(samples[i], 44 + i * 2);
+  }
+  return buf;
+}
+
+function encodeUlawFromPcm16(samples: Int16Array): Buffer {
+  const out = Buffer.alloc(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    out[i] = linear16ToUlawByte(samples[i]);
+  }
+  return out;
+}
+
+function generateCourtesyToneSamples(tone: CourtesyToneType, sampleRate = 8000): Int16Array {
+  if (tone === 'none' || tone === 'custom') return new Int16Array(0);
+
+  const appendTone = (
+    target: number[],
+    freqHz: number,
+    durationMs: number,
+    amplitude = 0.42,
+    freq2Hz?: number
+  ) => {
+    const count = Math.round((sampleRate * durationMs) / 1000);
+    const fadeSamples = Math.min(Math.round(sampleRate * 0.012), Math.floor(count / 3));
+    for (let i = 0; i < count; i++) {
+      const t = i / sampleRate;
+      let env = 1;
+      if (i < fadeSamples) env = i / fadeSamples;
+      else if (i > count - fadeSamples) env = (count - i) / fadeSamples;
+      let val = Math.sin(2 * Math.PI * freqHz * t);
+      if (freq2Hz) {
+        val = (val + Math.sin(2 * Math.PI * freq2Hz * t)) * 0.5;
+      }
+      target.push(Math.round(val * env * amplitude * 32767));
+    }
+  };
+
+  const appendSilence = (target: number[], durationMs: number) => {
+    const count = Math.round((sampleRate * durationMs) / 1000);
+    for (let i = 0; i < count; i++) target.push(0);
+  };
+
+  const out: number[] = [];
+  if (tone === 'soft_two_tone') {
+    appendTone(out, 660, 180, 0.36);
+    appendSilence(out, 45);
+    appendTone(out, 880, 240, 0.36);
+  } else if (tone === 'repeater_beep') {
+    appendTone(out, 1000, 110, 0.42);
+    appendSilence(out, 60);
+    appendTone(out, 1480, 140, 0.38);
+  } else if (tone === 'nws_weather') {
+    // Classic 1050 Hz NWS SAME alert burst
+    appendTone(out, 1050, 420, 0.45);
+    appendSilence(out, 80);
+    appendTone(out, 853, 350, 0.42, 960);
+  }
+  // 0.5 second silence padding before announcement audio
+  appendSilence(out, 500);
+  return Int16Array.from(out);
+}
+
+function synthesizeFallbackAnnouncementPcm(
+  text: string,
+  tone: CourtesyToneType,
+  normalized: boolean,
+  normTarget: NormalizationTarget
+): Int16Array {
+  const sampleRate = 8000;
+  const chime = generateCourtesyToneSamples(tone, sampleRate);
+  const words = Math.max(3, Math.min(40, text.trim().split(/\s+/).filter(Boolean).length || 6));
+  const speechSamplesCount = Math.min(sampleRate * 8, Math.round(words * 0.24 * sampleRate));
+  const speech = new Int16Array(speechSamplesCount);
+
+  // Warm multi-harmonic cadence tones for interactive browser preview in sandbox mode
+  const targetPeak = !normalized ? 0.55 : normTarget === '-6dB' ? 0.5 : normTarget === '-3dB' ? 0.71 : 0.63;
+  const freqs = [330, 392, 440, 392, 493.88, 440, 349.23, 392];
+  const syllableLen = Math.max(400, Math.floor(speechSamplesCount / Math.max(4, words)));
+
+  for (let i = 0; i < speechSamplesCount; i++) {
+    const sylIdx = Math.floor(i / syllableLen);
+    const localIdx = i % syllableLen;
+    const progress = localIdx / syllableLen;
+    if (progress > 0.82) {
+      speech[i] = 0;
+      continue;
+    }
+    const baseFreq = freqs[sylIdx % freqs.length];
+    const t = i / sampleRate;
+    const env = Math.sin(Math.PI * (progress / 0.82));
+    const wave =
+      0.65 * Math.sin(2 * Math.PI * baseFreq * t) +
+      0.25 * Math.sin(2 * Math.PI * baseFreq * 2 * t) +
+      0.1 * Math.sin(2 * Math.PI * (baseFreq * 1.5) * t);
+    speech[i] = Math.round(wave * env * targetPeak * 28000);
+  }
+
+  const combined = new Int16Array(chime.length + speech.length);
+  combined.set(chime, 0);
+  combined.set(speech, chime.length);
+  return combined;
+}
+
+function parseWavDurationSec(buf: Buffer): number {
+  if (buf.length < 44) return 1;
+  if (buf.toString('ascii', 0, 4) !== 'RIFF') return Math.max(1, Math.round(buf.length / 16000));
+  const byteRate = buf.readUInt32LE(28);
+  const dataSize = buf.length - 44;
+  if (!byteRate || byteRate <= 0) return 1;
+  return Math.max(0.5, Math.round((dataSize / byteRate) * 10) / 10);
+}
+
+// ============================================================================
+// Local /etc/asterisk/rpt.d/*.conf Discovery
+// ============================================================================
+
+export function parseRptConfDiscoveredNodes(
+  content: string,
+  slug: string,
+  sourceFile: string
+): DiscoveredAslNode[] {
+  const discovered: DiscoveredAslNode[] = [];
+  const seen = new Set<string>();
+  const lines = content.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.split(';')[0].trim();
+    if (!line.startsWith('[')) continue;
+    // Ignore template stanzas like [node-main](!) or non-numeric sections like [functions] / [nodes]
+    if (/\(!\)/.test(line)) continue;
+    const match = line.match(/^\[(\d{1,7})\](?:\([^)]*\))?$/);
+    if (!match) continue;
+    const node = match[1];
+    if (seen.has(node)) continue;
+    seen.add(node);
+    discovered.push({
+      node,
+      slug,
+      sourceFile,
+    });
+  }
+  return discovered;
+}
+
+function discoverLocalAsteriskRptNodes(
+  allstar: AllStarConfig,
+  isLive: boolean
+): DiscoveredAslNode[] {
+  const byNode = new Map<string, DiscoveredAslNode>();
+
+  // 1. Scan /etc/asterisk/rpt.d/*.conf on live host
+  const rptDDir = '/etc/asterisk/rpt.d';
+  if (fs.existsSync(rptDDir)) {
+    try {
+      const files = fs.readdirSync(rptDDir).filter((f) => f.endsWith('.conf')).sort();
+      for (const file of files) {
+        const fullPath = path.join(rptDDir, file);
+        try {
+          const stat = fs.statSync(fullPath);
+          if (!stat.isFile()) continue;
+          const raw = fs.readFileSync(fullPath, 'utf8');
+          const slug = file.replace(/\.conf$/i, '');
+          for (const found of parseRptConfDiscoveredNodes(raw, slug, fullPath)) {
+            if (!byNode.has(found.node)) {
+              byNode.set(found.node, found);
+            }
+          }
+        } catch {
+          // Skip unreadable file
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  // 2. Optionally parse /etc/asterisk/rpt.conf for numeric stanzas not already found
+  const rptConf = '/etc/asterisk/rpt.conf';
+  if (fs.existsSync(rptConf)) {
+    try {
+      const raw = fs.readFileSync(rptConf, 'utf8');
+      for (const found of parseRptConfDiscoveredNodes(raw, 'rpt', rptConf)) {
+        if (!byNode.has(found.node)) {
+          byNode.set(found.node, found);
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  // 3. Merge configured local ASL nodes from DVSwitch Console state
+  const configuredNodes = Array.isArray(allstar.nodes) ? allstar.nodes : [];
+  for (const cfg of configuredNodes) {
+    const clean = (cfg.nodeNumber ?? '').replace(/\D/g, '').trim();
+    if (!SAFE_NODE_RE.test(clean)) continue;
+    const existing = byNode.get(clean);
+    const derivedSlug =
+      existing?.slug ||
+      (cfg.label
+        ? cfg.label
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '_')
+            .replace(/^_|_$/g, '')
+            .slice(0, 28)
+        : `node_${clean}`);
+    byNode.set(clean, {
+      node: clean,
+      slug: derivedSlug || `node_${clean}`,
+      label: cfg.label?.trim() || undefined,
+      sourceFile: existing?.sourceFile || `/etc/asterisk/rpt.d/dvswitch-asl-${clean}.conf`,
+    });
+  }
+
+  // 4. Workbench preview fallback so sandbox always has realistic Primary nodes (including public 20801 + private 1999)
+  if (!isLive && byNode.size === 0) {
+    byNode.set('20801', {
+      node: '20801',
+      slug: 'hub_20801',
+      label: 'Primary Club Hub',
+      sourceFile: '/etc/asterisk/rpt.d/hub_20801.conf',
+    });
+    byNode.set('1999', {
+      node: '1999',
+      slug: 'primary_usrp',
+      label: 'Primary USRP Bridge',
+      sourceFile: '/etc/asterisk/rpt.d/primary_usrp.conf',
+    });
+  } else if (!isLive && !byNode.has('20801')) {
+    // Ensure a sample public hub is present in workbench sandbox if only default 1999 exists
+    if (byNode.size === 1 && byNode.has('1999')) {
+      byNode.set('20801', {
+        node: '20801',
+        slug: 'hub_20801',
+        label: 'Primary Club Hub',
+        sourceFile: '/etc/asterisk/rpt.d/hub_20801.conf',
+      });
+    }
+  }
+
+  return Array.from(byNode.values()).sort((a, b) => Number(a.node) - Number(b.node));
+}
+
+// ============================================================================
+// Cron & Expiration Wrapper Generator
+// ============================================================================
+
+function generateRunAnnouncementWrapperScript(announcementsDir: string): string {
+  return `#!/usr/bin/env bash
+# Auto-generated by DVSwitch Console Announcement Manager
+# Checks expiration timestamps and plays Asterisk ASL3 announcements safely.
+set -euo pipefail
+
+ANN_ID="\${1:-}"
+AUDIO_NAME="\${2:-}"
+PLAY_MODE="\${3:-localplay}"
+EXPIRES_EPOCH="\${4:-0}"
+EXPIRE_ACTION="\${5:-none}"
+NODES_CSV="\${6:-}"
+ANN_DIR="${announcementsDir}"
+
+if [[ -z "\$ANN_ID" || -z "\$AUDIO_NAME" || -z "\$NODES_CSV" ]]; then
+  exit 1
+fi
+
+if [[ ! "\$AUDIO_NAME" =~ ^[a-zA-Z0-9_-]{1,64}$ ]]; then
+  exit 1
+fi
+
+NOW_EPOCH="\$(date +%s)"
+if [[ "\$EXPIRES_EPOCH" =~ ^[0-9]+$ && "\$EXPIRES_EPOCH" -gt 0 && "\$NOW_EPOCH" -ge "\$EXPIRES_EPOCH" ]]; then
+  TAG="# DVSWITCH_ANN_\${ANN_ID}"
+  if [[ "\$EXPIRE_ACTION" == "disable" ]]; then
+    (crontab -l 2>/dev/null || true) | sed "s|^\\([^#].*\${TAG}\\)|# EXPIRED \\1|" | crontab - || true
+    exit 0
+  elif [[ "\$EXPIRE_ACTION" == "delete" ]]; then
+    (crontab -l 2>/dev/null || true) | grep -vF "\$TAG" | crontab - || true
+    rm -f "\${ANN_DIR}/\${AUDIO_NAME}.wav" "\${ANN_DIR}/\${AUDIO_NAME}.ulaw"
+    exit 0
+  fi
+fi
+
+AUDIO_BASE="\${ANN_DIR}/\${AUDIO_NAME}"
+if [[ ! -f "\${AUDIO_BASE}.ulaw" && ! -f "\${AUDIO_BASE}.wav" ]]; then
+  exit 0
+fi
+
+RPT_CMD="localplay"
+if [[ "\$PLAY_MODE" == "playback" ]]; then
+  RPT_CMD="playback"
+fi
+
+IFS=',' read -ra NODE_LIST <<< "\$NODES_CSV"
+for NODE in "\${NODE_LIST[@]}"; do
+  if [[ "\$NODE" =~ ^[0-9]{1,7}$ ]]; then
+    asterisk -rx "rpt \${RPT_CMD} \${NODE} \${AUDIO_BASE}" >/dev/null 2>&1 || true
+  fi
+done
+`;
+}
+
+// ============================================================================
+// Main Registration Entry Point
+// ============================================================================
+
+export function registerAnnouncementAndUserRoutes(
+  app: express.Express,
+  deps: AnnouncementEngineDeps
+): {
+  canAccessAnnouncementRoute: (req: express.Request, session: AnnouncementAuthSession) => boolean;
+} {
+  const dataDir = path.join(deps.rootDir, 'data');
+  const storePath = path.join(dataDir, 'announcements-state.json');
+
+  const getAnnouncementsDir = (): string => {
+    if (deps.isLiveMode()) {
+      return '/etc/asterisk/local/announcements';
+    }
+    return path.join(dataDir, 'announcements');
+  };
+
+  const getCustomTonesDir = (): string => path.join(getAnnouncementsDir(), 'custom-tones');
+
+  const getDefaultPiperVoicesDir = (): string => {
+    if (deps.isLiveMode()) {
+      if (fs.existsSync('/opt/piper/voices')) return '/opt/piper/voices';
+      if (fs.existsSync('/usr/share/piper/voices')) return '/usr/share/piper/voices';
+      return '/opt/piper/voices';
+    }
+    return path.join(dataDir, 'piper-voices');
+  };
+
+  const ensureDir = (dirPath: string) => {
+    fs.mkdirSync(dirPath, { recursive: true });
+  };
+
+  const createDefaultStore = (): PersistedAnnouncementStore => {
+    const nowIso = new Date().toISOString();
+    const recentIso = new Date(Date.now() - 8000).toISOString();
+    const localIp = deps.getHostLocalIp() || '127.0.0.1';
+    const port = deps.getWebGuiPort() || 3000;
+    const isLive = deps.isLiveMode();
+
+    const defaultSites: RemoteSiteRegistration[] = isLive
+      ? []
+      : [
+          {
+            siteId: 'site_elsinore',
+            siteName: 'Elsinore Peak',
+            pairingToken: `dvs_pair_${crypto.randomBytes(18).toString('hex')}`,
+            manualNodes: [],
+            discoveredNodes: [
+              {
+                node: '1999',
+                slug: 'dmr_bridge',
+                label: 'Elsinore DMR Bridge',
+                sourceFile: '/etc/asterisk/rpt.d/dmr_bridge.conf',
+              },
+              {
+                node: '1001',
+                slug: 'p25_link',
+                label: 'Elsinore P25 Link',
+                sourceFile: '/etc/asterisk/rpt.d/p25_link.conf',
+              },
+            ],
+            online: true,
+            lastSeen: recentIso,
+            lastSyncAt: recentIso,
+            syncState: 'synced',
+            pendingCommandsCount: 0,
+            createdAt: nowIso,
+          },
+          {
+            siteId: 'site_homelab',
+            siteName: 'Home Lab',
+            pairingToken: `dvs_pair_${crypto.randomBytes(18).toString('hex')}`,
+            manualNodes: [],
+            discoveredNodes: [
+              {
+                node: '1999',
+                slug: 'ysf_bridge',
+                label: 'Home Lab YSF Bridge',
+                sourceFile: '/etc/asterisk/rpt.d/ysf_bridge.conf',
+              },
+              {
+                node: '1002',
+                slug: 'stfu_bm',
+                label: 'Home Lab STFU BM',
+                sourceFile: '/etc/asterisk/rpt.d/stfu_bm.conf',
+              },
+            ],
+            online: true,
+            lastSeen: recentIso,
+            lastSyncAt: recentIso,
+            syncState: 'synced',
+            pendingCommandsCount: 0,
+            createdAt: nowIso,
+          },
+        ];
+
+    return {
+      version: 1,
+      piperVoicesDir: getDefaultPiperVoicesDir(),
+      announcements: [],
+      schedules: [],
+      customTones: [],
+      sync: {
+        mode: 'primary',
+        primaryPublicUrl: `http://${localIp}:${port}`,
+        sites: defaultSites,
+        satellite: {
+          primaryUrl: '',
+          pairingToken: '',
+          selectedLocalNodes: [],
+          pollIntervalSec: 10,
+          lastHeartbeatAt: null,
+          lastManifestSyncAt: null,
+          connectionStatus: 'disconnected',
+          lastError: null,
+          assignedSiteId: null,
+          assignedSiteName: null,
+        },
+        activityLog: isLive
+          ? []
+          : [
+              {
+                id: `log-${Date.now()}-1`,
+                timestamp: recentIso,
+                level: 'INFO',
+                message: 'Heartbeat received from Elsinore Peak (site_elsinore) — 2 nodes discovered (1999/dmr_bridge, 1001/p25_link).',
+              },
+              {
+                id: `log-${Date.now()}-2`,
+                timestamp: recentIso,
+                level: 'INFO',
+                message: 'Heartbeat received from Home Lab (site_homelab) — 2 nodes discovered (1999/ysf_bridge, 1002/stfu_bm).',
+              },
+            ],
+      },
+      pendingCommands: [],
+      mockInstalledVoices: isLive
+        ? undefined
+        : [
+            {
+              modelName: 'en_US-lessac-medium',
+              language: 'en',
+              locale: 'en_US',
+              voiceName: 'Lessac',
+              quality: 'medium',
+              sizeBytes: 63201280,
+              onnxPath: path.join(getDefaultPiperVoicesDir(), 'en_US-lessac-medium.onnx'),
+              jsonPath: path.join(getDefaultPiperVoicesDir(), 'en_US-lessac-medium.onnx.json'),
+              installedAt: nowIso,
+            },
+            {
+              modelName: 'en_US-ryan-medium',
+              language: 'en',
+              locale: 'en_US',
+              voiceName: 'Ryan',
+              quality: 'medium',
+              sizeBytes: 63201280,
+              onnxPath: path.join(getDefaultPiperVoicesDir(), 'en_US-ryan-medium.onnx'),
+              jsonPath: path.join(getDefaultPiperVoicesDir(), 'en_US-ryan-medium.onnx.json'),
+              installedAt: nowIso,
+            },
+          ],
+    };
+  };
+
+  let store: PersistedAnnouncementStore;
+  const loadStore = (): PersistedAnnouncementStore => {
+    try {
+      if (fs.existsSync(storePath)) {
+        const parsed = JSON.parse(fs.readFileSync(storePath, 'utf8')) as Partial<PersistedAnnouncementStore>;
+        const defaults = createDefaultStore();
+        return {
+          ...defaults,
+          ...parsed,
+          sync: {
+            ...defaults.sync,
+            ...(parsed.sync ?? {}),
+            satellite: {
+              ...defaults.sync.satellite,
+              ...(parsed.sync?.satellite ?? {}),
+            },
+            sites: Array.isArray(parsed.sync?.sites) ? parsed.sync!.sites : defaults.sync.sites,
+            activityLog: Array.isArray(parsed.sync?.activityLog)
+              ? parsed.sync!.activityLog
+              : defaults.sync.activityLog,
+          },
+          announcements: Array.isArray(parsed.announcements) ? parsed.announcements : [],
+          schedules: Array.isArray(parsed.schedules) ? parsed.schedules : [],
+          customTones: Array.isArray(parsed.customTones) ? parsed.customTones : [],
+          pendingCommands: Array.isArray(parsed.pendingCommands) ? parsed.pendingCommands : [],
+        };
+      }
+    } catch {
+      // Fallback to fresh store
+    }
+    return createDefaultStore();
+  };
+
+  const persistStore = () => {
+    try {
+      ensureDir(path.dirname(storePath));
+      const tmp = `${storePath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(store, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, storePath);
+    } catch {
+      // Non-fatal in read-only sandbox
+    }
+  };
+
+  const appendSyncLog = (level: 'INFO' | 'WARN' | 'ERROR', message: string) => {
+    const entry: SyncActivityLogEntry = {
+      id: `sync-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
+      timestamp: new Date().toISOString(),
+      level,
+      message: message.slice(0, 300),
+    };
+    store.sync.activityLog = [entry, ...store.sync.activityLog].slice(0, 80);
+  };
+
+  // Seed sample playable announcements in workbench mode on first boot
+  const seedWorkbenchAudioIfEmpty = () => {
+    if (deps.isLiveMode()) return;
+    if (store.announcements.length > 0) return;
+
+    const annDir = getAnnouncementsDir();
+    ensureDir(annDir);
+    const nowIso = new Date().toISOString();
+
+    const samples: Array<{
+      filename: string;
+      title: string;
+      text: string;
+      voiceModel: string;
+      tone: CourtesyToneType;
+      norm: NormalizationTarget;
+    }> = [
+      {
+        filename: 'weekly_club_net_reminder',
+        title: 'Weekly Club Net Reminder',
+        text: 'Attention all stations. The weekly amateur radio ARES net begins tonight at 1900 local time on the linked repeater system.',
+        voiceModel: 'en_US-lessac-medium',
+        tone: 'soft_two_tone',
+        norm: 'broadcast',
+      },
+      {
+        filename: 'weather_skywarn_standby',
+        title: 'SKYWARN Weather Standby',
+        text: 'This is a SKYWARN weather advisory. Severe thunderstorm watch is in effect until 2200 hours. Please keep repeater transmissions brief.',
+        voiceModel: 'en_US-ryan-medium',
+        tone: 'nws_weather',
+        norm: '-3dB',
+      },
+    ];
+
+    for (const s of samples) {
+      const pcm = synthesizeFallbackAnnouncementPcm(s.text, s.tone, true, s.norm);
+      const wavBuf = encodePcm16Mono8kWav(pcm);
+      const ulawBuf = encodeUlawFromPcm16(pcm);
+      const wavPath = path.join(annDir, `${s.filename}.wav`);
+      const ulawPath = path.join(annDir, `${s.filename}.ulaw`);
+      fs.writeFileSync(wavPath, wavBuf);
+      fs.writeFileSync(ulawPath, ulawBuf);
+      const sha256 = crypto.createHash('sha256').update(wavBuf).digest('hex');
+
+      store.announcements.push({
+        id: `ann-${crypto.randomBytes(4).toString('hex')}`,
+        filename: s.filename,
+        title: s.title,
+        sourceType: 'tts',
+        text: s.text,
+        voiceModel: s.voiceModel,
+        durationSec: parseWavDurationSec(wavBuf),
+        sizeBytes: wavBuf.length,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        createdBy: 'admin',
+        normalized: true,
+        normalizationTarget: s.norm,
+        courtesyTone: s.tone,
+        status: 'active',
+        sha256,
+        hasWav: true,
+        hasUlaw: true,
+      });
+    }
+
+    if (store.schedules.length === 0 && store.announcements.length >= 2) {
+      const nextWeek = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+      store.schedules.push(
+        {
+          id: `sched-${crypto.randomBytes(4).toString('hex')}`,
+          audioId: store.announcements[0].id,
+          audioFilename: store.announcements[0].filename,
+          audioTitle: store.announcements[0].title,
+          targetNodes: ['local:20801', 'site_elsinore:1999', 'site_homelab:1999'],
+          playbackMode: 'localplay',
+          scheduleType: 'recurring',
+          daysOfWeek: [2, 4],
+          hour: 18,
+          minute: 45,
+          oneTimeAt: null,
+          expiresAt: null,
+          expirationAction: 'none',
+          status: 'active',
+          lastRunAt: null,
+          createdBy: 'admin',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          id: `sched-${crypto.randomBytes(4).toString('hex')}`,
+          audioId: store.announcements[1].id,
+          audioFilename: store.announcements[1].filename,
+          audioTitle: store.announcements[1].title,
+          targetNodes: ['local:20801', 'site_elsinore:1999'],
+          playbackMode: 'playback',
+          scheduleType: 'recurring',
+          daysOfWeek: [0, 1, 2, 3, 4, 5, 6],
+          hour: 12,
+          minute: 0,
+          oneTimeAt: null,
+          expiresAt: nextWeek,
+          expirationAction: 'disable',
+          status: 'active',
+          lastRunAt: null,
+          createdBy: 'admin',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        }
+      );
+    }
+
+    persistStore();
+  };
+
+  store = loadStore();
+  seedWorkbenchAudioIfEmpty();
+
+  // ==========================================================================
+  // Composite Multi-Site Node Catalog & Permission Filtering
+  // ==========================================================================
+
+  const buildAllCompositeNodes = (): {
+    nodes: CompositeNodeTarget[];
+    localDiscovered: DiscoveredAslNode[];
+  } => {
+    const isLive = deps.isLiveMode();
+    const localDiscovered = discoverLocalAsteriskRptNodes(deps.getLocalAllStarConfig(), isLive);
+    const nodes: CompositeNodeTarget[] = [];
+
+    for (const loc of localDiscovered) {
+      nodes.push({
+        key: `local:${loc.node}`,
+        siteId: 'local',
+        siteName: 'Primary',
+        isLocal: true,
+        nodeNumber: loc.node,
+        slug: loc.slug,
+        label: loc.label || loc.slug,
+        online: true,
+        lastSeen: new Date().toISOString(),
+        sourceFile: loc.sourceFile,
+      });
+    }
+
+    const nowMs = Date.now();
+    for (const site of store.sync.sites) {
+      // Refresh online status: online if heartbeat within 90s (or kept online in workbench demo)
+      const lastSeenMs = site.lastSeen ? Date.parse(site.lastSeen) : 0;
+      const isOnline = isLive
+        ? Boolean(lastSeenMs && nowMs - lastSeenMs < 90_000)
+        : site.online;
+      site.online = isOnline;
+      if (!isOnline) site.syncState = 'offline';
+
+      const mergedByNode = new Map<string, DiscoveredAslNode>();
+      for (const n of site.discoveredNodes ?? []) {
+        if (SAFE_NODE_RE.test(n.node)) mergedByNode.set(n.node, n);
+      }
+      for (const n of site.manualNodes ?? []) {
+        if (SAFE_NODE_RE.test(n.node)) {
+          const prev = mergedByNode.get(n.node);
+          mergedByNode.set(n.node, {
+            ...prev,
+            ...n,
+            slug: n.slug || prev?.slug || `node_${n.node}`,
+            manual: true,
+          });
+        }
+      }
+
+      const sortedSiteNodes = Array.from(mergedByNode.values()).sort(
+        (a, b) => Number(a.node) - Number(b.node)
+      );
+      for (const sn of sortedSiteNodes) {
+        nodes.push({
+          key: `${site.siteId}:${sn.node}`,
+          siteId: site.siteId,
+          siteName: site.siteName,
+          isLocal: false,
+          nodeNumber: sn.node,
+          slug: sn.slug || `node_${sn.node}`,
+          label: sn.label || sn.slug || `Node ${sn.node}`,
+          online: isOnline,
+          lastSeen: site.lastSeen,
+          sourceFile: sn.sourceFile,
+        });
+      }
+    }
+
+    return { nodes, localDiscovered };
+  };
+
+  const canSessionAccessCompositeNode = (
+    session: AnnouncementAuthSession,
+    compositeKey: string
+  ): boolean => {
+    if (session.role === 'admin' || session.allowAllNodes) return true;
+    return session.allowedNodes.includes(compositeKey);
+  };
+
+  const filterNodesForSession = (
+    session: AnnouncementAuthSession,
+    nodes: CompositeNodeTarget[]
+  ): CompositeNodeTarget[] => {
+    if (session.role === 'admin' || session.allowAllNodes) return nodes;
+    const allowed = new Set(session.allowedNodes);
+    return nodes.filter((n) => allowed.has(n.key));
+  };
+
+  const filterSitesForSession = (
+    session: AnnouncementAuthSession,
+    sites: RemoteSiteRegistration[]
+  ): RemoteSiteRegistration[] => {
+    if (session.role === 'admin') return sites;
+    if (session.allowAllNodes) {
+      // Redact pairing tokens for non-admins
+      return sites.map((s) => ({ ...s, pairingToken: '••••••••••••••••' }));
+    }
+    const allowed = new Set(session.allowedNodes);
+    return sites
+      .map((s) => {
+        const discovered = (s.discoveredNodes ?? []).filter((n) =>
+          allowed.has(`${s.siteId}:${n.node}`)
+        );
+        const manual = (s.manualNodes ?? []).filter((n) =>
+          allowed.has(`${s.siteId}:${n.node}`)
+        );
+        if (discovered.length === 0 && manual.length === 0) return null;
+        return {
+          ...s,
+          pairingToken: '••••••••••••••••',
+          discoveredNodes: discovered,
+          manualNodes: manual,
+        };
+      })
+      .filter((s): s is RemoteSiteRegistration => s !== null);
+  };
+
+  // ==========================================================================
+  // Piper Voice Scanning & Audio Pipeline
+  // ==========================================================================
+
+  const parseVoiceFilenameMeta = (
+    modelName: string
+  ): { language: string; locale: string; voiceName: string; quality: PiperInstalledVoice['quality'] } => {
+    const catalogMatch = PIPER_OFFICIAL_CATALOG.find((c) => c.modelName === modelName);
+    if (catalogMatch) {
+      return {
+        language: catalogMatch.language,
+        locale: catalogMatch.locale,
+        voiceName: catalogMatch.voiceName,
+        quality: catalogMatch.quality,
+      };
+    }
+    const m = modelName.match(/^([a-z]{2})_([A-Z]{2})-([a-zA-Z0-9_]+)-(x_low|low|medium|high)$/);
+    if (m) {
+      return {
+        language: m[1],
+        locale: `${m[1]}_${m[2]}`,
+        voiceName: m[3].charAt(0).toUpperCase() + m[3].slice(1),
+        quality: m[4] as PiperInstalledVoice['quality'],
+      };
+    }
+    return {
+      language: 'en',
+      locale: 'custom',
+      voiceName: modelName,
+      quality: 'medium',
+    };
+  };
+
+  const scanInstalledPiperVoices = (): PiperInstalledVoice[] => {
+    const voicesDir = store.piperVoicesDir || getDefaultPiperVoicesDir();
+    const found: PiperInstalledVoice[] = [];
+    const seen = new Set<string>();
+
+    if (fs.existsSync(voicesDir)) {
+      try {
+        const entries = fs.readdirSync(voicesDir);
+        for (const entry of entries) {
+          if (!entry.endsWith('.onnx')) continue;
+          const modelName = entry.slice(0, -5);
+          if (!SAFE_MODEL_NAME_RE.test(modelName)) continue;
+          const onnxPath = path.join(voicesDir, entry);
+          const jsonPath = path.join(voicesDir, `${modelName}.onnx.json`);
+          try {
+            const stat = fs.statSync(onnxPath);
+            if (!stat.isFile()) continue;
+            const meta = parseVoiceFilenameMeta(modelName);
+            seen.add(modelName);
+            found.push({
+              modelName,
+              ...meta,
+              sizeBytes: stat.size,
+              onnxPath,
+              jsonPath,
+              installedAt: stat.mtime.toISOString(),
+            });
+          } catch {
+            // Skip unreadable entry
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    if (!deps.isLiveMode() && Array.isArray(store.mockInstalledVoices)) {
+      for (const mv of store.mockInstalledVoices) {
+        if (!seen.has(mv.modelName)) {
+          seen.add(mv.modelName);
+          found.push(mv);
+        }
+      }
+    }
+
+    return found.sort((a, b) => a.modelName.localeCompare(b.modelName));
+  };
+
+  const findBinary = async (candidates: string[]): Promise<string | null> => {
+    for (const c of candidates) {
+      if (c.startsWith('/')) {
+        if (fs.existsSync(c)) return c;
+      } else {
+        try {
+          const { stdout } = await execFileAsync('which', [c], { timeout: 2500 });
+          const p = stdout.trim();
+          if (p) return p;
+        } catch {
+          // Not in PATH
+        }
+      }
+    }
+    return null;
+  };
+
+  const processRawAudioToAsterisk = async (opts: {
+    inputFilePath: string | null;
+    fallbackText?: string;
+    outputBaseName: string;
+    normalized: boolean;
+    normalizationTarget: NormalizationTarget;
+    courtesyTone: CourtesyToneType;
+    customToneFilename?: string;
+  }): Promise<{ wavPath: string; ulawPath: string; durationSec: number; sizeBytes: number; sha256: string }> => {
+    const annDir = getAnnouncementsDir();
+    ensureDir(annDir);
+    const wavPath = resolveSafeChildPath(annDir, `${opts.outputBaseName}.wav`);
+    const ulawPath = resolveSafeChildPath(annDir, `${opts.outputBaseName}.ulaw`);
+    if (!wavPath || !ulawPath) {
+      throw new Error('Invalid announcement output filename.');
+    }
+
+    const ffmpegBin = await findBinary(['ffmpeg', '/usr/bin/ffmpeg']);
+    const soxBin = await findBinary(['sox', '/usr/bin/sox']);
+
+    // Live audio processing with sox or ffmpeg when an input file exists and tools are available
+    if (opts.inputFilePath && fs.existsSync(opts.inputFilePath) && (soxBin || ffmpegBin)) {
+      const tmpPrefix = path.join(annDir, `.tmp_${opts.outputBaseName}_${Date.now()}`);
+      const tmpSpeechWav = `${tmpPrefix}_speech.wav`;
+      const tmpChimeWav = `${tmpPrefix}_chime.wav`;
+      const tmpMergedWav = `${tmpPrefix}_merged.wav`;
+
+      try {
+        // Step 1: Convert input speech/upload to 8000Hz mono 16-bit PCM WAV (+ optional normalization)
+        if (ffmpegBin) {
+          const filters: string[] = [];
+          if (opts.normalized) {
+            if (opts.normalizationTarget === '-3dB') {
+              filters.push('loudnorm=I=-16:TP=-3:LRA=9');
+            } else if (opts.normalizationTarget === '-6dB') {
+              filters.push('loudnorm=I=-19:TP=-6:LRA=9');
+            } else {
+              filters.push('loudnorm=I=-16:TP=-1.5:LRA=11');
+            }
+          }
+          const args = ['-y', '-i', opts.inputFilePath, '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le'];
+          if (filters.length > 0) {
+            args.push('-af', filters.join(','));
+          }
+          args.push(tmpSpeechWav);
+          await execFileAsync(ffmpegBin, args, { timeout: 60_000 });
+        } else if (soxBin) {
+          const args = [opts.inputFilePath, '-r', '8000', '-c', '1', '-b', '16', '-e', 'signed-integer', tmpSpeechWav];
+          if (opts.normalized) {
+            const db =
+              opts.normalizationTarget === '-6dB'
+                ? '-6'
+                : opts.normalizationTarget === '-3dB'
+                ? '-3'
+                : '-2';
+            args.push('gain', '-n', db);
+          }
+          await execFileAsync(soxBin, args, { timeout: 60_000 });
+        }
+
+        // Step 2: Optional courtesy chime + 0.5s silence prepended
+        let finalSourceWav = tmpSpeechWav;
+        if (opts.courtesyTone !== 'none') {
+          let hasChime = false;
+          if (opts.courtesyTone === 'custom' && opts.customToneFilename) {
+            const safeCustom = resolveSafeChildPath(getCustomTonesDir(), opts.customToneFilename);
+            if (safeCustom && fs.existsSync(safeCustom)) {
+              if (ffmpegBin) {
+                await execFileAsync(
+                  ffmpegBin,
+                  ['-y', '-i', safeCustom, '-af', 'apad=pad_dur=0.5', '-ar', '8000', '-ac', '1', '-c:a', 'pcm_s16le', tmpChimeWav],
+                  { timeout: 30_000 }
+                );
+                hasChime = true;
+              } else if (soxBin) {
+                await execFileAsync(
+                  soxBin,
+                  [safeCustom, '-r', '8000', '-c', '1', '-b', '16', '-e', 'signed-integer', tmpChimeWav, 'pad', '0', '0.5'],
+                  { timeout: 30_000 }
+                );
+                hasChime = true;
+              }
+            }
+          } else {
+            const chimeSamples = generateCourtesyToneSamples(opts.courtesyTone, 8000);
+            if (chimeSamples.length > 0) {
+              fs.writeFileSync(tmpChimeWav, encodePcm16Mono8kWav(chimeSamples));
+              hasChime = true;
+            }
+          }
+
+          if (hasChime && fs.existsSync(tmpChimeWav)) {
+            if (soxBin) {
+              await execFileAsync(soxBin, [tmpChimeWav, tmpSpeechWav, tmpMergedWav], { timeout: 30_000 });
+              finalSourceWav = tmpMergedWav;
+            } else if (ffmpegBin) {
+              await execFileAsync(
+                ffmpegBin,
+                [
+                  '-y',
+                  '-i',
+                  tmpChimeWav,
+                  '-i',
+                  tmpSpeechWav,
+                  '-filter_complex',
+                  '[0:a][1:a]concat=n=2:v=0:a=1[out]',
+                  '-map',
+                  '[out]',
+                  '-ar',
+                  '8000',
+                  '-ac',
+                  '1',
+                  '-c:a',
+                  'pcm_s16le',
+                  tmpMergedWav,
+                ],
+                { timeout: 45_000 }
+              );
+              finalSourceWav = tmpMergedWav;
+            }
+          }
+        }
+
+        fs.copyFileSync(finalSourceWav, wavPath);
+
+        // Step 3: Encode 8kHz mono G.711 u-law (.ulaw) for Asterisk app_rpt
+        if (soxBin) {
+          await execFileAsync(
+            soxBin,
+            [wavPath, '-t', 'raw', '-r', '8000', '-c', '1', '-e', 'mu-law', ulawPath],
+            { timeout: 30_000 }
+          );
+        } else if (ffmpegBin) {
+          await execFileAsync(
+            ffmpegBin,
+            ['-y', '-i', wavPath, '-ar', '8000', '-ac', '1', '-f', 'mulaw', '-c:a', 'pcm_mulaw', ulawPath],
+            { timeout: 30_000 }
+          );
+        }
+
+        const wavBuf = fs.readFileSync(wavPath);
+        const sha256 = crypto.createHash('sha256').update(wavBuf).digest('hex');
+        return {
+          wavPath,
+          ulawPath,
+          durationSec: parseWavDurationSec(wavBuf),
+          sizeBytes: wavBuf.length,
+          sha256,
+        };
+      } finally {
+        for (const f of [tmpSpeechWav, tmpChimeWav, tmpMergedWav]) {
+          try {
+            if (fs.existsSync(f)) fs.unlinkSync(f);
+          } catch {
+            // Ignore cleanup failure
+          }
+        }
+      }
+    }
+
+    // Pure Node fallback (used in preview sandbox or if ffmpeg/sox not yet installed)
+    let wavBuf: Buffer;
+    let ulawBuf: Buffer;
+    if (opts.inputFilePath && fs.existsSync(opts.inputFilePath)) {
+      const rawIn = fs.readFileSync(opts.inputFilePath);
+      if (rawIn.length >= 44 && rawIn.toString('ascii', 0, 4) === 'RIFF') {
+        wavBuf = rawIn;
+        const pcmCount = Math.floor((rawIn.length - 44) / 2);
+        const pcm = new Int16Array(pcmCount);
+        for (let i = 0; i < pcmCount; i++) {
+          pcm[i] = rawIn.readInt16LE(44 + i * 2);
+        }
+        ulawBuf = encodeUlawFromPcm16(pcm);
+      } else {
+        const pcm = synthesizeFallbackAnnouncementPcm(
+          opts.fallbackText || opts.outputBaseName,
+          opts.courtesyTone,
+          opts.normalized,
+          opts.normalizationTarget
+        );
+        wavBuf = encodePcm16Mono8kWav(pcm);
+        ulawBuf = encodeUlawFromPcm16(pcm);
+      }
+    } else {
+      const pcm = synthesizeFallbackAnnouncementPcm(
+        opts.fallbackText || opts.outputBaseName,
+        opts.courtesyTone,
+        opts.normalized,
+        opts.normalizationTarget
+      );
+      wavBuf = encodePcm16Mono8kWav(pcm);
+      ulawBuf = encodeUlawFromPcm16(pcm);
+    }
+
+    fs.writeFileSync(wavPath, wavBuf);
+    fs.writeFileSync(ulawPath, ulawBuf);
+    const sha256 = crypto.createHash('sha256').update(wavBuf).digest('hex');
+    return {
+      wavPath,
+      ulawPath,
+      durationSec: parseWavDurationSec(wavBuf),
+      sizeBytes: wavBuf.length,
+      sha256,
+    };
+  };
+
+  const synthesizeTtsAudio = async (opts: {
+    text: string;
+    voiceModel: string;
+    outputBaseName: string;
+    normalized: boolean;
+    normalizationTarget: NormalizationTarget;
+    courtesyTone: CourtesyToneType;
+    customToneFilename?: string;
+  }) => {
+    const piperBin = await findBinary(['piper', '/opt/piper/piper', '/usr/local/bin/piper', '/usr/bin/piper']);
+    const installed = scanInstalledPiperVoices();
+    const voice = installed.find((v) => v.modelName === opts.voiceModel);
+
+    let rawPiperWav: string | null = null;
+    if (piperBin && voice && fs.existsSync(voice.onnxPath)) {
+      const annDir = getAnnouncementsDir();
+      ensureDir(annDir);
+      rawPiperWav = path.join(annDir, `.tmp_piper_${opts.outputBaseName}_${Date.now()}.wav`);
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(piperBin, ['--model', voice.onnxPath, '--output_file', rawPiperWav!], {
+          shell: false,
+          stdio: ['pipe', 'ignore', 'pipe'],
+        });
+        let stderr = '';
+        child.stderr?.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString('utf8');
+        });
+        child.on('error', reject);
+        child.on('close', (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`piper exited with code ${code}: ${stderr.slice(0, 240)}`));
+        });
+        child.stdin?.write(opts.text + '\n');
+        child.stdin?.end();
+      });
+    }
+
+    try {
+      return await processRawAudioToAsterisk({
+        inputFilePath: rawPiperWav,
+        fallbackText: opts.text,
+        outputBaseName: opts.outputBaseName,
+        normalized: opts.normalized,
+        normalizationTarget: opts.normalizationTarget,
+        courtesyTone: opts.courtesyTone,
+        customToneFilename: opts.customToneFilename,
+      });
+    } finally {
+      if (rawPiperWav) {
+        try {
+          if (fs.existsSync(rawPiperWav)) fs.unlinkSync(rawPiperWav);
+        } catch {
+          // Ignore cleanup failure
+        }
+      }
+    }
+  };
+
+  // ==========================================================================
+  // Local Asterisk Playback & Crontab Sync
+  // ==========================================================================
+
+  const executeLocalAsteriskPlayback = async (
+    nodeNumber: string,
+    audioFilename: string,
+    playbackMode: AnnouncementPlaybackMode
+  ): Promise<{ command: string; output: string }> => {
+    if (!SAFE_NODE_RE.test(nodeNumber)) {
+      throw new Error(`Invalid local ASL node number "${nodeNumber}".`);
+    }
+    if (!SAFE_FILENAME_RE.test(audioFilename)) {
+      throw new Error(`Invalid audio filename "${audioFilename}".`);
+    }
+
+    const annDir = getAnnouncementsDir();
+    const audioBase = resolveSafeChildPath(annDir, audioFilename);
+    if (!audioBase) {
+      throw new Error('Invalid audio file path.');
+    }
+
+    const rptVerb = playbackMode === 'playback' ? 'playback' : 'localplay';
+    const cmdArg = `rpt ${rptVerb} ${nodeNumber} ${audioBase}`;
+    const displayCmd = `asterisk -rx "${cmdArg}"`;
+
+    if (!deps.isLiveMode()) {
+      deps.appendConsoleLog('asterisk.service', 'INFO', `[Workbench] ${displayCmd}`);
+      return {
+        command: displayCmd,
+        output: `Simulated ${rptVerb} of "${audioFilename}" on local ASL node ${nodeNumber}`,
+      };
+    }
+
+    const { stdout, stderr } = await execFileAsync('asterisk', ['-rx', cmdArg], { timeout: 10_000 });
+    deps.appendConsoleLog('asterisk.service', 'INFO', `Executed ${displayCmd}`);
+    return {
+      command: displayCmd,
+      output: (stdout || stderr || 'OK').trim(),
+    };
+  };
+
+  const syncLocalCrontabForSchedules = async (
+    schedulesToApply: AnnouncementSchedule[],
+    localSiteScope: 'local' | string
+  ): Promise<void> => {
+    const annDir = getAnnouncementsDir();
+    ensureDir(annDir);
+    const wrapperPath = path.join(annDir, 'run_announcement.sh');
+    try {
+      fs.writeFileSync(wrapperPath, generateRunAnnouncementWrapperScript(annDir), {
+        encoding: 'utf8',
+        mode: 0o755,
+      });
+    } catch {
+      // Non-fatal in sandbox
+    }
+
+    const cronLines: string[] = [];
+    for (const sched of schedulesToApply) {
+      const localNodes = sched.targetNodes
+        .map((k) => {
+          const m = k.match(COMPOSITE_NODE_RE);
+          if (!m) return null;
+          return m[1] === localSiteScope ? m[2] : null;
+        })
+        .filter((n): n is string => Boolean(n && SAFE_NODE_RE.test(n)));
+      if (localNodes.length === 0) continue;
+
+      const safeId = sched.id.replace(/[^a-zA-Z0-9_-]/g, '');
+      const safeFile = sanitizeAnnouncementFilename(sched.audioFilename);
+      const modeArg = sched.playbackMode === 'playback' ? 'playback' : 'localplay';
+      const expiresEpoch = sched.expiresAt ? Math.floor(Date.parse(sched.expiresAt) / 1000) || 0 : 0;
+      const expireAction =
+        sched.expirationAction === 'disable' || sched.expirationAction === 'delete'
+          ? sched.expirationAction
+          : 'none';
+
+      let cronExpr = '';
+      if (sched.scheduleType === 'onetime' && sched.oneTimeAt) {
+        const dt = new Date(sched.oneTimeAt);
+        if (Number.isFinite(dt.getTime())) {
+          cronExpr = `${dt.getMinutes()} ${dt.getHours()} ${dt.getDate()} ${dt.getMonth() + 1} *`;
+        }
+      } else {
+        const min = Math.max(0, Math.min(59, Math.floor(sched.minute || 0)));
+        const hr = Math.max(0, Math.min(23, Math.floor(sched.hour || 0)));
+        const dowList = Array.from(
+          new Set((sched.daysOfWeek ?? []).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))
+        ).sort((a, b) => a - b);
+        const dowExpr = dowList.length === 0 || dowList.length === 7 ? '*' : dowList.join(',');
+        cronExpr = `${min} ${hr} * * ${dowExpr}`;
+      }
+
+      if (!cronExpr) continue;
+      const disabledPrefix = sched.status !== 'active' ? '# DISABLED ' : '';
+      cronLines.push(
+        `${disabledPrefix}${cronExpr} ${wrapperPath} ${safeId} ${safeFile} ${modeArg} ${expiresEpoch} ${expireAction} ${localNodes.join(',')} # DVSWITCH_ANN_${safeId}`
+      );
+    }
+
+    if (!deps.isLiveMode()) {
+      // Write preview crontab file in workbench mode for inspection
+      try {
+        fs.writeFileSync(
+          path.join(annDir, 'dvswitch-announcements.cron'),
+          cronLines.join('\n') + (cronLines.length > 0 ? '\n' : ''),
+          'utf8'
+        );
+      } catch {
+        // Non-fatal
+      }
+      return;
+    }
+
+    // Live Debian crontab update preserving all non-DVSWITCH_ANN_ entries
+    try {
+      let existing = '';
+      try {
+        const { stdout } = await execFileAsync('crontab', ['-l'], { timeout: 5000 });
+        existing = stdout;
+      } catch {
+        existing = '';
+      }
+      const preserved = existing
+        .split(/\r?\n/)
+        .filter((line) => line.trim() !== '' && !line.includes('# DVSWITCH_ANN_'));
+      const nextContent = [...preserved, ...cronLines].join('\n') + '\n';
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn('crontab', ['-'], { shell: false, stdio: ['pipe', 'ignore', 'pipe'] });
+        let errOut = '';
+        child.stderr?.on('data', (d: Buffer) => {
+          errOut += d.toString('utf8');
+        });
+        child.on('error', reject);
+        child.on('close', (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(errOut || `crontab exited ${code}`));
+        });
+        child.stdin?.write(nextContent);
+        child.stdin?.end();
+      });
+    } catch (err) {
+      deps.appendConsoleLog(
+        'asterisk.service',
+        'WARN',
+        `Crontab update warning: ${(err as Error).message}`
+      );
+    }
+  };
+
+  // Periodic expiration sweep (handles disable/delete rules cleanly)
+  const runExpirationSweep = async () => {
+    const nowMs = Date.now();
+    let changed = false;
+    const audioIdsToDelete = new Set<string>();
+    const remainingSchedules: AnnouncementSchedule[] = [];
+
+    for (const sched of store.schedules) {
+      const expMs = sched.expiresAt ? Date.parse(sched.expiresAt) : NaN;
+      if (
+        sched.status === 'active' &&
+        sched.expirationAction !== 'none' &&
+        Number.isFinite(expMs) &&
+        nowMs >= expMs
+      ) {
+        changed = true;
+        if (sched.expirationAction === 'disable') {
+          sched.status = 'expired_disabled';
+          sched.updatedAt = new Date().toISOString();
+          const audio = store.announcements.find((a) => a.id === sched.audioId);
+          if (audio) {
+            audio.status = 'disabled';
+            audio.updatedAt = new Date().toISOString();
+          }
+          remainingSchedules.push(sched);
+        } else if (sched.expirationAction === 'delete') {
+          audioIdsToDelete.add(sched.audioId);
+        }
+      } else {
+        remainingSchedules.push(sched);
+      }
+    }
+
+    if (audioIdsToDelete.size > 0) {
+      const annDir = getAnnouncementsDir();
+      for (const audioId of audioIdsToDelete) {
+        const idx = store.announcements.findIndex((a) => a.id === audioId);
+        if (idx !== -1) {
+          const [removed] = store.announcements.splice(idx, 1);
+          for (const ext of ['.wav', '.ulaw']) {
+            const p = resolveSafeChildPath(annDir, `${removed.filename}${ext}`);
+            if (p && fs.existsSync(p)) {
+              try {
+                fs.unlinkSync(p);
+              } catch {
+                // Ignore
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (changed) {
+      store.schedules = remainingSchedules;
+      persistStore();
+      await syncLocalCrontabForSchedules(store.schedules, 'local');
+    }
+  };
+
+  setInterval(() => {
+    void runExpirationSweep();
+  }, 30_000);
+
+  // ==========================================================================
+  // Satellite Background Pull Worker
+  // ==========================================================================
+
+  let satelliteTimer: ReturnType<typeof setTimeout> | null = null;
+  let satelliteBusy = false;
+
+  const runSatelliteSyncCycle = async (): Promise<{ ok: boolean; error?: string }> => {
+    if (satelliteBusy) return { ok: true };
+    if (store.sync.mode !== 'satellite') return { ok: true };
+    const sat = store.sync.satellite;
+    if (!sat.primaryUrl || !sat.pairingToken) {
+      return { ok: false, error: 'Primary Console URL and Pairing Token are required.' };
+    }
+    const urlCheck = validateSatellitePrimaryUrl(sat.primaryUrl);
+    if (!urlCheck.ok) {
+      sat.connectionStatus = 'error';
+      sat.lastError = urlCheck.error;
+      return { ok: false, error: urlCheck.error };
+    }
+
+    satelliteBusy = true;
+    try {
+      const baseUrl = urlCheck.url.toString().replace(/\/+$/, '');
+      const localNodes = discoverLocalAsteriskRptNodes(deps.getLocalAllStarConfig(), deps.isLiveMode());
+      const nodesToReport =
+        sat.selectedLocalNodes.length > 0
+          ? localNodes.filter((n) => sat.selectedLocalNodes.includes(n.node))
+          : localNodes;
+
+      // 1. Send Heartbeat with discovered /etc/asterisk/rpt.d/*.conf nodes
+      const hbRes = await fetch(`${baseUrl}/api/announcements/sync/heartbeat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sat.pairingToken}`,
+        },
+        body: JSON.stringify({
+          nodes: nodesToReport,
+          hostname: deps.getHostLocalIp(),
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+
+      if (!hbRes.ok) {
+        const errBody = (await hbRes.json().catch(() => ({}))) as { error?: string };
+        const msg = errBody.error || `Primary returned HTTP ${hbRes.status}`;
+        sat.connectionStatus = 'error';
+        sat.lastError = msg;
+        appendSyncLog('ERROR', `Satellite heartbeat failed: ${msg}`);
+        persistStore();
+        return { ok: false, error: msg };
+      }
+
+      const hbData = (await hbRes.json()) as {
+        ok: boolean;
+        siteId: string;
+        siteName: string;
+        pendingCommands?: PendingRemoteCommand[];
+      };
+
+      sat.connectionStatus = 'connected';
+      sat.lastError = null;
+      sat.lastHeartbeatAt = new Date().toISOString();
+      sat.assignedSiteId = hbData.siteId;
+      sat.assignedSiteName = hbData.siteName;
+
+      // 2. Execute any pending instant "Play Now" commands for this Satellite locally
+      const pending = Array.isArray(hbData.pendingCommands) ? hbData.pendingCommands : [];
+      for (const cmd of pending) {
+        try {
+          await executeLocalAsteriskPlayback(cmd.nodeNumber, cmd.audioFilename, cmd.playbackMode);
+          appendSyncLog(
+            'INFO',
+            `Executed remote Play Now (${cmd.playbackMode}) "${cmd.audioFilename}" on local node ${cmd.nodeNumber}`
+          );
+        } catch (err) {
+          appendSyncLog(
+            'ERROR',
+            `Failed remote Play Now "${cmd.audioFilename}" on node ${cmd.nodeNumber}: ${(err as Error).message}`
+          );
+        }
+      }
+
+      // 3. Pull Manifest (scoped strictly to this Satellite siteId)
+      const manifestRes = await fetch(`${baseUrl}/api/announcements/sync/manifest`, {
+        headers: { Authorization: `Bearer ${sat.pairingToken}` },
+        signal: AbortSignal.timeout(10_000),
+      });
+
+      if (manifestRes.ok) {
+        const manifest = (await manifestRes.json()) as {
+          siteId: string;
+          audioFiles: AnnouncementAudioItem[];
+          schedules: AnnouncementSchedule[];
+        };
+
+        const annDir = getAnnouncementsDir();
+        ensureDir(annDir);
+        let downloadedCount = 0;
+
+        for (const item of manifest.audioFiles ?? []) {
+          if (!SAFE_FILENAME_RE.test(item.filename)) continue;
+          const localWav = resolveSafeChildPath(annDir, `${item.filename}.wav`);
+          const localUlaw = resolveSafeChildPath(annDir, `${item.filename}.ulaw`);
+          if (!localWav || !localUlaw) continue;
+
+          let needsDownload = !fs.existsSync(localWav) || !fs.existsSync(localUlaw);
+          if (!needsDownload && item.sha256) {
+            const curHash = crypto.createHash('sha256').update(fs.readFileSync(localWav)).digest('hex');
+            if (curHash !== item.sha256) needsDownload = true;
+          }
+
+          if (needsDownload) {
+            for (const ext of ['wav', 'ulaw'] as const) {
+              const dlRes = await fetch(
+                `${baseUrl}/api/announcements/sync/audio/${encodeURIComponent(`${item.filename}.${ext}`)}`,
+                {
+                  headers: { Authorization: `Bearer ${sat.pairingToken}` },
+                  signal: AbortSignal.timeout(20_000),
+                }
+              );
+              if (dlRes.ok) {
+                const ab = await dlRes.arrayBuffer();
+                const target = ext === 'wav' ? localWav : localUlaw;
+                fs.writeFileSync(target, Buffer.from(ab));
+              }
+            }
+            downloadedCount += 1;
+          }
+        }
+
+        // Mirror synced audio items & schedules locally so schedules survive internet drops
+        if (Array.isArray(manifest.audioFiles)) {
+          store.announcements = manifest.audioFiles;
+        }
+        if (Array.isArray(manifest.schedules)) {
+          store.schedules = manifest.schedules;
+          await syncLocalCrontabForSchedules(manifest.schedules, manifest.siteId);
+        }
+
+        sat.lastManifestSyncAt = new Date().toISOString();
+        if (downloadedCount > 0) {
+          appendSyncLog(
+            'INFO',
+            `Synced ${downloadedCount} audio file(s) & ${manifest.schedules?.length ?? 0} schedule(s) from Primary (${hbData.siteName}).`
+          );
+        }
+      }
+
+      persistStore();
+      return { ok: true };
+    } catch (err) {
+      const msg = (err as Error).message || 'Network error reaching Primary Console';
+      sat.connectionStatus = 'error';
+      sat.lastError = msg;
+      appendSyncLog('ERROR', `Satellite sync error: ${msg}`);
+      persistStore();
+      return { ok: false, error: msg };
+    } finally {
+      satelliteBusy = false;
+    }
+  };
+
+  const scheduleNextSatellitePoll = () => {
+    if (satelliteTimer) {
+      clearTimeout(satelliteTimer);
+      satelliteTimer = null;
+    }
+    if (store.sync.mode !== 'satellite') return;
+    const intervalMs = Math.max(5, Math.min(300, store.sync.satellite.pollIntervalSec || 10)) * 1000;
+    satelliteTimer = setTimeout(() => {
+      void runSatelliteSyncCycle().finally(() => scheduleNextSatellitePoll());
+    }, intervalMs);
+  };
+
+  if (store.sync.mode === 'satellite') {
+    scheduleNextSatellitePoll();
+  }
+
+  // ==========================================================================
+  // 1. Satellite Pairing-Token Authenticated Endpoints (NO user Bearer required)
+  // ==========================================================================
+
+  const authenticateSatelliteByToken = (req: express.Request): RemoteSiteRegistration | null => {
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    const headerToken = typeof req.headers['x-pairing-token'] === 'string' ? req.headers['x-pairing-token'] : '';
+    const candidate = (bearerMatch?.[1] || headerToken || '').trim();
+    if (!candidate) return null;
+    for (const site of store.sync.sites) {
+      if (constantTimeTokenEquals(candidate, site.pairingToken)) {
+        return site;
+      }
+    }
+    return null;
+  };
+
+  app.post('/api/announcements/sync/heartbeat', (req, res) => {
+    const site = authenticateSatelliteByToken(req);
+    if (!site) {
+      res.status(401).json({ error: 'Invalid or missing Satellite Pairing Token.' });
+      return;
+    }
+
+    const body = req.body as { nodes?: unknown[]; hostname?: string };
+    const reportedNodes: DiscoveredAslNode[] = [];
+    const seen = new Set<string>();
+    if (Array.isArray(body?.nodes)) {
+      for (const raw of body.nodes) {
+        if (!raw || typeof raw !== 'object') continue;
+        const obj = raw as Record<string, unknown>;
+        const node = String(obj.node ?? '').replace(/\D/g, '').trim();
+        if (!SAFE_NODE_RE.test(node) || seen.has(node)) continue;
+        seen.add(node);
+        const slug = String(obj.slug ?? `node_${node}`)
+          .replace(/[^a-zA-Z0-9_-]/g, '_')
+          .slice(0, 48);
+        const label = typeof obj.label === 'string' ? obj.label.slice(0, 64) : undefined;
+        const sourceFile = typeof obj.sourceFile === 'string' ? obj.sourceFile.slice(0, 128) : undefined;
+        reportedNodes.push({ node, slug: slug || `node_${node}`, label, sourceFile });
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    site.discoveredNodes = reportedNodes;
+    site.online = true;
+    site.lastSeen = nowIso;
+    site.syncState = 'synced';
+
+    // Drain pending instant playback commands scoped exclusively to this siteId
+    const matchedCommands: PendingRemoteCommand[] = [];
+    const remainingCommands: PendingRemoteCommand[] = [];
+    for (const cmd of store.pendingCommands) {
+      if (cmd.siteId === site.siteId) matchedCommands.push(cmd);
+      else remainingCommands.push(cmd);
+    }
+    store.pendingCommands = remainingCommands;
+    site.pendingCommandsCount = 0;
+
+    appendSyncLog(
+      'INFO',
+      `Heartbeat from ${site.siteName} (${site.siteId}) — ${reportedNodes.length} node(s)${
+        matchedCommands.length > 0 ? `, dispatched ${matchedCommands.length} instant playback command(s)` : ''
+      }.`
+    );
+    persistStore();
+
+    res.json({
+      ok: true,
+      siteId: site.siteId,
+      siteName: site.siteName,
+      serverTime: nowIso,
+      pendingCommands: matchedCommands,
+    });
+  });
+
+  app.get('/api/announcements/sync/manifest', (req, res) => {
+    const site = authenticateSatelliteByToken(req);
+    if (!site) {
+      res.status(401).json({ error: 'Invalid or missing Satellite Pairing Token.' });
+      return;
+    }
+
+    const prefix = `${site.siteId}:`;
+    const siteSchedules = store.schedules.filter((s) =>
+      s.targetNodes.some((key) => key.startsWith(prefix))
+    );
+    const neededAudioIds = new Set(siteSchedules.map((s) => s.audioId));
+    // Also include active announcements referenced by pending commands or schedules (or all active audio so Play Now is instant!)
+    const siteAudio = store.announcements.filter(
+      (a) => a.status === 'active' || neededAudioIds.has(a.id)
+    );
+
+    site.lastSyncAt = new Date().toISOString();
+    site.syncState = 'synced';
+    persistStore();
+
+    res.json({
+      ok: true,
+      siteId: site.siteId,
+      siteName: site.siteName,
+      generatedAt: new Date().toISOString(),
+      audioFiles: siteAudio,
+      schedules: siteSchedules,
+    });
+  });
+
+  app.get('/api/announcements/sync/audio/:filename', (req, res) => {
+    const site = authenticateSatelliteByToken(req);
+    if (!site) {
+      res.status(401).json({ error: 'Invalid or missing Satellite Pairing Token.' });
+      return;
+    }
+
+    const rawParam = String(req.params.filename ?? '').trim();
+    const match = rawParam.match(/^([a-zA-Z0-9_-]{1,64})\.(wav|ulaw)$/);
+    if (!match) {
+      res.status(400).json({ error: 'Invalid audio filename.' });
+      return;
+    }
+    const targetPath = resolveSafeChildPath(getAnnouncementsDir(), rawParam);
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      res.status(404).json({ error: 'Audio file not found.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', match[2] === 'wav' ? 'audio/wav' : 'application/octet-stream');
+    res.sendFile(targetPath);
+  });
+
+  // ==========================================================================
+  // Helper: Require Admin or Authenticated Announcement Session
+  // ==========================================================================
+
+  const requireAdmin = (req: express.Request, res: express.Response): AnnouncementAuthSession | null => {
+    const session = deps.getSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return null;
+    }
+    if (session.role !== 'admin') {
+      res.status(403).json({ error: 'Administrator privileges are required for this action.' });
+      return null;
+    }
+    return session;
+  };
+
+  const requireAnnouncementUser = (
+    req: express.Request,
+    res: express.Response
+  ): AnnouncementAuthSession | null => {
+    const session = deps.getSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return null;
+    }
+    return session;
+  };
+
+  // ==========================================================================
+  // 2. Admin-Only User Management Endpoints (/api/users/*)
+  // ==========================================================================
+
+  app.get('/api/users', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const users = loadUsersFile(deps.usersFile).map(toSafeUserSummary);
+    const { nodes } = buildAllCompositeNodes();
+    res.json({ users, availableNodes: nodes });
+  });
+
+  app.post('/api/users', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    const body = req.body as {
+      username?: unknown;
+      password?: unknown;
+      role?: unknown;
+      status?: unknown;
+      allowedNodes?: unknown;
+      allowAllNodes?: unknown;
+    };
+    const username = typeof body?.username === 'string' ? body.username.trim() : '';
+    const password = typeof body?.password === 'string' ? body.password : '';
+    const role = normalizeRole(body?.role);
+    const status = normalizeStatus(body?.status);
+    const allowedNodes = sanitizeAllowedNodes(body?.allowedNodes);
+    const allowAllNodes = Boolean(body?.allowAllNodes);
+
+    try {
+      const created = addUser(deps.usersFile, username, password, role, {
+        status,
+        allowedNodes,
+        allowAllNodes,
+      });
+      deps.appendConsoleLog(
+        'mmdvm_bridge.service',
+        'INFO',
+        `Admin ${admin.username} created user "${created.username}" (${created.role}, ${
+          created.allowAllNodes ? 'all nodes' : `${created.allowedNodes.length} allowed node(s)`
+        })`
+      );
+      res.status(201).json({ user: toSafeUserSummary(created) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message || 'Unable to create user.' });
+    }
+  });
+
+  app.put('/api/users/:username', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    const targetUsername = String(req.params.username ?? '').trim();
+    const body = req.body as {
+      role?: unknown;
+      status?: unknown;
+      allowedNodes?: unknown;
+      allowAllNodes?: unknown;
+      password?: unknown;
+    };
+
+    try {
+      const updated = updateUserRecord(deps.usersFile, targetUsername, {
+        role: body?.role !== undefined ? normalizeRole(body.role) : undefined,
+        status: body?.status !== undefined ? normalizeStatus(body.status) : undefined,
+        allowedNodes:
+          body?.allowedNodes !== undefined ? sanitizeAllowedNodes(body.allowedNodes) : undefined,
+        allowAllNodes:
+          body?.allowAllNodes !== undefined ? Boolean(body.allowAllNodes) : undefined,
+        password: typeof body?.password === 'string' && body.password.length > 0 ? body.password : undefined,
+      });
+      // Immediately revoke sessions if disabled or password reset
+      if (updated.status === 'disabled' || (typeof body?.password === 'string' && body.password.length > 0)) {
+        deps.revokeUserSessions(updated.username);
+      }
+      deps.appendConsoleLog(
+        'mmdvm_bridge.service',
+        'INFO',
+        `Admin ${admin.username} updated user "${updated.username}" (${updated.role}, ${updated.status})`
+      );
+      res.json({ user: toSafeUserSummary(updated) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message || 'Unable to update user.' });
+    }
+  });
+
+  app.delete('/api/users/:username', (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    const targetUsername = String(req.params.username ?? '').trim();
+    if (targetUsername.toLowerCase() === admin.username.toLowerCase()) {
+      res.status(400).json({ error: 'You cannot delete your own active account.' });
+      return;
+    }
+
+    try {
+      const removed = deleteUser(deps.usersFile, targetUsername);
+      deps.revokeUserSessions(removed.username);
+      deps.appendConsoleLog(
+        'mmdvm_bridge.service',
+        'INFO',
+        `Admin ${admin.username} deleted user "${removed.username}"`
+      );
+      res.json({ ok: true, deleted: removed.username });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message || 'Unable to delete user.' });
+    }
+  });
+
+  // ==========================================================================
+  // 3. Announcement Manager State, Nodes, Library & Audio Endpoints
+  // ==========================================================================
+
+  app.get('/api/announcements/state', (req, res) => {
+    const session = requireAnnouncementUser(req, res);
+    if (!session) return;
+
+    const { nodes, localDiscovered } = buildAllCompositeNodes();
+    const scopedNodes = filterNodesForSession(session, nodes);
+    const allowedSet = new Set(scopedNodes.map((n) => n.key));
+
+    // Scope schedules so Announcement Managers only see schedules targeting their permitted nodes
+    const scopedSchedules =
+      session.role === 'admin' || session.allowAllNodes
+        ? store.schedules
+        : store.schedules.filter((s) => s.targetNodes.some((k) => allowedSet.has(k)));
+
+    const payload: AnnouncementStateResponse = {
+      mode: deps.isLiveMode() ? 'live-debian' : 'workbench',
+      announcementsDir: getAnnouncementsDir(),
+      piperVoicesDir: store.piperVoicesDir || getDefaultPiperVoicesDir(),
+      nodes: scopedNodes,
+      localDiscoveredNodes:
+        session.role === 'admin' || session.allowAllNodes
+          ? localDiscovered
+          : localDiscovered.filter((n) => allowedSet.has(`local:${n.node}`)),
+      announcements: store.announcements,
+      schedules: scopedSchedules,
+      customTones: store.customTones,
+      sync: {
+        mode: store.sync.mode,
+        primaryPublicUrl: store.sync.primaryPublicUrl,
+        sites: filterSitesForSession(session, store.sync.sites),
+        satellite:
+          session.role === 'admin'
+            ? store.sync.satellite
+            : {
+                ...store.sync.satellite,
+                pairingToken: store.sync.satellite.pairingToken ? '••••••••••••••••' : '',
+              },
+        activityLog: store.sync.activityLog,
+      },
+      canManageSync: session.role === 'admin',
+      canUseCustomNode: session.role === 'admin' || session.allowAllNodes,
+    };
+
+    res.json(payload);
+  });
+
+  app.get('/api/announcements/nodes', (req, res) => {
+    const session = requireAnnouncementUser(req, res);
+    if (!session) return;
+
+    const { nodes } = buildAllCompositeNodes();
+    const requestedKey = typeof req.query.key === 'string' ? req.query.key.trim() : '';
+    if (requestedKey && !canSessionAccessCompositeNode(session, requestedKey)) {
+      res.status(403).json({
+        error: `Forbidden: you do not have permission to access ASL node target "${requestedKey}".`,
+      });
+      return;
+    }
+
+    const scopedNodes = filterNodesForSession(session, nodes);
+    res.json({ nodes: scopedNodes });
+  });
+
+  // Create Announcement via Piper TTS
+  app.post('/api/announcements/tts', async (req, res) => {
+    const session = requireAnnouncementUser(req, res);
+    if (!session) return;
+
+    const body = req.body as {
+      text?: unknown;
+      filename?: unknown;
+      title?: unknown;
+      voiceModel?: unknown;
+      normalized?: unknown;
+      normalizationTarget?: unknown;
+      courtesyTone?: unknown;
+      customToneFilename?: unknown;
+    };
+
+    const text = typeof body?.text === 'string' ? body.text.trim() : '';
+    if (!text || text.length > 4000) {
+      res.status(400).json({ error: 'Announcement script text must be between 1 and 4000 characters.' });
+      return;
+    }
+
+    const filename = sanitizeAnnouncementFilename(
+      typeof body?.filename === 'string' && body.filename.trim() ? body.filename : text.slice(0, 32)
+    );
+    const title =
+      typeof body?.title === 'string' && body.title.trim()
+        ? body.title.trim().slice(0, 80)
+        : filename.replace(/_/g, ' ');
+    const installedVoices = scanInstalledPiperVoices();
+    const voiceModel =
+      typeof body?.voiceModel === 'string' && SAFE_MODEL_NAME_RE.test(body.voiceModel.trim())
+        ? body.voiceModel.trim()
+        : installedVoices[0]?.modelName || 'en_US-lessac-medium';
+
+    const normalized = body?.normalized !== false;
+    const normalizationTarget: NormalizationTarget =
+      body?.normalizationTarget === '-3dB' || body?.normalizationTarget === '-6dB'
+        ? body.normalizationTarget
+        : 'broadcast';
+    const courtesyTone: CourtesyToneType =
+      body?.courtesyTone === 'soft_two_tone' ||
+      body?.courtesyTone === 'repeater_beep' ||
+      body?.courtesyTone === 'nws_weather' ||
+      body?.courtesyTone === 'custom'
+        ? body.courtesyTone
+        : 'none';
+    const customToneFilename =
+      courtesyTone === 'custom' && typeof body?.customToneFilename === 'string'
+        ? path.basename(body.customToneFilename.trim())
+        : undefined;
+
+    try {
+      const processed = await synthesizeTtsAudio({
+        text,
+        voiceModel,
+        outputBaseName: filename,
+        normalized,
+        normalizationTarget,
+        courtesyTone,
+        customToneFilename,
+      });
+
+      const nowIso = new Date().toISOString();
+      const existingIdx = store.announcements.findIndex((a) => a.filename === filename);
+      const record: AnnouncementAudioItem = {
+        id: existingIdx !== -1 ? store.announcements[existingIdx].id : `ann-${crypto.randomBytes(4).toString('hex')}`,
+        filename,
+        title,
+        sourceType: 'tts',
+        text,
+        voiceModel,
+        durationSec: processed.durationSec,
+        sizeBytes: processed.sizeBytes,
+        createdAt: existingIdx !== -1 ? store.announcements[existingIdx].createdAt : nowIso,
+        updatedAt: nowIso,
+        createdBy: session.username,
+        normalized,
+        normalizationTarget,
+        courtesyTone,
+        customToneFilename,
+        status: 'active',
+        sha256: processed.sha256,
+        hasWav: fs.existsSync(processed.wavPath),
+        hasUlaw: fs.existsSync(processed.ulawPath),
+      };
+
+      if (existingIdx !== -1) store.announcements[existingIdx] = record;
+      else store.announcements.unshift(record);
+      persistStore();
+
+      res.status(201).json({ announcement: record });
+    } catch (err) {
+      res.status(500).json({ error: `TTS generation failed: ${(err as Error).message}` });
+    }
+  });
+
+  // Upload Custom Audio (.wav / .mp3 base64 payload)
+  app.post('/api/announcements/upload', async (req, res) => {
+    const session = requireAnnouncementUser(req, res);
+    if (!session) return;
+
+    const body = req.body as {
+      filename?: unknown;
+      originalName?: unknown;
+      title?: unknown;
+      dataBase64?: unknown;
+      normalized?: unknown;
+      normalizationTarget?: unknown;
+      courtesyTone?: unknown;
+      customToneFilename?: unknown;
+    };
+
+    const rawBase64 = typeof body?.dataBase64 === 'string' ? body.dataBase64.trim() : '';
+    const originalName = typeof body?.originalName === 'string' ? body.originalName.trim() : 'upload.wav';
+    const extMatch = originalName.toLowerCase().match(/\.(wav|mp3)$/);
+    if (!extMatch) {
+      res.status(400).json({ error: 'Only .wav and .mp3 audio files are supported.' });
+      return;
+    }
+
+    const stripped = rawBase64.replace(/^data:[^;]+;base64,/, '');
+    const buffer = Buffer.from(stripped, 'base64');
+    if (buffer.length === 0 || buffer.length > MAX_UPLOAD_BYTES) {
+      res.status(400).json({ error: 'Audio file must be non-empty and under 15 MB.' });
+      return;
+    }
+
+    const filename = sanitizeAnnouncementFilename(
+      typeof body?.filename === 'string' && body.filename.trim() ? body.filename : originalName
+    );
+    const title =
+      typeof body?.title === 'string' && body.title.trim()
+        ? body.title.trim().slice(0, 80)
+        : filename.replace(/_/g, ' ');
+    const normalized = body?.normalized !== false;
+    const normalizationTarget: NormalizationTarget =
+      body?.normalizationTarget === '-3dB' || body?.normalizationTarget === '-6dB'
+        ? body.normalizationTarget
+        : 'broadcast';
+    const courtesyTone: CourtesyToneType =
+      body?.courtesyTone === 'soft_two_tone' ||
+      body?.courtesyTone === 'repeater_beep' ||
+      body?.courtesyTone === 'nws_weather' ||
+      body?.courtesyTone === 'custom'
+        ? body.courtesyTone
+        : 'none';
+    const customToneFilename =
+      courtesyTone === 'custom' && typeof body?.customToneFilename === 'string'
+        ? path.basename(body.customToneFilename.trim())
+        : undefined;
+
+    const annDir = getAnnouncementsDir();
+    ensureDir(annDir);
+    const tmpUploadPath = path.join(annDir, `.tmp_upload_${filename}_${Date.now()}.${extMatch[1]}`);
+
+    try {
+      fs.writeFileSync(tmpUploadPath, buffer);
+      const processed = await processRawAudioToAsterisk({
+        inputFilePath: tmpUploadPath,
+        fallbackText: title,
+        outputBaseName: filename,
+        normalized,
+        normalizationTarget,
+        courtesyTone,
+        customToneFilename,
+      });
+
+      const nowIso = new Date().toISOString();
+      const existingIdx = store.announcements.findIndex((a) => a.filename === filename);
+      const record: AnnouncementAudioItem = {
+        id: existingIdx !== -1 ? store.announcements[existingIdx].id : `ann-${crypto.randomBytes(4).toString('hex')}`,
+        filename,
+        title,
+        sourceType: 'upload',
+        durationSec: processed.durationSec,
+        sizeBytes: processed.sizeBytes,
+        createdAt: existingIdx !== -1 ? store.announcements[existingIdx].createdAt : nowIso,
+        updatedAt: nowIso,
+        createdBy: session.username,
+        normalized,
+        normalizationTarget,
+        courtesyTone,
+        customToneFilename,
+        status: 'active',
+        sha256: processed.sha256,
+        hasWav: fs.existsSync(processed.wavPath),
+        hasUlaw: fs.existsSync(processed.ulawPath),
+      };
+
+      if (existingIdx !== -1) store.announcements[existingIdx] = record;
+      else store.announcements.unshift(record);
+      persistStore();
+
+      res.status(201).json({ announcement: record });
+    } catch (err) {
+      res.status(500).json({ error: `Audio upload processing failed: ${(err as Error).message}` });
+    } finally {
+      try {
+        if (fs.existsSync(tmpUploadPath)) fs.unlinkSync(tmpUploadPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  });
+
+  // Upload Custom Courtesy Tone (.wav / .mp3)
+  app.post('/api/announcements/custom-tones', (req, res) => {
+    const session = requireAnnouncementUser(req, res);
+    if (!session) return;
+
+    const body = req.body as { originalName?: unknown; dataBase64?: unknown };
+    const originalName = typeof body?.originalName === 'string' ? body.originalName.trim() : '';
+    const extMatch = originalName.toLowerCase().match(/\.(wav|mp3)$/);
+    if (!extMatch) {
+      res.status(400).json({ error: 'Custom tone must be a .wav or .mp3 file.' });
+      return;
+    }
+    const stripped = (typeof body?.dataBase64 === 'string' ? body.dataBase64 : '').replace(
+      /^data:[^;]+;base64,/,
+      ''
+    );
+    const buf = Buffer.from(stripped, 'base64');
+    if (buf.length === 0 || buf.length > 2 * 1024 * 1024) {
+      res.status(400).json({ error: 'Custom tone file must be non-empty and under 2 MB.' });
+      return;
+    }
+
+    const baseName = sanitizeAnnouncementFilename(originalName);
+    const finalName = `${baseName}.${extMatch[1]}`;
+    const tonesDir = getCustomTonesDir();
+    ensureDir(tonesDir);
+    const targetPath = resolveSafeChildPath(tonesDir, finalName);
+    if (!targetPath) {
+      res.status(400).json({ error: 'Invalid custom tone filename.' });
+      return;
+    }
+    fs.writeFileSync(targetPath, buf);
+    if (!store.customTones.includes(finalName)) {
+      store.customTones.push(finalName);
+      persistStore();
+    }
+    res.status(201).json({ filename: finalName, customTones: store.customTones });
+  });
+
+  // Stream saved audio .wav for browser preview
+  app.get('/api/announcements/audio/:filename', (req, res) => {
+    const session = requireAnnouncementUser(req, res);
+    if (!session) return;
+
+    const raw = String(req.params.filename ?? '').trim().replace(/\.wav$/i, '');
+    if (!SAFE_FILENAME_RE.test(raw)) {
+      res.status(400).json({ error: 'Invalid audio filename.' });
+      return;
+    }
+    const wavPath = resolveSafeChildPath(getAnnouncementsDir(), `${raw}.wav`);
+    if (!wavPath || !fs.existsSync(wavPath)) {
+      res.status(404).json({ error: 'Audio file not found.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'audio/wav');
+    res.sendFile(wavPath);
+  });
+
+  // Toggle announcement Active / Disabled
+  app.put('/api/announcements/:id', (req, res) => {
+    const session = requireAnnouncementUser(req, res);
+    if (!session) return;
+
+    const id = String(req.params.id ?? '').trim();
+    const item = store.announcements.find((a) => a.id === id);
+    if (!item) {
+      res.status(404).json({ error: 'Announcement not found.' });
+      return;
+    }
+    const body = req.body as { status?: unknown; title?: unknown };
+    if (body?.status === 'active' || body?.status === 'disabled') {
+      item.status = body.status;
+    }
+    if (typeof body?.title === 'string' && body.title.trim()) {
+      item.title = body.title.trim().slice(0, 80);
+    }
+    item.updatedAt = new Date().toISOString();
+    persistStore();
+    res.json({ announcement: item });
+  });
+
+  // Delete announcement & any linked schedules
+  app.delete('/api/announcements/:id', async (req, res) => {
+    const session = requireAnnouncementUser(req, res);
+    if (!session) return;
+
+    const id = String(req.params.id ?? '').trim();
+    const idx = store.announcements.findIndex((a) => a.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Announcement not found.' });
+      return;
+    }
+
+    const [removed] = store.announcements.splice(idx, 1);
+    const annDir = getAnnouncementsDir();
+    for (const ext of ['.wav', '.ulaw']) {
+      const p = resolveSafeChildPath(annDir, `${removed.filename}${ext}`);
+      if (p && fs.existsSync(p)) {
+        try {
+          fs.unlinkSync(p);
+        } catch {
+          // Ignore
+        }
+      }
+    }
+
+    const removedSchedules = store.schedules.filter((s) => s.audioId === removed.id).length;
+    store.schedules = store.schedules.filter((s) => s.audioId !== removed.id);
+    persistStore();
+    await syncLocalCrontabForSchedules(store.schedules, 'local');
+
+    res.json({ ok: true, deleted: removed.filename, removedSchedules });
+  });
+
+  // Multi-Node / Multi-Site Instant Broadcast ("Play Now")
+  app.post('/api/announcements/play', async (req, res) => {
+    const session = requireAnnouncementUser(req, res);
+    if (!session) return;
+
+    const body = req.body as {
+      audioId?: unknown;
+      audioFilename?: unknown;
+      targetNodes?: unknown;
+      customLocalNode?: unknown;
+      playbackMode?: unknown;
+    };
+
+    const audio =
+      (typeof body?.audioId === 'string' &&
+        store.announcements.find((a) => a.id === body.audioId)) ||
+      (typeof body?.audioFilename === 'string' &&
+        store.announcements.find((a) => a.filename === body.audioFilename));
+
+    if (!audio) {
+      res.status(404).json({ error: 'Selected announcement audio was not found.' });
+      return;
+    }
+    if (audio.status === 'disabled') {
+      res.status(400).json({ error: 'This announcement is currently disabled. Enable it before playing.' });
+      return;
+    }
+
+    const playbackMode: AnnouncementPlaybackMode =
+      body?.playbackMode === 'playback' ? 'playback' : 'localplay';
+
+    const targets = sanitizeAllowedNodes(body?.targetNodes);
+    const customLocal =
+      typeof body?.customLocalNode === 'string'
+        ? body.customLocalNode.replace(/\D/g, '').trim()
+        : '';
+
+    if (customLocal) {
+      if (session.role !== 'admin' && !session.allowAllNodes) {
+        res.status(403).json({
+          error: 'Forbidden: custom local node entry is restricted to Admins or users with All Nodes access.',
+        });
+        return;
+      }
+      if (SAFE_NODE_RE.test(customLocal)) {
+        const key = `local:${customLocal}`;
+        if (!targets.includes(key)) targets.push(key);
+      }
+    }
+
+    if (targets.length === 0) {
+      res.status(400).json({ error: 'Select at least one target ASL node.' });
+      return;
+    }
+
+    // Strict per-node RBAC check on EVERY composite key
+    for (const key of targets) {
+      if (!canSessionAccessCompositeNode(session, key)) {
+        res.status(403).json({
+          error: `Forbidden: you are not authorized to broadcast to node target "${key}".`,
+        });
+        return;
+      }
+    }
+
+    const result: AnnouncementPlaybackResult = {
+      ok: true,
+      audioFilename: audio.filename,
+      playbackMode,
+      executedLocal: [],
+      queuedRemote: [],
+      errors: [],
+    };
+
+    for (const key of targets) {
+      const m = key.match(COMPOSITE_NODE_RE);
+      if (!m) continue;
+      const [, siteId, nodeNum] = m;
+
+      if (siteId === 'local') {
+        try {
+          const execRes = await executeLocalAsteriskPlayback(nodeNum, audio.filename, playbackMode);
+          result.executedLocal.push({
+            key,
+            node: nodeNum,
+            command: execRes.command,
+            output: execRes.output,
+          });
+        } catch (err) {
+          result.errors.push(`${key}: ${(err as Error).message}`);
+        }
+      } else {
+        const site = store.sync.sites.find((s) => s.siteId === siteId);
+        if (!site) {
+          result.errors.push(`${key}: Remote site "${siteId}" is not registered.`);
+          continue;
+        }
+        const cmd: PendingRemoteCommand = {
+          id: `cmd-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+          siteId: site.siteId,
+          nodeNumber: nodeNum,
+          audioFilename: audio.filename,
+          playbackMode,
+          createdAt: new Date().toISOString(),
+          requestedBy: session.username,
+        };
+        store.pendingCommands.push(cmd);
+        site.pendingCommandsCount = store.pendingCommands.filter((c) => c.siteId === site.siteId).length;
+        appendSyncLog(
+          'INFO',
+          `Queued Play Now (${playbackMode}) "${audio.filename}" for ${site.siteName} (${site.siteId}:${nodeNum}) by ${session.username}`
+        );
+        result.queuedRemote.push({
+          key,
+          siteId: site.siteId,
+          siteName: site.siteName,
+          node: nodeNum,
+          commandId: cmd.id,
+        });
+      }
+    }
+
+    if (result.errors.length > 0 && result.executedLocal.length === 0 && result.queuedRemote.length === 0) {
+      result.ok = false;
+    }
+    persistStore();
+    res.json(result);
+  });
+
+  // ==========================================================================
+  // 4. Scheduled Playback & Expiration Endpoints
+  // ==========================================================================
+
+  app.post('/api/announcements/schedules', async (req, res) => {
+    const session = requireAnnouncementUser(req, res);
+    if (!session) return;
+
+    const body = req.body as Partial<AnnouncementSchedule>;
+    const audio = store.announcements.find((a) => a.id === body?.audioId);
+    if (!audio) {
+      res.status(400).json({ error: 'Select a valid saved announcement audio file.' });
+      return;
+    }
+
+    const targetNodes = sanitizeAllowedNodes(body?.targetNodes);
+    if (targetNodes.length === 0) {
+      res.status(400).json({ error: 'Select at least one target ASL node.' });
+      return;
+    }
+
+    for (const key of targetNodes) {
+      if (!canSessionAccessCompositeNode(session, key)) {
+        res.status(403).json({
+          error: `Forbidden: you are not authorized to schedule announcements on "${key}".`,
+        });
+        return;
+      }
+    }
+
+    const scheduleType = body?.scheduleType === 'onetime' ? 'onetime' : 'recurring';
+    const daysOfWeek = Array.isArray(body?.daysOfWeek)
+      ? Array.from(new Set(body.daysOfWeek.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))).sort(
+          (a, b) => a - b
+        )
+      : [0, 1, 2, 3, 4, 5, 6];
+    const hour = Math.max(0, Math.min(23, Math.floor(Number(body?.hour ?? 12))));
+    const minute = Math.max(0, Math.min(59, Math.floor(Number(body?.minute ?? 0))));
+    const oneTimeAt =
+      scheduleType === 'onetime' && typeof body?.oneTimeAt === 'string' && body.oneTimeAt.trim()
+        ? body.oneTimeAt.trim()
+        : null;
+    if (scheduleType === 'onetime' && (!oneTimeAt || !Number.isFinite(Date.parse(oneTimeAt)))) {
+      res.status(400).json({ error: 'Enter a valid one-time Date/Time.' });
+      return;
+    }
+
+    const expirationAction: AnnouncementExpirationAction =
+      body?.expirationAction === 'disable' || body?.expirationAction === 'delete'
+        ? body.expirationAction
+        : 'none';
+    const expiresAt =
+      expirationAction !== 'none' && typeof body?.expiresAt === 'string' && body.expiresAt.trim()
+        ? body.expiresAt.trim()
+        : null;
+    if (expirationAction !== 'none' && (!expiresAt || !Number.isFinite(Date.parse(expiresAt)))) {
+      res.status(400).json({ error: 'Select a valid Expires At date and time for this expiration rule.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const created: AnnouncementSchedule = {
+      id: `sched-${crypto.randomBytes(4).toString('hex')}`,
+      audioId: audio.id,
+      audioFilename: audio.filename,
+      audioTitle: audio.title,
+      targetNodes,
+      playbackMode: body?.playbackMode === 'playback' ? 'playback' : 'localplay',
+      scheduleType,
+      daysOfWeek,
+      hour,
+      minute,
+      oneTimeAt,
+      expiresAt,
+      expirationAction,
+      status: 'active',
+      lastRunAt: null,
+      createdBy: session.username,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    store.schedules.unshift(created);
+    persistStore();
+    await syncLocalCrontabForSchedules(store.schedules, 'local');
+
+    res.status(201).json({ schedule: created });
+  });
+
+  app.put('/api/announcements/schedules/:id', async (req, res) => {
+    const session = requireAnnouncementUser(req, res);
+    if (!session) return;
+
+    const id = String(req.params.id ?? '').trim();
+    const sched = store.schedules.find((s) => s.id === id);
+    if (!sched) {
+      res.status(404).json({ error: 'Schedule not found.' });
+      return;
+    }
+
+    // Verify existing schedule targets are permitted
+    if (
+      session.role !== 'admin' &&
+      !session.allowAllNodes &&
+      !sched.targetNodes.every((k) => canSessionAccessCompositeNode(session, k))
+    ) {
+      res.status(403).json({
+        error: 'Forbidden: this schedule includes nodes outside your assigned permissions.',
+      });
+      return;
+    }
+
+    const body = req.body as Partial<AnnouncementSchedule>;
+    if (body?.targetNodes !== undefined) {
+      const nextTargets = sanitizeAllowedNodes(body.targetNodes);
+      if (nextTargets.length === 0) {
+        res.status(400).json({ error: 'Select at least one target ASL node.' });
+        return;
+      }
+      for (const key of nextTargets) {
+        if (!canSessionAccessCompositeNode(session, key)) {
+          res.status(403).json({
+            error: `Forbidden: you are not authorized to schedule announcements on "${key}".`,
+          });
+          return;
+        }
+      }
+      sched.targetNodes = nextTargets;
+    }
+
+    if (body?.audioId) {
+      const audio = store.announcements.find((a) => a.id === body.audioId);
+      if (!audio) {
+        res.status(400).json({ error: 'Selected audio file not found.' });
+        return;
+      }
+      sched.audioId = audio.id;
+      sched.audioFilename = audio.filename;
+      sched.audioTitle = audio.title;
+    }
+
+    if (body?.playbackMode === 'localplay' || body?.playbackMode === 'playback') {
+      sched.playbackMode = body.playbackMode;
+    }
+    if (body?.scheduleType === 'recurring' || body?.scheduleType === 'onetime') {
+      sched.scheduleType = body.scheduleType;
+    }
+    if (Array.isArray(body?.daysOfWeek)) {
+      sched.daysOfWeek = Array.from(
+        new Set(body.daysOfWeek.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))
+      ).sort((a, b) => a - b);
+    }
+    if (body?.hour !== undefined) {
+      sched.hour = Math.max(0, Math.min(23, Math.floor(Number(body.hour))));
+    }
+    if (body?.minute !== undefined) {
+      sched.minute = Math.max(0, Math.min(59, Math.floor(Number(body.minute))));
+    }
+    if (body?.oneTimeAt !== undefined) {
+      sched.oneTimeAt = body.oneTimeAt || null;
+    }
+    if (
+      body?.expirationAction === 'none' ||
+      body?.expirationAction === 'disable' ||
+      body?.expirationAction === 'delete'
+    ) {
+      sched.expirationAction = body.expirationAction;
+    }
+    if (body?.expiresAt !== undefined) {
+      sched.expiresAt = body.expiresAt || null;
+    }
+    if (body?.status === 'active' || body?.status === 'disabled') {
+      sched.status = body.status;
+    }
+
+    sched.updatedAt = new Date().toISOString();
+    persistStore();
+    await syncLocalCrontabForSchedules(store.schedules, 'local');
+
+    res.json({ schedule: sched });
+  });
+
+  app.delete('/api/announcements/schedules/:id', async (req, res) => {
+    const session = requireAnnouncementUser(req, res);
+    if (!session) return;
+
+    const id = String(req.params.id ?? '').trim();
+    const idx = store.schedules.findIndex((s) => s.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Schedule not found.' });
+      return;
+    }
+
+    const target = store.schedules[idx];
+    if (
+      session.role !== 'admin' &&
+      !session.allowAllNodes &&
+      !target.targetNodes.every((k) => canSessionAccessCompositeNode(session, k))
+    ) {
+      res.status(403).json({
+        error: 'Forbidden: cannot delete a schedule containing nodes outside your assigned permissions.',
+      });
+      return;
+    }
+
+    store.schedules.splice(idx, 1);
+    persistStore();
+    await syncLocalCrontabForSchedules(store.schedules, 'local');
+
+    res.json({ ok: true, deletedId: id });
+  });
+
+  // ==========================================================================
+  // 5. Piper Voice Manager Endpoints (/api/announcements/voices/*)
+  // ==========================================================================
+
+  app.get('/api/announcements/voices', (req, res) => {
+    const session = requireAnnouncementUser(req, res);
+    if (!session) return;
+
+    const installed = scanInstalledPiperVoices();
+    const installedSet = new Set(installed.map((v) => v.modelName));
+    const catalog = PIPER_OFFICIAL_CATALOG.map((c) => ({
+      ...c,
+      installed: installedSet.has(c.modelName),
+    }));
+
+    res.json({
+      voicesDir: store.piperVoicesDir || getDefaultPiperVoicesDir(),
+      installed,
+      catalog,
+    });
+  });
+
+  app.put('/api/announcements/voices/config', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const body = req.body as { voicesDir?: unknown };
+    const rawDir = typeof body?.voicesDir === 'string' ? body.voicesDir.trim() : '';
+    if (!rawDir || !/^\/[a-zA-Z0-9/_.-]{1,180}$/.test(rawDir) || rawDir.includes('..')) {
+      res.status(400).json({ error: 'Enter a valid absolute directory path (e.g. /opt/piper/voices).' });
+      return;
+    }
+    store.piperVoicesDir = path.resolve(rawDir);
+    persistStore();
+    res.json({
+      voicesDir: store.piperVoicesDir,
+      installed: scanInstalledPiperVoices(),
+    });
+  });
+
+  app.post('/api/announcements/voices/download', async (req, res) => {
+    const session = requireAnnouncementUser(req, res);
+    if (!session) return;
+
+    const body = req.body as {
+      modelName?: unknown;
+      onnxUrl?: unknown;
+      jsonUrl?: unknown;
+    };
+
+    const requestedModel = typeof body?.modelName === 'string' ? body.modelName.trim() : '';
+    const catalogEntry = PIPER_OFFICIAL_CATALOG.find((c) => c.modelName === requestedModel);
+
+    let onnxUrlStr = catalogEntry?.onnxUrl || (typeof body?.onnxUrl === 'string' ? body.onnxUrl.trim() : '');
+    let jsonUrlStr = catalogEntry?.jsonUrl || (typeof body?.jsonUrl === 'string' ? body.jsonUrl.trim() : '');
+    let modelName = catalogEntry?.modelName || requestedModel;
+
+    if (!onnxUrlStr) {
+      res.status(400).json({ error: 'Select a Piper catalog voice or provide an .onnx URL.' });
+      return;
+    }
+    if (!jsonUrlStr && onnxUrlStr.endsWith('.onnx')) {
+      jsonUrlStr = `${onnxUrlStr}.json`;
+    }
+    if (!jsonUrlStr) {
+      res.status(400).json({ error: 'Provide both the .onnx model URL and .onnx.json config URL.' });
+      return;
+    }
+
+    // Strict SSRF validation on both URLs
+    const onnxCheck = await validateExternalPublicUrl(onnxUrlStr);
+    if (!onnxCheck.ok) {
+      res.status(400).json({ error: `Invalid .onnx URL: ${onnxCheck.error}` });
+      return;
+    }
+    const jsonCheck = await validateExternalPublicUrl(jsonUrlStr);
+    if (!jsonCheck.ok) {
+      res.status(400).json({ error: `Invalid .onnx.json URL: ${jsonCheck.error}` });
+      return;
+    }
+
+    if (!modelName) {
+      const base = path.basename(onnxCheck.url.pathname).replace(/\.onnx$/i, '');
+      modelName = base.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 96);
+    }
+    if (!SAFE_MODEL_NAME_RE.test(modelName)) {
+      res.status(400).json({ error: 'Invalid Piper voice model name.' });
+      return;
+    }
+
+    const voicesDir = store.piperVoicesDir || getDefaultPiperVoicesDir();
+    const onnxTarget = resolveSafeChildPath(voicesDir, `${modelName}.onnx`);
+    const jsonTarget = resolveSafeChildPath(voicesDir, `${modelName}.onnx.json`);
+    if (!onnxTarget || !jsonTarget) {
+      res.status(400).json({ error: 'Invalid target voice path.' });
+      return;
+    }
+
+    // In workbench sandbox mode, install lightweight verified placeholder metadata immediately if offline/sandboxed
+    if (!deps.isLiveMode()) {
+      ensureDir(voicesDir);
+      const meta = parseVoiceFilenameMeta(modelName);
+      const estimatedBytes = Math.round((catalogEntry?.sizeMb ?? 63.2) * 1024 * 1024);
+      fs.writeFileSync(
+        jsonTarget,
+        JSON.stringify(
+          {
+            audio: { sample_rate: 22050 },
+            language: { code: meta.locale },
+            model_name: modelName,
+            source: onnxUrlStr,
+          },
+          null,
+          2
+        )
+      );
+      fs.writeFileSync(onnxTarget, Buffer.from(`PIPER_ONNX_SANDBOX_MODEL:${modelName}\n`));
+      const entry: PiperInstalledVoice = {
+        modelName,
+        ...meta,
+        sizeBytes: estimatedBytes,
+        onnxPath: onnxTarget,
+        jsonPath: jsonTarget,
+        installedAt: new Date().toISOString(),
+      };
+      store.mockInstalledVoices = [
+        ...(store.mockInstalledVoices ?? []).filter((v) => v.modelName !== modelName),
+        entry,
+      ];
+      persistStore();
+      res.status(201).json({ ok: true, voice: entry, installed: scanInstalledPiperVoices() });
+      return;
+    }
+
+    // Live Debian host: download both .onnx and .onnx.json directly and verify both files exist
+    try {
+      ensureDir(voicesDir);
+      const downloadToFile = async (url: URL, destPath: string) => {
+        const response = await fetch(url.toString(), {
+          redirect: 'follow',
+          signal: AbortSignal.timeout(180_000),
+        });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status} downloading ${path.basename(destPath)}`);
+        }
+        const contentLen = Number(response.headers.get('content-length') || '0');
+        if (contentLen > MAX_VOICE_BYTES) {
+          throw new Error('Voice file exceeds maximum allowed size (180 MB).');
+        }
+        const ab = await response.arrayBuffer();
+        if (ab.byteLength === 0 || ab.byteLength > MAX_VOICE_BYTES) {
+          throw new Error('Downloaded voice file was empty or exceeded size limit.');
+        }
+        const tmpPath = `${destPath}.${Date.now()}.tmp`;
+        fs.writeFileSync(tmpPath, Buffer.from(ab));
+        fs.renameSync(tmpPath, destPath);
+      };
+
+      await downloadToFile(jsonCheck.url, jsonTarget);
+      await downloadToFile(onnxCheck.url, onnxTarget);
+
+      if (!fs.existsSync(onnxTarget) || !fs.existsSync(jsonTarget)) {
+        throw new Error('Verification failed: both .onnx and .onnx.json files must exist.');
+      }
+
+      const installed = scanInstalledPiperVoices();
+      const voice = installed.find((v) => v.modelName === modelName);
+      res.status(201).json({ ok: true, voice, installed });
+    } catch (err) {
+      res.status(502).json({ error: `Voice download failed: ${(err as Error).message}` });
+    }
+  });
+
+  app.post('/api/announcements/voices/test', async (req, res) => {
+    const session = requireAnnouncementUser(req, res);
+    if (!session) return;
+
+    const body = req.body as { modelName?: unknown };
+    const modelName = typeof body?.modelName === 'string' ? body.modelName.trim() : '';
+    if (!SAFE_MODEL_NAME_RE.test(modelName)) {
+      res.status(400).json({ error: 'Invalid voice model name.' });
+      return;
+    }
+
+    try {
+      const sampleText = `This is a voice test of ${modelName.replace(/[-_]/g, ' ')} on AllStarLink 3.`;
+      const processed = await synthesizeTtsAudio({
+        text: sampleText,
+        voiceModel: modelName,
+        outputBaseName: `voice_sample_${sanitizeAnnouncementFilename(modelName).slice(0, 40)}`,
+        normalized: true,
+        normalizationTarget: 'broadcast',
+        courtesyTone: 'soft_two_tone',
+      });
+      const wavBuf = fs.readFileSync(processed.wavPath);
+      // Clean up temporary sample files after reading into response buffer
+      try {
+        fs.unlinkSync(processed.wavPath);
+        if (fs.existsSync(processed.ulawPath)) fs.unlinkSync(processed.ulawPath);
+      } catch {
+        // Ignore
+      }
+      res.setHeader('Content-Type', 'audio/wav');
+      res.send(wavBuf);
+    } catch (err) {
+      res.status(500).json({ error: `Unable to generate voice sample: ${(err as Error).message}` });
+    }
+  });
+
+  app.delete('/api/announcements/voices/:modelName', (req, res) => {
+    const session = requireAnnouncementUser(req, res);
+    if (!session) return;
+
+    const modelName = String(req.params.modelName ?? '').trim();
+    if (!SAFE_MODEL_NAME_RE.test(modelName)) {
+      res.status(400).json({ error: 'Invalid voice model name.' });
+      return;
+    }
+
+    const voicesDir = store.piperVoicesDir || getDefaultPiperVoicesDir();
+    for (const ext of ['.onnx', '.onnx.json']) {
+      const target = resolveSafeChildPath(voicesDir, `${modelName}${ext}`);
+      if (target && fs.existsSync(target)) {
+        try {
+          fs.unlinkSync(target);
+        } catch {
+          // Ignore
+        }
+      }
+    }
+
+    if (Array.isArray(store.mockInstalledVoices)) {
+      store.mockInstalledVoices = store.mockInstalledVoices.filter((v) => v.modelName !== modelName);
+      persistStore();
+    }
+
+    res.json({ ok: true, deleted: modelName, installed: scanInstalledPiperVoices() });
+  });
+
+  // ==========================================================================
+  // 6. Admin-Only Multi-Site Sync Configuration Endpoints
+  // ==========================================================================
+
+  app.put('/api/announcements/sync/config', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+
+    const body = req.body as {
+      mode?: unknown;
+      primaryPublicUrl?: unknown;
+      satellite?: Partial<SatelliteSyncConfig>;
+    };
+
+    if (body?.mode === 'primary' || body?.mode === 'satellite') {
+      store.sync.mode = body.mode;
+    }
+    if (typeof body?.primaryPublicUrl === 'string' && body.primaryPublicUrl.trim()) {
+      const check = validateSatellitePrimaryUrl(body.primaryPublicUrl);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      store.sync.primaryPublicUrl = check.url.toString().replace(/\/+$/, '');
+    }
+    if (body?.satellite && typeof body.satellite === 'object') {
+      const s = body.satellite;
+      if (typeof s.primaryUrl === 'string') {
+        if (s.primaryUrl.trim()) {
+          const check = validateSatellitePrimaryUrl(s.primaryUrl);
+          if (!check.ok) {
+            res.status(400).json({ error: check.error });
+            return;
+          }
+          store.sync.satellite.primaryUrl = check.url.toString().replace(/\/+$/, '');
+        } else {
+          store.sync.satellite.primaryUrl = '';
+        }
+      }
+      if (typeof s.pairingToken === 'string') {
+        store.sync.satellite.pairingToken = s.pairingToken.trim().slice(0, 128);
+      }
+      if (Array.isArray(s.selectedLocalNodes)) {
+        store.sync.satellite.selectedLocalNodes = s.selectedLocalNodes
+          .map((n) => String(n).replace(/\D/g, '').trim())
+          .filter((n) => SAFE_NODE_RE.test(n));
+      }
+      if (s.pollIntervalSec !== undefined) {
+        const sec = Math.max(5, Math.min(300, Math.floor(Number(s.pollIntervalSec) || 10)));
+        store.sync.satellite.pollIntervalSec = sec;
+      }
+    }
+
+    appendSyncLog('INFO', `Sync mode updated to ${store.sync.mode.toUpperCase()}.`);
+    persistStore();
+    scheduleNextSatellitePoll();
+    res.json({ sync: store.sync });
+  });
+
+  app.post('/api/announcements/sync/test-connection', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+
+    const body = req.body as Partial<SatelliteSyncConfig>;
+    if (typeof body?.primaryUrl === 'string' && body.primaryUrl.trim()) {
+      const check = validateSatellitePrimaryUrl(body.primaryUrl);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      store.sync.satellite.primaryUrl = check.url.toString().replace(/\/+$/, '');
+    }
+    if (typeof body?.pairingToken === 'string') {
+      store.sync.satellite.pairingToken = body.pairingToken.trim().slice(0, 128);
+    }
+    if (Array.isArray(body?.selectedLocalNodes)) {
+      store.sync.satellite.selectedLocalNodes = body.selectedLocalNodes
+        .map((n) => String(n).replace(/\D/g, '').trim())
+        .filter((n) => SAFE_NODE_RE.test(n));
+    }
+    if (body?.pollIntervalSec !== undefined) {
+      store.sync.satellite.pollIntervalSec = Math.max(
+        5,
+        Math.min(300, Math.floor(Number(body.pollIntervalSec) || 10))
+      );
+    }
+    store.sync.mode = 'satellite';
+    persistStore();
+
+    const cycleRes = await runSatelliteSyncCycle();
+    scheduleNextSatellitePoll();
+    if (!cycleRes.ok) {
+      res.status(502).json({ ok: false, error: cycleRes.error, sync: store.sync });
+      return;
+    }
+    res.json({ ok: true, sync: store.sync });
+  });
+
+  app.post('/api/announcements/sync/sites', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+
+    const body = req.body as {
+      siteName?: unknown;
+      siteId?: unknown;
+      manualNodes?: Array<{ node?: unknown; slug?: unknown; label?: unknown }>;
+    };
+
+    const siteName = typeof body?.siteName === 'string' ? body.siteName.trim().slice(0, 64) : '';
+    if (!siteName) {
+      res.status(400).json({ error: 'Enter a friendly Site Name (e.g. "Elsinore Peak").' });
+      return;
+    }
+
+    let siteId = sanitizeSiteId(
+      typeof body?.siteId === 'string' && body.siteId.trim() ? body.siteId : siteName
+    );
+    let suffix = 2;
+    while (store.sync.sites.some((s) => s.siteId === siteId)) {
+      siteId = `${siteId.slice(0, 28)}_${suffix}`;
+      suffix += 1;
+    }
+
+    const manualNodes: DiscoveredAslNode[] = [];
+    if (Array.isArray(body?.manualNodes)) {
+      for (const mn of body.manualNodes) {
+        const node = String(mn?.node ?? '').replace(/\D/g, '').trim();
+        if (!SAFE_NODE_RE.test(node)) continue;
+        const slug = String(mn?.slug ?? `node_${node}`)
+          .replace(/[^a-zA-Z0-9_-]/g, '_')
+          .slice(0, 48);
+        manualNodes.push({
+          node,
+          slug: slug || `node_${node}`,
+          label: typeof mn?.label === 'string' ? mn.label.trim().slice(0, 64) : undefined,
+          manual: true,
+        });
+      }
+    }
+
+    const created: RemoteSiteRegistration = {
+      siteId,
+      siteName,
+      pairingToken: `dvs_pair_${crypto.randomBytes(18).toString('hex')}`,
+      manualNodes,
+      discoveredNodes: [],
+      online: false,
+      lastSeen: null,
+      lastSyncAt: null,
+      syncState: 'offline',
+      pendingCommandsCount: 0,
+      createdAt: new Date().toISOString(),
+    };
+
+    store.sync.sites.push(created);
+    appendSyncLog('INFO', `Registered remote site "${siteName}" (${siteId}).`);
+    persistStore();
+    res.status(201).json({ site: created });
+  });
+
+  app.put('/api/announcements/sync/sites/:siteId', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+
+    const siteId = String(req.params.siteId ?? '').trim();
+    if (!SAFE_SITE_ID_RE.test(siteId)) {
+      res.status(400).json({ error: 'Invalid siteId.' });
+      return;
+    }
+    const site = store.sync.sites.find((s) => s.siteId === siteId);
+    if (!site) {
+      res.status(404).json({ error: 'Remote site not found.' });
+      return;
+    }
+
+    const body = req.body as {
+      siteName?: unknown;
+      manualNodes?: Array<{ node?: unknown; slug?: unknown; label?: unknown }>;
+    };
+    if (typeof body?.siteName === 'string' && body.siteName.trim()) {
+      site.siteName = body.siteName.trim().slice(0, 64);
+    }
+    if (Array.isArray(body?.manualNodes)) {
+      const nextManual: DiscoveredAslNode[] = [];
+      for (const mn of body.manualNodes) {
+        const node = String(mn?.node ?? '').replace(/\D/g, '').trim();
+        if (!SAFE_NODE_RE.test(node)) continue;
+        const slug = String(mn?.slug ?? `node_${node}`)
+          .replace(/[^a-zA-Z0-9_-]/g, '_')
+          .slice(0, 48);
+        nextManual.push({
+          node,
+          slug: slug || `node_${node}`,
+          label: typeof mn?.label === 'string' ? mn.label.trim().slice(0, 64) : undefined,
+          manual: true,
+        });
+      }
+      site.manualNodes = nextManual;
+    }
+
+    appendSyncLog('INFO', `Updated remote site "${site.siteName}" (${site.siteId}).`);
+    persistStore();
+    res.json({ site });
+  });
+
+  app.post('/api/announcements/sync/sites/:siteId/rotate-token', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const siteId = String(req.params.siteId ?? '').trim();
+    const site = store.sync.sites.find((s) => s.siteId === siteId);
+    if (!site) {
+      res.status(404).json({ error: 'Remote site not found.' });
+      return;
+    }
+    site.pairingToken = `dvs_pair_${crypto.randomBytes(18).toString('hex')}`;
+    appendSyncLog('WARN', `Rotated Pairing Token for "${site.siteName}" (${site.siteId}).`);
+    persistStore();
+    res.json({ site });
+  });
+
+  app.delete('/api/announcements/sync/sites/:siteId', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const siteId = String(req.params.siteId ?? '').trim();
+    const idx = store.sync.sites.findIndex((s) => s.siteId === siteId);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Remote site not found.' });
+      return;
+    }
+    const [removed] = store.sync.sites.splice(idx, 1);
+    store.pendingCommands = store.pendingCommands.filter((c) => c.siteId !== siteId);
+    appendSyncLog('WARN', `Removed remote site "${removed.siteName}" (${removed.siteId}).`);
+    persistStore();
+    res.json({ ok: true, deletedSiteId: siteId });
+  });
+
+  return {
+    canAccessAnnouncementRoute: (req: express.Request, session: AnnouncementAuthSession) => {
+      if (session.role === 'admin') return true;
+      const p = req.path || '';
+      // Announcement Manager role is strictly scoped to /api/announcements/* and /api/auth/*
+      if (p.startsWith('/auth/')) return true;
+      if (p.startsWith('/announcements/')) return true;
+      return false;
+    },
+  };
+}

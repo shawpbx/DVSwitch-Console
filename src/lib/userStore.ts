@@ -2,12 +2,26 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export type ConsoleUserRole = 'admin' | 'operator';
+export type ConsoleUserRole = 'admin' | 'announcement_manager';
+export type ConsoleUserStatus = 'active' | 'disabled';
 
 export interface StoredUserRecord {
   username: string;
   role: ConsoleUserRole;
+  status: ConsoleUserStatus;
+  allowedNodes: string[];
+  allowAllNodes: boolean;
   passwordHash: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SafeUserSummary {
+  username: string;
+  role: ConsoleUserRole;
+  status: ConsoleUserStatus;
+  allowedNodes: string[];
+  allowAllNodes: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -19,7 +33,7 @@ export interface LegacyAuthRecord {
 }
 
 interface UsersFileEnvelope {
-  version: 1;
+  version: 2;
   users: StoredUserRecord[];
 }
 
@@ -31,6 +45,7 @@ interface UsersCacheEntry {
 }
 
 const USERNAME_RE = /^[a-zA-Z0-9._-]{2,32}$/;
+const COMPOSITE_NODE_RE = /^[a-zA-Z0-9_-]{1,48}:\d{1,7}$/;
 
 let usersCache: UsersCacheEntry | null = null;
 
@@ -55,6 +70,43 @@ export function validatePassword(password: string): string | null {
     return 'Password must be between 8 and 128 characters.';
   }
   return null;
+}
+
+export function sanitizeAllowedNodes(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!COMPOSITE_NODE_RE.test(trimmed)) continue;
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function normalizeRole(raw: unknown): ConsoleUserRole {
+  if (raw === 'admin') return 'admin';
+  if (raw === 'announcement_manager' || raw === 'operator') return 'announcement_manager';
+  return 'announcement_manager';
+}
+
+export function normalizeStatus(raw: unknown): ConsoleUserStatus {
+  return raw === 'disabled' ? 'disabled' : 'active';
+}
+
+export function toSafeUserSummary(user: StoredUserRecord): SafeUserSummary {
+  return {
+    username: user.username,
+    role: user.role,
+    status: user.status,
+    allowedNodes: user.role === 'admin' ? [] : [...user.allowedNodes],
+    allowAllNodes: user.role === 'admin' ? true : Boolean(user.allowAllNodes),
+    createdAt: user.createdAt,
+    updatedAt: user.updatedAt,
+  };
 }
 
 export function hashPassword(password: string): string {
@@ -90,18 +142,30 @@ function normalizeUserRecord(raw: unknown): StoredUserRecord | null {
   const username = typeof obj.username === 'string' ? obj.username.trim() : '';
   const passwordHash = typeof obj.passwordHash === 'string' ? obj.passwordHash : '';
   if (!username || !passwordHash.startsWith('scrypt$')) return null;
-  const role: ConsoleUserRole = obj.role === 'admin' ? 'admin' : 'operator';
+  const role = normalizeRole(obj.role);
+  const status = normalizeStatus(obj.status);
+  const allowedNodes = role === 'admin' ? [] : sanitizeAllowedNodes(obj.allowedNodes);
+  const allowAllNodes = role === 'admin' ? true : Boolean(obj.allowAllNodes);
   const nowIso = new Date().toISOString();
   const createdAt = typeof obj.createdAt === 'string' ? obj.createdAt : nowIso;
   const updatedAt = typeof obj.updatedAt === 'string' ? obj.updatedAt : createdAt;
-  return { username, role, passwordHash, createdAt, updatedAt };
+  return {
+    username,
+    role,
+    status,
+    allowedNodes,
+    allowAllNodes,
+    passwordHash,
+    createdAt,
+    updatedAt,
+  };
 }
 
 export function saveUsersFile(filePath: string, users: StoredUserRecord[]): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const payload: UsersFileEnvelope = {
-    version: 1,
+    version: 2,
     users,
   };
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
@@ -135,6 +199,7 @@ export function loadUsersFile(
 
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as
       | UsersFileEnvelope
+      | { version?: number; users?: unknown[] }
       | StoredUserRecord[];
     const rawList = Array.isArray(parsed)
       ? parsed
@@ -169,6 +234,9 @@ export function loadUsersFile(
           {
             username: legacyAuth.username.trim(),
             role: 'admin',
+            status: 'active',
+            allowedNodes: [],
+            allowAllNodes: true,
             passwordHash: legacyAuth.passwordHash,
             createdAt: legacyAuth.updatedAt || new Date().toISOString(),
             updatedAt: legacyAuth.updatedAt || new Date().toISOString(),
@@ -201,7 +269,12 @@ export function addUser(
   filePath: string,
   username: string,
   password: string,
-  role: ConsoleUserRole = 'operator'
+  role: ConsoleUserRole = 'announcement_manager',
+  options?: {
+    status?: ConsoleUserStatus;
+    allowedNodes?: string[];
+    allowAllNodes?: boolean;
+  }
 ): StoredUserRecord {
   const cleanUser = username.trim();
   const userErr = validateUsername(cleanUser);
@@ -214,10 +287,14 @@ export function addUser(
     throw new Error(`User "${cleanUser}" already exists.`);
   }
 
+  const normalizedRole = normalizeRole(role);
   const nowIso = new Date().toISOString();
   const record: StoredUserRecord = {
     username: cleanUser,
-    role,
+    role: normalizedRole,
+    status: normalizeStatus(options?.status),
+    allowedNodes: normalizedRole === 'admin' ? [] : sanitizeAllowedNodes(options?.allowedNodes),
+    allowAllNodes: normalizedRole === 'admin' ? true : Boolean(options?.allowAllNodes),
     passwordHash: hashPassword(password),
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -227,29 +304,79 @@ export function addUser(
   return record;
 }
 
-export function updateUserPassword(
+export function updateUserRecord(
   filePath: string,
   username: string,
-  newPassword: string
+  patch: {
+    role?: ConsoleUserRole;
+    status?: ConsoleUserStatus;
+    allowedNodes?: string[];
+    allowAllNodes?: boolean;
+    password?: string;
+  }
 ): StoredUserRecord {
   const cleanUser = username.trim();
-  const passErr = validatePassword(newPassword);
-  if (passErr) throw new Error(passErr);
-
   const users = [...loadUsersFile(filePath)];
   const idx = users.findIndex((u) => u.username.toLowerCase() === cleanUser.toLowerCase());
   if (idx === -1) {
     throw new Error(`User "${cleanUser}" was not found.`);
   }
 
+  const current = users[idx];
+  const nextRole = patch.role !== undefined ? normalizeRole(patch.role) : current.role;
+  const nextStatus = patch.status !== undefined ? normalizeStatus(patch.status) : current.status;
+
+  // Prevent demoting or disabling the last active admin account
+  const otherActiveAdmins = users.filter(
+    (u, i) => i !== idx && u.role === 'admin' && u.status === 'active'
+  );
+  if (
+    current.role === 'admin' &&
+    current.status === 'active' &&
+    (nextRole !== 'admin' || nextStatus !== 'active') &&
+    otherActiveAdmins.length === 0
+  ) {
+    throw new Error('Cannot disable or demote the last active Admin account.');
+  }
+
+  let nextHash = current.passwordHash;
+  if (patch.password !== undefined && patch.password !== '') {
+    const passErr = validatePassword(patch.password);
+    if (passErr) throw new Error(passErr);
+    nextHash = hashPassword(patch.password);
+  }
+
   const updated: StoredUserRecord = {
-    ...users[idx],
-    passwordHash: hashPassword(newPassword),
+    ...current,
+    role: nextRole,
+    status: nextStatus,
+    allowedNodes:
+      nextRole === 'admin'
+        ? []
+        : patch.allowedNodes !== undefined
+        ? sanitizeAllowedNodes(patch.allowedNodes)
+        : current.allowedNodes,
+    allowAllNodes:
+      nextRole === 'admin'
+        ? true
+        : patch.allowAllNodes !== undefined
+        ? Boolean(patch.allowAllNodes)
+        : current.allowAllNodes,
+    passwordHash: nextHash,
     updatedAt: new Date().toISOString(),
   };
+
   users[idx] = updated;
   saveUsersFile(filePath, users);
   return updated;
+}
+
+export function updateUserPassword(
+  filePath: string,
+  username: string,
+  newPassword: string
+): StoredUserRecord {
+  return updateUserRecord(filePath, username, { password: newPassword });
 }
 
 export function deleteUser(filePath: string, username: string): StoredUserRecord {
@@ -258,6 +385,14 @@ export function deleteUser(filePath: string, username: string): StoredUserRecord
   const idx = users.findIndex((u) => u.username.toLowerCase() === cleanUser.toLowerCase());
   if (idx === -1) {
     throw new Error(`User "${cleanUser}" was not found.`);
+  }
+
+  const target = users[idx];
+  const otherActiveAdmins = users.filter(
+    (u, i) => i !== idx && u.role === 'admin' && u.status === 'active'
+  );
+  if (target.role === 'admin' && target.status === 'active' && otherActiveAdmins.length === 0) {
+    throw new Error('Cannot delete the last active Admin account.');
   }
 
   const [removed] = users.splice(idx, 1);
@@ -276,7 +411,6 @@ export function resetAdminCredentials(
 ): { action: 'cleared' | 'reset' | 'created'; username?: string; removedCount?: number } {
   const users = [...loadUsersFile(filePath)];
 
-  // Clear any legacy auth field in state.json so cleared admin accounts do not re-migrate
   const clearLegacyAuthInState = () => {
     if (!options.stateFilePath) return;
     try {
@@ -320,6 +454,9 @@ export function resetAdminCredentials(
     const updated: StoredUserRecord = {
       ...users[targetIdx],
       role: 'admin',
+      status: 'active',
+      allowedNodes: [],
+      allowAllNodes: true,
       passwordHash: hashPassword(password),
       updatedAt: nowIso,
     };
@@ -333,6 +470,9 @@ export function resetAdminCredentials(
   const created: StoredUserRecord = {
     username: newUsername,
     role: 'admin',
+    status: 'active',
+    allowedNodes: [],
+    allowAllNodes: true,
     passwordHash: hashPassword(password),
     createdAt: nowIso,
     updatedAt: nowIso,
