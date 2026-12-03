@@ -431,6 +431,20 @@ function validateSatellitePrimaryUrl(rawUrl: string): { ok: true; url: URL } | {
   return { ok: true, url: parsed };
 }
 
+function extractPairingToken(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const dvsMatch = trimmed.match(/\bdvs_pair_[a-zA-Z0-9_-]{8,96}\b/);
+  if (dvsMatch) {
+    return dvsMatch[0];
+  }
+  const labelMatch = trimmed.match(/Pairing\s*Token\s*:\s*([^\s]+)/i);
+  if (labelMatch?.[1]) {
+    return labelMatch[1].trim().slice(0, 128);
+  }
+  return trimmed.replace(/^Bearer\s+/i, '').trim().slice(0, 128);
+}
+
 function constantTimeTokenEquals(a: string, b: string): boolean {
   if (!a || !b) return false;
   const da = crypto.createHash('sha256').update(a, 'utf8').digest();
@@ -2340,6 +2354,11 @@ export function registerAnnouncementAndUserRoutes(
     if (satelliteBusy) return { ok: true };
     if (store.sync.mode !== 'satellite') return { ok: true };
     const sat = store.sync.satellite;
+    const normalizedToken = extractPairingToken(sat.pairingToken || '');
+    if (normalizedToken && normalizedToken !== sat.pairingToken) {
+      sat.pairingToken = normalizedToken;
+      persistStore();
+    }
     if (!sat.primaryUrl || !sat.pairingToken) {
       return { ok: false, error: 'Primary Console URL and Pairing Token are required.' };
     }
@@ -4044,7 +4063,7 @@ export function registerAnnouncementAndUserRoutes(
         }
       }
       if (typeof s.pairingToken === 'string') {
-        store.sync.satellite.pairingToken = s.pairingToken.trim().slice(0, 128);
+        store.sync.satellite.pairingToken = extractPairingToken(s.pairingToken);
       }
       if (Array.isArray(s.selectedLocalNodes)) {
         store.sync.satellite.selectedLocalNodes = s.selectedLocalNodes
@@ -4079,7 +4098,7 @@ export function registerAnnouncementAndUserRoutes(
       store.sync.satellite.primaryUrl = check.url.toString().replace(/\/+$/, '');
     }
     if (typeof body?.pairingToken === 'string') {
-      store.sync.satellite.pairingToken = body.pairingToken.trim().slice(0, 128);
+      store.sync.satellite.pairingToken = extractPairingToken(body.pairingToken);
     }
     if (Array.isArray(body?.selectedLocalNodes)) {
       store.sync.satellite.selectedLocalNodes = body.selectedLocalNodes

@@ -1061,17 +1061,54 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
     }
   };
 
+  const copyPairingToken = async (site: RemoteSiteRegistration) => {
+    try {
+      await navigator.clipboard.writeText(site.pairingToken);
+      setCopiedSiteId(`${site.siteId}:token`);
+      onNotice?.(`Copied Pairing Token for "${site.siteName}".`);
+      window.setTimeout(() => setCopiedSiteId(null), 2000);
+    } catch {
+      onNotice?.('Copy failed — select and copy manually.');
+    }
+  };
+
   const copyPairingBundle = async (site: RemoteSiteRegistration) => {
     const primaryUrl = stateData?.sync.primaryPublicUrl || window.location.origin;
     const text = `Primary URL: ${primaryUrl}\nSite ID: ${site.siteId}\nPairing Token: ${site.pairingToken}`;
     try {
       await navigator.clipboard.writeText(text);
-      setCopiedSiteId(site.siteId);
-      onNotice?.(`Copied Primary URL & Pairing Token for "${site.siteName}".`);
+      setCopiedSiteId(`${site.siteId}:bundle`);
+      onNotice?.(`Copied Primary URL & Pairing Token bundle for "${site.siteName}".`);
       window.setTimeout(() => setCopiedSiteId(null), 2000);
     } catch {
       onNotice?.('Copy failed — select and copy manually.');
     }
+  };
+
+  const handleSatelliteTokenChange = (raw: string) => {
+    const urlMatch = raw.match(/Primary\s*URL\s*:\s*(https?:\/\/[^\s]+)/i);
+    const tokenMatch =
+      raw.match(/\bdvs_pair_[a-zA-Z0-9_-]{8,96}\b/) ||
+      raw.match(/Pairing\s*Token\s*:\s*([^\s]+)/i);
+
+    if (urlMatch?.[1] && !satPrimaryUrl.trim()) {
+      setSatPrimaryUrl(urlMatch[1].trim());
+    }
+
+    if (tokenMatch) {
+      const extracted = (tokenMatch[1] ?? tokenMatch[0]).trim();
+      setSatPairingToken(extracted);
+      if (raw.trim() !== extracted) {
+        onNotice?.(
+          urlMatch?.[1]
+            ? 'Extracted Pairing Token and Primary URL from pasted bundle.'
+            : 'Extracted Pairing Token from pasted text.'
+        );
+      }
+      return;
+    }
+
+    setSatPairingToken(raw.replace(/^Bearer\s+/i, ''));
   };
 
   const handleTestAndSaveSatellite = async (e: React.FormEvent) => {
@@ -2986,21 +3023,35 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                                     )}
                                   </td>
                                   <td className="px-4 py-3">
-                                    <div className="flex items-center gap-1.5">
+                                    <div className="flex flex-wrap items-center gap-1.5">
                                       <code className="rounded bg-[#0B0F14] px-2 py-0.5 font-mono text-[10px] text-[#38BDF8]">
                                         {site.pairingToken.slice(0, 14)}…
                                       </code>
                                       <button
                                         type="button"
-                                        onClick={() => void copyPairingBundle(site)}
+                                        onClick={() => void copyPairingToken(site)}
+                                        title="Copy only the Pairing Token (dvs_pair_...)"
                                         className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 text-[10px] text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
                                       >
-                                        {copiedSiteId === site.siteId ? (
+                                        {copiedSiteId === `${site.siteId}:token` ? (
                                           <Check className="h-3 w-3 text-[#22C55E]" />
                                         ) : (
                                           <Copy className="h-3 w-3" />
                                         )}
-                                        <span>{copiedSiteId === site.siteId ? 'Copied' : 'Copy'}</span>
+                                        <span>{copiedSiteId === `${site.siteId}:token` ? 'Copied' : 'Copy Token'}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => void copyPairingBundle(site)}
+                                        title="Copy Primary URL, Site ID, and Pairing Token"
+                                        className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 text-[10px] text-[#94A3B8] hover:border-[#38BDF8] hover:text-[#CBD5E1] cursor-pointer"
+                                      >
+                                        {copiedSiteId === `${site.siteId}:bundle` ? (
+                                          <Check className="h-3 w-3 text-[#22C55E]" />
+                                        ) : (
+                                          <Copy className="h-3 w-3" />
+                                        )}
+                                        <span>{copiedSiteId === `${site.siteId}:bundle` ? 'Copied' : 'Bundle'}</span>
                                       </button>
                                     </div>
                                   </td>
@@ -3075,7 +3126,7 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                         type="text"
                         required
                         value={satPairingToken}
-                        onChange={(e) => setSatPairingToken(e.target.value)}
+                        onChange={(e) => handleSatelliteTokenChange(e.target.value)}
                         placeholder="dvs_pair_..."
                         className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6]"
                       />
