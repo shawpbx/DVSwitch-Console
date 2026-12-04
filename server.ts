@@ -7868,6 +7868,97 @@ async function startServer() {
     res.json(payload);
   });
 
+  app.post('/api/qx18b/detect-ptt', async (req, res) => {
+    refreshHostEnv();
+    if (hostEnv.mode !== 'live-debian') {
+      res.json({
+        ok: false,
+        mode: 'workbench',
+        error:
+          'Host evdev capture is available on a live Debian/Raspberry Pi host. Use "Detect in Browser" to test a QX18B plugged into this computer.',
+      });
+      return;
+    }
+
+    const rawPath = typeof req.body?.devicePath === 'string' ? req.body.devicePath.trim() : '';
+    const safePath =
+      rawPath && /^\/dev\/(input|hidraw)[a-zA-Z0-9._:/-]{0,128}$/.test(rawPath) && !rawPath.includes('..')
+        ? rawPath
+        : '';
+
+    const pyProbe = [
+      'import json, select, sys, time',
+      'try:',
+      '    import evdev',
+      'except Exception as exc:',
+      '    print(json.dumps({"ok": False, "error": f"python3-evdev not installed ({exc}). Install via: sudo apt-get install -y python3-evdev"}))',
+      '    sys.exit(0)',
+      'target = sys.argv[1] if len(sys.argv) > 1 else ""',
+      'paths = [target] if target else evdev.list_devices()',
+      'devs = []',
+      'for p in paths:',
+      '    try:',
+      '        d = evdev.InputDevice(p)',
+      '        if evdev.ecodes.EV_KEY in d.capabilities():',
+      '            devs.append(d)',
+      '    except Exception:',
+      '        pass',
+      'if not devs:',
+      '    print(json.dumps({"ok": False, "error": "No readable /dev/input/event* HID devices found. Verify the QX18B mic is plugged in."}))',
+      '    sys.exit(0)',
+      'deadline = time.monotonic() + 6.0',
+      'found = None',
+      'while time.monotonic() < deadline and not found:',
+      '    rem = max(0.05, deadline - time.monotonic())',
+      '    r, _, _ = select.select(devs, [], [], min(0.25, rem))',
+      '    for d in r:',
+      '        try:',
+      '            for ev in d.read():',
+      '                if ev.type == evdev.ecodes.EV_KEY and ev.value == 1:',
+      '                    raw_name = evdev.ecodes.KEY.get(ev.code) or evdev.ecodes.BTN.get(ev.code) or f"KEY_{ev.code}"',
+      '                    key_name = raw_name[0] if isinstance(raw_name, (list, tuple)) else str(raw_name)',
+      '                    found = {"ok": True, "keyCode": key_name, "numericCode": int(ev.code), "devicePath": d.path, "deviceName": d.name}',
+      '                    break',
+      '        except Exception:',
+      '            pass',
+      '        if found:',
+      '            break',
+      'for d in devs:',
+      '    try:',
+      '        d.close()',
+      '    except Exception:',
+      '        pass',
+      'if found:',
+      '    print(json.dumps(found))',
+      'else:',
+      '    print(json.dumps({"ok": False, "timeout": True, "error": "No key press detected within 6 seconds. Press PTT while listening, or check /dev/hidraw* if your mic uses raw HID."}))',
+    ].join('\n');
+
+    try {
+      const { stdout } = await execFileAsync('python3', ['-c', pyProbe, safePath], {
+        timeout: 9000,
+        maxBuffer: 128 * 1024,
+      });
+      const line = stdout.trim().split(/\r?\n/).pop() || '{}';
+      const parsed = JSON.parse(line) as {
+        ok?: boolean;
+        keyCode?: string;
+        numericCode?: number;
+        devicePath?: string;
+        deviceName?: string;
+        timeout?: boolean;
+        error?: string;
+      };
+      res.json({ mode: 'live-debian', ...parsed });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        mode: 'live-debian',
+        error: `Host PTT capture failed: ${(err as Error).message}`,
+      });
+    }
+  });
+
   app.put('/api/qx18b', (req, res) => {
     const body = req.body as Partial<Qx18bConfig>;
     if (!body || typeof body !== 'object') {

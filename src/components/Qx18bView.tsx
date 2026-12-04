@@ -4,6 +4,7 @@ import {
   Cpu,
   Download,
   FileCode2,
+  Keyboard,
   Mic,
   Play,
   RefreshCw,
@@ -66,7 +67,70 @@ const PTT_MODE_OPTIONS: { value: Qx18bPttMode; label: string; hint: string }[] =
   },
 ];
 
-const KEYCODE_PRESETS = ['KEY_F1', 'KEY_VOLUMEUP', 'KEY_VOLUMEDOWN', 'KEY_MUTE', 'KEY_SPACE', 'BTN_TRIGGER', 'KEY_F12'];
+const KEYCODE_PRESETS = [
+  'KEY_F2',
+  'KEY_F1',
+  'KEY_F3',
+  'KEY_F4',
+  'KEY_VOLUMEUP',
+  'KEY_VOLUMEDOWN',
+  'KEY_MUTE',
+  'KEY_SPACE',
+  'BTN_TRIGGER',
+  'KEY_F12',
+];
+
+function mapBrowserEventToEvdevKey(code: string, key: string): string | null {
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) return `KEY_${code}`;
+  if (/^Key([A-Z])$/.test(code)) return `KEY_${code.slice(3)}`;
+  if (/^Digit([0-9])$/.test(code)) return `KEY_${code.slice(5)}`;
+  const explicit: Record<string, string> = {
+    Space: 'KEY_SPACE',
+    Enter: 'KEY_ENTER',
+    NumpadEnter: 'KEY_KPENTER',
+    Escape: 'KEY_ESC',
+    Tab: 'KEY_TAB',
+    Backspace: 'KEY_BACKSPACE',
+    ControlLeft: 'KEY_LEFTCTRL',
+    ControlRight: 'KEY_RIGHTCTRL',
+    ShiftLeft: 'KEY_LEFTSHIFT',
+    ShiftRight: 'KEY_RIGHTSHIFT',
+    AltLeft: 'KEY_LEFTALT',
+    AltRight: 'KEY_RIGHTALT',
+    AudioVolumeUp: 'KEY_VOLUMEUP',
+    VolumeUp: 'KEY_VOLUMEUP',
+    AudioVolumeDown: 'KEY_VOLUMEDOWN',
+    VolumeDown: 'KEY_VOLUMEDOWN',
+    AudioVolumeMute: 'KEY_MUTE',
+    VolumeMute: 'KEY_MUTE',
+    MediaPlayPause: 'KEY_PLAYPAUSE',
+    Pause: 'KEY_PAUSE',
+    ScrollLock: 'KEY_SCROLLLOCK',
+    Insert: 'KEY_INSERT',
+    Delete: 'KEY_DELETE',
+    Home: 'KEY_HOME',
+    End: 'KEY_END',
+    PageUp: 'KEY_PAGEUP',
+    PageDown: 'KEY_PAGEDOWN',
+  };
+  if (explicit[code]) return explicit[code];
+  if (explicit[key]) return explicit[key];
+  if (/^F([1-9]|1[0-9]|2[0-4])$/i.test(key)) return `KEY_${key.toUpperCase()}`;
+  return null;
+}
+
+interface DetectedPttEvent {
+  source: 'browser' | 'host-evdev';
+  state: 'down' | 'up';
+  browserKey?: string;
+  browserCode?: string;
+  legacyKeyCode?: number;
+  evdevKeyCode: string | null;
+  numericCode?: number;
+  devicePath?: string;
+  deviceName?: string;
+  timestamp: string;
+}
 
 export const Qx18bView: React.FC<Qx18bViewProps> = ({
   station,
@@ -87,9 +151,109 @@ export const Qx18bView: React.FC<Qx18bViewProps> = ({
   const [previewTab, setPreviewTab] = useState<'pyUC.ini' | 'qx18b_usrp.py' | 'qx18b-usrp.service'>('pyUC.ini');
   const [deployBanner, setDeployBanner] = useState<string | null>(null);
 
+  // Live PTT Key Detector state
+  const [browserListening, setBrowserListening] = useState(false);
+  const [hostListening, setHostListening] = useState(false);
+  const [detectedPtt, setDetectedPtt] = useState<DetectedPttEvent | null>(null);
+  const [detectorNote, setDetectorNote] = useState<string | null>(null);
+
   React.useEffect(() => {
     setForm(qx18b);
   }, [qx18b]);
+
+  // Browser-side real-time keydown/keyup PTT detector
+  React.useEffect(() => {
+    if (!browserListening) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat) return;
+      const mapped = mapBrowserEventToEvdevKey(e.code, e.key);
+      setDetectedPtt({
+        source: 'browser',
+        state: 'down',
+        browserKey: e.key,
+        browserCode: e.code,
+        legacyKeyCode: e.keyCode,
+        evdevKeyCode: mapped,
+        timestamp: new Date().toLocaleTimeString(),
+      });
+      setDetectorNote(null);
+    };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const mapped = mapBrowserEventToEvdevKey(e.code, e.key);
+      setDetectedPtt({
+        source: 'browser',
+        state: 'up',
+        browserKey: e.key,
+        browserCode: e.code,
+        legacyKeyCode: e.keyCode,
+        evdevKeyCode: mapped,
+        timestamp: new Date().toLocaleTimeString(),
+      });
+    };
+
+    window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('keyup', handleKeyUp, true);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('keyup', handleKeyUp, true);
+    };
+  }, [browserListening]);
+
+  const handleHostEvdevDetect = async () => {
+    setBrowserListening(false);
+    setHostListening(true);
+    setDetectorNote('Press and release the QX18B PTT button on your Debian/Pi host within 6 seconds...');
+    try {
+      const res = await authFetch('/api/qx18b/detect-ptt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ devicePath: form.hidDevicePath || '' }),
+      });
+      const payload = (await res.json()) as {
+        ok?: boolean;
+        keyCode?: string;
+        numericCode?: number;
+        devicePath?: string;
+        deviceName?: string;
+        error?: string;
+      };
+      if (payload.ok && payload.keyCode) {
+        setDetectedPtt({
+          source: 'host-evdev',
+          state: 'down',
+          evdevKeyCode: payload.keyCode,
+          numericCode: payload.numericCode,
+          devicePath: payload.devicePath,
+          deviceName: payload.deviceName,
+          timestamp: new Date().toLocaleTimeString(),
+        });
+        setDetectorNote(null);
+      } else {
+        setDetectorNote(payload.error || 'No PTT key event detected on host.');
+      }
+    } catch (err) {
+      setDetectorNote((err as Error).message || 'Host PTT capture request failed.');
+    } finally {
+      setHostListening(false);
+    }
+  };
+
+  const keycodeOptions = useMemo(() => {
+    const list = [...KEYCODE_PRESETS];
+    if (form.pttKeyCode && !list.includes(form.pttKeyCode)) {
+      list.unshift(form.pttKeyCode);
+    }
+    if (detectedPtt?.evdevKeyCode && !list.includes(detectedPtt.evdevKeyCode)) {
+      list.unshift(detectedPtt.evdevKeyCode);
+    }
+    return list;
+  }, [form.pttKeyCode, detectedPtt?.evdevKeyCode]);
 
   const qxService = services.find((s) => s.unit === 'qx18b-usrp.service');
   const aslUsrpNodes = useMemo(
@@ -561,12 +725,113 @@ export const Qx18bView: React.FC<Qx18bViewProps> = ({
                     onChange={(e) => setForm({ ...form, pttKeyCode: e.target.value })}
                     className="w-full px-3 py-2 rounded-lg bg-[#0B0F14] border border-[#222B38] text-xs font-mono text-[#E6EDF3] focus:outline-none focus:border-[#38BDF8]"
                   >
-                    {KEYCODE_PRESETS.map((k) => (
+                    {keycodeOptions.map((k) => (
                       <option key={k} value={k}>
                         {k}
                       </option>
                     ))}
                   </select>
+                </div>
+
+                {/* Live PTT Key Detector */}
+                <div className="md:col-span-2 rounded-lg border border-[#222B38] bg-[#0B0F14] p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Keyboard className="w-4 h-4 text-[#38BDF8]" />
+                      <span className="text-xs font-semibold text-[#E6EDF3]">
+                        Live PTT Key Detector
+                      </span>
+                      {browserListening && (
+                        <span className="text-[11px] font-mono text-[#38BDF8]">
+                          Listening — press &amp; release PTT now...
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={hostListening}
+                        onClick={() => {
+                          setDetectorNote(null);
+                          setBrowserListening((prev) => !prev);
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-xs font-medium transition-colors cursor-pointer ${
+                          browserListening
+                            ? 'bg-[#0284C7] border-[#38BDF8] text-white'
+                            : 'bg-[#1A222D] hover:bg-[#222B38] border-[#2D3848] text-[#E6EDF3]'
+                        }`}
+                      >
+                        <Keyboard className="w-3.5 h-3.5" />
+                        {browserListening ? 'Stop Browser Detector' : 'Detect PTT Key (Browser)'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={hostListening}
+                        onClick={() => void handleHostEvdevDetect()}
+                        title="Listen directly on the Debian / Raspberry Pi host via Linux evdev for 6 seconds"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-xs font-medium text-[#CBD5E1] disabled:opacity-50 cursor-pointer"
+                      >
+                        <Usb className={`w-3.5 h-3.5 ${hostListening ? 'animate-pulse text-[#38BDF8]' : ''}`} />
+                        {hostListening ? 'Listening on Host (6s)...' : 'Detect on Pi / Host (evdev)'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {detectorNote && (
+                    <p className="text-[11px] text-[#FBBF24]">{detectorNote}</p>
+                  )}
+
+                  {detectedPtt ? (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#1E2631] bg-[#11161D] px-3 py-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono">
+                        <span
+                          className={`font-semibold ${
+                            detectedPtt.state === 'down' ? 'text-[#22C55E]' : 'text-[#94A3B8]'
+                          }`}
+                        >
+                          {detectedPtt.state === 'down' ? 'PTT DOWN' : 'PTT UP'}
+                        </span>
+                        {detectedPtt.evdevKeyCode ? (
+                          <span className="text-[#38BDF8] font-semibold">
+                            {detectedPtt.evdevKeyCode}
+                          </span>
+                        ) : (
+                          <span className="text-[#F59E0B]">Unmapped key</span>
+                        )}
+                        {detectedPtt.source === 'browser' ? (
+                          <span className="text-[11px] text-[#8B98A5]">
+                            key={detectedPtt.browserKey} · code={detectedPtt.browserCode} · keyCode={detectedPtt.legacyKeyCode}
+                          </span>
+                        ) : (
+                          <span className="text-[11px] text-[#8B98A5]">
+                            {detectedPtt.devicePath} ({detectedPtt.deviceName || 'evdev'}, code {detectedPtt.numericCode})
+                          </span>
+                        )}
+                        <span className="text-[10px] text-[#64748B]">{detectedPtt.timestamp}</span>
+                      </div>
+
+                      {detectedPtt.evdevKeyCode && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setForm((prev) => ({
+                              ...prev,
+                              pttKeyCode: detectedPtt.evdevKeyCode!,
+                              ...(detectedPtt.devicePath ? { hidDevicePath: detectedPtt.devicePath } : {}),
+                            }));
+                            setBrowserListening(false);
+                          }}
+                          className="px-2.5 py-1 rounded bg-[#0284C7] hover:bg-[#0369A1] text-white text-[11px] font-medium cursor-pointer"
+                        >
+                          Apply {detectedPtt.evdevKeyCode}
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-[#8B98A5]">
+                      Click <span className="text-[#CBD5E1]">Detect PTT Key (Browser)</span> if the QX18B is plugged into this computer (defaults to <span className="font-mono text-[#38BDF8]">KEY_F2</span>), or <span className="text-[#CBD5E1]">Detect on Pi / Host (evdev)</span> when plugged directly into your Raspberry Pi / Debian server.
+                    </p>
+                  )}
                 </div>
               </>
             ) : (

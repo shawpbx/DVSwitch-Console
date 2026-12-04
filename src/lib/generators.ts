@@ -4410,7 +4410,7 @@ export const DEFAULT_QX18B_CONFIG: Qx18bConfig = {
   rxGain: 1.0,
   pttMode: 'hid-evdev',
   hidDevicePath: '/dev/input/by-id/usb-QX18B-event-kbd',
-  pttKeyCode: 'KEY_F1',
+  pttKeyCode: 'KEY_F2',
   invertPtt: false,
   voxThreshold: 1200,
   txTimeoutSec: 180,
