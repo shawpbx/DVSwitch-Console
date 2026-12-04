@@ -25,11 +25,13 @@ import type {
 } from '../types/dvswitch';
 import { authFetch } from '../lib/auth';
 import {
+  DEFAULT_QX18B_ASL_NODE,
   generateQx18bPyUcIni,
   generateQx18bPythonScript,
   generateQx18bSystemdUnit,
   getAllStarNodes,
   getBridgeInstanceSlug,
+  isQx18bManagedNode,
 } from '../lib/generators';
 
 interface Qx18bViewProps {
@@ -490,43 +492,70 @@ export const Qx18bView: React.FC<Qx18bViewProps> = ({
 
       {/* Main 2-Column Configuration Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        {/* USRP Network Target */}
+        {/* Assigned ASL Node & USRP Identity */}
         <div className="bg-[#11161D] border border-[#222B38] rounded-xl p-5 space-y-4">
-          <div className="flex items-center gap-2 border-b border-[#222B38] pb-3">
-            <Cpu className="w-4 h-4 text-[#38BDF8]" />
-            <h3 className="text-sm font-semibold text-[#E6EDF3]">USRP Target &amp; Identity</h3>
+          <div className="flex items-center justify-between gap-2 border-b border-[#222B38] pb-3">
+            <div className="flex items-center gap-2">
+              <Cpu className="w-4 h-4 text-[#38BDF8]" />
+              <h3 className="text-sm font-semibold text-[#E6EDF3]">
+                QX-18B ASL Node &amp; Identity
+              </h3>
+            </div>
+            <span className="text-[11px] font-mono text-[#22C55E]">
+              Node {form.targetNodeNumber || DEFAULT_QX18B_ASL_NODE}
+            </span>
           </div>
 
-          {/* Quick Presets */}
-          {(aslUsrpNodes.length > 0 || bridges.length > 0) && (
-            <div className="space-y-2 bg-[#0B0F14] border border-[#1E2631] rounded-lg p-3">
-              <div className="text-[11px] text-[#8B98A5] font-medium">
-                Auto-fill crossed USRP ports from local endpoint:
+          {/* Dedicated QX-18B ASL Node Assignment */}
+          <div className="rounded-lg border border-[#222B38] bg-[#0B0F14] p-3.5 space-y-2">
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div className="flex-1 min-w-[180px]">
+                <label className="block text-[11px] font-medium text-[#E6EDF3] mb-1">
+                  Assigned QX-18B Local ASL Node # (default {DEFAULT_QX18B_ASL_NODE})
+                </label>
+                <input
+                  type="text"
+                  value={form.targetNodeNumber}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      targetType: 'asl-usrp',
+                      usrpHost: '127.0.0.1',
+                      targetNodeNumber: e.target.value.replace(/\D/g, '').slice(0, 7),
+                    })
+                  }
+                  placeholder={DEFAULT_QX18B_ASL_NODE}
+                  className="w-full px-3 py-2 rounded-lg bg-[#11161D] border border-[#2D3848] text-sm font-mono font-semibold text-[#38BDF8] tabular-nums focus:outline-none focus:border-[#38BDF8]"
+                />
               </div>
-              <div className="flex flex-wrap gap-1.5">
-                {aslUsrpNodes.map((n) => (
-                  <button
-                    key={n.id}
-                    type="button"
-                    onClick={() => applyAslNodePreset(n.nodeNumber)}
-                    className="px-2 py-1 rounded bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] font-mono text-[#E6EDF3]"
-                  >
-                    ASL {n.nodeNumber} (TX {n.usrpRxPort}/RX {n.usrpTxPort})
-                  </button>
-                ))}
-                {bridges.map((b) => (
-                  <button
-                    key={b.id}
-                    type="button"
-                    onClick={() => applyBridgePreset(b.id)}
-                    className="px-2 py-1 rounded bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] font-mono text-[#38BDF8]"
-                  >
-                    AB-{getBridgeInstanceSlug(b)} (TX {b.usrpRxPort}/RX {b.usrpTxPort})
-                  </button>
-                ))}
-              </div>
+              {form.targetNodeNumber !== DEFAULT_QX18B_ASL_NODE && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setForm((prev) => ({
+                      ...prev,
+                      targetType: 'asl-usrp',
+                      usrpHost: '127.0.0.1',
+                      targetNodeNumber: DEFAULT_QX18B_ASL_NODE,
+                      usrpTxPort: 34801,
+                      usrpRxPort: 32801,
+                    }))
+                  }
+                  className="px-2.5 py-2 rounded-lg bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] font-mono text-[#CBD5E1] cursor-pointer"
+                >
+                  Reset to {DEFAULT_QX18B_ASL_NODE}
+                </button>
+              )}
             </div>
-          )}
+            <p className="text-[11px] text-[#8B98A5] leading-relaxed">
+              Automatically provisions private local <code className="font-mono text-[#CBD5E1]">chan_usrp</code>{' '}
+              node <span className="font-mono text-[#E6EDF3]">{form.targetNodeNumber || DEFAULT_QX18B_ASL_NODE}</span>{' '}
+              in Asterisk (<code className="font-mono text-[#CBD5E1]">rpt_{form.targetNodeNumber || DEFAULT_QX18B_ASL_NODE}.conf</code>)
+              with crossed USRP ports. Once saved, you can pick{' '}
+              <span className="text-[#E6EDF3]">QX-18B USB Speaker-Mic (Node {form.targetNodeNumber || DEFAULT_QX18B_ASL_NODE})</span>{' '}
+              when creating Analog_Bridges, configuring Analog_Reflector, or linking nodes in ASL Connections.
+            </p>
+          </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
@@ -565,40 +594,62 @@ export const Qx18bView: React.FC<Qx18bViewProps> = ({
               />
             </div>
             <div>
-              <label className="block text-[11px] text-[#8B98A5] mb-1">Target ASL Node</label>
-              <input
-                type="text"
-                value={form.targetNodeNumber}
-                onChange={(e) =>
-                  setForm({ ...form, targetNodeNumber: e.target.value.replace(/\D/g, '').slice(0, 7) })
-                }
-                placeholder="e.g. 1001"
-                className="w-full px-3 py-2 rounded-lg bg-[#0B0F14] border border-[#222B38] text-xs font-mono text-[#E6EDF3] focus:outline-none focus:border-[#38BDF8]"
-              />
-            </div>
-            <div>
               <label className="block text-[11px] text-[#8B98A5] mb-1">
-                USRP TX Port (QX18b → Host)
+                USRP TX Port (QX-18B → ASL)
               </label>
               <input
                 type="number"
                 value={form.usrpTxPort}
-                onChange={(e) => setForm({ ...form, usrpTxPort: Number(e.target.value) || 32001 })}
+                onChange={(e) => setForm({ ...form, usrpTxPort: Number(e.target.value) || 34801 })}
                 className="w-full px-3 py-2 rounded-lg bg-[#0B0F14] border border-[#222B38] text-xs font-mono text-[#E6EDF3] tabular-nums focus:outline-none focus:border-[#38BDF8]"
               />
             </div>
-            <div>
+            <div className="sm:col-span-2">
               <label className="block text-[11px] text-[#8B98A5] mb-1">
-                USRP RX Port (Host → QX18b)
+                USRP RX Port (ASL → QX-18B)
               </label>
               <input
                 type="number"
                 value={form.usrpRxPort}
-                onChange={(e) => setForm({ ...form, usrpRxPort: Number(e.target.value) || 34001 })}
+                onChange={(e) => setForm({ ...form, usrpRxPort: Number(e.target.value) || 32801 })}
                 className="w-full px-3 py-2 rounded-lg bg-[#0B0F14] border border-[#222B38] text-xs font-mono text-[#E6EDF3] tabular-nums focus:outline-none focus:border-[#38BDF8]"
               />
             </div>
           </div>
+
+          {/* Optional direct USRP override presets */}
+          {(aslUsrpNodes.filter((n) => !isQx18bManagedNode(n)).length > 0 || bridges.length > 0) && (
+            <div className="space-y-2 bg-[#0B0F14] border border-[#1E2631] rounded-lg p-3">
+              <div className="text-[11px] text-[#8B98A5] font-medium">
+                Advanced: bind directly to another existing USRP endpoint instead of Node{' '}
+                {form.targetNodeNumber || DEFAULT_QX18B_ASL_NODE}:
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {aslUsrpNodes
+                  .filter((n) => !isQx18bManagedNode(n))
+                  .map((n) => (
+                    <button
+                      key={n.id}
+                      type="button"
+                      onClick={() => applyAslNodePreset(n.nodeNumber)}
+                      className="px-2 py-1 rounded bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] font-mono text-[#E6EDF3] cursor-pointer"
+                    >
+                      ASL {n.nodeNumber} (TX {n.usrpRxPort}/RX {n.usrpTxPort})
+                    </button>
+                  ))}
+                {bridges.map((b) => (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() => applyBridgePreset(b.id)}
+                    className="px-2 py-1 rounded bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] font-mono text-[#38BDF8] cursor-pointer"
+                  >
+                    AB-{getBridgeInstanceSlug(b)} (TX {b.usrpRxPort}/RX {b.usrpTxPort})
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* USB Audio & Hardware PTT */}

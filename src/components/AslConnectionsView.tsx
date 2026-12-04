@@ -26,7 +26,7 @@ import type {
   BridgeConfig,
 } from '../types/dvswitch';
 import { authFetch } from '../lib/auth';
-import { getAllStarNodes, getAslNodeFileName } from '../lib/generators';
+import { getAllStarNodes, getAslNodeFileName, isQx18bManagedNode } from '../lib/generators';
 
 interface AslConnectionsViewProps {
   allstar: AllStarConfig;
@@ -773,6 +773,36 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                   {/* Quick Connect Bar */}
                   <div className="mt-3 pt-3 border-t border-[#1E2631] flex flex-wrap items-center gap-2">
                     <span className="text-[11px] text-[#8B98A5]">Link Node {node.nodeNumber} to:</span>
+                    {configuredNodes.filter(
+                      (cn) => cn.nodeNumber.replace(/\D/g, '').trim() !== node.nodeNumber
+                    ).length > 0 && (
+                      <select
+                        value=""
+                        onChange={(e) => {
+                          if (!e.target.value) return;
+                          setTargetInputs((prev) => ({
+                            ...prev,
+                            [node.nodeNumber]: e.target.value,
+                          }));
+                        }}
+                        aria-label={`Quick-pick local node for Node ${node.nodeNumber}`}
+                        className="px-2.5 py-1.5 rounded-md bg-[#0B0F14] border border-[#222B38] text-xs font-mono text-[#CBD5E1] focus:outline-none focus:border-[#38BDF8]"
+                      >
+                        <option value="">Quick-pick local node…</option>
+                        {configuredNodes
+                          .filter((cn) => cn.nodeNumber.replace(/\D/g, '').trim() !== node.nodeNumber)
+                          .sort((a, b) => Number(isQx18bManagedNode(b)) - Number(isQx18bManagedNode(a)))
+                          .map((cn) => {
+                            const num = cn.nodeNumber.replace(/\D/g, '').trim();
+                            return (
+                              <option key={`qp-${node.nodeNumber}-${cn.id}`} value={num}>
+                                {isQx18bManagedNode(cn) ? '★ ' : ''}
+                                {num} — {cn.label || (isQx18bManagedNode(cn) ? 'QX-18B USB Speaker-Mic' : `Node ${num}`)}
+                              </option>
+                            );
+                          })}
+                      </select>
+                    )}
                     <input
                       type="text"
                       value={targetVal}
@@ -782,7 +812,7 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                           [node.nodeNumber]: e.target.value.replace(/\D/g, '').slice(0, 7),
                         }))
                       }
-                      placeholder="Target node (e.g. 2060 or 55553)"
+                      placeholder="Target node (e.g. 1801 or 2060)"
                       className="w-48 px-2.5 py-1.5 rounded-md bg-[#0B0F14] border border-[#222B38] text-xs font-mono text-[#E6EDF3] placeholder:text-[#64748B] focus:outline-none focus:border-[#38BDF8]"
                     />
                     <button
@@ -876,15 +906,31 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
               </div>
 
               <div>
-                <label className="block text-[11px] font-medium text-[#94A3B8] mb-1">
-                  Target ASL Node
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-[11px] font-medium text-[#94A3B8]">
+                    Target ASL Node
+                  </label>
+                  {configuredNodes.some(
+                    (cn) => isQx18bManagedNode(cn) && cn.nodeNumber.trim() !== newLocalNode
+                  ) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const qx = configuredNodes.find((cn) => isQx18bManagedNode(cn));
+                        if (qx) setNewTargetNode(qx.nodeNumber.replace(/\D/g, '').slice(0, 7));
+                      }}
+                      className="text-[10px] font-mono text-[#38BDF8] hover:underline cursor-pointer"
+                    >
+                      Use QX-18B ({configuredNodes.find((cn) => isQx18bManagedNode(cn))?.nodeNumber})
+                    </button>
+                  )}
+                </div>
                 <input
                   type="text"
                   required
                   value={newTargetNode}
                   onChange={(e) => setNewTargetNode(e.target.value.replace(/\D/g, '').slice(0, 7))}
-                  placeholder="e.g. 2060"
+                  placeholder="e.g. 2060 or 1801"
                   className="w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#E6EDF3] placeholder:text-[#64748B] focus:border-[#38BDF8] focus:outline-none"
                 />
               </div>

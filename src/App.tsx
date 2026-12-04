@@ -1070,9 +1070,20 @@ export default function App() {
       showNotice(body.error ?? 'Failed to save QX18b configuration');
       return;
     }
-    const updated = (await res.json()) as Qx18bConfig;
-    setSnapshot((prev) => (prev ? { ...prev, qx18b: updated } : prev));
-    showNotice(`Saved QX18b USRP client (target ${updated.usrpHost}:${updated.usrpTxPort})`);
+    const updated = (await res.json()) as Qx18bConfig & { allstar?: AllStarConfig };
+    const { allstar: updatedAllstar, ...qxConfig } = updated;
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            qx18b: qxConfig,
+            ...(updatedAllstar ? { allstar: updatedAllstar } : {}),
+          }
+        : prev
+    );
+    showNotice(
+      `Saved QX-18B config (ASL Node ${qxConfig.targetNodeNumber} · ${qxConfig.usrpHost}:${qxConfig.usrpTxPort}/${qxConfig.usrpRxPort})`
+    );
   };
 
   const handleDeployQx18b = async (): Promise<DeployConfigResult | null> => {

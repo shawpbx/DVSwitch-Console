@@ -52,6 +52,7 @@ import {
   getYsfGatewayUnitName,
   getYsfStartupReflector,
   isLocalAslBridge,
+  isQx18bManagedNode,
   pickRandomBridgeFrequencyHz,
   resolveBridgeFrequencies,
   suggestNextPrivateAslNode,
@@ -504,10 +505,11 @@ export function AnalogBridgeView({
     [bridges]
   );
 
-  // Existing unassigned temporary/private ASL nodes (1001-1999, e.g. default node 1999)
+  // Existing unassigned temporary/private ASL nodes (1001-1999, e.g. default node 1999), excluding QX-18B's dedicated node
   const unassignedTemporaryAslNodes = useMemo(
     () =>
       localAslNodes.filter((n) => {
+        if (isQx18bManagedNode(n)) return false;
         const clean = n.nodeNumber.replace(/\D/g, '').trim();
         const val = Number(clean);
         return (
@@ -1054,11 +1056,17 @@ export function AnalogBridgeView({
         cleanCreateNode &&
         unassignedTemporaryAslNodes.some((n) => n.nodeNumber.trim() === cleanCreateNode)
     );
+    const qx18bTargets = localAslNodes.filter((n) => {
+      const clean = n.nodeNumber.replace(/\D/g, '').trim();
+      return isQx18bManagedNode(n) && clean !== '' && clean !== cleanCreateNode;
+    });
     const localPublicTargets = localAslNodes.filter((n) => {
+      if (isQx18bManagedNode(n)) return false;
       const clean = n.nodeNumber.replace(/\D/g, '').trim();
       return clean !== '' && Number(clean) >= 2000 && clean !== cleanCreateNode;
     });
     const localPrivateTargets = localAslNodes.filter((n) => {
+      if (isQx18bManagedNode(n)) return false;
       const clean = n.nodeNumber.replace(/\D/g, '').trim();
       const val = Number(clean);
       return clean !== '' && val > 0 && val < 2000 && clean !== cleanCreateNode;
@@ -1234,6 +1242,18 @@ export function AnalogBridgeView({
                       className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                     >
                       <option value="">None (Standalone — do not auto-connect)</option>
+                      {qx18bTargets.length > 0 && (
+                        <optgroup label="QX-18B USB Speaker-Mic">
+                          {qx18bTargets.map((n) => {
+                            const num = n.nodeNumber.replace(/\D/g, '').trim();
+                            return (
+                              <option key={`qx-${n.id}`} value={num}>
+                                {num} — {n.label?.trim() || 'QX-18B USB Speaker-Mic'}
+                              </option>
+                            );
+                          })}
+                        </optgroup>
+                      )}
                       {localPublicTargets.length > 0 && (
                         <optgroup label="Local Public ASL3 Nodes (2000+)">
                           {localPublicTargets.map((n) => {

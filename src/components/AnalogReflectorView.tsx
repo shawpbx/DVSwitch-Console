@@ -24,7 +24,7 @@ import type {
   HostEnvironment,
   StationIdentity,
 } from '../types/dvswitch';
-import { getAllStarNodes } from '../lib/generators';
+import { getAllStarNodes, isQx18bManagedNode } from '../lib/generators';
 
 interface AnalogReflectorViewProps {
   host: HostEnvironment;
@@ -138,10 +138,12 @@ export function AnalogReflectorView({
     setCustomModeInput('');
   };
 
-  const handleAddAslFromLocal = () => {
-    const picked =
-      localAslNodes.find((n) => n.id === selectedLocalAslId) ?? localAslNodes[0];
-    if (!picked) return;
+  const qx18bAslNode = useMemo(
+    () => localAslNodes.find((n) => isQx18bManagedNode(n)),
+    [localAslNodes]
+  );
+
+  const addAslNodeEntry = (picked: (typeof localAslNodes)[number]) => {
     const nodeNum = picked.nodeNumber.trim() || '1999';
     const existingIdx = draft.aslBridges.findIndex((b) => b.node.trim() === nodeNum);
     const nextEntry: AnalogReflectorAslBridge = {
@@ -161,6 +163,13 @@ export function AnalogReflectorView({
     } else {
       updateDraft({ aslBridges: [...draft.aslBridges, nextEntry] });
     }
+  };
+
+  const handleAddAslFromLocal = () => {
+    const picked =
+      localAslNodes.find((n) => n.id === selectedLocalAslId) ?? localAslNodes[0];
+    if (!picked) return;
+    addAslNodeEntry(picked);
   };
 
   const handleAddBlankAsl = () => {
@@ -803,7 +812,8 @@ export function AnalogReflectorView({
               >
                 {localAslNodes.map((n, idx) => (
                   <option key={n.id} value={n.id}>
-                    Node {n.nodeNumber || String(1999 + idx)} ({n.usrpTxPort ?? 34001}/{n.usrpRxPort ?? 32001})
+                    Node {n.nodeNumber || String(1999 + idx)}
+                    {n.label ? ` — ${n.label}` : ''} ({n.usrpTxPort ?? 34001}/{n.usrpRxPort ?? 32001})
                   </option>
                 ))}
               </select>
@@ -815,6 +825,19 @@ export function AnalogReflectorView({
                 <Plus className="h-3.5 w-3.5" />
                 <span>Add Local ASL3 Node</span>
               </button>
+              {qx18bAslNode &&
+                !draft.aslBridges.some(
+                  (b) => b.node.trim() === qx18bAslNode.nodeNumber.trim()
+                ) && (
+                  <button
+                    type="button"
+                    onClick={() => addAslNodeEntry(qx18bAslNode)}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#1E3A5F] bg-[#0F1E30] px-3 py-1.5 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8] whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Add QX-18B (Node {qx18bAslNode.nodeNumber})</span>
+                  </button>
+                )}
               <button
                 type="button"
                 onClick={handleAddBlankAsl}

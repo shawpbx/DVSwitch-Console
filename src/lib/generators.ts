@@ -4390,15 +4390,26 @@ export function buildSa818CliArgs(config: Sa818Config): Sa818CliPlan {
 // QX18b (Python USRP Client / pyUC) Configuration & Runtime Generators
 // ============================================================================
 
+export const DEFAULT_QX18B_ASL_NODE = '1801';
+export const QX18B_MANAGED_NODE_ID = 'asl-node-qx18b';
+export const QX18B_MANAGED_BRIDGE_ID = 'qx18b-usrp';
+
+export function isQx18bManagedNode(
+  node: Pick<AllStarNodeConfig, 'id' | 'managedByBridgeId'> | null | undefined
+): boolean {
+  if (!node) return false;
+  return node.id === QX18B_MANAGED_NODE_ID || node.managedByBridgeId === QX18B_MANAGED_BRIDGE_ID;
+}
+
 export const DEFAULT_QX18B_CONFIG: Qx18bConfig = {
   enabled: false,
   enableAtBoot: false,
   targetType: 'asl-usrp',
-  targetNodeNumber: '1001',
+  targetNodeNumber: DEFAULT_QX18B_ASL_NODE,
   targetBridgeId: '',
   usrpHost: '127.0.0.1',
-  usrpTxPort: 34001,
-  usrpRxPort: 32001,
+  usrpTxPort: 34801,
+  usrpRxPort: 32801,
   callsign: 'N0CALL',
   dmrId: '1234567',
   alsaInputDevice: 'default',
