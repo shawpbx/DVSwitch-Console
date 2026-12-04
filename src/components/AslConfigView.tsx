@@ -1028,8 +1028,8 @@ export function AslConfigView({
           </div>
         </div>
 
-        {/* Global Asterisk Host Settings (iax.conf & manager.conf) */}
-        <div className="grid grid-cols-1 gap-4 border-b border-[#222B38] bg-[#0E131A] px-5 py-3.5 md:grid-cols-2">
+        {/* Global Asterisk Host Settings (iax.conf, rpt.conf [general], & manager.conf) */}
+        <div className="grid grid-cols-1 gap-4 border-b border-[#222B38] bg-[#0E131A] px-5 py-3.5 md:grid-cols-3">
           <div>
             <label
               htmlFor="asl-global-iax-port"
@@ -1052,9 +1052,39 @@ export function AslConfigView({
                 className="w-28 rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
               />
               <span className="text-[11px] text-[#94A3B8]">
-                UDP port shared by all AllStarLink 3 nodes on this host
+                Shared IAX2 UDP port
               </span>
             </div>
+          </div>
+
+          <div>
+            <label
+              htmlFor="asl-node-lookup-method"
+              className="block text-xs font-medium text-[#CBD5E1]"
+            >
+              <span className="font-mono text-[#38BDF8]">node_lookup_method</span> (
+              <span className="font-mono text-[#94A3B8]">rpt.conf [general]</span>)
+            </label>
+            <select
+              id="asl-node-lookup-method"
+              value={draft.nodeLookupMethod ?? 'both'}
+              onChange={(e) => {
+                const val = e.target.value;
+                const next = val === 'dns' || val === 'both' || val === 'file' ? val : 'both';
+                setSavedFeedback(false);
+                setSaveError(null);
+                setDraft({ ...draft, nodeLookupMethod: next });
+              }}
+              className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+            >
+              <option value="both">both — DNS + local rpt_extnodes file</option>
+              <option value="dns">dns — AllStarLink DNS lookup only</option>
+              <option value="file">file — local rpt_extnodes file only</option>
+            </select>
+            <p className="mt-1 text-[11px] text-[#94A3B8]">
+              Written under <span className="font-mono text-[#CBD5E1]">[general]</span> in{' '}
+              <span className="font-mono text-[#CBD5E1]">/etc/asterisk/rpt.conf</span>.
+            </p>
           </div>
 
           <div>

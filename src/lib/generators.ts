@@ -10,6 +10,7 @@ import type {
   AnalogReflectorAbBridge,
   AnalogReflectorAslBridge,
   AnalogReflectorConfig,
+  AslNodeLookupMethod,
   AslRxChannelType,
   BridgeConfig,
   InstallerOptions,
@@ -2065,6 +2066,62 @@ export function removeNodesFromRptConf(
   return cleaned;
 }
 
+export function sanitizeAslNodeLookupMethod(
+  raw: unknown,
+  fallback: AslNodeLookupMethod = 'dns'
+): AslNodeLookupMethod {
+  if (raw === 'dns' || raw === 'both' || raw === 'file') return raw;
+  return fallback;
+}
+
+export function patchRptConfNodeLookupMethod(
+  existingRptConf: string,
+  method: AslNodeLookupMethod
+): string {
+  const safeMethod = sanitizeAslNodeLookupMethod(method, 'dns');
+  const lines = existingRptConf.split(/\r?\n/);
+  const out: string[] = [];
+  let inGeneral = false;
+  let seenGeneral = false;
+  let replacedInGeneral = false;
+
+  for (const line of lines) {
+    const sectionMatch = line.match(/^\s*\[([^\]]+)\]/);
+    if (sectionMatch) {
+      if (inGeneral && !replacedInGeneral) {
+        out.push(`node_lookup_method = ${safeMethod}`);
+        replacedInGeneral = true;
+      }
+      const secName = sectionMatch[1].trim().toLowerCase();
+      inGeneral = secName === 'general';
+      if (inGeneral) seenGeneral = true;
+      out.push(line);
+      continue;
+    }
+
+    if (inGeneral && /^\s*;?\s*node_lookup_method\s*=/i.test(line)) {
+      if (!replacedInGeneral) {
+        out.push(`node_lookup_method = ${safeMethod}`);
+        replacedInGeneral = true;
+      }
+      continue;
+    }
+
+    out.push(line);
+  }
+
+  if (inGeneral && !replacedInGeneral) {
+    out.push(`node_lookup_method = ${safeMethod}`);
+    replacedInGeneral = true;
+  }
+
+  if (!seenGeneral) {
+    return `[general]\nnode_lookup_method = ${safeMethod}\n\n${out.join('\n').replace(/^\n+/, '')}`;
+  }
+
+  return `${out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd()}\n`;
+}
+
 export function generateAslNodeRptConf(
   station: StationIdentity,
   allstar: AllStarConfig,
@@ -2510,6 +2567,8 @@ export function generateDebian13InstallerScript(
   const webGuiUnit = generateWebGuiServiceUnit(options);
 
   const installAsl3 = Boolean(options.installLocalAllStarLink);
+  const installAsl3UpdateNodelist = Boolean(installAsl3 && options.installAsl3UpdateNodelist);
+  const aslNodeLookupMethod = sanitizeAslNodeLookupMethod(options.aslNodeLookupMethod, 'dns');
   const installAllmon = false;
   const installP25Reflector = Boolean(options.installP25Reflector);
   const installYsfReflector = Boolean(options.installYsfReflector);
@@ -2783,13 +2842,18 @@ apt-get install -y --no-install-recommends stfu 2>/dev/null || echo "[INFO] Opti
 ${
   installAsl3
     ? `
-echo "    Installing local AllStarLink 3 service (asl3${installAllmon ? ' + allmon3' : ''})..."
-apt-get install -y -o Dpkg::Options::="--force-confmiss" -o Dpkg::Options::="--force-confold" asl3${installAllmon ? ' allmon3' : ''}
+echo "    Installing local AllStarLink 3 service (asl3${installAsl3UpdateNodelist ? ' + asl3-update-nodelist' : ''}${installAllmon ? ' + allmon3' : ''})..."
+apt-get install -y -o Dpkg::Options::="--force-confmiss" -o Dpkg::Options::="--force-confold" asl3${installAsl3UpdateNodelist ? ' asl3-update-nodelist' : ''}${installAllmon ? ' allmon3' : ''}
 if [[ ! -f /etc/asterisk/asterisk.conf || ! -f /etc/asterisk/rpt.conf || ! -f /etc/asterisk/extensions.conf ]]; then
   echo "    Restoring missing /etc/asterisk/*.conf files via asl3-asterisk-config..."
   apt-get install -y --reinstall -o Dpkg::Options::="--force-confmiss" -o Dpkg::Options::="--force-confold" asl3-asterisk-config asl3-asterisk asl3-asterisk-modules
 fi
+${
+  installAsl3UpdateNodelist
+    ? `systemctl enable --now asl3-update-nodelist.timer 2>/dev/null || true
 `
+    : ''
+}`
     : ''
 }${
   installYsfReflector
@@ -2953,27 +3017,62 @@ EOF
 
 if [[ -f /etc/asterisk/rpt.conf ]]; then
   cp -n /etc/asterisk/rpt.conf /etc/asterisk/rpt.conf.dvswitch.bak || true
+  NODE_LOOKUP_METHOD="\${NODE_LOOKUP_METHOD:-${aslNodeLookupMethod}}"
+  if [[ -t 0 && -z "\${DEBIAN_FRONTEND_NONINTERACTIVE:-}" ]]; then
+    read -r -p "Select node_lookup_method for /etc/asterisk/rpt.conf [general] (dns/both/file) [\${NODE_LOOKUP_METHOD}]: " _lookup_choice || true
+    _lookup_choice="$(printf '%s' "\${_lookup_choice:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    case "\${_lookup_choice}" in
+      dns|both|file) NODE_LOOKUP_METHOD="\${_lookup_choice}" ;;
+    esac
+  fi
+  export NODE_LOOKUP_METHOD
   python3 - << 'PYEOF'
-import pathlib, re
+import os, pathlib, re
 p = pathlib.Path('/etc/asterisk/rpt.conf')
+method = os.environ.get('NODE_LOOKUP_METHOD', '${aslNodeLookupMethod}').strip().lower()
+if method not in ('dns', 'both', 'file'):
+    method = '${aslNodeLookupMethod}'
 lines = p.read_text().splitlines()
 out, skipping = [], False
+in_general, seen_general, replaced_lookup = False, False, False
 for line in lines:
     m = re.match(r'^\\s*\\[([^\\]]+)\\]', line)
     if m:
-        skipping = (m.group(1).strip() == '1999')
+        if in_general and not replaced_lookup:
+            out.append(f'node_lookup_method = {method}')
+            replaced_lookup = True
+        sec = m.group(1).strip()
+        in_general = (sec.lower() == 'general')
+        if in_general:
+            seen_general = True
+        skipping = (sec == '1999')
         if skipping:
             continue
     elif re.match(r'^\\s*#(?:try)?include\\b', line, re.I):
+        if in_general and not replaced_lookup:
+            out.append(f'node_lookup_method = {method}')
+            replaced_lookup = True
+        in_general = False
         skipping = False
-    if not skipping:
-        out.append(line)
-text = re.sub(r'\\n{3,}', '\\n\\n', '\\n'.join(out))
+    if skipping:
+        continue
+    if in_general and re.match(r'^\\s*;?\\s*node_lookup_method\\s*=', line, re.I):
+        if not replaced_lookup:
+            out.append(f'node_lookup_method = {method}')
+            replaced_lookup = True
+        continue
+    out.append(line)
+if in_general and not replaced_lookup:
+    out.append(f'node_lookup_method = {method}')
+text = '\\n'.join(out)
+if not seen_general:
+    text = f'[general]\\nnode_lookup_method = {method}\\n\\n' + text.lstrip('\\n')
+text = re.sub(r'\\n{3,}', '\\n\\n', text)
 if not re.search(r'^#tryinclude\\s+rpt\\.d/\\*\\.conf', text, re.M):
     text = text.rstrip() + '\\n\\n#tryinclude rpt.d/*.conf\\n'
 p.write_text(text)
 PYEOF
-  echo "    Cleaned default [1999] stanza from /etc/asterisk/rpt.conf and ensured #tryinclude rpt.d/*.conf"
+  echo "    Cleaned default [1999] stanza, set [general] node_lookup_method = \${NODE_LOOKUP_METHOD}, and ensured #tryinclude rpt.d/*.conf in /etc/asterisk/rpt.conf"
 fi
 
 if [[ -f /etc/asterisk/modules.conf ]]; then

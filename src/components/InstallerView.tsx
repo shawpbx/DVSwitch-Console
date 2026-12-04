@@ -18,6 +18,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {
+  AslNodeLookupMethod,
   BridgeConfig,
   DebianArch,
   DeployConfigResult,
@@ -976,7 +977,108 @@ export function InstallerView({
             </div>
 
             {options.installLocalAllStarLink && (
-              <div className="space-y-3 border-t border-[#1E2734] pt-3 pl-7">
+              <div className="space-y-4 border-t border-[#1E2734] pt-3.5 pl-7">
+                {/* asl3-update-nodelist package checklist item */}
+                <div>
+                  <label className="flex items-start gap-3 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(options.installAsl3UpdateNodelist)}
+                      onChange={(e) =>
+                        void onUpdateOptions({ installAsl3UpdateNodelist: e.target.checked })
+                      }
+                      className="mt-0.5 h-4 w-4 accent-[#0284C7]"
+                    />
+                    <div className="min-w-0 flex-1 text-xs">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span className="font-medium text-[#EEF2F6]">
+                          Install ASL3 Node List Updater (<span className="font-mono text-[#38BDF8]">asl3-update-nodelist</span>)
+                        </span>
+                        <span className="font-mono text-[11px] text-[#64748B]">
+                          sudo apt install asl3-update-nodelist
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[#94A3B8]">
+                        Installs <span className="font-mono text-[#CBD5E1]">asl3-update-nodelist</span> to maintain{' '}
+                        <span className="font-mono text-[#CBD5E1]">/var/lib/asterisk/rpt_extnodes</span> for local file / hybrid node lookups and node descriptions.
+                      </p>
+                    </div>
+                  </label>
+                  <div className="pl-7">
+                    {renderSingleServiceActions(
+                      'asl3-update-nodelist',
+                      Boolean(options.installAsl3UpdateNodelist)
+                    )}
+                  </div>
+                </div>
+
+                {/* node_lookup_method prompt for /etc/asterisk/rpt.conf [general] */}
+                <div className="rounded-md border border-[#1E2734] bg-[#0B0F14]/80 p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-xs font-medium text-[#EEF2F6]">
+                      Preferred <span className="font-mono text-[#38BDF8]">node_lookup_method</span> in{' '}
+                      <span className="font-mono text-[#CBD5E1]">/etc/asterisk/rpt.conf</span>{' '}
+                      <span className="font-mono text-[#94A3B8]">[general]</span>
+                    </label>
+                    <span className="font-mono text-[11px] text-[#38BDF8]">
+                      node_lookup_method = {options.aslNodeLookupMethod ?? 'both'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {(
+                      [
+                        {
+                          value: 'both' as AslNodeLookupMethod,
+                          title: 'both',
+                          subtitle: 'DNS primary + local rpt_extnodes fallback',
+                        },
+                        {
+                          value: 'dns' as AslNodeLookupMethod,
+                          title: 'dns',
+                          subtitle: 'Live AllStarLink DNS lookup only (ASL3 default)',
+                        },
+                        {
+                          value: 'file' as AslNodeLookupMethod,
+                          title: 'file',
+                          subtitle: 'Local rpt_extnodes file lookup only',
+                        },
+                      ]
+                    ).map((item) => {
+                      const active = (options.aslNodeLookupMethod ?? 'both') === item.value;
+                      return (
+                        <button
+                          key={item.value}
+                          type="button"
+                          onClick={() =>
+                            void onUpdateOptions({ aslNodeLookupMethod: item.value })
+                          }
+                          className={`text-left rounded-md border px-3 py-2 transition-colors cursor-pointer ${
+                            active
+                              ? 'border-[#38BDF8] bg-[#0C2438]/70 text-[#EEF2F6]'
+                              : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:border-[#334155] hover:text-[#EEF2F6]'
+                          }`}
+                        >
+                          <div className="font-mono text-xs font-semibold text-[#EEF2F6]">
+                            {item.title}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-[#94A3B8] leading-snug">
+                            {item.subtitle}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {(options.aslNodeLookupMethod === 'both' ||
+                    options.aslNodeLookupMethod === 'file') &&
+                    !options.installAsl3UpdateNodelist && (
+                      <p className="text-[11px] text-[#FBBF24]">
+                        Note: Selecting <span className="font-mono">{options.aslNodeLookupMethod}</span> uses{' '}
+                        <span className="font-mono">/var/lib/asterisk/rpt_extnodes</span> — enable{' '}
+                        <span className="font-mono">asl3-update-nodelist</span> above so the file stays updated automatically.
+                      </p>
+                    )}
+                </div>
+
                 <div>
                   <label htmlFor="asl-iax-port" className="block text-xs text-[#94A3B8]">
                     AllStarLink IAX2 UDP Port (1–65535)

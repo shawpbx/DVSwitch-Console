@@ -24,6 +24,7 @@ Default WebGUI port: **`8081`**
 - **Debian Installer Components**: Select **SSH server** and **standard system utilities** during Debian 13 installation
 - **Privileges**: `root` or `sudo` access (required for APT installation, writing `/opt/*`, `/etc/asterisk/rpt.d/*`, `/var/lib/mmdvm/*`, and managing `systemd` units)
 - **Runtime**: Node.js 20+, npm, and Python 3
+- **Raspberry Pi 4 / Pi 5 Hardware Guide**: See [RASPBERRY_PI_REQUIREMENTS.md](./RASPBERRY_PI_REQUIREMENTS.md) for recommended CPU, RAM, swap, storage, and 64-bit OS setup.
 
 ---
 

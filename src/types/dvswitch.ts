@@ -167,6 +167,8 @@ export interface DeployConfigResult {
   warnings: string[];
 }
 
+export type AslNodeLookupMethod = 'dns' | 'both' | 'file';
+
 export interface InstallerOptions {
   architecture: DebianArch;
   installMmdvmBridge: boolean;
@@ -179,6 +181,8 @@ export interface InstallerOptions {
   installYsfReflector?: boolean;
   installAnalogReflector: boolean;
   installLocalAllStarLink: boolean;
+  installAsl3UpdateNodelist?: boolean;
+  aslNodeLookupMethod?: AslNodeLookupMethod;
   installAllmon3: boolean;
   aslIaxPort: number;
   installWebGuiService: boolean;
@@ -525,6 +529,7 @@ export interface AllStarConfig {
   registrationServer: string;
   enableHttpRegistration: boolean;
   iaxPort: number;
+  nodeLookupMethod?: AslNodeLookupMethod;
   managerAdminSecret?: string;
   rxChannel: AslRxChannelType;
   usrpTxPort?: number;

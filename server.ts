@@ -160,11 +160,13 @@ import {
   patchAsteriskModulesConfForEchoLink,
   patchIaxBindPort,
   patchManagerAdminSecret,
+  patchRptConfNodeLookupMethod,
   patchYsfGatewayIniCallsign,
   removeLocalNodesFromRptConf,
   removeNodesFromRptConf,
   SA818_CTCSS_TONES,
   SA818_DCS_CODES,
+  sanitizeAslNodeLookupMethod,
   sanitizeManagerSecret,
   suggestNextPrivateAslNode,
   upsertRptConfLocalNodes,
@@ -1318,6 +1320,8 @@ function createInitialState(): {
       installYsfReflector: false,
       installAnalogReflector: false,
       installLocalAllStarLink: true,
+      installAsl3UpdateNodelist: true,
+      aslNodeLookupMethod: 'both',
       installAllmon3: false,
       aslIaxPort: 4569,
       installWebGuiService: true,
@@ -3592,12 +3596,17 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
             ...(allLocalNodeNums.includes('1999') ? [] : ['1999']),
           ])
         );
-        const updatedRpt = upsertRptConfLocalNodes(
+        const withLocalNodes = upsertRptConfLocalNodes(
           cleanedRpt,
           allLocalNodeNums,
           nodesToRemoveFromLocalMap,
           state.allstar.iaxPort
         );
+        const lookupMethod = sanitizeAslNodeLookupMethod(
+          state.allstar.nodeLookupMethod ?? state.installer.aslNodeLookupMethod,
+          'dns'
+        );
+        const updatedRpt = patchRptConfNodeLookupMethod(withLocalNodes, lookupMethod);
         if (updatedRpt !== currentRpt) {
           writeFileSafe('/etc/asterisk/rpt.conf', updatedRpt);
         }
@@ -4546,12 +4555,17 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
               ...(allLocalNodeNums.includes('1999') ? [] : ['1999']),
             ])
           );
-          const updatedRpt = upsertRptConfLocalNodes(
+          const withLocalNodes = upsertRptConfLocalNodes(
             cleanedRpt,
             allLocalNodeNums,
             nodesToRemoveFromLocalMap,
             state.allstar.iaxPort
           );
+          const lookupMethod = sanitizeAslNodeLookupMethod(
+            state.allstar.nodeLookupMethod ?? state.installer.aslNodeLookupMethod,
+            'dns'
+          );
+          const updatedRpt = patchRptConfNodeLookupMethod(withLocalNodes, lookupMethod);
           if (updatedRpt !== currentRpt) {
             writeFileSafe('/etc/asterisk/rpt.conf', updatedRpt);
           }
@@ -6482,6 +6496,13 @@ async function startServer() {
       registrationServer: primary.registrationServer,
       enableHttpRegistration: primary.enableHttpRegistration,
       iaxPort: validIaxPort,
+      nodeLookupMethod: sanitizeAslNodeLookupMethod(
+        patch.nodeLookupMethod,
+        sanitizeAslNodeLookupMethod(
+          state.allstar.nodeLookupMethod ?? state.installer.aslNodeLookupMethod,
+          'dns'
+        )
+      ),
       managerAdminSecret: nextManagerSecret,
       rxChannel: primary.rxChannel,
       usrpTxPort: primary.usrpTxPort,
@@ -6676,6 +6697,10 @@ async function startServer() {
       'INFO',
       `Saved ASL3 configuration (${sanitizedNodes.length} node(s): ${sanitizedNodes.map((n) => n.nodeNumber).join(', ')}${removedNodeNumbers.length > 0 ? `; removed ${removedNodeNumbers.join(', ')} from rpt.conf` : ''}, IAX2 UDP ${state.allstar.iaxPort}, AMI [admin] secret updated, EchoLink ${state.allstar.echolink.enabled ? state.allstar.echolink.callsign : 'disabled'})`
     );
+    state.installer = {
+      ...state.installer,
+      aslNodeLookupMethod: state.allstar.nodeLookupMethod ?? state.installer.aslNodeLookupMethod ?? 'dns',
+    };
     persistState();
     res.json(state.allstar);
   });
@@ -12107,6 +12132,14 @@ async function startServer() {
       patch.webGuiTlsCertPath !== undefined ||
       patch.webGuiTlsKeyPath !== undefined;
 
+    const nextLookupMethod =
+      patch.aslNodeLookupMethod !== undefined
+        ? sanitizeAslNodeLookupMethod(patch.aslNodeLookupMethod, 'dns')
+        : sanitizeAslNodeLookupMethod(
+            state.installer.aslNodeLookupMethod ?? state.allstar.nodeLookupMethod,
+            'dns'
+          );
+
     state.installer = {
       ...state.installer,
       ...patch,
@@ -12123,10 +12156,41 @@ async function startServer() {
           ? patch.webGuiRedirectHttpToHttps
           : Boolean(state.installer.webGuiRedirectHttpToHttps),
       aslIaxPort: validIaxPort,
+      installAsl3UpdateNodelist:
+        typeof patch.installAsl3UpdateNodelist === 'boolean'
+          ? patch.installAsl3UpdateNodelist
+          : Boolean(state.installer.installAsl3UpdateNodelist),
+      aslNodeLookupMethod: nextLookupMethod,
       initialInstallCompleted: state.installer.initialInstallCompleted,
+    };
+    state.allstar = {
+      ...state.allstar,
+      nodeLookupMethod: nextLookupMethod,
     };
     syncAnalogBridgeServices();
     persistState();
+
+    // If node_lookup_method changed on a live Debian host with rpt.conf present, apply it immediately
+    if (
+      patch.aslNodeLookupMethod !== undefined &&
+      hostEnv.mode === 'live-debian' &&
+      fs.existsSync('/etc/asterisk/rpt.conf')
+    ) {
+      try {
+        const currentRpt = fs.readFileSync('/etc/asterisk/rpt.conf', 'utf8');
+        const patchedRpt = patchRptConfNodeLookupMethod(currentRpt, nextLookupMethod);
+        if (patchedRpt !== currentRpt) {
+          fs.writeFileSync('/etc/asterisk/rpt.conf', patchedRpt, 'utf8');
+          appendLog(
+            'asterisk.service',
+            'INFO',
+            `Updated [general] node_lookup_method = ${nextLookupMethod} in /etc/asterisk/rpt.conf`
+          );
+        }
+      } catch {
+        // Non-fatal if rpt.conf is read-only
+      }
+    }
 
     // Live-apply HTTPS listener changes when running in production / Debian host
     if (tlsSettingsChanged && (process.env.NODE_ENV === 'production' || hostEnv.mode === 'live-debian')) {
@@ -12171,6 +12235,7 @@ async function startServer() {
     { key: 'ysfreflector', optionKey: 'installYsfReflector', label: 'YSFReflector (nostar/DVReflectors)', pkg: 'DVReflectors', unit: 'ysfreflector.service', kind: 'source' },
     { key: 'analog-reflector', optionKey: 'installAnalogReflector', label: 'Analog_Reflector', pkg: 'analog-reflector', unit: 'analog_reflector.service', kind: 'apt' },
     { key: 'asl3', optionKey: 'installLocalAllStarLink', label: 'AllStarLink 3 (Asterisk)', pkg: 'asl3', unit: 'asterisk.service', kind: 'apt' },
+    { key: 'asl3-update-nodelist', optionKey: 'installAsl3UpdateNodelist', label: 'ASL3 Update Nodelist', pkg: 'asl3-update-nodelist', unit: 'asl3-update-nodelist.timer', kind: 'apt' },
   ];
 
   const MANAGED_COMPONENT_MAP = new Map(MANAGED_COMPONENTS.map((c) => [c.key, c]));
@@ -12646,6 +12711,36 @@ WantedBy=multi-user.target
         }
       }
       await runLoggedCommand('chown', ['-R', 'asterisk:asterisk', '/etc/asterisk'], pushLog);
+    } else if (comp.key === 'asl3-update-nodelist' && action === 'install') {
+      // Ensure AllStarLink APT repo is registered if asl3-update-nodelist is not yet in the APT cache
+      const hasPkgInCache = await runLoggedCommand('apt-cache', ['show', 'asl3-update-nodelist'], () => {});
+      if (hasPkgInCache !== 0) {
+        pushLog('AllStarLink 3 APT repository not detected; installing asl-apt-repos package...');
+        const tmpDeb = '/tmp/asl-apt-repos.deb';
+        let dlCode = await runLoggedCommand(
+          'curl',
+          ['-fsSL', 'https://repo.allstarlink.org/public/asl-apt-repos.deb13_all.deb', '-o', tmpDeb],
+          pushLog
+        );
+        if (dlCode !== 0) {
+          dlCode = await runLoggedCommand(
+            'curl',
+            ['-fsSL', 'https://repo.allstarlink.org/public/asl-apt-repos.deb12_all.deb', '-o', tmpDeb],
+            pushLog
+          );
+        }
+        if (dlCode === 0) {
+          await runLoggedCommand('dpkg', ['-i', tmpDeb], pushLog);
+          try {
+            fs.unlinkSync(tmpDeb);
+          } catch {
+            // Non-fatal
+          }
+          await runLoggedCommand('apt-get', ['update', '--allow-releaseinfo-change', '-qq'], pushLog);
+        }
+      }
+      code = await runLoggedCommand('apt-get', ['install', '-y', 'asl3-update-nodelist'], pushLog);
+      if (code !== 0) return code;
     } else {
       const aptArgs =
         action === 'upgrade'
@@ -12927,6 +13022,8 @@ WantedBy=multi-user.target
     // Workbench / Preview dry-run execution: writes real generated script + all multi-instance INI configs locally
     const enabledBridges = state.bridges.filter((b) => b.enabled);
     const installAsl3 = Boolean(state.installer.installLocalAllStarLink);
+    const installAsl3UpdateNodelist = Boolean(installAsl3 && state.installer.installAsl3UpdateNodelist);
+    const aslLookupMethod = sanitizeAslNodeLookupMethod(state.installer.aslNodeLookupMethod, 'dns');
     const installAllmon = false;
     const aslIaxPort = state.installer.aslIaxPort || 4569;
 
@@ -12957,7 +13054,7 @@ WantedBy=multi-user.target
       {
         step: `Step 4/7: Staging DVSwitch${installAsl3 ? ' & AllStarLink 3' : ''} packages`,
         lines: [
-          `==> Step 4/7: Packages queued: mmdvm-bridge, analog-bridge${state.installer.installMd380Emu ? ', md380-emu' : ''}${state.installer.installYsfGateway ? ', ysfgateway' : ''}${state.installer.installP25Gateway ? ', p25gateway' : ''}${state.installer.installNxdnGateway ? ', nxdngateway' : ''}${state.installer.installP25Reflector ? ', p25reflector' : ''}${state.installer.installYsfReflector ? ', YSFReflector (nostar/DVReflectors source build)' : ''}${installAsl3 ? `, asl3${installAllmon ? ', allmon3' : ''}` : ''}`,
+          `==> Step 4/7: Packages queued: mmdvm-bridge, analog-bridge${state.installer.installMd380Emu ? ', md380-emu' : ''}${state.installer.installYsfGateway ? ', ysfgateway' : ''}${state.installer.installP25Gateway ? ', p25gateway' : ''}${state.installer.installNxdnGateway ? ', nxdngateway' : ''}${state.installer.installP25Reflector ? ', p25reflector' : ''}${state.installer.installYsfReflector ? ', YSFReflector (nostar/DVReflectors source build)' : ''}${installAsl3 ? `, asl3${installAsl3UpdateNodelist ? ', asl3-update-nodelist' : ''}${installAllmon ? ', allmon3' : ''}` : ''}`,
         ],
       },
       {
@@ -12968,7 +13065,7 @@ WantedBy=multi-user.target
             (b) =>
               `    Wrote ${getMmdvmBridgeFileName(b)}, ${getDvswitchInstanceFileName(b)}, and ${getAnalogBridgeFileName(b)} -> ${isLocalAslBridge(b) ? 'Local ASL3' : `Remote ${b.usrpHost}`} Node ${b.aslNodeNumber ?? '1999'} (${b.usrpTxPort}/${b.usrpRxPort})`
           ),
-          `    Wrote MMDVM_Bridge.ini, DVSwitch.ini, mmdvm_bridge@.service, analog_bridge@.service${installAsl3 ? ', and dvswitch-usrp.conf' : ''}`,
+          `    Wrote MMDVM_Bridge.ini, DVSwitch.ini, mmdvm_bridge@.service, analog_bridge@.service${installAsl3 ? `, dvswitch-usrp.conf, and /etc/asterisk/rpt.conf [general] node_lookup_method = ${aslLookupMethod}` : ''}`,
         ],
       },
       {
