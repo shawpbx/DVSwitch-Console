@@ -1801,20 +1801,37 @@ function refreshHostEnv(): HostEnvironment {
   return hostEnv;
 }
 const state = loadState();
-// Upgrade legacy unmodified QX-18B default (node 1001, ports 34001/32001) to dedicated node 1801 (34801/32801)
-if (
-  !state.qx18b.enabled &&
-  state.qx18b.targetType === 'asl-usrp' &&
-  state.qx18b.targetNodeNumber === '1001' &&
-  state.qx18b.usrpTxPort === 34001 &&
-  state.qx18b.usrpRxPort === 32001
-) {
-  state.qx18b = {
-    ...state.qx18b,
-    targetNodeNumber: DEFAULT_QX18B_ASL_NODE,
-    usrpTxPort: DEFAULT_QX18B_CONFIG.usrpTxPort,
-    usrpRxPort: DEFAULT_QX18B_CONFIG.usrpRxPort,
-  };
+// Ensure existing installs that haven't provisioned a dedicated QX-18B ASL node yet get node 1801 (34801/32801)
+{
+  const bootNodes = getAllStarNodes(state.allstar);
+  const hasManagedQx = bootNodes.some((n) => isQx18bManagedNode(n));
+  const currentTarget = (state.qx18b.targetNodeNumber ?? '').replace(/\D/g, '').trim();
+  const collidesWithOther =
+    currentTarget !== '' &&
+    bootNodes.some((n) => !isQx18bManagedNode(n) && n.nodeNumber.replace(/\D/g, '').trim() === currentTarget);
+  const default1801Free = !bootNodes.some(
+    (n) => !isQx18bManagedNode(n) && n.nodeNumber.replace(/\D/g, '').trim() === DEFAULT_QX18B_ASL_NODE
+  );
+  if (
+    !hasManagedQx &&
+    default1801Free &&
+    (currentTarget === '' || currentTarget === '1001' || collidesWithOther)
+  ) {
+    state.qx18b = {
+      ...state.qx18b,
+      targetType: 'asl-usrp',
+      usrpHost: state.qx18b.usrpHost || '127.0.0.1',
+      targetNodeNumber: DEFAULT_QX18B_ASL_NODE,
+      usrpTxPort:
+        state.qx18b.usrpTxPort === 34001 || state.qx18b.usrpTxPort === 32001
+          ? DEFAULT_QX18B_CONFIG.usrpTxPort
+          : state.qx18b.usrpTxPort,
+      usrpRxPort:
+        state.qx18b.usrpRxPort === 32001 || state.qx18b.usrpRxPort === 34001
+          ? DEFAULT_QX18B_CONFIG.usrpRxPort
+          : state.qx18b.usrpRxPort,
+    };
+  }
 }
 
 function syncQx18bAslNode(): {

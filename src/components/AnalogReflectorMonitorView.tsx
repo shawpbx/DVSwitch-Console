@@ -32,7 +32,12 @@ import type {
   StationIdentity,
   TlsStatusInfo,
 } from '../types/dvswitch';
-import { getAllStarNodes, getBridgeInstanceSlug, isLocalAslBridge } from '../lib/generators';
+import {
+  getAllStarNodes,
+  getBridgeInstanceSlug,
+  isLocalAslBridge,
+  isQx18bManagedNode,
+} from '../lib/generators';
 import { authFetch } from '../lib/auth';
 import { AudioScopeCanvas } from './AudioScopeCanvas';
 
@@ -188,6 +193,7 @@ export function AnalogReflectorMonitorView({
   const unusedUsrpAslNodes = useMemo(
     () =>
       allAslNodes.filter((n) => {
+        if (isQx18bManagedNode(n)) return false;
         const clean = n.nodeNumber.replace(/\D/g, '').trim();
         if (!clean || n.rxChannel !== 'usrp') return false;
         return !usedBridgeAslNodes.has(clean);
@@ -324,13 +330,29 @@ export function AnalogReflectorMonitorView({
     return opts;
   }, [bridges, selectedAslNode]);
 
+  const qx18bTargetOptions = useMemo(() => {
+    const cleanSelf = selectedAslNode.replace(/\D/g, '').trim();
+    return allAslNodes
+      .filter((n) => isQx18bManagedNode(n))
+      .map((n) => {
+        const clean = n.nodeNumber.replace(/\D/g, '').trim();
+        if (!clean || clean === cleanSelf) return null;
+        return {
+          nodeNumber: clean,
+          label: `Node ${clean} — ${n.label || 'QX-18B USB Speaker-Mic'}`,
+        };
+      })
+      .filter((item): item is { nodeNumber: string; label: string } => item !== null);
+  }, [allAslNodes, selectedAslNode]);
+
   const localTargetAslOptions = useMemo(() => {
     const cleanSelf = selectedAslNode.replace(/\D/g, '').trim();
     const xmodeNums = new Set(xmodeTargetOptions.map((o) => o.nodeNumber));
+    const qxNums = new Set(qx18bTargetOptions.map((o) => o.nodeNumber));
     return allAslNodes
       .map((n) => {
         const clean = n.nodeNumber.replace(/\D/g, '').trim();
-        if (!clean || Number(clean) <= 0 || clean === cleanSelf || xmodeNums.has(clean)) {
+        if (!clean || Number(clean) <= 0 || clean === cleanSelf || xmodeNums.has(clean) || qxNums.has(clean)) {
           return null;
         }
         const kind = Number(clean) >= 2000 ? 'Public' : 'Private';
@@ -340,7 +362,7 @@ export function AnalogReflectorMonitorView({
         };
       })
       .filter((item): item is { nodeNumber: string; label: string } => item !== null);
-  }, [allAslNodes, selectedAslNode, xmodeTargetOptions]);
+  }, [allAslNodes, selectedAslNode, xmodeTargetOptions, qx18bTargetOptions]);
 
   const savedRemoteTargetOptions = useMemo(() => {
     const cleanSelf = selectedAslNode.replace(/\D/g, '').trim();
@@ -363,11 +385,12 @@ export function AnalogReflectorMonitorView({
   const allPresetTargetNumbers = useMemo(
     () =>
       new Set([
+        ...qx18bTargetOptions.map((o) => o.nodeNumber),
         ...xmodeTargetOptions.map((o) => o.nodeNumber),
         ...localTargetAslOptions.map((o) => o.nodeNumber),
         ...savedRemoteTargetOptions.map((o) => o.nodeNumber),
       ]),
-    [xmodeTargetOptions, localTargetAslOptions, savedRemoteTargetOptions]
+    [qx18bTargetOptions, xmodeTargetOptions, localTargetAslOptions, savedRemoteTargetOptions]
   );
 
   const fetchAslConnections = useCallback(async () => {
@@ -1656,7 +1679,16 @@ export function AnalogReflectorMonitorView({
                     }}
                     className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                   >
-                    <option value="">— Select XMode or Local ASL Node —</option>
+                    <option value="">— Select QX-18B, XMode, or Local ASL Node —</option>
+                    {qx18bTargetOptions.length > 0 && (
+                      <optgroup label="QX-18B USB Speaker-Mic">
+                        {qx18bTargetOptions.map((opt) => (
+                          <option key={`qx18b-${opt.nodeNumber}`} value={opt.nodeNumber}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
                     {xmodeTargetOptions.length > 0 && (
                       <optgroup label="Cross-Mode (XMode) Bridge Nodes">
                         {xmodeTargetOptions.map((opt) => (
