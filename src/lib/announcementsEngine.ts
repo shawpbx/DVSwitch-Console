@@ -84,6 +84,7 @@ export interface AnnouncementEngineDeps {
   getSession: (req: express.Request) => AnnouncementAuthSession | null;
   revokeUserSessions: (username: string) => void;
   appendConsoleLog: (unit: string, level: 'INFO' | 'WARN' | 'ERROR', message: string) => void;
+  onStoreChanged?: (reason: string) => void;
 }
 
 const SAFE_FILENAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -934,6 +935,7 @@ export function registerAnnouncementAndUserRoutes(
   deps: AnnouncementEngineDeps
 ): {
   canAccessAnnouncementRoute: (req: express.Request, session: AnnouncementAuthSession) => boolean;
+  reloadFromDisk: () => void;
 } {
   const dataDir = path.join(deps.rootDir, 'data');
   const storePath = path.join(dataDir, 'announcements-state.json');
@@ -1191,6 +1193,7 @@ export function registerAnnouncementAndUserRoutes(
       const tmp = `${storePath}.${process.pid}.${Date.now()}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(store, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
       fs.renameSync(tmp, storePath);
+      deps.onStoreChanged?.('Piper Announcements updated');
     } catch {
       // Non-fatal in read-only sandbox
     }
@@ -5015,6 +5018,14 @@ export function registerAnnouncementAndUserRoutes(
       if (p.startsWith('/auth/')) return true;
       if (p.startsWith('/announcements/')) return true;
       return false;
+    },
+    reloadFromDisk: () => {
+      store = loadStore();
+      const scope =
+        store.sync.mode === 'satellite' && store.sync.satellite.assignedSiteId
+          ? store.sync.satellite.assignedSiteId
+          : 'local';
+      void syncLocalCrontabForSchedules(store.schedules, scope);
     },
   };
 }

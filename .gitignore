@@ -10,3 +10,5 @@ dvswitch-console-state.json
 dvswitch-users.json
 deployed-configs/
 host-cache/
+backups/
+

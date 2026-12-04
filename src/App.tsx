@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  Archive,
   BadgeCheck,
   FileCode2,
   GitBranch,
@@ -58,6 +59,7 @@ import { ConfigFilesView } from './components/ConfigFilesView';
 import { LoginView } from './components/LoginView';
 import { AnnouncementsView } from './components/AnnouncementsView';
 import { UsersRolesView } from './components/UsersRolesView';
+import { BackupRestoreView } from './components/BackupRestoreView';
 import { SystemHealthBar } from './components/SystemHealthBar';
 import {
   DEFAULT_QX18B_CONFIG,
@@ -84,6 +86,7 @@ type AslConfigSubTab = AslConfigSection | 'sa818' | 'qx18b';
 type AdvancedSubTab =
   | 'station-id'
   | 'users'
+  | 'backup-restore'
   | 'analog-reflector'
   | 'p25-reflector'
   | 'ysf-reflector'
@@ -192,6 +195,12 @@ const ADVANCED_SUB_TABS: {
     label: 'Users & Roles',
     breadcrumb: 'User Management & Role-Based Access Control',
     icon: Users,
+  },
+  {
+    id: 'backup-restore',
+    label: 'Backup & Restore',
+    breadcrumb: 'Backup & Restore (Local Disk, FAT32 USB & Google Drive)',
+    icon: Archive,
   },
   {
     id: 'analog-reflector',
@@ -1506,6 +1515,27 @@ export default function App() {
               type="button"
               onClick={() => {
                 setActiveTab('advanced');
+                setAdvancedSubTab('backup-restore');
+              }}
+              className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                activeTab === 'advanced' && advancedSubTab === 'backup-restore'
+                  ? 'bg-[#17202D] text-[#EEF2F6]'
+                  : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+              }`}
+            >
+              <Archive
+                className={`h-4 w-4 shrink-0 ${
+                  activeTab === 'advanced' && advancedSubTab === 'backup-restore'
+                    ? 'text-[#38BDF8]'
+                    : 'text-[#64748B]'
+                }`}
+              />
+              <span>Backup &amp; Restore</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('advanced');
                 setAdvancedSubTab('services');
                 setGithubCheckTrigger((n) => n + 1);
               }}
@@ -1519,14 +1549,18 @@ export default function App() {
               type="button"
               onClick={() => setActiveTab('advanced')}
               className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                activeTab === 'advanced' && advancedSubTab !== 'users'
+                activeTab === 'advanced' &&
+                advancedSubTab !== 'users' &&
+                advancedSubTab !== 'backup-restore'
                   ? 'bg-[#17202D] text-[#EEF2F6]'
                   : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
               }`}
             >
               <Settings
                 className={`h-4 w-4 shrink-0 ${
-                  activeTab === 'advanced' && advancedSubTab !== 'users'
+                  activeTab === 'advanced' &&
+                  advancedSubTab !== 'users' &&
+                  advancedSubTab !== 'backup-restore'
                     ? 'text-[#38BDF8]'
                     : 'text-[#64748B]'
                 }`}
@@ -1776,6 +1810,22 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       setActiveTab('advanced');
+                      setAdvancedSubTab('backup-restore');
+                      setMobileNavOpen(false);
+                    }}
+                    className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium cursor-pointer ${
+                      activeTab === 'advanced' && advancedSubTab === 'backup-restore'
+                        ? 'bg-[#17202D] text-[#EEF2F6]'
+                        : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+                    }`}
+                  >
+                    <Archive className="h-4 w-4 text-[#64748B]" />
+                    <span>Backup &amp; Restore</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('advanced');
                       setAdvancedSubTab('services');
                       setGithubCheckTrigger((n) => n + 1);
                       setMobileNavOpen(false);
@@ -1792,7 +1842,9 @@ export default function App() {
                       setMobileNavOpen(false);
                     }}
                     className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium cursor-pointer ${
-                      activeTab === 'advanced' && advancedSubTab !== 'users'
+                      activeTab === 'advanced' &&
+                      advancedSubTab !== 'users' &&
+                      advancedSubTab !== 'backup-restore'
                         ? 'bg-[#17202D] text-[#EEF2F6]'
                         : 'text-[#94A3B8] hover:text-[#EEF2F6]'
                     }`}
@@ -2145,6 +2197,14 @@ export default function App() {
                     {advancedSubTab === 'users' && (
                       <UsersRolesView
                         currentUsername={authStatus.username}
+                        onNotice={showNotice}
+                      />
+                    )}
+
+                    {advancedSubTab === 'backup-restore' && (
+                      <BackupRestoreView
+                        host={snapshot.host}
+                        onRefreshSnapshot={fetchSnapshot}
                         onNotice={showNotice}
                       />
                     )}

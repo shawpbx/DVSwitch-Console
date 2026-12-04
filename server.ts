@@ -197,6 +197,7 @@ import {
   type ConsoleUserRole,
 } from './src/lib/userStore.ts';
 import { registerAnnouncementAndUserRoutes } from './src/lib/announcementsEngine.ts';
+import { registerBackupRoutes, type BackupEngineHandle } from './src/lib/backupEngine.ts';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -2028,9 +2029,12 @@ function refreshLiveMmdvmLastHeard(): void {
   }
 }
 
-function persistState() {
+let backupEngineHandle: BackupEngineHandle | null = null;
+
+function persistState(changeReason?: string) {
   try {
     fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf8');
+    backupEngineHandle?.scheduleAutoBackup(changeReason || 'Console / DVSwitch / AllStarLink settings updated');
   } catch {
     // Non-fatal in read-only sandboxes
   }
@@ -5646,6 +5650,7 @@ async function startServer() {
   const app = express();
   app.use('/api/announcements/upload', express.json({ limit: '24mb' }));
   app.use('/api/announcements/custom-tones', express.json({ limit: '4mb' }));
+  app.use('/api/backups/upload', express.json({ limit: '40mb' }));
   app.use(express.json({ limit: '1mb' }));
 
   // Baseline security headers & optional HTTP -> HTTPS redirect
@@ -5892,7 +5897,7 @@ async function startServer() {
   });
 
   // Register User Management (/api/users/*) and Announcement Manager (/api/announcements/*) routes
-  registerAnnouncementAndUserRoutes(app, {
+  const announcementEngine = registerAnnouncementAndUserRoutes(app, {
     rootDir: __dirname,
     usersFile: USERS_FILE,
     isLiveMode: () => hostEnv.mode === 'live-debian',
@@ -5907,6 +5912,62 @@ async function startServer() {
     getSession: (req) => getSessionFromRequest(req),
     revokeUserSessions: (username) => revokeSessionsForUser(username),
     appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
+    onStoreChanged: (reason) => backupEngineHandle?.scheduleAutoBackup(reason),
+  });
+
+  // Register Backup & Restore (/api/backups/*) routes (Local Disk + Auto-Backup + FAT32 USB)
+  backupEngineHandle = registerBackupRoutes(app, {
+    rootDir: __dirname,
+    stateFile: STATE_FILE,
+    usersFile: USERS_FILE,
+    deployedConfigDir: DEPLOYED_CONFIG_DIR,
+    isLiveMode: () => hostEnv.mode === 'live-debian',
+    getStationCallsign: () => state.station.callsign,
+    getSession: (req) => getSessionFromRequest(req),
+    appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
+    onAnnouncementsRestored: () => {
+      announcementEngine.reloadFromDisk();
+    },
+    onStateRestored: async (restoredScopes) => {
+      const reloadedServices: string[] = [];
+      const warnings: string[] = [];
+      if (restoredScopes.includes('dvswitch-console')) {
+        const reloaded = loadState();
+        Object.assign(state, reloaded);
+        refreshHostEnv();
+        syncQx18bAslNode();
+        syncAnalogBridgeServices();
+      }
+      if (hostEnv.mode === 'live-debian') {
+        if (restoredScopes.includes('dvswitch')) {
+          try {
+            const dep = await deployAllConfigurations(true);
+            reloadedServices.push(...dep.restartedServices);
+            warnings.push(...dep.warnings);
+          } catch (err) {
+            warnings.push(`DVSwitch reload warning: ${(err as Error).message}`);
+          }
+        }
+        if (restoredScopes.includes('allstarlink')) {
+          try {
+            const asl = await deployAllStarConfigurations(true);
+            reloadedServices.push(...asl.restartedServices);
+            warnings.push(...asl.warnings);
+          } catch (err) {
+            warnings.push(`AllStarLink reload warning: ${(err as Error).message}`);
+          }
+        }
+        try {
+          await refreshLiveSystemdStatus();
+        } catch {
+          // Non-fatal
+        }
+      }
+      return {
+        reloadedServices: Array.from(new Set(reloadedServices)),
+        warnings,
+      };
+    },
   });
 
   // --------------------------------------------------------------------------

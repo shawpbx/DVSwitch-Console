@@ -1050,3 +1050,95 @@ export interface SystemHealthMetrics {
   };
 }
 
+export type BackupScope =
+  | 'allstarlink'
+  | 'dvswitch'
+  | 'piper-announcements'
+  | 'dvswitch-console';
+
+export type BackupTrigger = 'manual' | 'auto' | 'pre-restore' | 'uploaded' | 'usb' | 'gdrive';
+
+export interface BackupCategoryCounts {
+  allstarlink: number;
+  dvswitch: number;
+  'piper-announcements': number;
+  'dvswitch-console': number;
+}
+
+export interface BackupSettings {
+  autoBackupOnChange: boolean;
+  maxAutoBackups: number;
+}
+
+export interface BackupRecord {
+  filename: string;
+  createdAt: string;
+  trigger: BackupTrigger;
+  label: string;
+  reason: string;
+  stationCallsign: string;
+  hostname: string;
+  mode: 'live-debian' | 'workbench';
+  sizeBytes: number;
+  fileCount: number;
+  scopes: BackupScope[];
+  categoryCounts: BackupCategoryCounts;
+  piperVoiceModels: string[];
+  sha256: string;
+}
+
+export interface BackupListResponse {
+  backupDir: string;
+  mode: 'live-debian' | 'workbench';
+  settings: BackupSettings;
+  lastAutoBackupAt: string | null;
+  backups: BackupRecord[];
+}
+
+export interface BackupRestoreResult {
+  ok: boolean;
+  filename: string;
+  safetyBackupFilename: string | null;
+  restoredScopes: BackupScope[];
+  restoredFiles: string[];
+  skippedFiles: string[];
+  warnings: string[];
+  reloadedServices: string[];
+}
+
+export interface UsbFat32BackupFile {
+  filename: string;
+  sizeBytes: number;
+  modifiedAt: string;
+}
+
+export interface UsbFat32Drive {
+  device: string;
+  label: string;
+  uuid: string;
+  fsType: string;
+  sizeBytes: number;
+  model: string;
+  vendor: string;
+  mountPoint: string | null;
+  mounted: boolean;
+  backupFolder: string;
+  existingBackups: UsbFat32BackupFile[];
+}
+
+export interface UsbScanResponse {
+  scannedAt: string;
+  mode: 'live-debian' | 'workbench';
+  drives: UsbFat32Drive[];
+  note?: string;
+}
+
+export interface GoogleDriveBackupFile {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  modifiedTime: string;
+  description?: string;
+}
+
+
