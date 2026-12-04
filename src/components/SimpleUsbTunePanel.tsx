@@ -117,7 +117,9 @@ export function SimpleUsbTunePanel({
   const [signals, setSignals] = useState<SimpleUsbTuneSignals>(DEFAULT_SIGNALS);
   const [rxLevel, setRxLevel] = useState<SimpleUsbTuneRxLevel>(DEFAULT_RX_LEVEL);
   const [peakHoldKhz, setPeakHoldKhz] = useState(0);
-  const [monitoring, setMonitoring] = useState(false);
+  const [monitoring, setMonitoring] = useState(true);
+  const [userPausedMeter, setUserPausedMeter] = useState(false);
+  const [lastMeterRaw, setLastMeterRaw] = useState('');
   const [echoMode, setEchoMode] = useState(false);
   const [flashActive, setFlashActive] = useState(false);
   const [pttKeyed, setPttKeyed] = useState(false);
@@ -185,6 +187,9 @@ export function SimpleUsbTunePanel({
           return;
         }
         setStatus(data);
+        if (data.available && !userPausedMeter) {
+          setMonitoring(true);
+        }
         setSignals(data.signals ?? DEFAULT_SIGNALS);
         setEchoMode(Boolean(data.echoMode));
         setFlashActive(Boolean(data.flashActive));
@@ -208,9 +213,10 @@ export function SimpleUsbTunePanel({
 
   // Load status when panel mounts or selected node changes
   useEffect(() => {
-    setMonitoring(false);
+    setUserPausedMeter(false);
     setPeakHoldKhz(0);
     setRxLevel(DEFAULT_RX_LEVEL);
+    setLastMeterRaw('');
     setFeedback(null);
     void fetchStatus(cleanNode);
   }, [cleanNode, fetchStatus]);
@@ -259,6 +265,9 @@ export function SimpleUsbTunePanel({
         setFlashActive(Boolean(data.flashActive));
         setPttKeyed(Boolean(data.pttKeyed));
         setTxSafetySec(data.txSafetyRemainingSec ?? 0);
+        if (data.rawMeterLine) {
+          setLastMeterRaw(data.rawMeterLine);
+        }
       } catch {
         // Ignore transient poll errors
       } finally {
@@ -451,7 +460,13 @@ export function SimpleUsbTunePanel({
             <>
               <button
                 type="button"
-                onClick={() => setMonitoring((prev) => !prev)}
+                onClick={() => {
+                  setMonitoring((prev) => {
+                    const next = !prev;
+                    setUserPausedMeter(!next);
+                    return next;
+                  });
+                }}
                 className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                   monitoring
                     ? 'border-[#22C55E]/60 bg-[#0D2115] text-[#86EFAC]'
@@ -459,7 +474,7 @@ export function SimpleUsbTunePanel({
                 }`}
               >
                 <Activity className="h-3.5 w-3.5" />
-                <span>{monitoring ? 'Stop Live Meter' : 'Start Live Meter'}</span>
+                <span>{monitoring ? 'Pause Live Meter' : 'Start Live Meter'}</span>
               </button>
 
               <button
@@ -932,9 +947,9 @@ export function SimpleUsbTunePanel({
           )}
 
           {/* Command Feedback & Optional Raw CLI Output */}
-          {(feedback || rawCliOutput) && (
+          {(feedback || rawCliOutput || lastMeterRaw) && (
             <div className="pt-3 border-t border-[#1E2734] space-y-2">
-              {feedback && (
+              {feedback ? (
                 <div
                   className={`flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs ${
                     feedback.ok
@@ -950,7 +965,7 @@ export function SimpleUsbTunePanel({
                     )}
                     <span className="font-mono truncate">{feedback.text}</span>
                   </div>
-                  {rawCliOutput && (
+                  {(rawCliOutput || lastMeterRaw) && (
                     <button
                       type="button"
                       onClick={() => setShowRawCli((prev) => !prev)}
@@ -960,11 +975,26 @@ export function SimpleUsbTunePanel({
                     </button>
                   )}
                 </div>
+              ) : (
+                <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-[#64748B]">
+                  <span className="truncate">
+                    {lastMeterRaw ? `Meter: ${lastMeterRaw}` : 'Asterisk chan_simpleusb CLI ready'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowRawCli((prev) => !prev)}
+                    className="text-[#94A3B8] hover:text-[#EEF2F6] whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {showRawCli ? 'Hide CLI output' : 'Show CLI output'}
+                  </button>
+                </div>
               )}
 
-              {showRawCli && rawCliOutput && (
-                <pre className="max-h-36 overflow-auto rounded-md border border-[#1E2734] bg-[#0B0F14] p-2.5 font-mono text-[10px] leading-relaxed text-[#94A3B8]">
-                  {rawCliOutput}
+              {showRawCli && (rawCliOutput || lastMeterRaw) && (
+                <pre className="max-h-40 overflow-auto rounded-md border border-[#1E2734] bg-[#0B0F14] p-2.5 font-mono text-[10px] leading-relaxed text-[#94A3B8]">
+                  {[lastMeterRaw ? `Last meter frame: ${lastMeterRaw}` : '', rawCliOutput]
+                    .filter(Boolean)
+                    .join('\n\n')}
                 </pre>
               )}
             </div>

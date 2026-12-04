@@ -1,6 +1,6 @@
 import type express from 'express';
 import fs from 'node:fs';
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import type {
   AllStarConfig,
@@ -119,52 +119,88 @@ function normalizeRxLevel(rawValue: number): SimpleUsbTuneRxLevel {
   return { raw: clamped, deviationKhz, percent, zone };
 }
 
-function parseRxLevelOutput(rawText: string): SimpleUsbTuneRxLevel {
-  const text = rawText.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim();
-  if (!text) return { ...DEFAULT_RX_LEVEL };
+function parseRxLevelOutput(rawText: string): SimpleUsbTuneRxLevel | null {
+  const cleaned = rawText.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  if (!cleaned.trim()) return null;
 
-  // 1) Look for explicit numeric kHz or integer level (e.g. "3250", "rxvoice=3250", "Level: 3250")
-  const kvMatch = text.match(/(?:level|rxvoice|voice|peak|meter)\s*[:=]\s*(\d+(?:\.\d+)?)/i);
-  if (kvMatch) {
-    const val = Number(kvMatch[1]);
-    if (Number.isFinite(val)) {
-      // Handle 0-32767 PCM scale vs 0-8000 Hz scale
-      return normalizeRxLevel(val > 8500 ? Math.round((val / 32767) * 8000) : val);
+  // Split on both \r and \n and inspect from the most recent frame backwards
+  const frames = cleaned
+    .split(/[\r\n]+/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .reverse();
+
+  for (const line of frames) {
+    // Skip pure ruler/header lines like "00000011111..." or "0123456789..."
+    if (/^[0-9\s]{12,}$/.test(line)) continue;
+    // Skip pure scale label headers that have no bar delimiters or fill characters
+    if (/3\s*k?hz/i.test(line) && !/[|[\]=>#*+]/.test(line)) continue;
+
+    // 1) ASCII bargraph form: "|=========>          |" or "[=====>   ]" (any width 8..160)
+    //    Supports filled bars ("====>"), pointer bars ("      >     "), and embedded scale markers.
+    const barMatch = line.match(/[|\[]([^|\[\]]{8,160})[|\]]/);
+    if (barMatch) {
+      const inner = barMatch[1];
+      // Ignore header lines that only contain scale words inside pipes without bar fill/spaces
+      const hasBarChars = /[=>#*+]/.test(inner);
+      const isEmptyBar = /^[\s.\-_35kKhHzZ]+$/.test(inner) && !/[a-zA-Z]{4,}/.test(inner);
+      if (hasBarChars) {
+        let rightmost = -1;
+        for (let i = 0; i < inner.length; i++) {
+          const ch = inner[i];
+          if (ch === '=' || ch === '>' || ch === '#' || ch === '*' || ch === '+') {
+            rightmost = i;
+          }
+        }
+        if (rightmost >= 0) {
+          const ratio = (rightmost + 1) / Math.max(1, inner.length);
+          return normalizeRxLevel(Math.round(ratio * 8000));
+        }
+      } else if (isEmptyBar) {
+        // Explicit empty bargraph "|                    |" = 0 level
+        return normalizeRxLevel(0);
+      }
     }
-  }
 
-  // 2) Single integer on its own line (standard `susb tune menu-support 1` / `rxdisplay` numeric mode)
-  for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (/^\d{1,5}$/.test(trimmed)) {
-      const val = Number(trimmed);
+    // 2) Decimal kHz readout: e.g. "3.15 kHz" or "RX: 3.15kHz"
+    const khzMatch = line.match(/(\d+(?:\.\d+)?)\s*khz\b/i);
+    if (khzMatch && !/target|nominal|peak\s*5/i.test(line)) {
+      const khz = Number(khzMatch[1]);
+      if (Number.isFinite(khz) && khz >= 0 && khz <= 12) {
+        return normalizeRxLevel(Math.round(khz * 1000));
+      }
+    }
+
+    // 3) Key-value numeric level: e.g. "rxvoice=3250", "Level: 3250", "Peak: 12000"
+    const kvMatch = line.match(/(?:level|rxvoice|rxpeak|voice|peak|meter|rxdisplay)\s*[:=]\s*(\d+(?:\.\d+)?)/i);
+    if (kvMatch) {
+      const val = Number(kvMatch[1]);
+      if (Number.isFinite(val)) {
+        return normalizeRxLevel(val > 8500 ? Math.round((val / 32767) * 8000) : val);
+      }
+    }
+
+    // 4) Standalone integer (e.g. "3250" or "0" from menu-support numeric meter)
+    if (/^\d{1,5}$/.test(line)) {
+      const val = Number(line);
       if (Number.isFinite(val)) {
         return normalizeRxLevel(val > 8500 ? Math.round((val / 32767) * 8000) : val);
       }
     }
   }
 
-  // 3) ASCII bargraph form: "|=================>            |" (typically ~40-60 chars wide = 0..8 kHz)
-  const barMatch = text.match(/\|([=>#\-\s]{8,80})\|/);
-  if (barMatch) {
-    const inner = barMatch[1];
-    const filled = (inner.match(/[=>#]/g) ?? []).length;
-    const total = Math.max(1, inner.length);
-    return normalizeRxLevel(Math.round((filled / total) * 8000));
-  }
-
-  return { ...DEFAULT_RX_LEVEL };
+  return null;
 }
 
 function parseSignalsOutput(rawText: string): SimpleUsbTuneSignals {
   const signals: SimpleUsbTuneSignals = { ...DEFAULT_SIGNALS };
-  const text = rawText.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+  const text = rawText.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
 
-  for (const rawLine of text.split(/\r?\n/)) {
+  for (const rawLine of text.split(/[\r\n]+/)) {
     const line = rawLine.trim();
     if (!line) continue;
 
-    // Key-value format: "COS INPUT : CLEAR" or "COS (Composite): KEYED"
+    // Key-value format: "COS INPUT : CLEAR", "COS (Composite): KEYED", "RXKEYED=1"
     const cosIn = line.match(/COS\s*(?:\(?\s*INPUT\s*\)?|IN)\s*[:=]\s*([A-Za-z0-9]+)/i);
     if (cosIn) {
       signals.cosInput = parseSignalState(cosIn[1]);
@@ -175,12 +211,17 @@ function parseSignalsOutput(rawText: string): SimpleUsbTuneSignals {
       signals.cosComposite = parseSignalState(cosComp[1]);
       continue;
     }
+    const rxKeyed = line.match(/\bRXKEYED\s*[:=]\s*([A-Za-z0-9]+)/i);
+    if (rxKeyed) {
+      signals.cosComposite = parseSignalState(rxKeyed[1]);
+      continue;
+    }
     const ctcss = line.match(/CTCSS\s*(?:\(?\s*INPUT\s*\)?|IN)?\s*[:=]\s*([A-Za-z0-9]+)/i);
     if (ctcss) {
       signals.ctcssInput = parseSignalState(ctcss[1]);
       continue;
     }
-    const ptt = line.match(/\bPTT\s*(?:OUT(?:PUT)?)?\s*[:=]\s*([A-Za-z0-9]+)/i);
+    const ptt = line.match(/\b(?:PTT|TXKEYED)\s*(?:OUT(?:PUT)?)?\s*[:=]\s*([A-Za-z0-9]+)/i);
     if (ptt) {
       signals.ptt = parseSignalState(ptt[1]);
       continue;
@@ -188,6 +229,7 @@ function parseSignalsOutput(rawText: string): SimpleUsbTuneSignals {
 
     // Tabular format from `simpleusb-tune-menu` Option V:
     // "   KEYED          KEYED          CLEAR          CLEAR"
+    // or "   CLEAR          CLEAR          KEYED          CLEAR          CLEAR"
     const cols = line.split(/\s+/);
     if (
       cols.length >= 4 &&
@@ -410,12 +452,116 @@ export function registerSimpleUsbTuneRoutes(
     return Math.max(0, Math.ceil((activeTxSafety.expiresAt - Date.now()) / 1000));
   }
 
+  let rxStreamProc: ChildProcess | null = null;
+  let rxStreamDevice: string | null = null;
+  let rxStreamWatchdog: NodeJS.Timeout | null = null;
+  let rxStreamBuffer = '';
+  let rxStreamLatestLevel: SimpleUsbTuneRxLevel | null = null;
+  let rxStreamLatestAt = 0;
+  let rxStreamLatestRaw = '';
+  let rxStreamUnsupported = false;
+  let rxStreamSingleShot = false;
+  let rxStreamStartedAt = 0;
+  let preferredPollCmd: string | null = null;
+
+  function stopRxDisplayStream(): void {
+    if (rxStreamWatchdog) {
+      clearTimeout(rxStreamWatchdog);
+      rxStreamWatchdog = null;
+    }
+    if (rxStreamProc) {
+      const proc = rxStreamProc;
+      rxStreamProc = null;
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        // Ignore if already exited
+      }
+    }
+    rxStreamBuffer = '';
+  }
+
+  function touchRxStreamWatchdog(): void {
+    if (rxStreamWatchdog) clearTimeout(rxStreamWatchdog);
+    rxStreamWatchdog = setTimeout(() => {
+      stopRxDisplayStream();
+    }, 6000);
+  }
+
+  function startRxDisplayStream(device: string): void {
+    if (rxStreamUnsupported || rxStreamSingleShot) return;
+    if (rxStreamProc && rxStreamDevice === device) {
+      touchRxStreamWatchdog();
+      return;
+    }
+    stopRxDisplayStream();
+    rxStreamDevice = device;
+    rxStreamLatestLevel = null;
+    rxStreamLatestAt = 0;
+    rxStreamLatestRaw = '';
+    rxStreamStartedAt = Date.now();
+
+    try {
+      const proc = spawn('asterisk', ['-rx', 'susb tune rxdisplay'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      rxStreamProc = proc;
+      touchRxStreamWatchdog();
+
+      const handleChunk = (chunk: Buffer) => {
+        const str = chunk.toString('utf8');
+        if (isCliCommandError(str)) {
+          rxStreamUnsupported = true;
+          stopRxDisplayStream();
+          return;
+        }
+        rxStreamBuffer = (rxStreamBuffer + str).slice(-4096);
+        const parts = rxStreamBuffer.split(/[\r\n]+/);
+        // Keep trailing partial line in buffer, parse completed frames + full buffer
+        const tail = parts.pop() ?? '';
+        rxStreamBuffer = tail.slice(-512);
+        const candidates = [...parts, tail].filter((p) => p.trim().length > 0);
+        for (let i = candidates.length - 1; i >= 0; i--) {
+          const line = candidates[i];
+          const parsed = parseRxLevelOutput(line);
+          if (parsed) {
+            rxStreamLatestLevel = parsed;
+            rxStreamLatestAt = Date.now();
+            rxStreamLatestRaw = line.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').trim().slice(0, 140);
+            break;
+          }
+        }
+      };
+
+      proc.stdout?.on('data', handleChunk);
+      proc.stderr?.on('data', handleChunk);
+      proc.on('error', () => {
+        if (rxStreamProc === proc) rxStreamProc = null;
+      });
+      proc.on('close', () => {
+        if (rxStreamProc === proc) {
+          rxStreamProc = null;
+          // If `susb tune rxdisplay` exited quickly (<1.2s) after producing output, treat it as single-shot
+          const elapsed = Date.now() - rxStreamStartedAt;
+          if (!rxStreamUnsupported && elapsed < 1200) {
+            rxStreamSingleShot = true;
+          }
+        }
+      });
+    } catch {
+      rxStreamProc = null;
+    }
+  }
+
   async function probeCapabilities(force = false): Promise<DetectedSusbCapabilities> {
     if (!force && cachedCapabilities && Date.now() - cachedCapabilities.checkedAt < 60_000) {
       return cachedCapabilities;
     }
-    const res = await runAsteriskRx('core show help susb', 4000);
-    const helpText = res.output;
+    const [topRes, tuneRes] = await Promise.all([
+      runAsteriskRx('core show help susb', 4000),
+      runAsteriskRx('core show help susb tune', 4000),
+    ]);
+    const helpText = [topRes.output, tuneRes.output].filter(Boolean).join('\n').trim();
     const low = helpText.toLowerCase();
     cachedCapabilities = {
       checkedAt: Date.now(),
@@ -527,23 +673,59 @@ export function registerSimpleUsbTuneRoutes(
     return { signals: parsed, raw };
   }
 
-  async function readLiveRxMeter(): Promise<{ rxLevel: SimpleUsbTuneRxLevel; raw: string }> {
-    const caps = await probeCapabilities();
-    const candidates: string[] = [];
-    if (caps.hasRxDisplay) candidates.push('susb tune rxdisplay');
-    candidates.push('susb tune menu-support 1');
-    candidates.push('susb tune menu-support 2');
+  async function readLiveRxMeter(device: string | null): Promise<{ rxLevel: SimpleUsbTuneRxLevel; raw: string }> {
+    const dev = device || lastSelectedDevice || '1999';
 
-    let lastOut = '';
-    for (const cmd of candidates) {
-      const res = await runAsteriskRx(cmd, 2000);
-      lastOut = res.output;
-      if (res.ok && res.output && !isCliCommandError(res.output)) {
-        const level = parseRxLevelOutput(res.output);
-        if (level.raw > 0 || /\d|[\|=]/.test(res.output)) {
-          return { rxLevel: level, raw: res.output };
-        }
+    // 1) Prefer persistent `susb tune rxdisplay` stream when supported by chan_simpleusb.so
+    if (!rxStreamUnsupported && !rxStreamSingleShot) {
+      startRxDisplayStream(dev);
+      // Wait briefly on first poll so the stream can emit its initial bargraph frame
+      if (!rxStreamLatestLevel && rxStreamProc) {
+        await new Promise((resolve) => setTimeout(resolve, 180));
       }
+      if (rxStreamLatestLevel && Date.now() - rxStreamLatestAt < 3000) {
+        return {
+          rxLevel: rxStreamLatestLevel,
+          raw: `rxdisplay(stream): ${rxStreamLatestRaw}`,
+        };
+      }
+    }
+
+    // 2) Single-shot / fallback CLI commands (try cached working command first, then probe)
+    const defaultOrder = [
+      'susb tune rxdisplay',
+      'susb tune menu-support 2',
+      'susb tune menu-support 3',
+      'susb tune rxvoice',
+      'susb tune menu-support r',
+    ];
+    const candidates = preferredPollCmd
+      ? [preferredPollCmd, ...defaultOrder.filter((c) => c !== preferredPollCmd)]
+      : defaultOrder;
+
+    let lastOut = rxStreamLatestRaw;
+    let firstValidZero: { cmd: string; level: SimpleUsbTuneRxLevel; raw: string } | null = null;
+
+    for (const cmd of candidates) {
+      // Short timeout so even if a command streams instead of exiting, we still grab partial stdout!
+      const res = await runAsteriskRx(cmd, 650);
+      const output = res.output || '';
+      if (!output || isCliCommandError(output)) continue;
+      lastOut = `${cmd}: ${output.split(/[\r\n]+/).filter(Boolean).pop() ?? output}`;
+      const level = parseRxLevelOutput(output);
+      if (!level) continue;
+      if (level.raw > 0) {
+        preferredPollCmd = cmd;
+        return { rxLevel: level, raw: lastOut };
+      }
+      if (!firstValidZero) {
+        firstValidZero = { cmd, level, raw: lastOut };
+      }
+    }
+
+    if (firstValidZero) {
+      preferredPollCmd = firstValidZero.cmd;
+      return { rxLevel: firstValidZero.level, raw: firstValidZero.raw };
     }
     return { rxLevel: { ...DEFAULT_RX_LEVEL }, raw: lastOut };
   }
@@ -638,7 +820,7 @@ export function registerSimpleUsbTuneRoutes(
       return;
     }
 
-    await probeCapabilities(true);
+    const caps = await probeCapabilities(true);
     const devInfo = await ensureActiveDevice(requestedNode);
     const effectiveDevice = devInfo.activeDevice || requestedNode;
     const [paramRes, sigRes] = await Promise.all([
@@ -659,7 +841,10 @@ export function registerSimpleUsbTuneRoutes(
       flashActive: activeTxSafety?.mode === 'flash',
       pttKeyed: activeTxSafety !== null || sigRes.signals.ptt === 'KEYED',
       txSafetyRemainingSec: getTxSafetyRemainingSec(),
-      rawOutput: [devInfo.raw, paramRes.raw, sigRes.raw].filter(Boolean).join('\n').slice(0, 4000),
+      rawOutput: [devInfo.raw, paramRes.raw, sigRes.raw, caps.helpText]
+        .filter(Boolean)
+        .join('\n')
+        .slice(0, 4000),
       message: effectiveDevice
         ? `Connected to live chan_simpleusb.so — active device [${effectiveDevice}].`
         : 'Connected to chan_simpleusb.so (no active SimpleUSB stanza selected yet).',
@@ -691,21 +876,23 @@ export function registerSimpleUsbTuneRoutes(
     }
 
     if (requestedNode && requestedNode !== lastSelectedDevice) {
+      stopRxDisplayStream();
       await ensureActiveDevice(requestedNode);
     }
 
-    const [meterRes, sigRes] = await Promise.all([readLiveRxMeter(), readLiveSignals()]);
+    const effectiveDev = lastSelectedDevice || requestedNode;
+    const [meterRes, sigRes] = await Promise.all([readLiveRxMeter(effectiveDev), readLiveSignals()]);
 
     const payload: SimpleUsbTuneMeterResponse = {
       available: true,
       polledAt: new Date().toISOString(),
-      activeDevice: lastSelectedDevice || requestedNode,
+      activeDevice: effectiveDev,
       rxLevel: meterRes.rxLevel,
       signals: sigRes.signals,
       flashActive: activeTxSafety?.mode === 'flash',
       pttKeyed: activeTxSafety !== null || sigRes.signals.ptt === 'KEYED',
       txSafetyRemainingSec: getTxSafetyRemainingSec(),
-      rawMeterLine: meterRes.raw.split(/\r?\n/)[0]?.slice(0, 140),
+      rawMeterLine: meterRes.raw.split(/[\r\n]+/)[0]?.slice(0, 140),
     };
     res.json(payload);
   });
@@ -1088,6 +1275,7 @@ export function registerSimpleUsbTuneRoutes(
 
   return {
     cleanup: () => {
+      stopRxDisplayStream();
       void clearTxSafety(true);
     },
   };
