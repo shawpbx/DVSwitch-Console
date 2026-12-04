@@ -531,7 +531,8 @@ function parseRxTuneLevelValue(rawText: string): number | null {
     const line = rawLine.trim();
     if (!line) continue;
     const match =
-      line.match(/(?:current setting[^0-9]*|rx[^0-9:=]*[:=]\s*|is\s+)(\d{1,3})\b/i) ||
+      line.match(/(?:current(?:ly)?\s+(?:setting|set\s+to)|changed\s+setting[^0-9]*to|rx[^0-9:=]*[:=]\s*|is\s+)(\d{1,3})\b/i) ||
+      line.match(/Set Rx Voice Level.*currently\s+'(\d{1,3})'/i) ||
       line.match(/^(\d{1,3})$/);
     if (match) {
       const n = Number(match[1]);
@@ -539,6 +540,43 @@ function parseRxTuneLevelValue(rawText: string): number | null {
     }
   }
   return null;
+}
+
+function extractSimpleUsbHardwareError(rawText: string): string | null {
+  const cleaned = rawText.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  for (const rawLine of cleaned.split(/[\r\n]+/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (
+      /associated usb device string .* was not found/i.test(line) ||
+      /device\s+\S+\s+not found/i.test(line) ||
+      /no active simple usb/i.test(line) ||
+      /error opening usb/i.test(line)
+    ) {
+      return line;
+    }
+  }
+  return null;
+}
+
+function pickTunableSettingsPatch(settings: Partial<SimpleUsbNodeSettings>): Partial<SimpleUsbNodeSettings> {
+  const patch: Partial<SimpleUsbNodeSettings> = {};
+  if (settings.rxmixerset !== undefined) patch.rxmixerset = settings.rxmixerset;
+  if (settings.txmixaset !== undefined) patch.txmixaset = settings.txmixaset;
+  if (settings.txmixbset !== undefined) patch.txmixbset = settings.txmixbset;
+  if (settings.rxboost !== undefined) patch.rxboost = settings.rxboost;
+  if (settings.preemphasis !== undefined) patch.preemphasis = settings.preemphasis;
+  if (settings.deemphasis !== undefined) patch.deemphasis = settings.deemphasis;
+  if (settings.plfilter !== undefined) patch.plfilter = settings.plfilter;
+  if (settings.invertptt !== undefined) patch.invertptt = settings.invertptt;
+  if (settings.carrierfrom !== undefined) patch.carrierfrom = settings.carrierfrom;
+  if (settings.ctcssfrom !== undefined) patch.ctcssfrom = settings.ctcssfrom;
+  if (settings.rxondelay !== undefined) patch.rxondelay = settings.rxondelay;
+  if (settings.rxaudiodelay !== undefined) patch.rxaudiodelay = settings.rxaudiodelay;
+  if (settings.duplex !== undefined) patch.duplex = settings.duplex;
+  if (settings.txmixa !== undefined) patch.txmixa = settings.txmixa;
+  if (settings.txmixb !== undefined) patch.txmixb = settings.txmixb;
+  return patch;
 }
 
 function parseSusbStatusOutput(
@@ -552,6 +590,23 @@ function parseSusbStatusOutput(
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
+
+    // Support ASL3 `susb show settings` phrasing ("Rx Level currently set to 600")
+    const rxCurrently = line.match(/rx\s+(?:voice\s+)?level\s+currently\s+set\s+to\s+(\d{1,3})\b/i);
+    if (rxCurrently) {
+      next.rxmixerset = parseIntClamped(rxCurrently[1], next.rxmixerset, 0, 999);
+      continue;
+    }
+    const txACurrently = line.match(/tx\s+a\s+level\s+currently\s+set\s+to\s+(\d{1,3})\b/i);
+    if (txACurrently) {
+      next.txmixaset = parseIntClamped(txACurrently[1], next.txmixaset, 0, 999);
+      continue;
+    }
+    const txBCurrently = line.match(/tx\s+b\s+level\s+currently\s+set\s+to\s+(\d{1,3})\b/i);
+    if (txBCurrently) {
+      next.txmixbset = parseIntClamped(txBCurrently[1], next.txmixbset, 0, 999);
+      continue;
+    }
 
     // Support both "key=value" and "Label : value" lines
     const sepMatch = line.match(/^([^:=]+?)\s*[:=]\s*(.+)$/);
@@ -603,10 +658,6 @@ function parseSusbStatusOutput(
       if (['no', 'voice', 'tone', 'composite', 'auxvoice'].includes(low)) {
         next.txmixb = low as SimpleUsbNodeSettings['txmixb'];
       }
-    } else if (key === 'devstr' || key === 'devicestring') {
-      if (val && val.toLowerCase() !== 'none') {
-        next.devstr = val.slice(0, 128);
-      }
     } else if (key === 'echomode' || key === 'echo') {
       echoMode = parseBoolLoose(val, false);
     }
@@ -628,6 +679,8 @@ function isCliCommandError(output: string): boolean {
     low.includes('no such command') ||
     low.includes('no such node') ||
     low.includes('node not found') ||
+    low.includes('was not found') ||
+    /device\s+\S+\s+not found/i.test(output) ||
     low.includes('usage:') ||
     low.includes('unable to connect to remote asterisk') ||
     low.includes('invalid')
@@ -781,16 +834,17 @@ export function registerSimpleUsbTuneRoutes(
 
   interface MenuStep {
     expect: RegExp;
-    send: string;
+    send: string | ((matchedText: string) => string);
     timeoutMs?: number;
     delayBeforeSendMs?: number;
+    stopAfterSendIfMatch?: RegExp;
   }
 
   async function runSimpleUsbMenuSteps(
     device: string,
     steps: MenuStep[],
     overallTimeoutMs = 15_000
-  ): Promise<{ ok: boolean; output: string; binPath: string | null }> {
+  ): Promise<{ ok: boolean; output: string; binPath: string | null; hardwareError?: string | null }> {
     const binPath = await findSimpleUsbTuneMenuBinary();
     if (!binPath) {
       return { ok: false, output: 'simpleusb-tune-menu binary not found on host.', binPath: null };
@@ -799,9 +853,17 @@ export function registerSimpleUsbTuneRoutes(
     return withMenuLock(async () => {
       // Stop live RX meter PTY if running so two menu sessions never collide
       stopRxDisplayStream();
-      await ensureActiveDevice(device);
+      const devInfo = await ensureActiveDevice(device);
+      if (devInfo.switchError) {
+        return {
+          ok: false,
+          output: devInfo.raw || devInfo.switchError,
+          binPath,
+          hardwareError: devInfo.switchError,
+        };
+      }
 
-      return new Promise<{ ok: boolean; output: string; binPath: string | null }>((resolve) => {
+      return new Promise<{ ok: boolean; output: string; binPath: string | null; hardwareError?: string | null }>((resolve) => {
         void spawnSimpleUsbMenuProcess(binPath)
           .then((proc) => {
             let cleanOutput = '';
@@ -812,7 +874,7 @@ export function registerSimpleUsbTuneRoutes(
             let stepTimer: NodeJS.Timeout | null = null;
             let overallTimer: NodeJS.Timeout | null = null;
 
-            const finish = (ok: boolean) => {
+            const finish = (ok: boolean, explicitHwErr?: string | null) => {
               if (settled) return;
               settled = true;
               if (stepTimer) clearTimeout(stepTimer);
@@ -827,7 +889,8 @@ export function registerSimpleUsbTuneRoutes(
               } catch {
                 // Ignore
               }
-              resolve({ ok, output: cleanOutput.trim(), binPath });
+              const hwErr = explicitHwErr ?? extractSimpleUsbHardwareError(cleanOutput);
+              resolve({ ok: hwErr ? false : ok, output: cleanOutput.trim(), binPath, hardwareError: hwErr });
             };
 
             const armStepTimeout = () => {
@@ -850,34 +913,52 @@ export function registerSimpleUsbTuneRoutes(
             };
 
             const checkSteps = () => {
-              if (settled || waitingDelay || stepIdx >= steps.length) return;
+              if (settled || waitingDelay) return;
+
+              const hwErr = extractSimpleUsbHardwareError(cleanOutput.slice(cursor));
+              if (hwErr) {
+                try {
+                  proc.stdin?.write('0\n');
+                } catch {
+                  // Ignore
+                }
+                setTimeout(() => finish(false, hwErr), 150);
+                return;
+              }
+
+              if (stepIdx >= steps.length) return;
               const cur = steps[stepIdx];
               const slice = cleanOutput.slice(cursor);
               const m = slice.match(cur.expect);
               if (!m || typeof m.index !== 'number') return;
 
-              cursor += m.index + m[0].length;
+              const matchedText = m[0];
+              cursor += m.index + matchedText.length;
               stepIdx += 1;
               if (stepTimer) {
                 clearTimeout(stepTimer);
                 stepTimer = null;
               }
 
+              const toSend = typeof cur.send === 'function' ? cur.send(matchedText) : cur.send;
+              const shouldFinishNow = Boolean(cur.stopAfterSendIfMatch?.test(matchedText));
+
               const sendNow = () => {
                 if (settled) return;
                 waitingDelay = false;
                 try {
-                  proc.stdin?.write(cur.send);
+                  proc.stdin?.write(toSend);
                 } catch {
                   finish(false);
                   return;
                 }
-                if (stepIdx < steps.length) {
-                  armStepTimeout();
-                  checkSteps();
-                } else {
+                if (shouldFinishNow || stepIdx >= steps.length) {
+                  stepIdx = steps.length;
                   // All steps sent — give the menu up to 1.8s to exit cleanly
                   stepTimer = setTimeout(() => finish(true), 1800);
+                } else {
+                  armStepTimeout();
+                  checkSteps();
                 }
               };
 
@@ -983,6 +1064,13 @@ export function registerSimpleUsbTuneRoutes(
           const str = chunk.toString('utf8');
           const clean = str.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
 
+          const hwErr = extractSimpleUsbHardwareError(clean);
+          if (hwErr) {
+            rxStreamLatestRaw = hwErr;
+            stopRxDisplayStream();
+            return;
+          }
+
           if (!sentOption2) {
             startupBuf = (startupBuf + clean).slice(-4096);
             if (/selection now/i.test(startupBuf)) {
@@ -997,6 +1085,12 @@ export function registerSimpleUsbTuneRoutes(
           }
 
           rxStreamBuffer = (rxStreamBuffer + clean).slice(-4096);
+          const bufHwErr = extractSimpleUsbHardwareError(rxStreamBuffer);
+          if (bufHwErr) {
+            rxStreamLatestRaw = bufHwErr;
+            stopRxDisplayStream();
+            return;
+          }
           if (!rxStreamScaleCal) {
             const cal = detectRxScaleCalibration(rxStreamBuffer);
             if (cal) rxStreamScaleCal = cal;
@@ -1143,18 +1237,22 @@ export function registerSimpleUsbTuneRoutes(
     activeDevice: string | null;
     devices: string[];
     raw: string;
+    switchError?: string;
   }> {
+    const parseActiveFromOutput = (text: string): string | null => {
+      for (const line of text.split(/\r?\n/)) {
+        const activeMatch = line.match(/(?:set to|is)\s+\[([0-9A-Za-z_-]+)\]/i);
+        if (activeMatch) return activeMatch[1];
+      }
+      return null;
+    };
+
     const activeRes = await runAsteriskRx('susb active', 3500);
     const devices = new Set<string>();
-    let activeDevice: string | null = null;
+    let activeDevice = parseActiveFromOutput(activeRes.output);
+    if (activeDevice) devices.add(activeDevice);
 
     for (const line of activeRes.output.split(/\r?\n/)) {
-      // Matches both "Active Simple USB Radio device is [20801]." and "... set to [20801]"
-      const activeMatch = line.match(/(?:set to|is)\s+\[([0-9A-Za-z_-]+)\]/i);
-      if (activeMatch) {
-        activeDevice = activeMatch[1];
-        devices.add(activeMatch[1]);
-      }
       const bracketMatches = line.matchAll(/\[([0-9A-Za-z_-]{1,32})\]/g);
       for (const m of bracketMatches) {
         if (m[1] && m[1].toLowerCase() !== 'general' && m[1].toLowerCase() !== 'node-main') {
@@ -1178,17 +1276,34 @@ export function registerSimpleUsbTuneRoutes(
     }
 
     let raw = activeRes.output;
+    let switchError: string | undefined;
     if (requestedDevice && requestedDevice !== activeDevice) {
       const switchRes = await runAsteriskRx(`susb active ${requestedDevice}`, 3500);
       raw = `${raw}\n${switchRes.output}`.trim();
-      if (switchRes.ok && !isCliCommandError(switchRes.output)) {
-        const switchedMatch = switchRes.output.match(/(?:set to|is)\s+\[([0-9A-Za-z_-]+)\]/i);
-        activeDevice = switchedMatch ? switchedMatch[1] : requestedDevice;
+      const switched = parseActiveFromOutput(switchRes.output);
+      if (switched) {
+        activeDevice = switched;
         devices.add(activeDevice);
+      } else {
+        // Re-verify what Asterisk actually has active
+        const verifyRes = await runAsteriskRx('susb active', 2500);
+        const verified = parseActiveFromOutput(verifyRes.output);
+        if (verified) {
+          activeDevice = verified;
+          devices.add(verified);
+        }
+      }
+
+      if (activeDevice !== requestedDevice) {
+        const hwErr = extractSimpleUsbHardwareError(switchRes.output);
+        switchError =
+          hwErr ||
+          `Asterisk could not select SimpleUSB stanza [${requestedDevice}] (active device is [${activeDevice || 'none'}]). Verify [${requestedDevice}] is configured in /etc/asterisk/simpleusb.conf and its USB sound card is connected.`;
       }
     }
+
     lastSelectedDevice = activeDevice;
-    return { activeDevice, devices: Array.from(devices), raw };
+    return { activeDevice, devices: Array.from(devices), raw, switchError };
   }
 
   function getConsoleBaseSettings(device: string | null): SimpleUsbNodeSettings {
@@ -1496,6 +1611,26 @@ export function registerSimpleUsbTuneRoutes(
 
     const caps = await probeCapabilities(true);
     const devInfo = await ensureActiveDevice(requestedNode);
+    if (devInfo.switchError) {
+      const payload: SimpleUsbTuneStatusResponse = {
+        available: false,
+        mode: 'live-debian',
+        asteriskRunning: true,
+        moduleLoaded: true,
+        devices: devInfo.devices,
+        activeDevice: devInfo.activeDevice,
+        settings: requestedNode ? getConsoleBaseSettings(requestedNode) : null,
+        signals: { ...DEFAULT_SIGNALS },
+        echoMode: false,
+        flashActive: false,
+        pttKeyed: false,
+        txSafetyRemainingSec: 0,
+        rawOutput: [devInfo.raw, caps.helpText].filter(Boolean).join('\n').slice(0, 4000),
+        message: devInfo.switchError,
+      };
+      res.json(payload);
+      return;
+    }
     const effectiveDevice = devInfo.activeDevice || requestedNode;
     const paramRes = await readLiveParameters(effectiveDevice);
     const sigRes = await readLiveSignals(true, effectiveDevice);
@@ -1556,19 +1691,32 @@ export function registerSimpleUsbTuneRoutes(
       return;
     }
 
-    if (requestedNode && requestedNode !== lastSelectedDevice) {
-      stopRxDisplayStream();
-      await ensureActiveDevice(requestedNode);
+    const devInfo = await ensureActiveDevice(requestedNode);
+    if (devInfo.switchError) {
+      const payload: SimpleUsbTuneMeterResponse = {
+        available: false,
+        polledAt: new Date().toISOString(),
+        activeDevice: devInfo.activeDevice,
+        rxLevel: { ...DEFAULT_RX_LEVEL },
+        signals: { ...DEFAULT_SIGNALS },
+        flashActive: false,
+        pttKeyed: false,
+        txSafetyRemainingSec: 0,
+        message: devInfo.switchError,
+      };
+      res.json(payload);
+      return;
     }
 
-    const effectiveDev = lastSelectedDevice || requestedNode;
+    const effectiveDev = devInfo.activeDevice || requestedNode;
     const [meterRes, sigRes] = await Promise.all([
       readLiveRxMeter(effectiveDev),
       readLiveSignals(false, effectiveDev),
     ]);
 
+    const meterHwErr = extractSimpleUsbHardwareError(meterRes.raw);
     const payload: SimpleUsbTuneMeterResponse = {
-      available: true,
+      available: !meterHwErr,
       polledAt: new Date().toISOString(),
       activeDevice: effectiveDev,
       rxLevel: meterRes.rxLevel,
@@ -1577,6 +1725,7 @@ export function registerSimpleUsbTuneRoutes(
       pttKeyed: activeTxSafety !== null || sigRes.signals.ptt === 'KEYED',
       txSafetyRemainingSec: getTxSafetyRemainingSec(),
       rawMeterLine: meterRes.raw.split(/[\r\n]+/)[0]?.slice(0, 140),
+      ...(meterHwErr ? { message: meterHwErr } : {}),
     };
     res.json(payload);
   });
@@ -1707,9 +1856,25 @@ export function registerSimpleUsbTuneRoutes(
       return;
     }
 
-    await ensureActiveDevice(device);
+    const devInfo = await ensureActiveDevice(device);
+    if (devInfo.switchError) {
+      res.status(409).json({
+        ok: false,
+        param,
+        activeDevice: devInfo.activeDevice,
+        rawOutput: devInfo.raw,
+        error: devInfo.switchError,
+        message: devInfo.switchError,
+      });
+      return;
+    }
 
-    let cliAttempt: { applied: boolean; output: string } = { applied: false, output: '' };
+    let cliAttempt: { applied: boolean; output: string; hardwareError?: string | null } = {
+      applied: false,
+      output: '',
+    };
+
+    const isConfigOnlyParam = ['txmixa', 'txmixb', 'duplex', 'rxaudiodelay'].includes(param);
 
     if (param === 'rxmixerset' && typeof patch.rxmixerset === 'number') {
       const v = patch.rxmixerset;
@@ -1717,7 +1882,7 @@ export function registerSimpleUsbTuneRoutes(
       if (rxStreamMode === 'menu-pty' && rxStreamProc && rxStreamInOption2) {
         try {
           rxStreamProc.stdin?.write(`${v}\n`);
-          await new Promise((resolve) => setTimeout(resolve, 180));
+          await new Promise((resolve) => setTimeout(resolve, 200));
           const checkRx = await runAsteriskRx('susb tune rx', 2500);
           if (parseRxTuneLevelValue(checkRx.output) === v) {
             cliAttempt = { applied: true, output: `simpleusb-tune-menu(2): set rxmixerset=${v}` };
@@ -1728,21 +1893,36 @@ export function registerSimpleUsbTuneRoutes(
       }
       if (!cliAttempt.applied) {
         const direct = await tryAsteriskCommands(directCliCandidates);
-        const checkRx = await runAsteriskRx('susb tune rx', 2500);
-        if (direct.applied && parseRxTuneLevelValue(checkRx.output) === v) {
-          cliAttempt = direct;
+        const directHwErr = extractSimpleUsbHardwareError(direct.output);
+        if (directHwErr) {
+          cliAttempt = { applied: false, output: direct.output, hardwareError: directHwErr };
         } else {
-          const menuRes = await runSimpleUsbMenuSteps(device, [
-            { expect: /selection now/i, send: '2\n', timeoutMs: 4000 },
-            { expect: /enter new value|0-999/i, send: `${v}\n`, timeoutMs: 4000 },
-            { expect: /enter new value|0-999/i, send: '\n', delayBeforeSendMs: 150, timeoutMs: 4000 },
-            { expect: /selection now/i, send: '0\n', timeoutMs: 4000 },
-          ]);
-          const verifyRx = await runAsteriskRx('susb tune rx', 2500);
-          cliAttempt = {
-            applied: parseRxTuneLevelValue(verifyRx.output) === v || menuRes.ok,
-            output: [direct.output, menuRes.output].filter(Boolean).join('\n'),
-          };
+          const checkRx = await runAsteriskRx('susb tune rx', 2500);
+          const directParsed = parseRxTuneLevelValue(direct.output);
+          const verifyParsed = parseRxTuneLevelValue(checkRx.output);
+          if (direct.applied && (verifyParsed === v || directParsed === v)) {
+            cliAttempt = direct;
+          } else {
+            const menuRes = await runSimpleUsbMenuSteps(device, [
+              { expect: /selection now/i, send: '2\n', timeoutMs: 4000 },
+              { expect: /enter new value|0-999/i, send: `${v}\n`, timeoutMs: 4000 },
+              {
+                expect: /selection now|enter new value|0-999/i,
+                send: (matched) => (/selection now/i.test(matched) ? '0\n' : '\n'),
+                stopAfterSendIfMatch: /selection now/i,
+                delayBeforeSendMs: 120,
+                timeoutMs: 4000,
+              },
+              { expect: /selection now/i, send: '0\n', timeoutMs: 4000 },
+            ]);
+            const verifyRx = await runAsteriskRx('susb tune rx', 2500);
+            const hwErr = menuRes.hardwareError || extractSimpleUsbHardwareError(menuRes.output);
+            cliAttempt = {
+              applied: !hwErr && (parseRxTuneLevelValue(verifyRx.output) === v || menuRes.ok),
+              output: [direct.output, menuRes.output].filter(Boolean).join('\n'),
+              hardwareError: hwErr,
+            };
+          }
         }
       }
     } else if (param === 'txmixaset' && typeof patch.txmixaset === 'number') {
@@ -1759,8 +1939,9 @@ export function registerSimpleUsbTuneRoutes(
         ]);
         const afterMenu = await readMenuSupport0Csv();
         cliAttempt = {
-          applied: afterMenu.csv?.rawInts[0] === v,
+          applied: !menuRes.hardwareError && afterMenu.csv?.rawInts[0] === v,
           output: [direct.output, menuRes.output].filter(Boolean).join('\n'),
+          hardwareError: menuRes.hardwareError,
         };
       }
     } else if (param === 'txmixbset' && typeof patch.txmixbset === 'number') {
@@ -1777,8 +1958,9 @@ export function registerSimpleUsbTuneRoutes(
         ]);
         const afterMenu = await readMenuSupport0Csv();
         cliAttempt = {
-          applied: afterMenu.csv?.rawInts[1] === v,
+          applied: !menuRes.hardwareError && afterMenu.csv?.rawInts[1] === v,
           output: [direct.output, menuRes.output].filter(Boolean).join('\n'),
+          hardwareError: menuRes.hardwareError,
         };
       }
     } else if (param === 'rxondelay' && typeof patch.rxondelay === 'number') {
@@ -1789,15 +1971,17 @@ export function registerSimpleUsbTuneRoutes(
         { expect: /selection now/i, send: '0\n', timeoutMs: 4000 },
       ]);
       const afterMenu = await readMenuSupport0Csv();
-      if (afterMenu.csv?.rawInts[10] === v) {
+      if (!menuRes.hardwareError && afterMenu.csv?.rawInts[10] === v) {
         cliAttempt = { applied: true, output: menuRes.output };
-      } else if (verifiedMenuSupport) {
+      } else if (!menuRes.hardwareError && verifiedMenuSupport) {
         const verified = await applyVerifiedMenuSupportField(
           verifiedMenuSupport.letter,
           verifiedMenuSupport.csvIndex,
           verifiedMenuSupport.desiredInt
         );
         cliAttempt = { applied: verified.applied, output: [menuRes.output, verified.output].filter(Boolean).join('\n') };
+      } else {
+        cliAttempt = { applied: false, output: menuRes.output, hardwareError: menuRes.hardwareError };
       }
     } else if (
       verifiedMenuSupport &&
@@ -1812,9 +1996,9 @@ export function registerSimpleUsbTuneRoutes(
           { expect: /selection now/i, send: '0\n', timeoutMs: 4000 },
         ]);
         const afterMenu = await readMenuSupport0Csv();
-        if (afterMenu.csv?.rawInts[verifiedMenuSupport.csvIndex] === verifiedMenuSupport.desiredInt) {
+        if (!menuRes.hardwareError && afterMenu.csv?.rawInts[verifiedMenuSupport.csvIndex] === verifiedMenuSupport.desiredInt) {
           cliAttempt = { applied: true, output: menuRes.output };
-        } else {
+        } else if (!menuRes.hardwareError) {
           const verified = await applyVerifiedMenuSupportField(
             verifiedMenuSupport.letter,
             verifiedMenuSupport.csvIndex,
@@ -1824,6 +2008,8 @@ export function registerSimpleUsbTuneRoutes(
             applied: verified.applied,
             output: [menuRes.output, verified.output].filter(Boolean).join('\n'),
           };
+        } else {
+          cliAttempt = { applied: false, output: menuRes.output, hardwareError: menuRes.hardwareError };
         }
       }
     } else if (verifiedMenuSupport) {
@@ -1851,22 +2037,39 @@ export function registerSimpleUsbTuneRoutes(
       return;
     }
 
-    // Fallback: persist to simpleusb.conf and reload chan_simpleusb.so cleanly
-    const updated = deps.onSyncNodeSimpleUsb(device, patch);
-    const writeRes = await deps.writeSimpleUsbConf();
-    const reloadRes = await runAsteriskRx('module reload chan_simpleusb.so', 5000);
+    // Config-only parameters (txmixa, txmixb, duplex, rxaudiodelay) have no live susb CLI command:
+    // sync them to Node Configuration state without clobbering /etc/asterisk/simpleusb.conf or reloading chan_simpleusb.so mid-session.
+    if (isConfigOnlyParam) {
+      const updated = deps.onSyncNodeSimpleUsb(device, patch);
+      const payload: SimpleUsbTuneActionResponse = {
+        ok: true,
+        param,
+        appliedVia: 'console-sync',
+        activeDevice: device,
+        settings: updated ?? { ...getConsoleBaseSettings(device), ...patch },
+        rawOutput: cliAttempt.output,
+        message: `Saved ${param} = ${String(patch[param])} to Node ${device} configuration. Click "Write Configs & Restart Asterisk" when ready to apply.`,
+      };
+      res.json(payload);
+      return;
+    }
+
+    // Live tunable parameter failed — report exact Asterisk/hardware error without reloading chan_simpleusb.so
+    const errText =
+      cliAttempt.hardwareError ||
+      extractSimpleUsbHardwareError(cliAttempt.output) ||
+      `Could not apply ${param} = ${String(patch[param])} live on [${device}]. Check CLI output.`;
     const payload: SimpleUsbTuneActionResponse = {
-      ok: writeRes.ok && reloadRes.ok,
+      ok: false,
       param,
-      appliedVia: 'simpleusb-reload',
+      appliedVia: 'susb-cli',
       activeDevice: device,
-      settings: updated ?? { ...getConsoleBaseSettings(device), ...patch },
-      rawOutput: [cliAttempt.output, reloadRes.output].filter(Boolean).join('\n').trim(),
-      message: writeRes.ok
-        ? `Updated ${param} = ${String(patch[param])} in /etc/asterisk/simpleusb.conf and reloaded chan_simpleusb.so.`
-        : writeRes.warning || 'Failed to update /etc/asterisk/simpleusb.conf.',
+      settings: null,
+      rawOutput: cliAttempt.output,
+      error: errText,
+      message: errText,
     };
-    res.json(payload);
+    res.status(409).json(payload);
   });
 
   // ---------------------------------------------------------------------------
@@ -1905,7 +2108,18 @@ export function registerSimpleUsbTuneRoutes(
       return;
     }
 
-    await ensureActiveDevice(device);
+    const devInfo = await ensureActiveDevice(device);
+    if (devInfo.switchError && action !== 'unkey' && action !== 'flash-stop') {
+      res.status(409).json({
+        ok: false,
+        action,
+        activeDevice: devInfo.activeDevice,
+        rawOutput: devInfo.raw,
+        error: devInfo.switchError,
+        message: devInfo.switchError,
+      });
+      return;
+    }
 
     if (action === 'select') {
       const paramRes = await readLiveParameters(device);
@@ -1933,6 +2147,7 @@ export function registerSimpleUsbTuneRoutes(
       // falling back to `susb tune flash` if the binary is unavailable.
       let applied = false;
       let rawOut = '';
+      let hwErr: string | null = null;
       const menuRes = await runSimpleUsbMenuSteps(
         device,
         [
@@ -1942,12 +2157,14 @@ export function registerSimpleUsbTuneRoutes(
         16_000
       );
       if (menuRes.binPath) {
-        applied = menuRes.ok;
+        hwErr = menuRes.hardwareError || extractSimpleUsbHardwareError(menuRes.output);
+        applied = menuRes.ok && !hwErr;
         rawOut = menuRes.output;
       }
-      if (!applied) {
+      if (!applied && !hwErr) {
         const flashRes = await runAsteriskRx('susb tune flash', 12_000);
-        applied = flashRes.ok && !isCliCommandError(flashRes.output);
+        hwErr = extractSimpleUsbHardwareError(flashRes.output);
+        applied = flashRes.ok && !isCliCommandError(flashRes.output) && !hwErr;
         rawOut = [rawOut, flashRes.output || flashRes.error || 'susb tune flash'].filter(Boolean).join('\n');
       }
       if (applied) {
@@ -1969,9 +2186,10 @@ export function registerSimpleUsbTuneRoutes(
         pttKeyed: activeTxSafety !== null || sigRes.signals.ptt === 'KEYED',
         txSafetyRemainingSec: getTxSafetyRemainingSec(),
         rawOutput: rawOut,
+        error: applied ? undefined : hwErr || `Could not run Flash test on [${device}].`,
         message: applied
           ? `Flash PTT & Test Tone sequence executed on [${device}].`
-          : `Could not run Flash test: ${rawOut || 'simpleusb-tune-menu option F failed'}`,
+          : hwErr || `Could not run Flash test on [${device}]. Check CLI output.`,
       };
       res.json(payload);
       return;
@@ -2108,7 +2326,9 @@ export function registerSimpleUsbTuneRoutes(
     if (action === 'save') {
       // 1) Read live settings from Asterisk first
       const liveParams = await readLiveParameters(device);
-      // 2) Save via native `simpleusb-tune-menu` Option W and `susb tune save`
+      // 2) Save via native `simpleusb-tune-menu` Option W (or fallback `susb tune save`).
+      //    IMPORTANT: Do NOT overwrite `/etc/asterisk/simpleusb.conf` afterward — native `susb tune save`
+      //    writes the live Asterisk tune file cleanly without clobbering `devstr` or other stanzas!
       const menuSave = await runSimpleUsbMenuSteps(
         device,
         [
@@ -2117,10 +2337,35 @@ export function registerSimpleUsbTuneRoutes(
         ],
         10_000
       );
-      const saveAttempt = await tryAsteriskCommands(['susb tune save']);
-      // 3) Sync tuned values back into WebGUI Node Configuration state + write simpleusb.conf so future deploys keep them
-      const synced = deps.onSyncNodeSimpleUsb(device, liveParams.settings);
-      const writeRes = await deps.writeSimpleUsbConf();
+      let hwErr = menuSave.hardwareError || extractSimpleUsbHardwareError(menuSave.output);
+      let savedLive = menuSave.ok && !hwErr;
+      let saveOut = menuSave.output;
+
+      if (!savedLive && !hwErr) {
+        const saveAttempt = await tryAsteriskCommands(['susb tune save']);
+        hwErr = extractSimpleUsbHardwareError(saveAttempt.output);
+        savedLive = saveAttempt.applied && !hwErr;
+        saveOut = [saveOut, saveAttempt.output].filter(Boolean).join('\n');
+      }
+
+      if (hwErr) {
+        const payload: SimpleUsbTuneActionResponse = {
+          ok: false,
+          action,
+          appliedVia: 'susb-cli',
+          activeDevice: device,
+          settings: null,
+          rawOutput: saveOut,
+          error: hwErr,
+          message: hwErr,
+        };
+        res.status(409).json(payload);
+        return;
+      }
+
+      // 3) Sync ONLY the tunable audio/logic parameters (never `devstr`!) into WebGUI Node Configuration state
+      const tunePatch = pickTunableSettingsPatch(liveParams.settings);
+      const synced = deps.onSyncNodeSimpleUsb(device, tunePatch);
 
       deps.appendConsoleLog(
         'asterisk.service',
@@ -2128,20 +2373,19 @@ export function registerSimpleUsbTuneRoutes(
         `SimpleUSB Tune saved for device [${device}] (rxmixerset=${liveParams.settings.rxmixerset}, txmixaset=${liveParams.settings.txmixaset}, txmixbset=${liveParams.settings.txmixbset}).`
       );
 
-      const savedLive = menuSave.ok || saveAttempt.applied;
       const payload: SimpleUsbTuneActionResponse = {
-        ok: savedLive || writeRes.ok,
+        ok: savedLive || Boolean(synced),
         action,
         appliedVia: savedLive ? 'susb-cli' : 'console-sync',
         activeDevice: device,
         settings: synced ?? liveParams.settings,
         syncedToConsole: Boolean(synced),
-        rawOutput: [menuSave.output, saveAttempt.output].filter(Boolean).join('\n'),
+        rawOutput: saveOut,
         message: savedLive
-          ? `Saved live SimpleUSB tuning and synced levels back to Node ${device} configuration.`
-          : writeRes.ok
-          ? `Synced SimpleUSB levels to /etc/asterisk/simpleusb.conf and Node ${device} configuration.`
-          : `Could not save SimpleUSB tuning: ${saveAttempt.output || writeRes.warning || 'unknown error'}`,
+          ? `Saved live SimpleUSB tuning via Asterisk and synced levels to Node ${device} configuration.`
+          : synced
+          ? `Synced SimpleUSB levels to Node ${device} configuration (Asterisk live save unavailable).`
+          : `Could not save SimpleUSB tuning: ${saveOut || 'unknown error'}`,
       };
       res.json(payload);
       return;

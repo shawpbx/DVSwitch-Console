@@ -2301,6 +2301,7 @@ export function AslConfigView({
 
                 {selectedTuneNode && (
                   <SimpleUsbTunePanel
+                    key={selectedTuneNode.id}
                     nodeNumber={selectedTuneNode.nodeNumber || '1999'}
                     currentSettings={selectedTuneSimpleUsb}
                     onSyncSettings={updateTuneNodeSimpleUsb}

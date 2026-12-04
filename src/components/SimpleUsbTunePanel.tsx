@@ -143,8 +143,8 @@ export function SimpleUsbTunePanel({
   }, [flashActive, pttKeyed]);
 
   useEffect(() => {
-    activeDeviceRef.current = status?.activeDevice || cleanNode;
-  }, [status?.activeDevice, cleanNode]);
+    activeDeviceRef.current = cleanNode;
+  }, [cleanNode]);
 
   // Keep local slider baseline synced when user switches nodes or updates static fields before live load
   useEffect(() => {
@@ -247,9 +247,8 @@ export function SimpleUsbTunePanel({
       if (cancelled || pollInFlightRef.current) return;
       pollInFlightRef.current = true;
       try {
-        const dev = status.activeDevice || cleanNode;
         const res = await authFetch(
-          `/api/allstar/simpleusb-tune/meter?node=${encodeURIComponent(dev)}`,
+          `/api/allstar/simpleusb-tune/meter?node=${encodeURIComponent(cleanNode)}`,
           { cache: 'no-store' }
         );
         if (!res.ok || cancelled) return;
@@ -257,6 +256,9 @@ export function SimpleUsbTunePanel({
         if (cancelled) return;
         if (!data.available) {
           setMonitoring(false);
+          if (data.message) {
+            setFeedback({ ok: false, text: data.message });
+          }
           return;
         }
         setRxLevel(data.rxLevel);
@@ -288,7 +290,7 @@ export function SimpleUsbTunePanel({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [monitoring, status?.available, status?.activeDevice, cleanNode]);
+  }, [monitoring, status?.available, cleanNode]);
 
   // Countdown tick for safety TX timer even when live monitor is paused
   useEffect(() => {
@@ -310,15 +312,15 @@ export function SimpleUsbTunePanel({
     param: SimpleUsbTuneParamKey,
     value: number | boolean | string
   ) => {
-    const dev = status?.activeDevice || cleanNode;
     setBusyParam(param);
     try {
       const res = await authFetch('/api/allstar/simpleusb-tune/set', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ node: dev, param, value }),
+        body: JSON.stringify({ node: cleanNode, param, value }),
       });
       const data = (await res.json()) as SimpleUsbTuneActionResponse;
+      if (data.rawOutput) setRawCliOutput(data.rawOutput);
       if (!res.ok || !data.ok) {
         setFeedback({
           ok: false,
@@ -333,7 +335,6 @@ export function SimpleUsbTunePanel({
         setTxBSlider(data.settings.txmixbset);
         onSyncSettings({ [param]: data.settings[param] } as Partial<SimpleUsbNodeSettings>);
       }
-      if (data.rawOutput) setRawCliOutput(data.rawOutput);
       setFeedback({ ok: true, text: data.message });
     } catch (err) {
       setFeedback({ ok: false, text: (err as Error).message });
@@ -343,18 +344,17 @@ export function SimpleUsbTunePanel({
   };
 
   const runAction = async (
-    action: 'select' | 'flash-start' | 'flash-stop' | 'key' | 'unkey' | 'echo-toggle' | 'save' | 'reload',
-    overrideDevice?: string
+    action: 'flash-start' | 'flash-stop' | 'key' | 'unkey' | 'echo-toggle' | 'save' | 'reload'
   ) => {
-    const dev = overrideDevice || status?.activeDevice || cleanNode;
     setBusyAction(action);
     try {
       const res = await authFetch('/api/allstar/simpleusb-tune/action', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ node: dev, action }),
+        body: JSON.stringify({ node: cleanNode, action }),
       });
       const data = (await res.json()) as SimpleUsbTuneActionResponse;
+      if (data.rawOutput) setRawCliOutput(data.rawOutput);
       if (!res.ok || !data.ok) {
         setFeedback({
           ok: false,
@@ -362,16 +362,29 @@ export function SimpleUsbTunePanel({
         });
         return;
       }
-      if (data.activeDevice && status) {
-        setStatus({ ...status, activeDevice: data.activeDevice });
-      }
       if (data.settings) {
         setLiveSettings(data.settings);
         setRxSlider(data.settings.rxmixerset);
         setTxASlider(data.settings.txmixaset);
         setTxBSlider(data.settings.txmixbset);
-        if (action === 'save' || action === 'select' || action === 'reload') {
-          onSyncSettings(data.settings);
+        if (action === 'save' || action === 'reload') {
+          onSyncSettings({
+            rxmixerset: data.settings.rxmixerset,
+            txmixaset: data.settings.txmixaset,
+            txmixbset: data.settings.txmixbset,
+            rxboost: data.settings.rxboost,
+            preemphasis: data.settings.preemphasis,
+            deemphasis: data.settings.deemphasis,
+            plfilter: data.settings.plfilter,
+            invertptt: data.settings.invertptt,
+            carrierfrom: data.settings.carrierfrom,
+            ctcssfrom: data.settings.ctcssfrom,
+            rxondelay: data.settings.rxondelay,
+            rxaudiodelay: data.settings.rxaudiodelay,
+            duplex: data.settings.duplex,
+            txmixa: data.settings.txmixa,
+            txmixb: data.settings.txmixb,
+          });
         }
       }
       if (data.signals) setSignals(data.signals);
@@ -379,7 +392,6 @@ export function SimpleUsbTunePanel({
       if (typeof data.flashActive === 'boolean') setFlashActive(data.flashActive);
       if (typeof data.pttKeyed === 'boolean') setPttKeyed(data.pttKeyed);
       if (typeof data.txSafetyRemainingSec === 'number') setTxSafetySec(data.txSafetyRemainingSec);
-      if (data.rawOutput) setRawCliOutput(data.rawOutput);
       setFeedback({ ok: true, text: data.message });
     } catch (err) {
       setFeedback({ ok: false, text: (err as Error).message });
@@ -453,7 +465,7 @@ export function SimpleUsbTunePanel({
           <button
             type="button"
             disabled={loadingStatus}
-            onClick={() => void fetchStatus(status?.activeDevice || cleanNode)}
+            onClick={() => void fetchStatus(cleanNode)}
             className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loadingStatus ? 'animate-spin' : ''}`} />
@@ -549,28 +561,6 @@ export function SimpleUsbTunePanel({
           {/* Live Tuning Instrument Workspace */}
           {isLiveReady && (
             <>
-              {/* Device Selector (if multiple SimpleUSB devices exist) */}
-              {status && status.devices.length > 1 && (
-                <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#1E2734]">
-                  <div className="text-xs text-[#94A3B8]">
-                    Active SimpleUSB Interface Stanza (<span className="font-mono text-[#CBD5E1]">susb active</span>)
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <select
-                      value={status.activeDevice || cleanNode}
-                      onChange={(e) => void runAction('select', e.target.value)}
-                      className="rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                    >
-                      {status.devices.map((dev) => (
-                        <option key={dev} value={dev}>
-                          [{dev}]
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-              )}
-
               {/* 1. Focal Anchor: Live RX Voice Level Bar Meter (Option 2) */}
               <div className="space-y-2.5">
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
