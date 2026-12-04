@@ -5968,6 +5968,34 @@ async function startServer() {
         warnings,
       };
     },
+    inspectHostServices: async () => {
+      const pkgStatus = await inspectManagedPackages(false);
+      const installedComponentKeys = new Set(
+        pkgStatus.packages.filter((p) => p.installed).map((p) => p.key)
+      );
+      const ttsStatus = await announcementEngine.getEngineStatus();
+      return {
+        installedComponentKeys,
+        piperInstalled: Boolean(ttsStatus.piperInstalled || (!isLiveRoot() && ttsStatus.readyForLiveTts)),
+        installedVoices: announcementEngine.getInstalledVoiceNames(),
+        isVoiceInCatalog: (modelName: string) => announcementEngine.isVoiceInOfficialCatalog(modelName),
+      };
+    },
+    installMissingComponent: async (componentKey, pushLog) => {
+      if (componentKey === 'piper-tts') {
+        const res = await announcementEngine.installPiperEngine(pushLog);
+        return { ok: res.ok, error: res.error };
+      }
+      const comp = MANAGED_COMPONENT_MAP.get(componentKey);
+      if (!comp) {
+        return { ok: false, error: `Unknown component "${componentKey}"` };
+      }
+      const code = await executeSingleComponentAction(comp, 'install', pushLog);
+      return code === 0 ? { ok: true } : { ok: false, error: `Installer exited with code ${code}` };
+    },
+    installMissingVoice: async (modelName, pushLog) => {
+      return announcementEngine.installOfficialVoice(modelName, pushLog);
+    },
   });
 
   // --------------------------------------------------------------------------
@@ -13448,10 +13476,69 @@ WantedBy=multi-user.target
       code = await runLoggedCommand('apt-get', ['install', '-y', 'asl3-update-nodelist'], pushLog);
       if (code !== 0) return code;
     } else {
+      // On a brand-new Raspberry Pi / Debian 13 host, auto-configure the DVSwitch APT repository if missing
+      if (action === 'install') {
+        const hasPkgInCache = await runLoggedCommand('apt-cache', ['show', comp.pkg], () => {});
+        if (hasPkgInCache !== 0) {
+          pushLog(`DVSwitch package "${comp.pkg}" not yet in APT cache — configuring DVSwitch Debian 13 repository...`);
+          await runLoggedCommand(
+            'apt-get',
+            ['install', '-y', '--no-install-recommends', 'ca-certificates', 'curl', 'gnupg'],
+            pushLog
+          );
+          const dpkgArchRes = await execFileAsync('dpkg', ['--print-architecture'], { timeout: 5000 }).catch(
+            () => ({ stdout: 'amd64' })
+          );
+          const hostArch = String(dpkgArchRes.stdout || 'amd64').trim();
+          if (comp.pkg === 'md380-emu' && hostArch !== 'armhf') {
+            pushLog(`Enabling armhf + qemu-user-static compatibility for md380-emu on ${hostArch}...`);
+            await runLoggedCommand('dpkg', ['--add-architecture', 'armhf'], pushLog);
+            await runLoggedCommand('apt-get', ['update', '-qq'], pushLog);
+            await runLoggedCommand(
+              'apt-get',
+              ['install', '-y', '--no-install-recommends', 'qemu-user-static', 'binfmt-support'],
+              pushLog
+            );
+          }
+          fs.mkdirSync('/usr/share/keyrings', { recursive: true, mode: 0o755 });
+          const keyFile = '/usr/share/keyrings/dvswitch-keyring.gpg';
+          const dlKey = await runLoggedCommand(
+            'curl',
+            ['-fsSL', 'http://dvswitch.org/DVSwitch_Repository/dvswitch-keyring.gpg', '-o', keyFile],
+            pushLog
+          );
+          if (dlKey !== 0 || !fs.existsSync(keyFile) || fs.statSync(keyFile).size < 1000) {
+            pushLog('[ERROR] Failed to download DVSwitch APT keyring from dvswitch.org.');
+            return 1;
+          }
+          fs.chmodSync(keyFile, 0o644);
+          const gpgCheck = await execFileAsync('gpg', ['--show-keys', keyFile], { timeout: 8000 }).catch(
+            () => ({ stdout: '' })
+          );
+          if (!String(gpgCheck.stdout || '').includes('72147EC1E788D4C3')) {
+            pushLog('[ERROR] DVSwitch GPG keyring fingerprint verification failed (expected 72147EC1E788D4C3).');
+            return 1;
+          }
+          const archList = hostArch === 'armhf' ? 'armhf' : `${hostArch} armhf`;
+          const sourcesContent = [
+            'Types: deb',
+            'URIs: http://dvswitch.org/DVSwitch_Repository',
+            'Suites: bookworm',
+            'Components: hamradio',
+            `Architectures: ${archList}`,
+            'Signed-By: /usr/share/keyrings/dvswitch-keyring.gpg',
+            '',
+          ].join('\n');
+          fs.writeFileSync('/etc/apt/sources.list.d/dvswitch.sources', sourcesContent, { mode: 0o644 });
+          pushLog(`Configured /etc/apt/sources.list.d/dvswitch.sources (${archList}).`);
+          await runLoggedCommand('apt-get', ['update', '--allow-releaseinfo-change', '-qq'], pushLog);
+        }
+      }
+
       const aptArgs =
         action === 'upgrade'
           ? ['install', '--only-upgrade', '-y', comp.pkg]
-          : ['install', '-y', comp.pkg];
+          : ['install', '-y', '--no-install-recommends', comp.pkg];
       code = await runLoggedCommand('apt-get', aptArgs, pushLog);
       if (code !== 0) return code;
     }

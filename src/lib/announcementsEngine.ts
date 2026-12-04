@@ -936,6 +936,11 @@ export function registerAnnouncementAndUserRoutes(
 ): {
   canAccessAnnouncementRoute: (req: express.Request, session: AnnouncementAuthSession) => boolean;
   reloadFromDisk: () => void;
+  getEngineStatus: () => Promise<AnnouncementEngineStatus>;
+  getInstalledVoiceNames: () => string[];
+  isVoiceInOfficialCatalog: (modelName: string) => boolean;
+  installPiperEngine: (pushLog?: (line: string) => void) => Promise<{ ok: boolean; steps: string[]; error?: string }>;
+  installOfficialVoice: (modelName: string, pushLog?: (line: string) => void) => Promise<{ ok: boolean; error?: string }>;
 } {
   const dataDir = path.join(deps.rootDir, 'data');
   const storePath = path.join(dataDir, 'announcements-state.json');
@@ -3534,24 +3539,62 @@ export function registerAnnouncementAndUserRoutes(
     }
   });
 
-  // Admin-only 1-Click Piper TTS Engine + Audio Tools + Default Voice Installer (Live Debian 13)
-  app.post('/api/announcements/tts/install-engine', async (req, res) => {
-    const admin = requireAdmin(req, res);
-    if (!admin) return;
+  const installOfficialVoiceCore = async (
+    modelName: string,
+    pushLog?: (line: string) => void
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const entry = PIPER_OFFICIAL_CATALOG.find((v) => v.modelName === modelName);
+    if (!entry) {
+      return { ok: false, error: `Voice model "${modelName}" is not in the official Piper voice catalog.` };
+    }
+    const voicesDir = store.piperVoicesDir || getDefaultPiperVoicesDir();
+    if (!deps.isLiveMode()) {
+      pushLog?.(`[workbench] Simulated Piper voice download: ${entry.modelName}`);
+      return { ok: true };
+    }
+    try {
+      ensureDir(voicesDir);
+      const onnxTarget = resolveSafeChildPath(voicesDir, `${entry.modelName}.onnx`);
+      const jsonTarget = resolveSafeChildPath(voicesDir, `${entry.modelName}.onnx.json`);
+      if (!onnxTarget || !jsonTarget) {
+        return { ok: false, error: 'Invalid voice model destination path.' };
+      }
+      if (fs.existsSync(onnxTarget) && fs.existsSync(jsonTarget)) {
+        pushLog?.(`Piper voice model ${entry.modelName} is already installed.`);
+        return { ok: true };
+      }
+      const fetchTo = async (urlStr: string, dest: string) => {
+        const r = await fetch(urlStr, { redirect: 'follow', signal: AbortSignal.timeout(180_000) });
+        if (!r.ok) throw new Error(`HTTP ${r.status} downloading ${path.basename(dest)}`);
+        const ab = await r.arrayBuffer();
+        const tmp = `${dest}.${Date.now()}.tmp`;
+        fs.writeFileSync(tmp, Buffer.from(ab));
+        fs.renameSync(tmp, dest);
+      };
+      pushLog?.(`Downloading Piper voice model ${entry.modelName} (${entry.sizeMb} MB)...`);
+      await fetchTo(entry.jsonUrl, jsonTarget);
+      await fetchTo(entry.onnxUrl, onnxTarget);
+      pushLog?.(`Installed Piper voice model ${entry.modelName} into ${voicesDir}.`);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  };
 
+  const installPiperEngineCore = async (
+    pushLog?: (line: string) => void
+  ): Promise<{ ok: boolean; steps: string[]; error?: string }> => {
     const steps: string[] = [];
+    const logStep = (msg: string) => {
+      steps.push(msg);
+      pushLog?.(msg);
+    };
     const voicesDir = store.piperVoicesDir || getDefaultPiperVoicesDir();
     const annDir = getAnnouncementsDir();
 
     if (!deps.isLiveMode()) {
-      const engineStatus = await probeTtsEngineStatus();
-      res.json({
-        ok: true,
-        message: 'Workbench sandbox mode already includes interactive TTS audio synthesis.',
-        steps: ['Workbench preview synthesis active (no Debian packages required).'],
-        engineStatus,
-      });
-      return;
+      logStep('Workbench preview synthesis active (no Debian packages required).');
+      return { ok: true, steps };
     }
 
     try {
@@ -3563,13 +3606,13 @@ export function registerAnnouncementAndUserRoutes(
         // Non-fatal
       }
 
-      // Step 1: Ensure sox, ffmpeg, espeak-ng, tar, python3-venv are available
+      // Step 1: Ensure sox, ffmpeg, espeak-ng are available
       const needApt: string[] = [];
       if (!(await findBinary(['/usr/bin/sox', 'sox']))) needApt.push('sox');
       if (!(await findBinary(['/usr/bin/ffmpeg', 'ffmpeg']))) needApt.push('ffmpeg');
       if (!(await findBinary(['/usr/bin/espeak-ng', 'espeak-ng']))) needApt.push('espeak-ng');
       if (needApt.length > 0) {
-        steps.push(`Installing Debian packages: ${needApt.join(', ')}...`);
+        logStep(`Installing Debian audio packages: ${needApt.join(', ')}...`);
         await execFileAsync('apt-get', ['update', '-qq'], {
           timeout: 90_000,
           env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
@@ -3578,7 +3621,7 @@ export function registerAnnouncementAndUserRoutes(
           timeout: 180_000,
           env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
         });
-        steps.push(`Installed ${needApt.join(', ')}.`);
+        logStep(`Installed ${needApt.join(', ')}.`);
       }
 
       // Step 2: Install Piper binary if not already present
@@ -3595,7 +3638,7 @@ export function registerAnnouncementAndUserRoutes(
           const releaseUrl = `https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_${piperArch}.tar.gz`;
           const tmpTar = path.join('/tmp', `piper_${piperArch}_${Date.now()}.tar.gz`);
           try {
-            steps.push(`Downloading official Piper TTS binary (${piperArch})...`);
+            logStep(`Downloading official Piper TTS binary (${piperArch})...`);
             const dl = await fetch(releaseUrl, {
               redirect: 'follow',
               signal: AbortSignal.timeout(180_000),
@@ -3614,10 +3657,10 @@ export function registerAnnouncementAndUserRoutes(
               fs.chmodSync('/opt/piper/piper', 0o755);
               const wrapper = `#!/usr/bin/env bash\nexport LD_LIBRARY_PATH="/opt/piper:\${LD_LIBRARY_PATH:-}"\nexec /opt/piper/piper "$@"\n`;
               fs.writeFileSync('/usr/local/bin/piper', wrapper, { mode: 0o755 });
-              steps.push('Installed Piper TTS into /opt/piper/piper and /usr/local/bin/piper.');
+              logStep('Installed Piper TTS into /opt/piper/piper and /usr/local/bin/piper.');
             }
           } catch (tarErr) {
-            steps.push(`Official Piper tarball install failed (${(tarErr as Error).message}); trying Python venv fallback...`);
+            logStep(`Official Piper tarball install failed (${(tarErr as Error).message}); trying Python venv fallback...`);
             await execFileAsync('apt-get', ['install', '-y', '-qq', 'python3-venv', 'python3-pip'], {
               timeout: 120_000,
               env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
@@ -3630,7 +3673,7 @@ export function registerAnnouncementAndUserRoutes(
             if (fs.existsSync('/opt/piper/venv/bin/piper')) {
               const wrapper = `#!/usr/bin/env bash\nexec /opt/piper/venv/bin/piper "$@"\n`;
               fs.writeFileSync('/usr/local/bin/piper', wrapper, { mode: 0o755 });
-              steps.push('Installed piper-tts into /opt/piper/venv/bin/piper.');
+              logStep('Installed piper-tts into /opt/piper/venv/bin/piper.');
             }
           } finally {
             try {
@@ -3642,55 +3685,62 @@ export function registerAnnouncementAndUserRoutes(
         }
         piper = await detectPiperRuntime();
       } else {
-        steps.push(`Piper TTS already installed at ${piper.commandPath}.`);
+        logStep(`Piper TTS already installed at ${piper.commandPath}.`);
       }
 
       // Step 3: Download default en_US-lessac-medium voice if no voice models are installed yet
       if (scanInstalledPiperVoices().length === 0) {
-        const defaultVoice = PIPER_OFFICIAL_CATALOG.find((v) => v.modelName === 'en_US-lessac-medium');
-        if (defaultVoice) {
-          const onnxTarget = resolveSafeChildPath(voicesDir, `${defaultVoice.modelName}.onnx`);
-          const jsonTarget = resolveSafeChildPath(voicesDir, `${defaultVoice.modelName}.onnx.json`);
-          if (onnxTarget && jsonTarget) {
-            steps.push(`Downloading default voice model ${defaultVoice.modelName}...`);
-            const fetchTo = async (urlStr: string, dest: string) => {
-              const r = await fetch(urlStr, { redirect: 'follow', signal: AbortSignal.timeout(180_000) });
-              if (!r.ok) throw new Error(`HTTP ${r.status} downloading ${path.basename(dest)}`);
-              const ab = await r.arrayBuffer();
-              const tmp = `${dest}.${Date.now()}.tmp`;
-              fs.writeFileSync(tmp, Buffer.from(ab));
-              fs.renameSync(tmp, dest);
-            };
-            await fetchTo(defaultVoice.jsonUrl, jsonTarget);
-            await fetchTo(defaultVoice.onnxUrl, onnxTarget);
-            steps.push(`Installed voice model ${defaultVoice.modelName} into ${voicesDir}.`);
-          }
-        }
+        await installOfficialVoiceCore('en_US-lessac-medium', logStep);
       }
 
+      const status = await probeTtsEngineStatus();
+      return { ok: status.readyForLiveTts, steps };
+    } catch (err) {
+      return { ok: false, steps, error: (err as Error).message };
+    }
+  };
+
+  // Admin-only 1-Click Piper TTS Engine + Audio Tools + Default Voice Installer (Live Debian 13)
+  app.post('/api/announcements/tts/install-engine', async (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+
+    if (!deps.isLiveMode()) {
       const engineStatus = await probeTtsEngineStatus();
-      deps.appendConsoleLog(
-        'dvswitch-webgui.service',
-        'INFO',
-        `Admin "${admin.username}" ran Piper TTS Engine installer (${engineStatus.piperInstalled ? engineStatus.piperPath : 'espeak-ng fallback'}, ${engineStatus.installedVoicesCount} voice(s)).`
-      );
       res.json({
-        ok: engineStatus.readyForLiveTts,
-        message: engineStatus.piperInstalled
-          ? `Piper TTS is ready (${engineStatus.installedVoicesCount} voice model(s) installed).`
-          : 'Audio packages installed; espeak-ng fallback is active.',
-        steps,
+        ok: true,
+        message: 'Workbench sandbox mode already includes interactive TTS audio synthesis.',
+        steps: ['Workbench preview synthesis active (no Debian packages required).'],
         engineStatus,
       });
-    } catch (err) {
-      const engineStatus = await probeTtsEngineStatus();
+      return;
+    }
+
+    const result = await installPiperEngineCore();
+    const engineStatus = await probeTtsEngineStatus();
+    if (!result.ok && result.error) {
       res.status(500).json({
         ok: false,
-        error: `Piper TTS installation failed: ${(err as Error).message}`,
-        steps,
+        error: `Piper TTS installation failed: ${result.error}`,
+        steps: result.steps,
         engineStatus,
       });
+      return;
     }
+
+    deps.appendConsoleLog(
+      'dvswitch-webgui.service',
+      'INFO',
+      `Admin "${admin.username}" ran Piper TTS Engine installer (${engineStatus.piperInstalled ? engineStatus.piperPath : 'espeak-ng fallback'}, ${engineStatus.installedVoicesCount} voice(s)).`
+    );
+    res.json({
+      ok: engineStatus.readyForLiveTts,
+      message: engineStatus.piperInstalled
+        ? `Piper TTS is ready (${engineStatus.installedVoicesCount} voice model(s) installed).`
+        : 'Audio packages installed; espeak-ng fallback is active.',
+      steps: result.steps,
+      engineStatus,
+    });
   });
 
   // Upload Custom Audio (.wav / .mp3 base64 payload)
@@ -5027,5 +5077,12 @@ export function registerAnnouncementAndUserRoutes(
           : 'local';
       void syncLocalCrontabForSchedules(store.schedules, scope);
     },
+    getEngineStatus: () => probeTtsEngineStatus(),
+    getInstalledVoiceNames: () => scanInstalledPiperVoices().map((v) => v.modelName),
+    isVoiceInOfficialCatalog: (modelName: string) =>
+      PIPER_OFFICIAL_CATALOG.some((v) => v.modelName === modelName),
+    installPiperEngine: (pushLog?: (line: string) => void) => installPiperEngineCore(pushLog),
+    installOfficialVoice: (modelName: string, pushLog?: (line: string) => void) =>
+      installOfficialVoiceCore(modelName, pushLog),
   };
 }

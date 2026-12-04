@@ -10,6 +10,7 @@ import {
   Download,
   ExternalLink,
   HardDrive,
+  Package,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -21,7 +22,9 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  BackupInstallMissingJob,
   BackupListResponse,
+  BackupMissingServicesReport,
   BackupRecord,
   BackupRestoreResult,
   BackupScope,
@@ -164,6 +167,14 @@ export function BackupRestoreView({
   const [confirmModal, setConfirmModal] = useState<PendingConfirmModal | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
 
+  // Check & Install Missing Services (for Restore / Bare-Metal Migration)
+  const [serviceReport, setServiceReport] = useState<BackupMissingServicesReport | null>(null);
+  const [checkingServices, setCheckingServices] = useState(false);
+  const [serviceCheckError, setServiceCheckError] = useState<string | null>(null);
+  const [selectedMissingComponents, setSelectedMissingComponents] = useState<string[]>([]);
+  const [selectedMissingVoices, setSelectedMissingVoices] = useState<string[]>([]);
+  const [installJob, setInstallJob] = useState<BackupInstallMissingJob | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const fetchBackups = useCallback(async () => {
@@ -273,6 +284,118 @@ export function BackupRestoreView({
       window.clearInterval(timer);
     };
   }, [driveAuthSession, fetchBackups, fetchDriveStatus, onNotice]);
+
+  const inspectBackupServices = useCallback(async (filename: string, scopes: BackupScope[]) => {
+    setCheckingServices(true);
+    setServiceCheckError(null);
+    try {
+      const qs = encodeURIComponent(scopes.join(','));
+      const res = await authFetch(
+        `/api/backups/${encodeURIComponent(filename)}/inspect-services?scopes=${qs}`
+      );
+      const body = (await res.json()) as BackupMissingServicesReport & { error?: string };
+      if (!res.ok) {
+        setServiceCheckError(body.error || 'Could not inspect services required by this backup.');
+        return;
+      }
+      setServiceReport(body);
+      setSelectedMissingComponents(body.missingComponents.map((c) => c.key));
+      setSelectedMissingVoices(
+        body.missingVoices.filter((v) => v.inOfficialCatalog).map((v) => v.modelName)
+      );
+    } catch (err) {
+      setServiceCheckError((err as Error).message || 'Service check failed.');
+    } finally {
+      setCheckingServices(false);
+    }
+  }, []);
+
+  const restoreModalFilename =
+    confirmModal?.kind === 'restore' ? confirmModal.backup.filename : null;
+  const restoreModalScopesKey =
+    confirmModal?.kind === 'restore' ? confirmModal.selectedScopes.join(',') : '';
+
+  useEffect(() => {
+    if (!restoreModalFilename || !restoreModalScopesKey) {
+      setServiceReport(null);
+      setServiceCheckError(null);
+      setSelectedMissingComponents([]);
+      setSelectedMissingVoices([]);
+      return;
+    }
+    void inspectBackupServices(
+      restoreModalFilename,
+      restoreModalScopesKey.split(',') as BackupScope[]
+    );
+  }, [restoreModalFilename, restoreModalScopesKey, inspectBackupServices]);
+
+  useEffect(() => {
+    if (installJob?.status !== 'running') return;
+    let stopped = false;
+    const timer = window.setInterval(() => {
+      void (async () => {
+        try {
+          const res = await authFetch('/api/backups/install-missing/status');
+          if (!res.ok || stopped) return;
+          const nextJob = (await res.json()) as BackupInstallMissingJob;
+          if (stopped) return;
+          setInstallJob(nextJob);
+          if (nextJob.status !== 'running') {
+            if (restoreModalFilename && restoreModalScopesKey) {
+              void inspectBackupServices(
+                restoreModalFilename,
+                restoreModalScopesKey.split(',') as BackupScope[]
+              );
+            }
+            void onRefreshSnapshot();
+            if (nextJob.status === 'completed') {
+              onNotice(
+                `Installed ${nextJob.installedComponents.length} service(s) and ${nextJob.installedVoices.length} Piper voice(s) — ready to restore`
+              );
+            }
+          }
+        } catch {
+          // Ignore transient poll errors
+        }
+      })();
+    }, 1500);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [
+    installJob?.status,
+    inspectBackupServices,
+    onNotice,
+    onRefreshSnapshot,
+    restoreModalFilename,
+    restoreModalScopesKey,
+  ]);
+
+  const handleInstallMissingServices = async () => {
+    if (confirmModal?.kind !== 'restore') return;
+    if (selectedMissingComponents.length === 0 && selectedMissingVoices.length === 0) return;
+    setServiceCheckError(null);
+    try {
+      const res = await authFetch('/api/backups/install-missing', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filename: confirmModal.backup.filename,
+          componentKeys: selectedMissingComponents,
+          voiceModels: selectedMissingVoices,
+        }),
+      });
+      const body = (await res.json()) as BackupInstallMissingJob & { error?: string };
+      if (!res.ok) {
+        setServiceCheckError(body.error || 'Could not start missing-services installation.');
+        return;
+      }
+      setInstallJob(body);
+    } catch (err) {
+      setServiceCheckError((err as Error).message || 'Failed to start installation.');
+    }
+  };
 
   const toggleScope = (scope: BackupScope) => {
     setSelectedScopes((prev) => {
@@ -1603,18 +1726,19 @@ export function BackupRestoreView({
                       <div className="flex items-center justify-end gap-1.5">
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
+                            setInstallJob(null);
                             setConfirmModal({
                               kind: 'restore',
                               backup: b,
                               selectedScopes: [...b.scopes],
                               createSafetyBackup: true,
-                            })
-                          }
+                            });
+                          }}
                           className="inline-flex items-center gap-1 rounded border border-[#0284C7]/60 bg-[#0C2438]/70 px-2.5 py-1 text-[11px] font-medium text-[#38BDF8] hover:bg-[#0284C7] hover:text-white cursor-pointer"
                         >
                           <RotateCcw className="h-3 w-3" />
-                          <span>Restore</span>
+                          <span>Check &amp; Restore</span>
                         </button>
                         {activeUsbDrive && (
                           <button
@@ -1673,8 +1797,12 @@ export function BackupRestoreView({
 
       {/* Explicit Confirmation Modal */}
       {confirmModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
-          <div className="w-full max-w-lg rounded-lg border border-[#222B38] bg-[#11161D] p-5 shadow-2xl space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4 py-6">
+          <div
+            className={`w-full ${
+              confirmModal.kind === 'restore' ? 'max-w-2xl' : 'max-w-lg'
+            } max-h-[90vh] overflow-y-auto rounded-lg border border-[#222B38] bg-[#11161D] p-5 shadow-2xl space-y-4`}
+          >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2">
                 {confirmModal.kind === 'restore' ? (
@@ -1686,7 +1814,7 @@ export function BackupRestoreView({
                 )}
                 <h4 className="text-sm font-semibold text-[#EEF2F6]">
                   {confirmModal.kind === 'restore'
-                    ? 'Confirm Configuration Restore'
+                    ? 'Check Services & Restore Backup'
                     : confirmModal.kind === 'delete-local'
                     ? 'Delete Local Backup?'
                     : confirmModal.kind === 'gdrive-upload'
@@ -1698,16 +1826,16 @@ export function BackupRestoreView({
               </div>
               <button
                 type="button"
-                disabled={confirmBusy}
+                disabled={confirmBusy || installJob?.status === 'running'}
                 onClick={() => setConfirmModal(null)}
-                className="text-[#94A3B8] hover:text-white cursor-pointer"
+                className="text-[#94A3B8] hover:text-white disabled:opacity-40 cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
             {confirmModal.kind === 'restore' && (
-              <div className="space-y-3 text-xs text-[#CBD5E1]">
+              <div className="space-y-3.5 text-xs text-[#CBD5E1]">
                 <p>
                   Restore configuration and files from{' '}
                   <span className="font-mono text-[#EEF2F6]">{confirmModal.backup.filename}</span>{' '}
@@ -1723,6 +1851,7 @@ export function BackupRestoreView({
                       >
                         <input
                           type="checkbox"
+                          disabled={installJob?.status === 'running'}
                           checked={checked}
                           onChange={() => {
                             const next = checked
@@ -1741,9 +1870,250 @@ export function BackupRestoreView({
                     );
                   })}
                 </div>
+
+                {/* Check & Install Missing Services Panel */}
+                <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-semibold text-[#EEF2F6]">
+                      <Package className="h-3.5 w-3.5 text-[#38BDF8]" />
+                      <span>Check &amp; Install Missing Services (New Pi / Debian 13 Host)</span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={checkingServices || installJob?.status === 'running'}
+                      onClick={() =>
+                        void inspectBackupServices(
+                          confirmModal.backup.filename,
+                          confirmModal.selectedScopes
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#181F29] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`h-3 w-3 ${checkingServices ? 'animate-spin text-[#38BDF8]' : ''}`}
+                      />
+                      <span>{checkingServices ? 'Checking...' : 'Re-check'}</span>
+                    </button>
+                  </div>
+
+                  {serviceCheckError && (
+                    <div className="rounded border border-[#DC2626]/50 bg-[#2A1215] px-3 py-2 text-[11px] text-[#FCA5A5]">
+                      {serviceCheckError}
+                    </div>
+                  )}
+
+                  {checkingServices && !serviceReport ? (
+                    <div className="text-[11px] text-[#94A3B8]">
+                      Scanning backup requirements against installed services on this host...
+                    </div>
+                  ) : serviceReport ? (
+                    serviceReport.allInstalled ? (
+                      <div className="space-y-2">
+                        <div className="flex items-center gap-2 rounded border border-[#16A34A]/40 bg-[#0D2118] px-3 py-2 text-[11px] text-[#BBF7D0]">
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#22C55E]" />
+                          <span>
+                            All required services ({serviceReport.requiredComponents.length}) and Piper voices ({serviceReport.requiredVoices.length}) are installed on this host.
+                          </span>
+                        </div>
+                        {serviceReport.requiredComponents.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {serviceReport.requiredComponents.map((c) => (
+                              <span
+                                key={c.key}
+                                className="inline-flex items-center gap-1 rounded border border-[#1E2734] bg-[#11161D] px-2 py-0.5 font-mono text-[10px] text-[#86EFAC]"
+                              >
+                                <Check className="h-2.5 w-2.5" />
+                                {c.label}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        <div className="rounded border border-[#F59E0B]/40 bg-[#271C0B] px-3 py-2 text-[11px] text-[#FDE68A]">
+                          Detected{' '}
+                          <span className="font-semibold text-white">
+                            {serviceReport.missingComponents.length} missing service(s)
+                          </span>
+                          {serviceReport.missingVoices.length > 0
+                            ? ` and ${serviceReport.missingVoices.length} missing Piper voice(s)`
+                            : ''}{' '}
+                          referenced by this backup. Install them below before restoring so your services start cleanly on this Debian 13 host.
+                        </div>
+
+                        {serviceReport.missingComponents.length > 0 && (
+                          <div className="space-y-1">
+                            <div className="text-[10px] uppercase tracking-wider text-[#64748B] font-semibold">
+                              Missing Services &amp; Packages
+                            </div>
+                            <div className="space-y-1 max-h-40 overflow-y-auto">
+                              {serviceReport.missingComponents.map((comp) => {
+                                const checked = selectedMissingComponents.includes(comp.key);
+                                return (
+                                  <label
+                                    key={comp.key}
+                                    className="flex items-start gap-2 rounded border border-[#1E2734] bg-[#11161D] px-2.5 py-1.5 cursor-pointer"
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      disabled={installJob?.status === 'running'}
+                                      checked={checked}
+                                      onChange={(e) =>
+                                        setSelectedMissingComponents((prev) =>
+                                          e.target.checked
+                                            ? [...prev, comp.key]
+                                            : prev.filter((k) => k !== comp.key)
+                                        )
+                                      }
+                                      className="mt-0.5 h-3.5 w-3.5 accent-[#0284C7]"
+                                    />
+                                    <div className="min-w-0">
+                                      <div className="text-[11px] font-medium text-[#EEF2F6]">
+                                        {comp.label}
+                                      </div>
+                                      <div className="text-[10px] text-[#94A3B8]">
+                                        {comp.reason}
+                                      </div>
+                                    </div>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        {serviceReport.missingVoices.length > 0 && (
+                          <div className="space-y-1">
+                            <div className="text-[10px] uppercase tracking-wider text-[#64748B] font-semibold">
+                              Missing Piper Voice Models
+                            </div>
+                            <div className="space-y-1 max-h-28 overflow-y-auto">
+                              {serviceReport.missingVoices.map((voice) => {
+                                const checked = selectedMissingVoices.includes(voice.modelName);
+                                return (
+                                  <label
+                                    key={voice.modelName}
+                                    className={`flex items-center justify-between gap-2 rounded border border-[#1E2734] bg-[#11161D] px-2.5 py-1.5 ${
+                                      voice.inOfficialCatalog ? 'cursor-pointer' : 'opacity-60'
+                                    }`}
+                                  >
+                                    <div className="flex items-center gap-2 min-w-0">
+                                      <input
+                                        type="checkbox"
+                                        disabled={
+                                          !voice.inOfficialCatalog ||
+                                          installJob?.status === 'running'
+                                        }
+                                        checked={checked}
+                                        onChange={(e) =>
+                                          setSelectedMissingVoices((prev) =>
+                                            e.target.checked
+                                              ? [...prev, voice.modelName]
+                                              : prev.filter((v) => v !== voice.modelName)
+                                          )
+                                        }
+                                        className="h-3.5 w-3.5 accent-[#0284C7]"
+                                      />
+                                      <span className="font-mono text-[11px] text-[#EEF2F6] truncate">
+                                        {voice.modelName}
+                                      </span>
+                                    </div>
+                                    <span className="text-[10px] text-[#94A3B8] shrink-0">
+                                      {voice.inOfficialCatalog
+                                        ? 'Official catalog'
+                                        : 'Custom voice (install manually)'}
+                                    </span>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            disabled={
+                              installJob?.status === 'running' ||
+                              (selectedMissingComponents.length === 0 &&
+                                selectedMissingVoices.length === 0)
+                            }
+                            onClick={() => void handleInstallMissingServices()}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            <span>
+                              {installJob?.status === 'running'
+                                ? 'Installing Missing Services...'
+                                : `Install Missing Services (${
+                                    selectedMissingComponents.length + selectedMissingVoices.length
+                                  })`}
+                            </span>
+                          </button>
+                          <span className="text-[10px] text-[#64748B]">
+                            Auto-configures DVSwitch &amp; ASL3 APT repos on fresh Debian 13 hosts.
+                          </span>
+                        </div>
+                      </div>
+                    )
+                  ) : null}
+
+                  {/* Live Missing-Service Install Progress & Logs */}
+                  {installJob && installJob.status !== 'idle' && (
+                    <div className="space-y-2 border-t border-[#1E2734] pt-2.5">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span
+                          className={`font-medium ${
+                            installJob.status === 'completed'
+                              ? 'text-[#4ADE80]'
+                              : installJob.status === 'failed'
+                              ? 'text-[#FCA5A5]'
+                              : 'text-[#38BDF8]'
+                          }`}
+                        >
+                          {installJob.currentStep}
+                        </span>
+                        <span className="font-mono text-[10px] text-[#94A3B8]">
+                          {installJob.completedSteps}/{installJob.totalSteps}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded bg-[#181F29]">
+                        <div
+                          className={`h-full transition-all ${
+                            installJob.status === 'completed'
+                              ? 'bg-[#22C55E]'
+                              : installJob.status === 'failed'
+                              ? 'bg-[#EF4444]'
+                              : 'bg-[#0284C7]'
+                          }`}
+                          style={{
+                            width: `${
+                              installJob.totalSteps > 0
+                                ? Math.min(
+                                    100,
+                                    Math.round(
+                                      (installJob.completedSteps / installJob.totalSteps) * 100
+                                    )
+                                  )
+                                : 100
+                            }%`,
+                          }}
+                        />
+                      </div>
+                      {installJob.logs.length > 0 && (
+                        <pre className="max-h-36 overflow-y-auto rounded border border-[#1E2734] bg-[#070A0E] p-2.5 font-mono text-[10px] leading-relaxed text-[#CBD5E1] whitespace-pre-wrap">
+                          {installJob.logs.slice(-60).join('\n')}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 <label className="flex items-center gap-2 rounded border border-[#16A34A]/40 bg-[#0D2118] px-3 py-2 text-[#BBF7D0] cursor-pointer">
                   <input
                     type="checkbox"
+                    disabled={installJob?.status === 'running'}
                     checked={confirmModal.createSafetyBackup}
                     onChange={(e) =>
                       setConfirmModal({
@@ -1800,15 +2170,15 @@ export function BackupRestoreView({
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#1E2734]">
               <button
                 type="button"
-                disabled={confirmBusy}
+                disabled={confirmBusy || installJob?.status === 'running'}
                 onClick={() => setConfirmModal(null)}
-                className="rounded-md border border-[#222B38] bg-[#181F29] px-3.5 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#334155] cursor-pointer"
+                className="rounded-md border border-[#222B38] bg-[#181F29] px-3.5 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#334155] disabled:opacity-40 cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                disabled={confirmBusy}
+                disabled={confirmBusy || installJob?.status === 'running'}
                 onClick={() => void handleConfirmModalAction()}
                 className={`rounded-md px-4 py-1.5 text-xs font-medium text-white disabled:opacity-50 cursor-pointer ${
                   confirmModal.kind === 'delete-local' ||

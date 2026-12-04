@@ -9,8 +9,12 @@ import zlib from 'node:zlib';
 import type express from 'express';
 import type {
   BackupCategoryCounts,
+  BackupInstallMissingJob,
   BackupListResponse,
+  BackupMissingServicesReport,
   BackupRecord,
+  BackupRequiredComponent,
+  BackupRequiredVoice,
   BackupRestoreResult,
   BackupScope,
   BackupSettings,
@@ -108,6 +112,20 @@ export interface BackupEngineDeps {
     warnings: string[];
   }>;
   onAnnouncementsRestored: () => void;
+  inspectHostServices?: () => Promise<{
+    installedComponentKeys: Set<string>;
+    piperInstalled: boolean;
+    installedVoices: string[];
+    isVoiceInCatalog: (modelName: string) => boolean;
+  }>;
+  installMissingComponent?: (
+    componentKey: string,
+    pushLog: (line: string) => void
+  ) => Promise<{ ok: boolean; error?: string }>;
+  installMissingVoice?: (
+    modelName: string,
+    pushLog: (line: string) => void
+  ) => Promise<{ ok: boolean; error?: string }>;
 }
 
 export interface BackupEngineHandle {
@@ -2513,6 +2531,449 @@ export function registerBackupRoutes(
     } catch (err) {
       res.status(500).json({ error: `Failed to disconnect remote: ${(err as Error).message}` });
     }
+  });
+
+  // --------------------------------------------------------------------------
+  // Check & Install Missing Services (for Bare-Metal Migration / Restore)
+  // --------------------------------------------------------------------------
+  const RESTORE_COMPONENT_CATALOG: Array<{
+    key: string;
+    label: string;
+    category: BackupScope;
+    order: number;
+  }> = [
+    { key: 'asl3', label: 'AllStarLink 3 (Asterisk)', category: 'allstarlink', order: 1 },
+    { key: 'asl3-update-nodelist', label: 'ASL3 Update Nodelist', category: 'allstarlink', order: 2 },
+    { key: 'mmdvm-bridge', label: 'MMDVM_Bridge', category: 'dvswitch', order: 3 },
+    { key: 'analog-bridge', label: 'Analog_Bridge', category: 'dvswitch', order: 4 },
+    { key: 'md380-emu', label: 'md380-emu Vocoder', category: 'dvswitch', order: 5 },
+    { key: 'ysfgateway', label: 'YSFGateway', category: 'dvswitch', order: 6 },
+    { key: 'p25gateway', label: 'P25Gateway', category: 'dvswitch', order: 7 },
+    { key: 'nxdngateway', label: 'NXDNGateway', category: 'dvswitch', order: 8 },
+    { key: 'p25reflector', label: 'P25Reflector (DVSwitch)', category: 'dvswitch', order: 9 },
+    { key: 'ysfreflector', label: 'YSFReflector (nostar/DVReflectors)', category: 'dvswitch', order: 10 },
+    { key: 'analog-reflector', label: 'Analog_Reflector', category: 'dvswitch', order: 11 },
+    { key: 'qx18b-usrp', label: 'QX-18B USB Speaker-Mic (Python USRP)', category: 'dvswitch', order: 12 },
+    { key: 'piper-tts', label: 'Piper TTS Engine + Audio Tools (sox/ffmpeg)', category: 'piper-announcements', order: 13 },
+  ];
+  const RESTORE_COMPONENT_MAP = new Map(RESTORE_COMPONENT_CATALOG.map((c) => [c.key, c]));
+  const SAFE_VOICE_MODEL_RE = /^[a-zA-Z0-9._-]{3,80}$/;
+
+  let installMissingJob: BackupInstallMissingJob = {
+    status: 'idle',
+    filename: null,
+    startedAt: null,
+    finishedAt: null,
+    currentStep: 'Idle',
+    totalSteps: 0,
+    completedSteps: 0,
+    installedComponents: [],
+    installedVoices: [],
+    failedItems: [],
+    logs: [],
+  };
+
+  const inspectBackupRequiredServices = async (
+    filename: string,
+    payload: BackupArchivePayload,
+    requestedScopes: BackupScope[]
+  ): Promise<BackupMissingServicesReport> => {
+    const scopeSet = new Set(requestedScopes);
+    const hasRoot = (rk: BackupRootKey) => payload.files.some((f) => f.rootKey === rk);
+
+    // Parse backed-up console state (if present in archive) to see installer options & active features
+    let backedUpState: Record<string, unknown> | null = null;
+    const stateEntry = payload.files.find((f) => f.rootKey === 'console-state');
+    if (stateEntry) {
+      try {
+        const rawText =
+          stateEntry.encoding === 'base64'
+            ? Buffer.from(stateEntry.content, 'base64').toString('utf8')
+            : stateEntry.content;
+        const parsed = JSON.parse(rawText);
+        if (parsed && typeof parsed === 'object') {
+          backedUpState = parsed as Record<string, unknown>;
+        }
+      } catch {
+        backedUpState = null;
+      }
+    }
+
+    const installerCfg = (backedUpState?.installer ?? {}) as Record<string, unknown>;
+    const bridgesCfg = Array.isArray(backedUpState?.bridges)
+      ? (backedUpState?.bridges as Array<Record<string, unknown>>)
+      : [];
+    const analogReflectorCfg = (backedUpState?.analogReflector ?? {}) as Record<string, unknown>;
+    const p25ReflectorCfg = (backedUpState?.p25Reflector ?? {}) as Record<string, unknown>;
+    const ysfReflectorCfg = (backedUpState?.ysfReflector ?? {}) as Record<string, unknown>;
+    const qx18bCfg = (backedUpState?.qx18b ?? {}) as Record<string, unknown>;
+    const allstarCfg = (backedUpState?.allstar ?? {}) as Record<string, unknown>;
+
+    const enabledModes = new Set(
+      bridgesCfg
+        .filter((b) => b && b.enabled !== false)
+        .map((b) => String(b.mode ?? '').toUpperCase())
+    );
+
+    // Also parse backed-up Piper announcements state to detect any referenced voice models
+    const voiceNames = new Set<string>(
+      Array.isArray(payload.piperVoiceModels)
+        ? payload.piperVoiceModels.filter((v) => typeof v === 'string' && SAFE_VOICE_MODEL_RE.test(v))
+        : []
+    );
+    let hasAnnouncementsData = hasRoot('piper-audio') || hasRoot('piper-cron');
+    const annStateEntry = payload.files.find((f) => f.rootKey === 'piper-state');
+    if (annStateEntry) {
+      try {
+        const rawText =
+          annStateEntry.encoding === 'base64'
+            ? Buffer.from(annStateEntry.content, 'base64').toString('utf8')
+            : annStateEntry.content;
+        const parsedAnn = JSON.parse(rawText) as {
+          announcements?: Array<{ voiceModel?: string }>;
+          schedules?: unknown[];
+        };
+        if (Array.isArray(parsedAnn.announcements) && parsedAnn.announcements.length > 0) {
+          hasAnnouncementsData = true;
+          for (const item of parsedAnn.announcements) {
+            if (item?.voiceModel && SAFE_VOICE_MODEL_RE.test(item.voiceModel)) {
+              voiceNames.add(item.voiceModel);
+            }
+          }
+        }
+        if (Array.isArray(parsedAnn.schedules) && parsedAnn.schedules.length > 0) {
+          hasAnnouncementsData = true;
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    const hostServices = deps.inspectHostServices
+      ? await deps.inspectHostServices()
+      : {
+          installedComponentKeys: new Set<string>(),
+          piperInstalled: false,
+          installedVoices: detectInstalledPiperVoices(),
+          isVoiceInCatalog: () => false,
+        };
+
+    const requiredMap = new Map<string, string>();
+    const addReq = (key: string, reason: string) => {
+      if (!requiredMap.has(key)) requiredMap.set(key, reason);
+    };
+
+    // 1. AllStarLink requirements
+    if (scopeSet.has('allstarlink') || scopeSet.has('dvswitch-console')) {
+      const hasAslNodes =
+        Array.isArray(allstarCfg.nodes) && allstarCfg.nodes.length > 0;
+      const needsAsl3 =
+        Boolean(installerCfg.installLocalAllStarLink) ||
+        hasRoot('asl-asterisk') ||
+        (scopeSet.has('allstarlink') && hasAslNodes);
+      if (needsAsl3 && scopeSet.has('allstarlink')) {
+        addReq(
+          'asl3',
+          hasRoot('asl-asterisk')
+            ? 'AllStarLink /etc/asterisk configuration files in backup'
+            : 'Enabled in backed-up System Installer options'
+        );
+        if (installerCfg.installAsl3UpdateNodelist) {
+          addReq('asl3-update-nodelist', 'Enabled in backed-up AllStarLink options');
+        }
+      }
+    }
+
+    // 2. DVSwitch requirements
+    if (scopeSet.has('dvswitch')) {
+      if (
+        installerCfg.installMmdvmBridge ||
+        hasRoot('dvswitch-mmdvm-bridge') ||
+        bridgesCfg.length > 0
+      ) {
+        addReq('mmdvm-bridge', 'Required for DVSwitch digital bridges');
+      }
+      if (
+        installerCfg.installAnalogBridge ||
+        hasRoot('dvswitch-analog-bridge') ||
+        bridgesCfg.length > 0
+      ) {
+        addReq('analog-bridge', 'Required for Analog_Bridge USRP instances');
+      }
+      if (installerCfg.installMd380Emu || hasRoot('dvswitch-default-env')) {
+        addReq('md380-emu', 'Software AMBE vocoder enabled in backup');
+      }
+      if (installerCfg.installYsfGateway || hasRoot('dvswitch-ysf-gateway') || enabledModes.has('YSF')) {
+        addReq('ysfgateway', 'YSF bridge or gateway config in backup');
+      }
+      if (installerCfg.installP25Gateway || hasRoot('dvswitch-p25-gateway') || enabledModes.has('P25')) {
+        addReq('p25gateway', 'P25 bridge or gateway config in backup');
+      }
+      if (installerCfg.installNxdnGateway || hasRoot('dvswitch-nxdn-gateway') || enabledModes.has('NXDN')) {
+        addReq('nxdngateway', 'NXDN bridge or gateway config in backup');
+      }
+      if (
+        installerCfg.installP25Reflector ||
+        p25ReflectorCfg.enableAtBoot ||
+        hasRoot('dvswitch-p25-reflector')
+      ) {
+        addReq('p25reflector', 'P25Reflector enabled or configured in backup');
+      }
+      if (
+        installerCfg.installYsfReflector ||
+        ysfReflectorCfg.enableAtBoot ||
+        hasRoot('dvswitch-ysf-reflector')
+      ) {
+        addReq('ysfreflector', 'YSFReflector enabled or configured in backup');
+      }
+      if (
+        installerCfg.installAnalogReflector ||
+        analogReflectorCfg.enableAtBoot ||
+        hasRoot('dvswitch-analog-reflector')
+      ) {
+        addReq('analog-reflector', 'Analog_Reflector enabled or configured in backup');
+      }
+      if (installerCfg.installQx18b || qx18bCfg.enabled || hasRoot('dvswitch-qx18b')) {
+        addReq('qx18b-usrp', 'QX-18B USB Speaker-Mic client enabled in backup');
+      }
+    }
+
+    // 3. Piper Announcements requirements
+    if (scopeSet.has('piper-announcements')) {
+      if (hasAnnouncementsData || voiceNames.size > 0) {
+        addReq(
+          'piper-tts',
+          voiceNames.size > 0
+            ? `Announcements & ${voiceNames.size} Piper voice model(s) in backup`
+            : 'Piper Announcements clips/schedules in backup'
+        );
+      }
+    }
+
+    const requiredComponents: BackupRequiredComponent[] = [];
+    for (const def of RESTORE_COMPONENT_CATALOG) {
+      const reason = requiredMap.get(def.key);
+      if (!reason) continue;
+      const installed =
+        def.key === 'piper-tts'
+          ? hostServices.piperInstalled
+          : hostServices.installedComponentKeys.has(def.key);
+      requiredComponents.push({
+        key: def.key,
+        label: def.label,
+        category: def.category,
+        installed,
+        reason,
+      });
+    }
+
+    const installedVoiceSet = new Set(hostServices.installedVoices);
+    const requiredVoices: BackupRequiredVoice[] = scopeSet.has('piper-announcements')
+      ? Array.from(voiceNames)
+          .sort()
+          .map((modelName) => ({
+            modelName,
+            installed: installedVoiceSet.has(modelName),
+            inOfficialCatalog: hostServices.isVoiceInCatalog(modelName),
+          }))
+      : [];
+
+    const missingComponents = requiredComponents.filter((c) => !c.installed);
+    const missingVoices = requiredVoices.filter((v) => !v.installed);
+
+    return {
+      filename,
+      checkedAt: new Date().toISOString(),
+      mode: deps.isLiveMode() ? 'live-debian' : 'workbench',
+      requiredComponents,
+      missingComponents,
+      requiredVoices,
+      missingVoices,
+      allInstalled: missingComponents.length === 0 && missingVoices.length === 0,
+    };
+  };
+
+  app.get('/api/backups/:filename/inspect-services', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const filename = String(req.params.filename ?? '').trim();
+    if (!SAFE_BACKUP_FILENAME_RE.test(filename)) {
+      res.status(400).json({ error: 'Invalid backup filename.' });
+      return;
+    }
+    const targetPath = resolveConfinedPath(backupDir, filename);
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      res.status(404).json({ error: 'Backup archive not found.' });
+      return;
+    }
+
+    try {
+      const buf = fs.readFileSync(targetPath);
+      const { payload } = parseArchiveBuffer(buf);
+      const rawScopes = typeof req.query.scopes === 'string' ? req.query.scopes.split(',') : payload.scopes;
+      const requestedScopes = normalizeScopes(rawScopes);
+      const report = await inspectBackupRequiredServices(filename, payload, requestedScopes);
+      res.json(report);
+    } catch (err) {
+      res.status(400).json({
+        error: `Could not inspect backup services: ${(err as Error).message}`,
+      });
+    }
+  });
+
+  app.get('/api/backups/install-missing/status', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    res.json(installMissingJob);
+  });
+
+  app.post('/api/backups/install-missing', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    if (installMissingJob.status === 'running') {
+      res.status(409).json({
+        error: 'A missing-services installation job is already running.',
+        job: installMissingJob,
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      filename?: string;
+      componentKeys?: string[];
+      voiceModels?: string[];
+    };
+    const filename = String(body.filename ?? '').trim();
+    if (!SAFE_BACKUP_FILENAME_RE.test(filename)) {
+      res.status(400).json({ error: 'Invalid backup filename.' });
+      return;
+    }
+    const targetPath = resolveConfinedPath(backupDir, filename);
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      res.status(404).json({ error: 'Backup archive not found.' });
+      return;
+    }
+
+    const requestedComponents = Array.isArray(body.componentKeys)
+      ? Array.from(
+          new Set(
+            body.componentKeys
+              .map((k) => String(k ?? '').trim())
+              .filter((k) => RESTORE_COMPONENT_MAP.has(k))
+          )
+        ).sort(
+          (a, b) =>
+            (RESTORE_COMPONENT_MAP.get(a)?.order ?? 99) -
+            (RESTORE_COMPONENT_MAP.get(b)?.order ?? 99)
+        )
+      : [];
+
+    const requestedVoices = Array.isArray(body.voiceModels)
+      ? Array.from(
+          new Set(
+            body.voiceModels
+              .map((v) => String(v ?? '').trim())
+              .filter((v) => SAFE_VOICE_MODEL_RE.test(v))
+          )
+        )
+      : [];
+
+    const totalSteps = requestedComponents.length + requestedVoices.length;
+    if (totalSteps === 0) {
+      res.status(400).json({ error: 'Select at least one missing service or Piper voice to install.' });
+      return;
+    }
+
+    installMissingJob = {
+      status: 'running',
+      filename,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      currentStep: `Preparing to install ${totalSteps} missing item(s)...`,
+      totalSteps,
+      completedSteps: 0,
+      installedComponents: [],
+      installedVoices: [],
+      failedItems: [],
+      logs: [
+        `[${new Date().toISOString()}] Starting missing-service installation for backup ${filename} (${requestedComponents.length} service(s), ${requestedVoices.length} Piper voice(s))`,
+      ],
+    };
+
+    const pushLog = (line: string) => {
+      const clean = String(line ?? '').replace(/\r/g, '').trimEnd();
+      if (!clean) return;
+      installMissingJob.logs.push(clean);
+      if (installMissingJob.logs.length > 400) {
+        installMissingJob.logs.shift();
+      }
+    };
+
+    void (async () => {
+      for (const compKey of requestedComponents) {
+        const meta = RESTORE_COMPONENT_MAP.get(compKey);
+        const label = meta?.label ?? compKey;
+        installMissingJob.currentStep = `Installing ${label}...`;
+        pushLog(`==> Installing ${label} (${compKey})...`);
+        try {
+          if (!deps.installMissingComponent) {
+            throw new Error('Component installer hook is not configured.');
+          }
+          const result = await deps.installMissingComponent(compKey, pushLog);
+          if (result.ok) {
+            installMissingJob.installedComponents.push(compKey);
+            pushLog(`    [OK] Installed ${label}.`);
+          } else {
+            installMissingJob.failedItems.push(`${label}: ${result.error || 'Install failed'}`);
+            pushLog(`    [ERROR] Failed to install ${label}: ${result.error || 'Unknown error'}`);
+          }
+        } catch (err) {
+          installMissingJob.failedItems.push(`${label}: ${(err as Error).message}`);
+          pushLog(`    [ERROR] Failed to install ${label}: ${(err as Error).message}`);
+        }
+        installMissingJob.completedSteps += 1;
+      }
+
+      for (const voiceName of requestedVoices) {
+        installMissingJob.currentStep = `Downloading Piper voice ${voiceName}...`;
+        pushLog(`==> Installing Piper voice model ${voiceName}...`);
+        try {
+          if (!deps.installMissingVoice) {
+            throw new Error('Voice installer hook is not configured.');
+          }
+          const result = await deps.installMissingVoice(voiceName, pushLog);
+          if (result.ok) {
+            installMissingJob.installedVoices.push(voiceName);
+            pushLog(`    [OK] Installed Piper voice ${voiceName}.`);
+          } else {
+            installMissingJob.failedItems.push(`Voice ${voiceName}: ${result.error || 'Download failed'}`);
+            pushLog(`    [ERROR] Voice ${voiceName}: ${result.error || 'Download failed'}`);
+          }
+        } catch (err) {
+          installMissingJob.failedItems.push(`Voice ${voiceName}: ${(err as Error).message}`);
+          pushLog(`    [ERROR] Voice ${voiceName}: ${(err as Error).message}`);
+        }
+        installMissingJob.completedSteps += 1;
+      }
+
+      installMissingJob.finishedAt = new Date().toISOString();
+      if (installMissingJob.failedItems.length === 0) {
+        installMissingJob.status = 'completed';
+        installMissingJob.currentStep = `Installed all ${totalSteps} missing item(s) — ready to restore`;
+        deps.appendConsoleLog(
+          'dvswitch-webgui.service',
+          'INFO',
+          `Installed ${installMissingJob.installedComponents.length} missing service(s) and ${installMissingJob.installedVoices.length} Piper voice(s) before restoring ${filename}`
+        );
+      } else {
+        installMissingJob.status = 'failed';
+        installMissingJob.currentStep = `Completed with ${installMissingJob.failedItems.length} error(s)`;
+        deps.appendConsoleLog(
+          'dvswitch-webgui.service',
+          'WARN',
+          `Missing-services install for ${filename} finished with errors: ${installMissingJob.failedItems.join('; ')}`
+        );
+      }
+    })();
+
+    res.status(202).json(installMissingJob);
   });
 
   return {

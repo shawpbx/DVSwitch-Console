@@ -1163,5 +1163,45 @@ export interface GoogleDriveAuthSession {
   expiresInSeconds: number;
 }
 
+export interface BackupRequiredComponent {
+  key: string;
+  label: string;
+  category: BackupScope;
+  installed: boolean;
+  reason: string;
+}
+
+export interface BackupRequiredVoice {
+  modelName: string;
+  installed: boolean;
+  inOfficialCatalog: boolean;
+}
+
+export interface BackupMissingServicesReport {
+  filename: string;
+  checkedAt: string;
+  mode: 'live-debian' | 'workbench';
+  requiredComponents: BackupRequiredComponent[];
+  missingComponents: BackupRequiredComponent[];
+  requiredVoices: BackupRequiredVoice[];
+  missingVoices: BackupRequiredVoice[];
+  allInstalled: boolean;
+}
+
+export interface BackupInstallMissingJob {
+  status: 'idle' | 'running' | 'completed' | 'failed';
+  filename: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  currentStep: string;
+  totalSteps: number;
+  completedSteps: number;
+  installedComponents: string[];
+  installedVoices: string[];
+  failedItems: string[];
+  logs: string[];
+}
+
+
 
 
