@@ -322,6 +322,7 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
   const [schedExpiresAt, setSchedExpiresAt] = useState('');
   const [schedError, setSchedError] = useState<string | null>(null);
   const [savingSchedule, setSavingSchedule] = useState(false);
+  const [runningScheduleId, setRunningScheduleId] = useState<string | null>(null);
 
   // Tab 4: Piper Voice Manager state
   const [voicesDirInput, setVoicesDirInput] = useState('');
@@ -329,6 +330,7 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
   const [voiceLocaleFilter, setVoiceLocaleFilter] = useState('all');
   const [downloadingModel, setDownloadingModel] = useState<string | null>(null);
   const [downloadProgress, setDownloadProgress] = useState(0);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
   const [customOnnxUrl, setCustomOnnxUrl] = useState('');
   const [customJsonUrl, setCustomJsonUrl] = useState('');
   const [customModelName, setCustomModelName] = useState('');
@@ -667,12 +669,25 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
   // Tab 2 Handlers: Play Now, Toggle Status, Delete
   // ==========================================================================
 
-  const handlePlayNow = async (item: AnnouncementAudioItem) => {
-    if (broadcastSelectedNodes.length === 0 && !broadcastCustomNode.trim()) {
+  const handlePlayNow = async (
+    item: AnnouncementAudioItem,
+    modeOverride?: AnnouncementPlaybackMode,
+    targetNodesOverride?: string[]
+  ) => {
+    const modeToUse: AnnouncementPlaybackMode = modeOverride ?? broadcastPlaybackMode;
+    const nodesToUse =
+      targetNodesOverride ??
+      (broadcastSelectedNodes.length > 0
+        ? broadcastSelectedNodes
+        : broadcastCustomNode.trim()
+        ? []
+        : stateData?.nodes.slice(0, 1).map((n) => n.key) ?? []);
+
+    if (nodesToUse.length === 0 && !broadcastCustomNode.trim()) {
       onNotice?.('Select at least one target ASL node above before broadcasting.');
       return;
     }
-    setPlayingId(item.id);
+    setPlayingId(`${item.id}:${modeToUse}`);
     setLastPlaybackResult(null);
     try {
       const res = await authFetch('/api/announcements/play', {
@@ -680,9 +695,12 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           audioId: item.id,
-          targetNodes: broadcastSelectedNodes,
-          customLocalNode: stateData?.canUseCustomNode ? broadcastCustomNode.trim() : undefined,
-          playbackMode: broadcastPlaybackMode,
+          targetNodes: nodesToUse,
+          customLocalNode:
+            !targetNodesOverride && stateData?.canUseCustomNode
+              ? broadcastCustomNode.trim()
+              : undefined,
+          playbackMode: modeToUse,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as AnnouncementPlaybackResult & {
@@ -695,10 +713,14 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
       setLastPlaybackResult(data);
       const localCount = data.executedLocal.length;
       const remoteCount = data.queuedRemote.length;
+      const modeLabel = modeToUse === 'playback' ? 'Global · rpt playback' : 'Local · rpt localplay';
+      const errSuffix = data.errors.length > 0 ? ` (${data.errors.length} error: ${data.errors[0]})` : '';
       onNotice?.(
-        `Broadcast "${item.filename}" (${broadcastPlaybackMode}): ${localCount} local node(s) played, ${remoteCount} remote Satellite node(s) queued.`
+        `Broadcast "${item.filename}" (${modeLabel}): ${localCount} local node(s) played, ${remoteCount} remote Satellite node(s) queued.${errSuffix}`
       );
       await loadAll(true);
+    } catch (err) {
+      onNotice?.(`Broadcast failed: ${(err as Error).message || 'Network error'}`);
     } finally {
       setPlayingId(null);
     }
@@ -871,6 +893,65 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
     }
   };
 
+  const handleToggleSchedulePlaybackMode = async (sched: AnnouncementSchedule) => {
+    const nextMode: AnnouncementPlaybackMode =
+      sched.playbackMode === 'playback' ? 'localplay' : 'playback';
+    const res = await authFetch(`/api/announcements/schedules/${encodeURIComponent(sched.id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playbackMode: nextMode }),
+    });
+    if (res.ok) {
+      onNotice?.(
+        `Switched "${sched.audioTitle}" schedule to ${
+          nextMode === 'playback' ? 'Global Playback (rpt playback)' : 'Local Playback (rpt localplay)'
+        } & synced crontab.`
+      );
+      await loadAll(true);
+    } else {
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      onNotice?.(data.error || 'Unable to update schedule playback mode.');
+    }
+  };
+
+  const handleRunScheduleNow = async (sched: AnnouncementSchedule) => {
+    if (sched.targetNodes.length === 0) {
+      onNotice?.('This schedule has no target ASL nodes configured.');
+      return;
+    }
+    setRunningScheduleId(sched.id);
+    try {
+      const res = await authFetch('/api/announcements/play', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioId: sched.audioId,
+          targetNodes: sched.targetNodes,
+          playbackMode: sched.playbackMode,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as AnnouncementPlaybackResult & {
+        error?: string;
+      };
+      if (!res.ok) {
+        onNotice?.(data.error || 'Failed to trigger scheduled announcement.');
+        return;
+      }
+      const modeLabel =
+        sched.playbackMode === 'playback' ? 'Global · rpt playback' : 'Local · rpt localplay';
+      const errSuffix =
+        data.errors.length > 0 ? ` (${data.errors.length} error: ${data.errors[0]})` : '';
+      onNotice?.(
+        `Ran "${sched.audioFilename}" (${modeLabel}): ${data.executedLocal.length} local played, ${data.queuedRemote.length} remote queued.${errSuffix}`
+      );
+      await loadAll(true);
+    } catch (err) {
+      onNotice?.(`Failed to trigger announcement: ${(err as Error).message || 'Network error'}`);
+    } finally {
+      setRunningScheduleId(null);
+    }
+  };
+
   const handleDeleteSchedule = async (sched: AnnouncementSchedule) => {
     const res = await authFetch(`/api/announcements/schedules/${encodeURIComponent(sched.id)}`, {
       method: 'DELETE',
@@ -891,11 +972,12 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
     jsonUrl?: string;
   }) => {
     const label = opts.modelName || 'custom';
+    setVoiceError(null);
     setDownloadingModel(label);
-    setDownloadProgress(18);
+    setDownloadProgress(10);
     const timer = window.setInterval(() => {
-      setDownloadProgress((p) => (p < 88 ? p + 12 : p));
-    }, 350);
+      setDownloadProgress((p) => (p < 92 ? Math.min(92, p + (p < 50 ? 6 : 2)) : p));
+    }, 900);
     try {
       const res = await authFetch('/api/announcements/voices/download', {
         method: 'POST',
@@ -904,7 +986,9 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
       });
       const data = (await res.json().catch(() => ({}))) as { error?: string; installed?: PiperInstalledVoice[] };
       if (!res.ok) {
-        onNotice?.(data.error || 'Voice download failed.');
+        const msg = data.error || `Voice download failed (HTTP ${res.status}).`;
+        setVoiceError(msg);
+        onNotice?.(msg);
         return;
       }
       setDownloadProgress(100);
@@ -913,6 +997,10 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
       setCustomModelName('');
       onNotice?.(`Downloaded & verified Piper voice "${label}" (.onnx + .onnx.json).`);
       await loadAll(true);
+    } catch (err) {
+      const msg = `Voice download failed for "${label}": ${(err as Error).message || 'Connection interrupted or timed out.'}`;
+      setVoiceError(msg);
+      onNotice?.(msg);
     } finally {
       window.clearInterval(timer);
       window.setTimeout(() => {
@@ -1765,7 +1853,7 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                   </span>
                 )}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() =>
@@ -1783,6 +1871,34 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                   )}
                   <span>Preview</span>
                 </button>
+                {(stateData?.nodes.length ?? 0) > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={Boolean(playingId)}
+                      onClick={() => void handlePlayNow(lastCreatedAudio, 'localplay')}
+                      title="Play on selected node only (rpt localplay)"
+                      className="inline-flex items-center gap-1 rounded border border-[#38BDF8]/50 bg-[#0F2436] px-2.5 py-1 text-xs font-medium text-[#38BDF8] hover:bg-[#0284C7] hover:text-white disabled:opacity-40 cursor-pointer"
+                    >
+                      <Radio className="h-3 w-3" />
+                      <span>
+                        {playingId === `${lastCreatedAudio.id}:localplay` ? 'Sending…' : 'Play Local'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(playingId)}
+                      onClick={() => void handlePlayNow(lastCreatedAudio, 'playback')}
+                      title="Play on selected node and all linked nodes (rpt playback)"
+                      className="inline-flex items-center gap-1 rounded border border-[#A855F7]/50 bg-[#231438] px-2.5 py-1 text-xs font-medium text-[#D8B4FE] hover:bg-[#7E22CE] hover:text-white disabled:opacity-40 cursor-pointer"
+                    >
+                      <Radio className="h-3 w-3" />
+                      <span>
+                        {playingId === `${lastCreatedAudio.id}:playback` ? 'Sending…' : 'Play Global'}
+                      </span>
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={() => setActiveTab('library')}
@@ -1811,7 +1927,7 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
 
             <div className="grid grid-cols-1 gap-3 border-t border-[#1E2734] pt-4 md:grid-cols-2">
               <div>
-                <div className="text-xs font-medium text-[#CBD5E1]">Playback Mode</div>
+                <div className="text-xs font-medium text-[#CBD5E1]">Default Playback Mode</div>
                 <div className="mt-1.5 grid grid-cols-2 gap-2">
                   <button
                     type="button"
@@ -1822,20 +1938,20 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                         : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8]'
                     }`}
                   >
-                    <div className="font-semibold">Local Play</div>
-                    <div className="font-mono text-[10px] text-[#94A3B8]">rpt localplay</div>
+                    <div className="font-semibold">Local Playback</div>
+                    <div className="font-mono text-[10px] text-[#94A3B8]">rpt localplay · this node only</div>
                   </button>
                   <button
                     type="button"
                     onClick={() => setBroadcastPlaybackMode('playback')}
                     className={`rounded-md border px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
                       broadcastPlaybackMode === 'playback'
-                        ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                        ? 'border-[#A855F7] bg-[#231438] text-[#EEF2F6]'
                         : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8]'
                     }`}
                   >
                     <div className="font-semibold">Global Playback</div>
-                    <div className="font-mono text-[10px] text-[#94A3B8]">rpt playback (linked)</div>
+                    <div className="font-mono text-[10px] text-[#94A3B8]">rpt playback · node + linked</div>
                   </button>
                 </div>
               </div>
@@ -1949,12 +2065,35 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                             <div className="inline-flex items-center gap-1.5">
                               <button
                                 type="button"
-                                disabled={item.status !== 'active' || playingId === item.id}
-                                onClick={() => void handlePlayNow(item)}
-                                className="inline-flex items-center gap-1 rounded bg-[#0284C7] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0369A1] disabled:opacity-40 cursor-pointer"
+                                disabled={item.status !== 'active' || Boolean(playingId)}
+                                onClick={() => void handlePlayNow(item, 'localplay')}
+                                title="Local Playback: rpt localplay (plays on targeted node only)"
+                                className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-semibold disabled:opacity-40 cursor-pointer transition-colors ${
+                                  broadcastPlaybackMode === 'localplay'
+                                    ? 'bg-[#0284C7] text-white hover:bg-[#0369A1]'
+                                    : 'border border-[#38BDF8]/40 bg-[#0F2436] text-[#38BDF8] hover:bg-[#0284C7] hover:text-white'
+                                }`}
                               >
                                 <Radio className="h-3 w-3" />
-                                <span>{playingId === item.id ? 'Sending…' : 'Play Now'}</span>
+                                <span>
+                                  {playingId === `${item.id}:localplay` ? 'Sending…' : 'Play Local'}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={item.status !== 'active' || Boolean(playingId)}
+                                onClick={() => void handlePlayNow(item, 'playback')}
+                                title="Global Playback: rpt playback (plays on targeted node + all connected nodes)"
+                                className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-semibold disabled:opacity-40 cursor-pointer transition-colors ${
+                                  broadcastPlaybackMode === 'playback'
+                                    ? 'bg-[#7E22CE] text-white hover:bg-[#6B21A8]'
+                                    : 'border border-[#A855F7]/40 bg-[#231438] text-[#D8B4FE] hover:bg-[#7E22CE] hover:text-white'
+                                }`}
+                              >
+                                <Radio className="h-3 w-3" />
+                                <span>
+                                  {playingId === `${item.id}:playback` ? 'Sending…' : 'Play Global'}
+                                </span>
                               </button>
                               <button
                                 type="button"
@@ -2036,7 +2175,7 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
               )}
             </div>
 
-            <div className="grid grid-cols-1 gap-3.5 md:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
               <div>
                 <label className="block text-xs text-[#94A3B8]">Saved Audio File</label>
                 <select
@@ -2053,18 +2192,6 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
               </div>
 
               <div>
-                <label className="block text-xs text-[#94A3B8]">Playback Mode</label>
-                <select
-                  value={schedPlaybackMode}
-                  onChange={(e) => setSchedPlaybackMode(e.target.value as AnnouncementPlaybackMode)}
-                  className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                >
-                  <option value="localplay">Local Play (rpt localplay)</option>
-                  <option value="playback">Global Playback (rpt playback)</option>
-                </select>
-              </div>
-
-              <div>
                 <label className="block text-xs text-[#94A3B8]">Schedule Type</label>
                 <select
                   value={schedType}
@@ -2074,6 +2201,40 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                   <option value="recurring">Recurring (Days of Week + Time)</option>
                   <option value="onetime">One-Time Date / Time</option>
                 </select>
+              </div>
+            </div>
+
+            <div>
+              <div className="text-xs text-[#94A3B8]">Playback Mode</div>
+              <div className="mt-1.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <button
+                  type="button"
+                  onClick={() => setSchedPlaybackMode('localplay')}
+                  className={`rounded-md border px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
+                    schedPlaybackMode === 'localplay'
+                      ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                      : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8] hover:border-[#334155]'
+                  }`}
+                >
+                  <div className="font-semibold">Local Playback</div>
+                  <div className="font-mono text-[10px] text-[#94A3B8]">
+                    rpt localplay — plays on the selected node only
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSchedPlaybackMode('playback')}
+                  className={`rounded-md border px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
+                    schedPlaybackMode === 'playback'
+                      ? 'border-[#A855F7] bg-[#231438] text-[#EEF2F6]'
+                      : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8] hover:border-[#334155]'
+                  }`}
+                >
+                  <div className="font-semibold">Global Playback</div>
+                  <div className="font-mono text-[10px] text-[#94A3B8]">
+                    rpt playback — plays on the selected node + all connected nodes
+                  </div>
+                </button>
               </div>
             </div>
 
@@ -2460,8 +2621,21 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                             ))}
                           </div>
                         </td>
-                        <td className="px-4 py-3 font-mono text-[11px] text-[#38BDF8]">
-                          {sched.playbackMode === 'playback' ? 'Global' : 'Local'}
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleSchedulePlaybackMode(sched)}
+                            title="Click to toggle between Local Playback (rpt localplay) and Global Playback (rpt playback)"
+                            className={`rounded border px-2 py-0.5 font-mono text-[10px] transition-colors cursor-pointer ${
+                              sched.playbackMode === 'playback'
+                                ? 'border-[#A855F7]/50 bg-[#231438] text-[#D8B4FE] hover:border-[#A855F7]'
+                                : 'border-[#38BDF8]/40 bg-[#0F2436] text-[#38BDF8] hover:border-[#38BDF8]'
+                            }`}
+                          >
+                            {sched.playbackMode === 'playback'
+                              ? 'Global · rpt playback'
+                              : 'Local · rpt localplay'}
+                          </button>
                         </td>
                         <td className="px-4 py-3 text-[11px] text-[#CBD5E1]">
                           {(() => {
@@ -2507,6 +2681,18 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={runningScheduleId === sched.id}
+                              onClick={() => void handleRunScheduleNow(sched)}
+                              title={`Play now using ${
+                                sched.playbackMode === 'playback' ? 'rpt playback' : 'rpt localplay'
+                              }`}
+                              className="inline-flex items-center gap-1 rounded bg-[#0284C7] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#0369A1] disabled:opacity-40 cursor-pointer"
+                            >
+                              <Radio className="h-3 w-3" />
+                              <span>{runningScheduleId === sched.id ? 'Sending…' : 'Run Now'}</span>
+                            </button>
                             <button
                               type="button"
                               onClick={() => startEditSchedule(sched)}
@@ -2653,11 +2839,25 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
             </div>
           </div>
 
+          {/* Voice Download Error Banner */}
+          {voiceError && (
+            <div className="flex items-start justify-between gap-3 rounded-md border border-[#EF4444]/40 bg-[#2A1418] px-4 py-3 text-xs text-[#FCA5A5]">
+              <div>{voiceError}</div>
+              <button
+                type="button"
+                onClick={() => setVoiceError(null)}
+                className="shrink-0 font-mono text-[11px] text-[#FCA5A5] hover:text-white cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {/* Download Progress Bar */}
           {downloadingModel && (
             <div className="rounded-md border border-[#38BDF8]/40 bg-[#0F2436] p-4 space-y-2">
               <div className="flex items-center justify-between text-xs text-[#EEF2F6]">
-                <span>Downloading &amp; verifying {downloadingModel} (.onnx + .onnx.json)…</span>
+                <span>Streaming &amp; verifying {downloadingModel} (.onnx + .onnx.json) to disk…</span>
                 <span className="font-mono text-[#38BDF8]">{downloadProgress}%</span>
               </div>
               <div className="h-2 w-full overflow-hidden rounded-full bg-[#0B0F14]">
@@ -2721,6 +2921,7 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                     </div>
                     <div className="mt-0.5 text-[11px] text-[#94A3B8]">
                       {c.languageLabel} · {c.sizeMb.toFixed(1)} MB
+                      {c.quality === 'high' ? ' · Higher RAM/CPU' : ''}
                     </div>
                     <div className="mt-1 font-mono text-[10px] text-[#64748B] truncate">
                       {c.modelName}
@@ -2749,8 +2950,13 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
 
           {/* Custom Voice URL Pair Downloader */}
           <div className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-3">
-            <div className="text-xs font-semibold text-[#EEF2F6]">
-              Custom Voice URL (Community / Custom Piper .onnx + .onnx.json)
+            <div>
+              <div className="text-xs font-semibold text-[#EEF2F6]">
+                Custom Voice URL (Community / Custom Piper .onnx + .onnx.json)
+              </div>
+              <div className="text-[11px] text-[#94A3B8]">
+                Hugging Face /blob/ links are converted to /resolve/ automatically, and .onnx.json is auto-derived if left blank.
+              </div>
             </div>
             <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
               <div>
