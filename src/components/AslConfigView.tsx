@@ -54,7 +54,7 @@ import {
 import { authFetch } from '../lib/auth';
 import { SimpleUsbTunePanel } from './SimpleUsbTunePanel';
 
-export type AslConfigSection = 'nodes' | 'echolink' | 'remote-lan';
+export type AslConfigSection = 'nodes' | 'simpleusb-tune' | 'echolink' | 'remote-lan';
 
 interface AslConfigViewProps {
   station: StationIdentity;
@@ -65,6 +65,7 @@ interface AslConfigViewProps {
   onSaveAllStar: (config: AllStarConfig) => Promise<{ ok: boolean; error?: string }>;
   onDeployAllStar: (restartAsterisk?: boolean) => Promise<DeployConfigResult | null>;
   onImportComplete?: () => void;
+  onOpenNodesSection?: () => void;
 }
 
 function classifyAslNodeNumber(raw: string): {
@@ -168,6 +169,7 @@ export function AslConfigView({
   onSaveAllStar,
   onDeployAllStar,
   onImportComplete,
+  onOpenNodesSection,
 }: AslConfigViewProps) {
   const normalizedInitial = useMemo(() => normalizeDraft(allstar), [allstar]);
   const [draft, setDraft] = useState<AllStarConfig>(normalizedInitial);
@@ -495,6 +497,49 @@ export function AslConfigView({
     : isSelectedCmedia
     ? 'cmedia'
     : 'shari';
+
+  const simpleUsbNodes = useMemo(
+    () => nodes.filter((n) => isSimpleUsbChannel(n.rxChannel)),
+    [nodes]
+  );
+
+  const selectedTuneNode = useMemo(
+    () => simpleUsbNodes.find((n) => n.id === selectedNodeId) ?? simpleUsbNodes[0] ?? null,
+    [simpleUsbNodes, selectedNodeId]
+  );
+
+  const selectedTuneSimpleUsbProfile: 'shari' | 'allscan-uci' | 'cmedia' =
+    selectedTuneNode?.rxChannel === 'simpleusb-allscan'
+      ? 'allscan-uci'
+      : selectedTuneNode?.rxChannel === 'simpleusb-cmedia'
+      ? 'cmedia'
+      : 'shari';
+
+  const selectedTuneSimpleUsb = useMemo(
+    () =>
+      normalizeSimpleUsbSettings(selectedTuneNode?.simpleusb, selectedTuneSimpleUsbProfile),
+    [selectedTuneNode?.simpleusb, selectedTuneSimpleUsbProfile]
+  );
+
+  const updateTuneNodeSimpleUsb = (patch: Partial<SimpleUsbNodeSettings>) => {
+    if (!selectedTuneNode) return;
+    applyNodesUpdate((curr) =>
+      curr.map((n) =>
+        n.id === selectedTuneNode.id
+          ? {
+              ...n,
+              simpleusb: normalizeSimpleUsbSettings(
+                {
+                  ...selectedTuneSimpleUsb,
+                  ...patch,
+                },
+                selectedTuneSimpleUsbProfile
+              ),
+            }
+          : n
+      )
+    );
+  };
 
   const selectedSimpleUsb = useMemo(
     () => normalizeSimpleUsbSettings(selectedNode.simpleusb, selectedSimpleUsbProfile),
@@ -831,14 +876,21 @@ export function AslConfigView({
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-md border border-[#222B38] bg-[#11161D] px-5 py-4">
         <div>
           <h2 className="text-sm font-semibold text-[#EEF2F6]">
-            {activeSection === 'echolink'
+            {activeSection === 'simpleusb-tune'
+              ? 'Graphical SimpleUSB Tune Menu'
+              : activeSection === 'echolink'
               ? 'EchoLink Integration (chan_echolink.so)'
               : activeSection === 'remote-lan'
               ? 'Remote / LAN Nodes (/etc/asterisk/rpt.d/nodes.conf)'
               : 'AllStarLink 3 (ASL3) Node Configuration'}
           </h2>
           <p className="mt-0.5 text-xs text-[#94A3B8]">
-            {activeSection === 'echolink' ? (
+            {activeSection === 'simpleusb-tune' ? (
+              <>
+                Live <span className="font-mono text-[#CBD5E1]">simpleusb-tune-menu</span> workspace over Asterisk{' '}
+                <span className="font-mono text-[#CBD5E1]">chan_simpleusb.so</span> — RX deviation meter, COS/CTCSS/PTT status, audio levels, Flash, TX Test Tone, and Echo Test
+              </>
+            ) : activeSection === 'echolink' ? (
               <>
                 Configure <span className="font-mono text-[#CBD5E1]">/etc/asterisk/echolink.conf</span> and link your EchoLink sysop station into a local ASL3 node
               </>
@@ -1894,15 +1946,6 @@ export function AslConfigView({
             </div>
           )}
 
-          {/* Graphical SimpleUSB Tune Menu (Live Asterisk chan_simpleusb.so) */}
-          {isSimpleUsbChannel(selectedNode.rxChannel) && (
-            <SimpleUsbTunePanel
-              nodeNumber={selectedNode.nodeNumber || '1999'}
-              currentSettings={selectedSimpleUsb}
-              onSyncSettings={updateSelectedSimpleUsb}
-            />
-          )}
-
           {/* HTTP Registration Block */}
           <div className="rounded-md border border-[#1E2734] bg-[#0B0F14]/70 p-4 space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2192,6 +2235,80 @@ export function AslConfigView({
             />
           </div>
         </section>
+        )}
+
+        {/* Dedicated Tab: Graphical SimpleUSB Tune Menu (Nested under Node Configuration) */}
+        {activeSection === 'simpleusb-tune' && (
+          <div className="space-y-4">
+            {simpleUsbNodes.length === 0 ? (
+              <section className="rounded-md border border-[#222B38] bg-[#11161D] p-6 space-y-3">
+                <div className="flex items-start gap-3">
+                  <Usb className="mt-0.5 h-5 w-5 shrink-0 text-[#38BDF8]" />
+                  <div className="space-y-1.5">
+                    <h3 className="text-sm font-semibold text-[#EEF2F6]">
+                      No SimpleUSB Nodes Configured
+                    </h3>
+                    <p className="text-xs text-[#94A3B8]">
+                      The Graphical SimpleUSB Tune Menu requires a node configured with a SimpleUSB RX channel
+                      (SHARI, AllScan UCI, or C-Media CM108 / CM119 USB interface).
+                    </p>
+                    {onOpenNodesSection && (
+                      <div className="pt-2">
+                        <button
+                          type="button"
+                          onClick={onOpenNodesSection}
+                          className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
+                        >
+                          <PhoneCall className="h-3.5 w-3.5" />
+                          <span>Open Node Settings</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </section>
+            ) : (
+              <>
+                {simpleUsbNodes.length > 1 && selectedTuneNode && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#222B38] bg-[#11161D] px-4 py-3">
+                    <div className="flex items-center gap-2 text-xs text-[#94A3B8]">
+                      <Usb className="h-4 w-4 text-[#38BDF8]" />
+                      <span>Select SimpleUSB Node to Tune:</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {simpleUsbNodes.map((n) => {
+                        const isSelected = n.id === selectedTuneNode.id;
+                        const cleanNum = n.nodeNumber.replace(/\D/g, '').trim() || '1999';
+                        return (
+                          <button
+                            key={n.id}
+                            type="button"
+                            onClick={() => setSelectedNodeId(n.id)}
+                            className={`rounded-md border px-3 py-1.5 font-mono text-xs transition-colors cursor-pointer ${
+                              isSelected
+                                ? 'border-[#38BDF8] bg-[#17202D] text-[#38BDF8] font-semibold'
+                                : 'border-[#222B38] bg-[#0B0F14] text-[#CBD5E1] hover:border-[#334155]'
+                            }`}
+                          >
+                            Node {cleanNum}
+                            {n.label?.trim() ? ` · ${n.label.trim()}` : ''}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {selectedTuneNode && (
+                  <SimpleUsbTunePanel
+                    nodeNumber={selectedTuneNode.nodeNumber || '1999'}
+                    currentSettings={selectedTuneSimpleUsb}
+                    onSyncSettings={updateTuneNodeSimpleUsb}
+                  />
+                )}
+              </>
+            )}
+          </div>
         )}
 
         {/* Card 1B: Remote / LAN AllStarLink [nodes] (/etc/asterisk/rpt.d/nodes.conf) */}
