@@ -2891,23 +2891,23 @@ if [[ ! -x /opt/Analog_Reflector/Analog_Reflector && ! -x /usr/bin/Analog_Reflec
   exit 1
 fi
 install -d -m 0755 /opt/Analog_Reflector /opt/Analog_Reflector/ssl /var/log/dvswitch
-if [[ ! -f /opt/Analog_Reflector/ssl/dvswitch.crt || ! -f /opt/Analog_Reflector/ssl/dvswitch.key ]]; then
+if [[ ! -s /opt/Analog_Reflector/ssl/dvswitch.crt || ! -s /opt/Analog_Reflector/ssl/dvswitch.key || ! -s /opt/Analog_Reflector/ssl/dvswitch-ca.crt ]]; then
   echo "    Generating SSL certificates for Analog_Reflector (/opt/Analog_Reflector/ssl)..."
   if [[ -x /opt/Analog_Reflector/ssl/mkcerts.sh ]]; then
     (cd /opt/Analog_Reflector/ssl && yes "" | bash ./mkcerts.sh >/dev/null 2>&1) || true
   fi
-  if [[ ! -f /opt/Analog_Reflector/ssl/dvswitch.crt || ! -f /opt/Analog_Reflector/ssl/dvswitch.key ]]; then
+  if [[ ! -s /opt/Analog_Reflector/ssl/dvswitch.crt || ! -s /opt/Analog_Reflector/ssl/dvswitch.key ]]; then
     AR_HOST="$(hostname -s 2>/dev/null || hostname || echo dvswitch)"
     openssl req -x509 -newkey rsa:2048 -sha256 -days 825 -nodes \\
       -keyout /opt/Analog_Reflector/ssl/dvswitch.key \\
       -out /opt/Analog_Reflector/ssl/dvswitch.crt \\
       -subj "/CN=\${AR_HOST}" >/dev/null 2>&1 || true
-    if [[ -f /opt/Analog_Reflector/ssl/dvswitch.crt && ! -f /opt/Analog_Reflector/ssl/dvswitch-ca.crt ]]; then
-      cp -f /opt/Analog_Reflector/ssl/dvswitch.crt /opt/Analog_Reflector/ssl/dvswitch-ca.crt
-    fi
-    chmod 0644 /opt/Analog_Reflector/ssl/dvswitch.crt /opt/Analog_Reflector/ssl/dvswitch-ca.crt 2>/dev/null || true
-    chmod 0600 /opt/Analog_Reflector/ssl/dvswitch.key 2>/dev/null || true
   fi
+  if [[ -s /opt/Analog_Reflector/ssl/dvswitch.crt && ! -s /opt/Analog_Reflector/ssl/dvswitch-ca.crt ]]; then
+    cp -f /opt/Analog_Reflector/ssl/dvswitch.crt /opt/Analog_Reflector/ssl/dvswitch-ca.crt
+  fi
+  chmod 0644 /opt/Analog_Reflector/ssl/dvswitch.crt /opt/Analog_Reflector/ssl/dvswitch-ca.crt 2>/dev/null || true
+  chmod 0600 /opt/Analog_Reflector/ssl/dvswitch.key 2>/dev/null || true
 fi
 `
     : ''
@@ -3272,6 +3272,16 @@ fi
     : ''
 }
 
+${
+  installAnalogReflector && analogReflectorEnableAtBoot
+    ? `sleep 2
+if [[ "$(systemctl is-active analog_reflector.service 2>/dev/null || true)" != "active" ]]; then
+  echo "[WARN] analog_reflector.service did not stay active; recent log output:"
+  tail -n 12 /var/log/dvswitch/Analog_Reflector.log 2>/dev/null || journalctl -u analog_reflector.service -n 12 --no-pager || true
+fi
+`
+    : ''
+}
 echo ""
 echo "=============================================================================="
 echo " DVSwitch${installAsl3 ? ' + Local AllStarLink 3' : ''} Debian 13 (Trixie) Installation Complete"

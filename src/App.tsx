@@ -1132,7 +1132,15 @@ export default function App() {
       { method: 'POST' }
     );
     if (!res.ok) {
-      showNotice(`Failed to ${action} ${unit}`);
+      let errMsg = `Failed to ${action} ${unit}`;
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body?.error) errMsg = body.error;
+      } catch {
+        // Use fallback message
+      }
+      showNotice(errMsg);
+      await fetchSnapshot();
       return;
     }
     const updated = (await res.json()) as ServiceUnit;

@@ -4204,8 +4204,46 @@ async function reloadAsteriskForLocalAsl(options?: {
   }
 }
 
-async function ensureAnalogReflectorSslCerts(warnings: string[]): Promise<void> {
-  const sslDir = '/opt/Analog_Reflector/ssl';
+function isNonEmptyFile(filePath: string): boolean {
+  try {
+    return fs.existsSync(filePath) && fs.statSync(filePath).size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function detectAnalogReflectorServiceUser(): string | null {
+  for (const unitPath of [
+    '/etc/systemd/system/analog_reflector.service',
+    '/usr/lib/systemd/system/analog_reflector.service',
+    '/lib/systemd/system/analog_reflector.service',
+  ]) {
+    try {
+      if (!fs.existsSync(unitPath)) continue;
+      const content = fs.readFileSync(unitPath, 'utf8');
+      const m = content.match(/^\s*User\s*=\s*([a-zA-Z0-9._-]+)\s*$/m);
+      if (m && m[1] && m[1] !== 'root') {
+        return m[1];
+      }
+    } catch {
+      // Try next unit path
+    }
+  }
+  return null;
+}
+
+async function ensureAnalogReflectorSslCerts(warnings: string[], keyDir?: string): Promise<void> {
+  const baseDir = '/opt/Analog_Reflector';
+  const rawKeyDir = (keyDir ?? './ssl/').trim() || './ssl/';
+  const resolvedSslDir = rawKeyDir.startsWith('/')
+    ? path.posix.normalize(rawKeyDir)
+    : path.posix.resolve(baseDir, rawKeyDir);
+  // Confinement check: only write inside /opt/Analog_Reflector or /etc/ssl/dvswitch
+  const sslDir =
+    resolvedSslDir === baseDir || resolvedSslDir.startsWith(`${baseDir}/`)
+      ? resolvedSslDir
+      : '/opt/Analog_Reflector/ssl';
+
   const crtPath = path.join(sslDir, 'dvswitch.crt');
   const keyPath = path.join(sslDir, 'dvswitch.key');
   const caPath = path.join(sslDir, 'dvswitch-ca.crt');
@@ -4217,55 +4255,125 @@ async function ensureAnalogReflectorSslCerts(warnings: string[]): Promise<void> 
     return;
   }
 
-  if (fs.existsSync(crtPath) && fs.existsSync(keyPath)) {
-    return;
-  }
-
-  const mkcertsPath = path.join(sslDir, 'mkcerts.sh');
-  if (fs.existsSync(mkcertsPath)) {
+  // If crt + key already exist and only dvswitch-ca.crt is missing, populate dvswitch-ca.crt
+  if (isNonEmptyFile(crtPath) && isNonEmptyFile(keyPath) && !isNonEmptyFile(caPath)) {
     try {
-      await execFileAsync('bash', ['-c', 'yes "" | bash ./mkcerts.sh'], {
-        cwd: sslDir,
-        timeout: 20_000,
-      });
-    } catch {
-      // Fall back to direct OpenSSL cert generation below if mkcerts.sh failed
-    }
-  }
-
-  if (!fs.existsSync(crtPath) || !fs.existsSync(keyPath)) {
-    const cn = (os.hostname() || 'dvswitch').replace(/[^a-zA-Z0-9._-]/g, '') || 'dvswitch';
-    try {
-      await execFileAsync(
-        'openssl',
-        [
-          'req',
-          '-x509',
-          '-newkey',
-          'rsa:2048',
-          '-sha256',
-          '-days',
-          '825',
-          '-nodes',
-          '-keyout',
-          keyPath,
-          '-out',
-          crtPath,
-          '-subj',
-          `/CN=${cn}`,
-        ],
-        { timeout: 20_000 }
-      );
-      if (fs.existsSync(crtPath) && !fs.existsSync(caPath)) {
-        fs.copyFileSync(crtPath, caPath);
-      }
-      if (fs.existsSync(keyPath)) fs.chmodSync(keyPath, 0o600);
-      if (fs.existsSync(crtPath)) fs.chmodSync(crtPath, 0o644);
-      if (fs.existsSync(caPath)) fs.chmodSync(caPath, 0o644);
+      fs.copyFileSync(crtPath, caPath);
     } catch (err) {
-      warnings.push(`Failed to generate Analog_Reflector SSL certificates: ${(err as Error).message}`);
+      warnings.push(`Unable to copy ${crtPath} to ${caPath}: ${(err as Error).message}`);
     }
   }
+
+  if (!isNonEmptyFile(crtPath) || !isNonEmptyFile(keyPath) || !isNonEmptyFile(caPath)) {
+    const mkcertsPath = path.join(sslDir, 'mkcerts.sh');
+    if (fs.existsSync(mkcertsPath)) {
+      try {
+        await execFileAsync('bash', ['-c', 'yes "" | bash ./mkcerts.sh'], {
+          cwd: sslDir,
+          timeout: 20_000,
+        });
+      } catch {
+        // Fall back to direct OpenSSL cert generation below if mkcerts.sh failed
+      }
+    }
+
+    if (!isNonEmptyFile(crtPath) || !isNonEmptyFile(keyPath)) {
+      const cn = (os.hostname() || 'dvswitch').replace(/[^a-zA-Z0-9._-]/g, '') || 'dvswitch';
+      try {
+        await execFileAsync(
+          'openssl',
+          [
+            'req',
+            '-x509',
+            '-newkey',
+            'rsa:2048',
+            '-sha256',
+            '-days',
+            '825',
+            '-nodes',
+            '-keyout',
+            keyPath,
+            '-out',
+            crtPath,
+            '-subj',
+            `/CN=${cn}`,
+          ],
+          { timeout: 20_000 }
+        );
+      } catch (err) {
+        warnings.push(`Failed to generate Analog_Reflector SSL certificates: ${(err as Error).message}`);
+      }
+    }
+
+    if (isNonEmptyFile(crtPath) && !isNonEmptyFile(caPath)) {
+      try {
+        fs.copyFileSync(crtPath, caPath);
+      } catch (err) {
+        warnings.push(`Failed to write ${caPath}: ${(err as Error).message}`);
+      }
+    }
+  }
+
+  // Ensure readable permissions and ownership matching analog_reflector.service User=
+  const svcUser = detectAnalogReflectorServiceUser();
+  try {
+    if (fs.existsSync(crtPath)) fs.chmodSync(crtPath, 0o644);
+    if (fs.existsSync(caPath)) fs.chmodSync(caPath, 0o644);
+    if (fs.existsSync(keyPath)) fs.chmodSync(keyPath, svcUser ? 0o640 : 0o600);
+    if (svcUser) {
+      await execFileAsync('chown', ['-R', `${svcUser}:${svcUser}`, sslDir], { timeout: 5000 }).catch(
+        () => {}
+      );
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function readAnalogReflectorDiagnostics(logFileName?: string): Promise<string[]> {
+  const lines: string[] = [];
+  const logPath =
+    logFileName &&
+    (path.posix.normalize(logFileName).startsWith('/var/log/') ||
+      path.posix.normalize(logFileName).startsWith('/opt/Analog_Reflector/'))
+      ? path.posix.normalize(logFileName)
+      : '/var/log/dvswitch/Analog_Reflector.log';
+
+  try {
+    if (fs.existsSync(logPath)) {
+      const raw = fs.readFileSync(logPath, 'utf8');
+      const tail = raw
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .slice(-10);
+      for (const line of tail) {
+        lines.push(`[Analog_Reflector.log] ${line}`);
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  try {
+    const { stdout } = await execFileAsync(
+      'journalctl',
+      ['-u', 'analog_reflector.service', '-n', '12', '--no-pager', '--output=cat'],
+      { timeout: 5000 }
+    );
+    const jLines = stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(-8);
+    for (const line of jLines) {
+      lines.push(`[journald] ${line}`);
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  return lines;
 }
 
 async function deployAnalogReflectorConfiguration(
@@ -4303,11 +4411,17 @@ async function deployAnalogReflectorConfiguration(
     fs.mkdirSync(targetDir, { recursive: true });
     if (isLive) {
       try {
+        const logDir = path.posix.dirname(
+          state.analogReflector.logFileName?.trim() || '/var/log/dvswitch/Analog_Reflector.log'
+        );
+        if (logDir.startsWith('/var/log/') || logDir === '/var/log/dvswitch') {
+          fs.mkdirSync(logDir, { recursive: true, mode: 0o755 });
+        }
         fs.mkdirSync('/var/log/dvswitch', { recursive: true, mode: 0o755 });
       } catch {
         // Non-fatal
       }
-      await ensureAnalogReflectorSslCerts(warnings);
+      await ensureAnalogReflectorSslCerts(warnings, state.analogReflector.keyDir);
     }
     if (isLive && fs.existsSync(targetFile)) {
       const backupFile = `${targetFile}.dvswitch.bak`;
@@ -4351,8 +4465,23 @@ async function deployAnalogReflectorConfiguration(
         try {
           await execFileAsync('systemctl', ['enable', '--now', 'analog_reflector.service']);
           await execFileAsync('systemctl', ['restart', 'analog_reflector.service']);
-          restartedServices.push('analog_reflector.service');
+          // Analog_Reflector is Type=simple and takes ~1.1s to bootstrap; verify it stayed active
+          await new Promise((r) => setTimeout(r, 1800));
           await refreshLiveSystemdStatus();
+          const arSvc = state.services.find((s) => s.unit === 'analog_reflector.service');
+          if (arSvc && arSvc.status !== 'running') {
+            const diagLines = await readAnalogReflectorDiagnostics(state.analogReflector.logFileName);
+            for (const line of diagLines.slice(-6)) {
+              appendLog('analog_reflector.service', 'ERROR', line);
+            }
+            const summary =
+              diagLines.find((l) => /fatal|error|eaddrinuse|enoent|eacces|failed/i.test(l)) ??
+              diagLines[diagLines.length - 1] ??
+              'Process exited immediately after startup (check /var/log/dvswitch/Analog_Reflector.log)';
+            warnings.push(`analog_reflector.service exited after start: ${summary}`);
+          } else {
+            restartedServices.push('analog_reflector.service');
+          }
         } catch (err) {
           warnings.push(`Failed to start analog_reflector.service: ${(err as Error).message}`);
         }
@@ -13494,7 +13623,30 @@ async function startServer() {
         res.status(500).json({ error: `Failed to ${action} ${unit}: ${(err as Error).message}` });
         return;
       }
+      if (unit === 'analog_reflector.service' && (action === 'start' || action === 'restart')) {
+        await new Promise((r) => setTimeout(r, 1800));
+      }
       await refreshLiveSystemdStatus();
+      if (
+        unit === 'analog_reflector.service' &&
+        (action === 'start' || action === 'restart') &&
+        service.status !== 'running'
+      ) {
+        const diagLines = await readAnalogReflectorDiagnostics(state.analogReflector.logFileName);
+        for (const line of diagLines.slice(-6)) {
+          appendLog(unit, 'ERROR', line);
+        }
+        const summary =
+          diagLines.find((l) => /fatal|error|eaddrinuse|enoent|eacces|failed/i.test(l)) ??
+          diagLines[diagLines.length - 1] ??
+          'exited shortly after launch (check /var/log/dvswitch/Analog_Reflector.log)';
+        persistState();
+        res.status(500).json({
+          error: `analog_reflector.service failed after ${action}: ${summary}`,
+          service,
+        });
+        return;
+      }
       appendLog(
         unit,
         action === 'stop' ? 'WARN' : 'INFO',
