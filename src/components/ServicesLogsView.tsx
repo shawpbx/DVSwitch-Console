@@ -1,10 +1,12 @@
 import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Copy,
   Download,
   Pause,
   Play,
+  Power,
   RefreshCw,
   RotateCw,
   Search,
@@ -108,6 +110,12 @@ export function ServicesLogsView({
   const [asteriskModules, setAsteriskModules] = useState<AsteriskModulesResult | null>(null);
   const [asteriskModulesError, setAsteriskModulesError] = useState<string | null>(null);
   const [copiedModules, setCopiedModules] = useState(false);
+  const [confirmPowerAction, setConfirmPowerAction] = useState<'reboot' | 'shutdown' | null>(null);
+  const [executingPowerAction, setExecutingPowerAction] = useState<'reboot' | 'shutdown' | null>(null);
+  const [powerNotice, setPowerNotice] = useState<{
+    kind: 'info' | 'warn' | 'error';
+    message: string;
+  } | null>(null);
   const githubUpdate = useGitHubUpdate(githubCheckTrigger);
 
   const visibleLogsSource = paused ? frozenLogs : logs;
@@ -248,6 +256,57 @@ export function ServicesLogsView({
     }
   };
 
+  const handleConfirmPowerAction = async () => {
+    if (!confirmPowerAction) return;
+    const action = confirmPowerAction;
+    setExecutingPowerAction(action);
+    setPowerNotice(null);
+    try {
+      const res = await authFetch('/api/system/power', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, confirm: true }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        simulated?: boolean;
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        setPowerNotice({
+          kind: 'error',
+          message: payload.error ?? `Host ${action} failed (HTTP ${res.status}).`,
+        });
+        return;
+      }
+      const msg =
+        payload.message ??
+        (action === 'reboot'
+          ? 'System reboot initiated.'
+          : 'System shutdown initiated.');
+      setPowerNotice({
+        kind: payload.simulated ? 'info' : 'warn',
+        message: msg,
+      });
+      onNotice?.(msg);
+      if (payload.simulated) {
+        await onRefreshSnapshot?.();
+      }
+    } catch (err) {
+      setPowerNotice({
+        kind: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : `Unable to reach backend to ${action} host.`,
+      });
+    } finally {
+      setExecutingPowerAction(null);
+      setConfirmPowerAction(null);
+    }
+  };
+
   const runningCount = services.filter((s) => s.status === 'running').length;
 
   return (
@@ -313,8 +372,62 @@ export function ServicesLogsView({
               )}
               <span>{syncingHosts ? 'Updating Host Files...' : 'Update All Host Files'}</span>
             </button>
+            <div className="flex items-center gap-2 border-l border-[#222B38] pl-2.5">
+              <button
+                type="button"
+                disabled={executingPowerAction !== null}
+                onClick={() => setConfirmPowerAction('reboot')}
+                title={`Reboot ${host.hostname}`}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/50 bg-[#231A0B] px-3 py-1.5 text-xs font-medium text-[#FCD34D] hover:border-[#F59E0B] hover:bg-[#2F220E] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RotateCw
+                  className={`h-3.5 w-3.5 text-[#F59E0B] ${
+                    executingPowerAction === 'reboot' ? 'animate-spin' : ''
+                  }`}
+                />
+                <span>{executingPowerAction === 'reboot' ? 'Rebooting...' : 'Reboot System'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={executingPowerAction !== null}
+                onClick={() => setConfirmPowerAction('shutdown')}
+                title={`Shut down ${host.hostname}`}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#EF4444]/50 bg-[#261114] px-3 py-1.5 text-xs font-medium text-[#FCA5A5] hover:border-[#EF4444] hover:bg-[#35161B] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Power className="h-3.5 w-3.5 text-[#EF4444]" />
+                <span>
+                  {executingPowerAction === 'shutdown' ? 'Shutting Down...' : 'Shutdown System'}
+                </span>
+              </button>
+            </div>
           </div>
         </div>
+
+        {powerNotice && (
+          <div
+            role="status"
+            className={`flex items-center justify-between gap-3 border-b px-5 py-2.5 text-xs ${
+              powerNotice.kind === 'error'
+                ? 'border-[#DC2626]/40 bg-[#261114] text-[#FCA5A5]'
+                : powerNotice.kind === 'warn'
+                ? 'border-[#F59E0B]/40 bg-[#231A0B] text-[#FCD34D]'
+                : 'border-[#0284C7]/40 bg-[#0C2438] text-[#BAE6FD]'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              <Power className="h-3.5 w-3.5 shrink-0" />
+              <span>{powerNotice.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPowerNotice(null)}
+              aria-label="Dismiss system power notice"
+              className="opacity-75 hover:opacity-100 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
         {provisionSummary && (
           <div className="border-b border-[#222B38] bg-[#0D131B] px-5 py-3 text-xs">
@@ -755,6 +868,95 @@ export function ServicesLogsView({
           )}
         </div>
       </section>
+
+      {confirmPowerAction && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="host-power-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        >
+          <div className="w-full max-w-md rounded-md border border-[#222B38] bg-[#11161D] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-[#222B38] px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <AlertTriangle
+                  className={`h-4 w-4 ${
+                    confirmPowerAction === 'shutdown' ? 'text-[#EF4444]' : 'text-[#F59E0B]'
+                  }`}
+                />
+                <h3 id="host-power-modal-title" className="text-sm font-semibold text-[#EEF2F6]">
+                  {confirmPowerAction === 'reboot'
+                    ? `Reboot ${host.hostname}?`
+                    : `Shut Down ${host.hostname}?`}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={executingPowerAction !== null}
+                onClick={() => setConfirmPowerAction(null)}
+                aria-label="Cancel power action"
+                className="text-[#64748B] hover:text-[#CBD5E1] disabled:opacity-40 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 px-5 py-4 text-xs text-[#CBD5E1]">
+              <p className="leading-relaxed">
+                {confirmPowerAction === 'reboot'
+                  ? `This will immediately reboot the Debian host (${host.hostname}). Active AllStarLink, Analog_Bridge, MMDVM_Bridge, and WebGUI connections will disconnect for 30–60 seconds while the machine restarts.`
+                  : `This will safely stop all DVSwitch and AllStarLink services and power off the Debian host (${host.hostname}). You will need physical power or Wake-on-LAN access to turn the machine back on.`}
+              </p>
+              {host.mode !== 'live-debian' && (
+                <div className="rounded border border-[#0284C7]/40 bg-[#0C2438] px-3 py-2 text-[11px] text-[#BAE6FD]">
+                  Workbench preview mode detected — confirming will record a simulated{' '}
+                  {confirmPowerAction} event without shutting down this preview container.
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-[#222B38] px-5 py-3">
+              <button
+                type="button"
+                disabled={executingPowerAction !== null}
+                onClick={() => setConfirmPowerAction(null)}
+                className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3.5 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#334155] disabled:opacity-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={executingPowerAction !== null}
+                onClick={() => void handleConfirmPowerAction()}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-semibold text-white disabled:opacity-50 cursor-pointer ${
+                  confirmPowerAction === 'shutdown'
+                    ? 'bg-[#DC2626] hover:bg-[#B91C1C]'
+                    : 'bg-[#D97706] hover:bg-[#B45309]'
+                }`}
+              >
+                {confirmPowerAction === 'reboot' ? (
+                  <RotateCw
+                    className={`h-3.5 w-3.5 ${
+                      executingPowerAction === 'reboot' ? 'animate-spin' : ''
+                    }`}
+                  />
+                ) : (
+                  <Power className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {executingPowerAction === 'reboot'
+                    ? 'Rebooting...'
+                    : executingPowerAction === 'shutdown'
+                    ? 'Shutting Down...'
+                    : confirmPowerAction === 'reboot'
+                    ? 'Confirm Reboot'
+                    : 'Confirm Shutdown'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -13366,6 +13366,86 @@ async function startServer() {
     });
   });
 
+  let pendingHostPowerAction: 'reboot' | 'shutdown' | null = null;
+
+  app.post('/api/system/power', (req, res) => {
+    const rawAction = typeof req.body?.action === 'string' ? req.body.action.trim() : '';
+    const confirmed = req.body?.confirm === true;
+
+    if (rawAction !== 'reboot' && rawAction !== 'shutdown') {
+      res.status(400).json({ error: 'Invalid power action. Must be "reboot" or "shutdown".' });
+      return;
+    }
+    if (!confirmed) {
+      res.status(400).json({ error: 'Explicit confirmation is required to reboot or shut down the host.' });
+      return;
+    }
+    if (pendingHostPowerAction) {
+      res.status(409).json({
+        error: `A host ${pendingHostPowerAction} is already in progress.`,
+      });
+      return;
+    }
+
+    const action: 'reboot' | 'shutdown' = rawAction;
+    const isLiveRootHost =
+      process.platform === 'linux' &&
+      process.env.DVSWITCH_LIVE_MODE === 'true' &&
+      typeof process.getuid === 'function' &&
+      process.getuid() === 0;
+
+    const actionVerb = action === 'reboot' ? 'reboot' : 'shutdown';
+    appendLog(
+      'dvswitch-webgui.service',
+      'WARN',
+      isLiveRootHost
+        ? `Host system ${actionVerb} requested by administrator via Services & Logs`
+        : `Workbench simulation: host system ${actionVerb} requested (requires live Debian root mode)`
+    );
+    persistState();
+
+    if (!isLiveRootHost) {
+      res.json({
+        ok: true,
+        action,
+        simulated: true,
+        message: `Workbench preview: simulated host ${actionVerb}. Deploy to Debian 13 with DVSWITCH_LIVE_MODE=true as root to ${actionVerb} the machine.`,
+      });
+      return;
+    }
+
+    pendingHostPowerAction = action;
+    res.status(202).json({
+      ok: true,
+      action,
+      simulated: false,
+      message:
+        action === 'reboot'
+          ? 'System reboot initiated. Wait 30–60 seconds and refresh this page once the host comes back online.'
+          : 'System shutdown initiated. All DVSwitch services and the host OS are powering off safely.',
+    });
+
+    // Trigger systemd power command shortly after HTTP response flushes (no shell interpolation)
+    setTimeout(() => {
+      const systemctlArg = action === 'reboot' ? 'reboot' : 'poweroff';
+      const fallbackBin = action === 'reboot' ? '/sbin/reboot' : '/sbin/poweroff';
+      execFile('systemctl', [systemctlArg], { timeout: 15_000 }, (err) => {
+        if (!err) return;
+        execFile(fallbackBin, [], { timeout: 15_000 }, (fallbackErr) => {
+          if (fallbackErr) {
+            pendingHostPowerAction = null;
+            appendLog(
+              'dvswitch-webgui.service',
+              'ERROR',
+              `Host ${actionVerb} command failed: ${fallbackErr.message}`
+            );
+            persistState();
+          }
+        });
+      });
+    }, 1200);
+  });
+
   app.post('/api/services/:unit/:action', async (req, res) => {
     const { unit, action } = req.params;
     if (!isAllowedSystemdUnit(unit)) {
