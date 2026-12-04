@@ -143,6 +143,14 @@ const DVSWITCH_COMPONENTS: ComponentRowDef[] = [
     description: 'Multi-user WebRTC and DVSwitch Mobile audio hub (boot auto-start controlled in Analog_Reflector tab)',
     pkg: 'analog-reflector',
   },
+  {
+    componentKey: 'qx18b-usrp',
+    optionKey: 'installQx18b',
+    label: 'QX-18B USB Speaker-Mic (Python USRP)',
+    description:
+      'Optional USB speaker-mic USRP client (python3-pyaudio + alsa-utils) with dedicated ASL node (default 1801). Installing adds the QX18b (USRP) tab under ASL Configuration.',
+    pkg: 'qx18b-usrp',
+  },
 ];
 
 export function InstallerView({

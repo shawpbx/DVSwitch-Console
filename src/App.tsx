@@ -679,6 +679,9 @@ export default function App() {
     if (!res.ok) return;
     const updated = (await res.json()) as InstallerOptions;
     setSnapshot((prev) => (prev ? { ...prev, installer: updated } : prev));
+    if (patch.installQx18b !== undefined) {
+      await fetchSnapshot();
+    }
   };
 
   const handleSaveAllStar = async (
@@ -1152,10 +1155,16 @@ export default function App() {
     }
   };
 
+  const isQx18bInstalled = Boolean(snapshot?.host.qx18bInstalled);
+  const visibleAslConfigSubTabs = ASL_CONFIG_SUB_TABS.filter(
+    (item) => item.id !== 'qx18b' || isQx18bInstalled
+  );
+
   const currentPrimaryNav =
     PRIMARY_NAV_ITEMS.find((item) => item.id === activeTab) ?? PRIMARY_NAV_ITEMS[0];
   const currentAslSub =
-    ASL_CONFIG_SUB_TABS.find((item) => item.id === aslConfigSubTab) ?? ASL_CONFIG_SUB_TABS[0];
+    visibleAslConfigSubTabs.find((item) => item.id === aslConfigSubTab) ??
+    visibleAslConfigSubTabs[0];
   const currentAdvancedSub =
     ADVANCED_SUB_TABS.find((item) => item.id === advancedSubTab) ?? ADVANCED_SUB_TABS[0];
   const activeStreamCount = streams.filter((s) => s.state !== 'idle').length;
@@ -1168,6 +1177,12 @@ export default function App() {
   useEffect(() => {
     document.title = consoleTitle;
   }, [consoleTitle]);
+
+  useEffect(() => {
+    if (aslConfigSubTab === 'qx18b' && !isQx18bInstalled) {
+      setAslConfigSubTab('nodes');
+    }
+  }, [aslConfigSubTab, isQx18bInstalled]);
 
   if (authLoading) {
     return (
@@ -1433,7 +1448,7 @@ export default function App() {
 
                 {item.id === 'asl-config' && (
                   <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
-                    {ASL_CONFIG_SUB_TABS.map((sub) => {
+                    {visibleAslConfigSubTabs.map((sub) => {
                       const SubIcon = sub.icon;
                       const isSubActive =
                         activeTab === 'asl-config' && aslConfigSubTab === sub.id;
@@ -1708,7 +1723,7 @@ export default function App() {
 
                     {item.id === 'asl-config' && (
                       <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
-                        {ASL_CONFIG_SUB_TABS.map((sub) => {
+                        {visibleAslConfigSubTabs.map((sub) => {
                           const SubIcon = sub.icon;
                           const isSubActive =
                             activeTab === 'asl-config' && aslConfigSubTab === sub.id;
@@ -2003,7 +2018,7 @@ export default function App() {
                       aria-label="ASL Configuration Sections"
                       className="flex flex-wrap items-center gap-1 border-b border-[#222B38]"
                     >
-                      {ASL_CONFIG_SUB_TABS.map((sub) => {
+                      {visibleAslConfigSubTabs.map((sub) => {
                         const Icon = sub.icon;
                         const isActive = sub.id === aslConfigSubTab;
                         return (
@@ -2057,7 +2072,7 @@ export default function App() {
                       />
                     )}
 
-                    {aslConfigSubTab === 'qx18b' && (
+                    {aslConfigSubTab === 'qx18b' && isQx18bInstalled && (
                       <Qx18bView
                         station={snapshot.station}
                         allstar={snapshot.allstar}

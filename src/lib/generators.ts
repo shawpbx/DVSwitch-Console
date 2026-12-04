@@ -2572,6 +2572,7 @@ export function generateDebian13InstallerScript(
   const installAllmon = false;
   const installP25Reflector = Boolean(options.installP25Reflector);
   const installYsfReflector = Boolean(options.installYsfReflector);
+  const installQx18b = Boolean(options.installQx18b);
   const aslIaxPort = options.aslIaxPort || 4569;
   const webGuiHttpsEnabled = options.webGuiHttpsEnabled !== false;
   const webGuiHttpsPort =
@@ -2899,6 +2900,26 @@ RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
+EOF
+`
+    : ''
+}${
+  installQx18b
+    ? `
+echo "    Installing optional QX-18B USB Speaker-Mic (Python USRP Client)..."
+apt-get install -y --no-install-recommends python3-pyaudio alsa-utils
+install -d -m 0755 /opt/qx18b-usrp
+if [[ ! -f /opt/qx18b-usrp/pyUC.ini ]]; then
+cat > /opt/qx18b-usrp/pyUC.ini << 'EOF'
+${generateQx18bPyUcIni(station, DEFAULT_QX18B_CONFIG).trimEnd()}
+EOF
+fi
+cat > /opt/qx18b-usrp/qx18b_usrp.py << 'EOF'
+${generateQx18bPythonScript(station, DEFAULT_QX18B_CONFIG).trimEnd()}
+EOF
+chmod 0755 /opt/qx18b-usrp/qx18b_usrp.py
+cat > /etc/systemd/system/qx18b-usrp.service << 'EOF'
+${generateQx18bSystemdUnit().trimEnd()}
 EOF
 `
     : ''

@@ -918,6 +918,7 @@ function detectHostEnvironment(): HostEnvironment {
     osRelease,
     architecture: os.arch() === 'x64' ? 'amd64' : os.arch(),
     dvswitchInstalled,
+    qx18bInstalled: isLiveMode ? fs.existsSync('/opt/qx18b-usrp/qx18b_usrp.py') : false,
     configWritable,
   };
 }
@@ -1323,6 +1324,7 @@ function createInitialState(): {
       installP25Reflector: false,
       installYsfReflector: false,
       installAnalogReflector: false,
+      installQx18b: false,
       installLocalAllStarLink: true,
       installAsl3UpdateNodelist: true,
       aslNodeLookupMethod: 'both',
@@ -1719,6 +1721,13 @@ function loadState() {
               DEFAULT_TLS_KEY_PATH
             ),
             webGuiRedirectHttpToHttps: Boolean(parsed.installer?.webGuiRedirectHttpToHttps),
+            installQx18b:
+              typeof parsed.installer?.installQx18b === 'boolean'
+                ? parsed.installer.installQx18b
+                : Boolean(
+                    (parsed.qx18b as Partial<Qx18bConfig> | undefined)?.enabled ||
+                      fs.existsSync('/opt/qx18b-usrp/qx18b_usrp.py')
+                  ),
             initialInstallCompleted:
               typeof parsed.installer?.initialInstallCompleted === 'boolean'
                 ? parsed.installer.initialInstallCompleted
@@ -1792,6 +1801,9 @@ function loadState() {
       // Non-fatal fallback
     }
   }
+  if (fs.existsSync('/opt/qx18b-usrp/qx18b_usrp.py')) {
+    defaults.installer.installQx18b = true;
+  }
   return defaults;
 }
 
@@ -1801,8 +1813,19 @@ function refreshHostEnv(): HostEnvironment {
   return hostEnv;
 }
 const state = loadState();
-// Ensure existing installs that haven't provisioned a dedicated QX-18B ASL node yet get node 1801 (34801/32801)
-{
+if (hostEnv.mode === 'live-debian' && fs.existsSync('/opt/qx18b-usrp/qx18b_usrp.py')) {
+  state.installer.installQx18b = true;
+}
+
+function isQx18bComponentInstalled(): boolean {
+  if (hostEnv.mode === 'live-debian') {
+    return fs.existsSync('/opt/qx18b-usrp/qx18b_usrp.py');
+  }
+  return Boolean(state.installer.installQx18b);
+}
+
+// Ensure existing installs with QX-18B installed that haven't provisioned a dedicated ASL node yet get node 1801 (34801/32801)
+if (isQx18bComponentInstalled()) {
   const bootNodes = getAllStarNodes(state.allstar);
   const hasManagedQx = bootNodes.some((n) => isQx18bManagedNode(n));
   const currentTarget = (state.qx18b.targetNodeNumber ?? '').replace(/\D/g, '').trim();
@@ -1844,7 +1867,8 @@ function syncQx18bAslNode(): {
   const prevNodeNum = prevManaged?.nodeNumber.replace(/\D/g, '').trim() || '';
 
   const cleanNode = (state.qx18b.targetNodeNumber ?? '').replace(/\D/g, '').trim();
-  const wantsDedicatedAslNode = state.qx18b.targetType === 'asl-usrp' && cleanNode !== '';
+  const wantsDedicatedAslNode =
+    isQx18bComponentInstalled() && state.qx18b.targetType === 'asl-usrp' && cleanNode !== '';
 
   if (!wantsDedicatedAslNode) {
     if (managedIdx >= 0) {
@@ -2264,7 +2288,7 @@ function syncAnalogBridgeServices() {
     });
   }
 
-  if (state.qx18b?.enabled || state.qx18b?.enableAtBoot) {
+  if (isQx18bComponentInstalled() && (state.qx18b?.enabled || state.qx18b?.enableAtBoot)) {
     const prevQx = existingByUnit.get('qx18b-usrp.service');
     aslUnits.push({
       unit: 'qx18b-usrp.service',
@@ -6060,6 +6084,7 @@ async function startServer() {
     const snapshot: ConsoleSnapshot = {
       host: {
         ...hostEnv,
+        qx18bInstalled: isQx18bComponentInstalled(),
         tls: buildTlsStatus(),
       },
       station: {
@@ -12650,6 +12675,10 @@ async function startServer() {
           ? patch.webGuiRedirectHttpToHttps
           : Boolean(state.installer.webGuiRedirectHttpToHttps),
       aslIaxPort: validIaxPort,
+      installQx18b:
+        typeof patch.installQx18b === 'boolean'
+          ? patch.installQx18b
+          : Boolean(state.installer.installQx18b),
       installAsl3UpdateNodelist:
         typeof patch.installAsl3UpdateNodelist === 'boolean'
           ? patch.installAsl3UpdateNodelist
@@ -12661,6 +12690,7 @@ async function startServer() {
       ...state.allstar,
       nodeLookupMethod: nextLookupMethod,
     };
+    syncQx18bAslNode();
     syncAnalogBridgeServices();
     persistState();
 
@@ -12728,6 +12758,7 @@ async function startServer() {
     { key: 'p25reflector', optionKey: 'installP25Reflector', label: 'P25Reflector (DVSwitch)', pkg: 'p25reflector', unit: 'p25reflector.service', kind: 'apt' },
     { key: 'ysfreflector', optionKey: 'installYsfReflector', label: 'YSFReflector (nostar/DVReflectors)', pkg: 'DVReflectors', unit: 'ysfreflector.service', kind: 'source' },
     { key: 'analog-reflector', optionKey: 'installAnalogReflector', label: 'Analog_Reflector', pkg: 'analog-reflector', unit: 'analog_reflector.service', kind: 'apt' },
+    { key: 'qx18b-usrp', optionKey: 'installQx18b', label: 'QX-18B USB Speaker-Mic (Python USRP)', pkg: 'qx18b-usrp', unit: 'qx18b-usrp.service', kind: 'source' },
     { key: 'asl3', optionKey: 'installLocalAllStarLink', label: 'AllStarLink 3 (Asterisk)', pkg: 'asl3', unit: 'asterisk.service', kind: 'apt' },
     { key: 'asl3-update-nodelist', optionKey: 'installAsl3UpdateNodelist', label: 'ASL3 Update Nodelist', pkg: 'asl3-update-nodelist', unit: 'asl3-update-nodelist.timer', kind: 'apt' },
   ];
@@ -12765,7 +12796,15 @@ async function startServer() {
             ? state.p25Reflector.enableAtBoot
             : comp.key === 'ysfreflector'
             ? state.ysfReflector.enableAtBoot
+            : comp.key === 'qx18b-usrp'
+            ? Boolean(installed && state.qx18b.enableAtBoot)
             : installed;
+        const simVersion =
+          comp.key === 'qx18b-usrp'
+            ? 'pyUSRP-1.0'
+            : comp.kind === 'source'
+            ? 'git-main'
+            : '1.6.4-deb13';
         packages.push({
           key: comp.key,
           optionKey: comp.optionKey,
@@ -12774,8 +12813,8 @@ async function startServer() {
           unit: comp.unit,
           kind: comp.kind,
           installed,
-          installedVersion: installed ? (comp.kind === 'source' ? 'git-main' : '1.6.4-deb13') : null,
-          candidateVersion: comp.kind === 'source' ? 'git-main' : '1.6.4-deb13',
+          installedVersion: installed ? simVersion : null,
+          candidateVersion: simVersion,
           updateAvailable: false,
           bootEnabled,
         });
@@ -12788,6 +12827,24 @@ async function startServer() {
         bootEnabled = stdout.trim() === 'enabled';
       } catch {
         bootEnabled = false;
+      }
+
+      if (comp.key === 'qx18b-usrp') {
+        const scriptExists = fs.existsSync('/opt/qx18b-usrp/qx18b_usrp.py');
+        packages.push({
+          key: comp.key,
+          optionKey: comp.optionKey,
+          label: comp.label,
+          pkg: comp.pkg,
+          unit: comp.unit,
+          kind: comp.kind,
+          installed: scriptExists,
+          installedVersion: scriptExists ? 'pyUSRP-1.0' : null,
+          candidateVersion: 'pyUSRP-1.0',
+          updateAvailable: false,
+          bootEnabled,
+        });
+        continue;
       }
 
       if (comp.kind === 'source') {
@@ -12951,8 +13008,102 @@ async function startServer() {
         setInstallerFlag(comp.optionKey, true);
       } else if (action === 'remove') {
         setInstallerFlag(comp.optionKey, false);
+        if (comp.key === 'qx18b-usrp') {
+          state.qx18b.enabled = false;
+        }
+      }
+      if (comp.key === 'qx18b-usrp') {
+        syncQx18bAslNode();
       }
       syncAnalogBridgeServices();
+      persistState();
+      return 0;
+    }
+
+    if (comp.key === 'qx18b-usrp') {
+      if (action === 'remove') {
+        pushLog('Stopping and disabling qx18b-usrp.service...');
+        await runLoggedCommand('systemctl', ['disable', '--now', 'qx18b-usrp.service'], pushLog);
+        await runLoggedCommand('systemctl', ['reset-failed', 'qx18b-usrp.service'], pushLog);
+        if (fs.existsSync('/etc/systemd/system/qx18b-usrp.service')) {
+          fs.unlinkSync('/etc/systemd/system/qx18b-usrp.service');
+          pushLog('Removed /etc/systemd/system/qx18b-usrp.service');
+        }
+        if (fs.existsSync('/opt/qx18b-usrp')) {
+          fs.rmSync('/opt/qx18b-usrp', { recursive: true, force: true });
+          pushLog('Removed /opt/qx18b-usrp');
+        }
+        await runLoggedCommand('systemctl', ['daemon-reload'], pushLog);
+        state.installer.installQx18b = false;
+        state.qx18b.enabled = false;
+        hostEnv.qx18bInstalled = false;
+        const { removedNodeNumber } = syncQx18bAslNode();
+        if (removedNodeNumber && fs.existsSync('/etc/asterisk/rpt.d')) {
+          const stillUsed = getAllStarNodes(state.allstar).some(
+            (n) => n.nodeNumber.replace(/\D/g, '').trim() === removedNodeNumber
+          );
+          if (!stillUsed) {
+            const stalePath = path.join('/etc/asterisk/rpt.d', getAslNodeFileName(removedNodeNumber));
+            if (stalePath.startsWith('/etc/asterisk/rpt.d/') && fs.existsSync(stalePath)) {
+              try {
+                fs.unlinkSync(stalePath);
+                pushLog(`Removed dedicated QX-18B ASL node config ${stalePath}`);
+              } catch {
+                // Non-fatal
+              }
+            }
+          }
+          try {
+            await deployAllStarConfigurations(false);
+          } catch {
+            // Non-fatal
+          }
+        }
+        syncAnalogBridgeServices();
+        await refreshLiveSystemdStatus();
+        persistState();
+        return 0;
+      }
+
+      // Install or update optional QX-18B USB Speaker-Mic Python USRP Client
+      let code = await runLoggedCommand('apt-get', ['update', '-qq'], pushLog);
+      if (code !== 0) return code;
+      code = await runLoggedCommand(
+        'apt-get',
+        ['install', '-y', '--no-install-recommends', 'python3-pyaudio', 'alsa-utils'],
+        pushLog
+      );
+      if (code !== 0) return code;
+
+      fs.mkdirSync('/opt/qx18b-usrp', { recursive: true, mode: 0o755 });
+      const pyUcIniPath = '/opt/qx18b-usrp/pyUC.ini';
+      if (action === 'install' || !fs.existsSync(pyUcIniPath)) {
+        fs.writeFileSync(pyUcIniPath, generateQx18bPyUcIni(state.station, state.qx18b), 'utf8');
+        pushLog(`Wrote ${pyUcIniPath}`);
+      }
+      const pyScriptPath = '/opt/qx18b-usrp/qx18b_usrp.py';
+      fs.writeFileSync(pyScriptPath, generateQx18bPythonScript(state.station, state.qx18b), 'utf8');
+      fs.chmodSync(pyScriptPath, 0o755);
+      pushLog(`Wrote ${pyScriptPath}`);
+
+      const unitPath = '/etc/systemd/system/qx18b-usrp.service';
+      fs.writeFileSync(unitPath, generateQx18bSystemdUnit(), 'utf8');
+      pushLog(`Wrote ${unitPath}`);
+      await runLoggedCommand('systemctl', ['daemon-reload'], pushLog);
+
+      state.installer.installQx18b = true;
+      hostEnv.qx18bInstalled = true;
+      const { syncedNode } = syncQx18bAslNode();
+      if (syncedNode && fs.existsSync('/etc/asterisk/rpt.d')) {
+        try {
+          await deployAllStarConfigurations(false);
+          pushLog(`Provisioned dedicated QX-18B ASL3 node ${syncedNode.nodeNumber} (USRP ${syncedNode.usrpTxPort}/${syncedNode.usrpRxPort})`);
+        } catch (err) {
+          pushLog(`[WARN] ASL3 node ${syncedNode.nodeNumber} sync warning: ${(err as Error).message}`);
+        }
+      }
+      syncAnalogBridgeServices();
+      await refreshLiveSystemdStatus();
       persistState();
       return 0;
     }
@@ -13499,9 +13650,12 @@ WantedBy=multi-user.target
           code === 0 ? 'Installation complete' : `Failed with exit code ${code ?? 1}`;
         if (code === 0) {
           hostEnv.dvswitchInstalled = true;
+          hostEnv.qx18bInstalled = fs.existsSync('/opt/qx18b-usrp/qx18b_usrp.py');
           hostEnv.mode = 'live-debian';
           hostEnv.configWritable = true;
           state.installer.initialInstallCompleted = true;
+          syncQx18bAslNode();
+          syncAnalogBridgeServices();
           persistState();
           appendLog('mmdvm_bridge.service', 'INFO', 'Debian 13 DVSwitch installation completed successfully');
         } else {
@@ -13548,7 +13702,7 @@ WantedBy=multi-user.target
       {
         step: `Step 4/7: Staging DVSwitch${installAsl3 ? ' & AllStarLink 3' : ''} packages`,
         lines: [
-          `==> Step 4/7: Packages queued: mmdvm-bridge, analog-bridge${state.installer.installMd380Emu ? ', md380-emu' : ''}${state.installer.installYsfGateway ? ', ysfgateway' : ''}${state.installer.installP25Gateway ? ', p25gateway' : ''}${state.installer.installNxdnGateway ? ', nxdngateway' : ''}${state.installer.installP25Reflector ? ', p25reflector' : ''}${state.installer.installYsfReflector ? ', YSFReflector (nostar/DVReflectors source build)' : ''}${installAsl3 ? `, asl3${installAsl3UpdateNodelist ? ', asl3-update-nodelist' : ''}${installAllmon ? ', allmon3' : ''}` : ''}`,
+          `==> Step 4/7: Packages queued: mmdvm-bridge, analog-bridge${state.installer.installMd380Emu ? ', md380-emu' : ''}${state.installer.installYsfGateway ? ', ysfgateway' : ''}${state.installer.installP25Gateway ? ', p25gateway' : ''}${state.installer.installNxdnGateway ? ', nxdngateway' : ''}${state.installer.installP25Reflector ? ', p25reflector' : ''}${state.installer.installYsfReflector ? ', YSFReflector (nostar/DVReflectors source build)' : ''}${state.installer.installQx18b ? ', qx18b-usrp (python3-pyaudio + alsa-utils)' : ''}${installAsl3 ? `, asl3${installAsl3UpdateNodelist ? ', asl3-update-nodelist' : ''}${installAllmon ? ', allmon3' : ''}` : ''}`,
         ],
       },
       {

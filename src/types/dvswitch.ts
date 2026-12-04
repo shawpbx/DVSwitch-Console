@@ -180,6 +180,7 @@ export interface InstallerOptions {
   installP25Reflector?: boolean;
   installYsfReflector?: boolean;
   installAnalogReflector: boolean;
+  installQx18b?: boolean;
   installLocalAllStarLink: boolean;
   installAsl3UpdateNodelist?: boolean;
   aslNodeLookupMethod?: AslNodeLookupMethod;
@@ -297,6 +298,7 @@ export interface HostEnvironment {
   osRelease: string;
   architecture: string;
   dvswitchInstalled: boolean;
+  qx18bInstalled?: boolean;
   configWritable: boolean;
   tls?: TlsStatusInfo;
 }
