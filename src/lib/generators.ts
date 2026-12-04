@@ -4739,32 +4739,81 @@ class Qx18bUsrpClient:
                 self.ptt_active = False
             return self.ptt_active
 
-    def _ptt_evdev_loop(self):
+    def _resolve_key_code(self, key_name: str):
+        builtin = {
+            "KEY_ESC": 1, "KEY_1": 2, "KEY_2": 3, "KEY_3": 4, "KEY_4": 5,
+            "KEY_5": 6, "KEY_6": 7, "KEY_7": 8, "KEY_8": 9, "KEY_9": 10, "KEY_0": 11,
+            "KEY_BACKSPACE": 14, "KEY_TAB": 15, "KEY_ENTER": 28, "KEY_LEFTCTRL": 29,
+            "KEY_LEFTSHIFT": 42, "KEY_RIGHTSHIFT": 54, "KEY_LEFTALT": 56, "KEY_SPACE": 57,
+            "KEY_F1": 59, "KEY_F2": 60, "KEY_F3": 61, "KEY_F4": 62, "KEY_F5": 63,
+            "KEY_F6": 64, "KEY_F7": 65, "KEY_F8": 66, "KEY_F9": 67, "KEY_F10": 68,
+            "KEY_SCROLLLOCK": 70, "KEY_F11": 87, "KEY_F12": 88, "KEY_KPENTER": 96,
+            "KEY_RIGHTCTRL": 97, "KEY_RIGHTALT": 100, "KEY_MUTE": 113,
+            "KEY_VOLUMEDOWN": 114, "KEY_VOLUMEUP": 115, "KEY_PAUSE": 119,
+            "KEY_F13": 183, "KEY_F14": 184, "KEY_F15": 185, "KEY_F16": 186,
+            "KEY_F17": 187, "KEY_F18": 188, "KEY_F19": 189, "KEY_F20": 190,
+            "KEY_F21": 191, "KEY_F22": 192, "KEY_F23": 193, "KEY_F24": 194,
+            "KEY_MICMUTE": 248, "BTN_0": 256, "BTN_1": 257, "BTN_2": 258,
+            "BTN_TRIGGER": 288, "BTN_THUMB": 289, "BTN_THUMB2": 290,
+        }
         try:
             import evdev
+            code = getattr(evdev.ecodes, key_name, None)
+            if code is not None:
+                return int(code)
         except ImportError:
-            log.warning("python3-evdev not installed; HID PTT disabled (install python3-evdev)")
-            return
+            pass
+        if key_name in builtin:
+            return builtin[key_name]
+        if key_name.startswith("KEY_") and key_name[4:].isdigit():
+            return int(key_name[4:])
+        return None
 
-        target_code = getattr(evdev.ecodes, self.ptt_key_code, None)
+    def _ptt_evdev_loop(self):
+        import select
+
+        ev_struct = struct.Struct("llHHi")
+        ev_size = ev_struct.size
+        ev_key = 1
+        target_code = self._resolve_key_code(self.ptt_key_code)
+
         while not self.stop_event.is_set():
             if not os.path.exists(self.hid_path):
                 log.warning("Waiting for QX18b HID device: %s", self.hid_path)
                 time.sleep(2.0)
                 continue
+            fd = None
             try:
-                dev = evdev.InputDevice(self.hid_path)
-                log.info("Listening for QX18b PTT (%s) on %s (%s)", self.ptt_key_code, self.hid_path, dev.name)
-                for event in dev.read_loop():
-                    if self.stop_event.is_set():
-                        break
-                    if event.type == evdev.ecodes.EV_KEY and (target_code is None or event.code == target_code):
-                        pressed = event.value in (1, 2)
-                        self.set_ptt((not pressed) if self.invert_ptt else pressed)
+                fd = os.open(self.hid_path, os.O_RDONLY | os.O_NONBLOCK)
+                log.info(
+                    "Listening for QX18b PTT (%s, code=%s) on %s (native Linux evdev)",
+                    self.ptt_key_code,
+                    target_code,
+                    self.hid_path,
+                )
+                while not self.stop_event.is_set():
+                    ready, _, _ = select.select([fd], [], [], 0.25)
+                    if not ready:
+                        continue
+                    buf = os.read(fd, 4096)
+                    if not buf:
+                        raise OSError("HID device closed")
+                    usable = len(buf) - (len(buf) % ev_size)
+                    for off in range(0, usable, ev_size):
+                        _s, _us, ev_type, ev_code, ev_val = ev_struct.unpack_from(buf, off)
+                        if ev_type == ev_key and (target_code is None or ev_code == target_code):
+                            pressed = ev_val in (1, 2)
+                            self.set_ptt((not pressed) if self.invert_ptt else pressed)
             except Exception as exc:
                 log.warning("HID PTT reader reset: %s", exc)
                 self.set_ptt(False)
                 time.sleep(2.0)
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
     def _rx_loop(self, out_stream):
         log.info("USRP RX listening on UDP 0.0.0.0:%d", self.rx_port)
