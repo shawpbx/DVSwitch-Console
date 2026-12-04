@@ -195,9 +195,12 @@ export function AnalogReflectorView({
     [localAslNodes]
   );
 
+  const defaultAmiSecret = (allstar.managerAdminSecret ?? '').trim() || 'llcgi';
+
   const addAslNodeEntry = (picked: (typeof localAslNodes)[number]) => {
     const nodeNum = picked.nodeNumber.trim() || '1999';
     const existingIdx = draft.aslBridges.findIndex((b) => b.node.trim() === nodeNum);
+    const existingSecret = existingIdx >= 0 ? draft.aslBridges[existingIdx].amiSecret : '';
     const nextEntry: AnalogReflectorAslBridge = {
       id: existingIdx >= 0 ? draft.aslBridges[existingIdx].id : `ar-asl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       node: nodeNum,
@@ -206,7 +209,8 @@ export function AnalogReflectorView({
       txPort: String(picked.usrpRxPort ?? 32001),
       rights: existingIdx >= 0 ? draft.aslBridges[existingIdx].rights : 3,
       amiUserName: existingIdx >= 0 ? draft.aslBridges[existingIdx].amiUserName : 'admin',
-      amiSecret: existingIdx >= 0 ? draft.aslBridges[existingIdx].amiSecret : 'llcgi',
+      amiSecret:
+        existingSecret && existingSecret !== 'llcgi' ? existingSecret : defaultAmiSecret,
     };
     if (existingIdx >= 0) {
       updateDraft({
@@ -233,7 +237,7 @@ export function AnalogReflectorView({
       txPort: String(32001 + draft.aslBridges.length * 10),
       rights: 3,
       amiUserName: 'admin',
-      amiSecret: 'llcgi',
+      amiSecret: defaultAmiSecret,
     };
     updateDraft({ aslBridges: [...draft.aslBridges, nextEntry] });
   };

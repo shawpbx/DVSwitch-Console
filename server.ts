@@ -1646,6 +1646,22 @@ function loadState() {
           mergedAllstar.managerAdminSecret =
             diskManagerSecret || mergedAllmon3.nodes[0]?.pass || 'llcgi';
         }
+        if (
+          mergedAllstar.managerAdminSecret &&
+          mergedAllstar.managerAdminSecret !== 'llcgi' &&
+          Array.isArray(mergedAnalogReflector.aslBridges)
+        ) {
+          mergedAnalogReflector = {
+            ...mergedAnalogReflector,
+            aslBridges: mergedAnalogReflector.aslBridges.map((entry) => {
+              const isLocal = entry.address === '127.0.0.1' || entry.address === 'localhost';
+              if (isLocal && (!entry.amiSecret || entry.amiSecret === 'llcgi')) {
+                return { ...entry, amiSecret: mergedAllstar.managerAdminSecret! };
+              }
+              return entry;
+            }),
+          };
+        }
         const mergedStationRaw: StationIdentity = {
           ...defaults.station,
           ...(parsed.station ?? {}),
@@ -1834,6 +1850,13 @@ function loadState() {
             pass: diskSecret,
           }));
         }
+        defaults.analogReflector.aslBridges = defaults.analogReflector.aslBridges.map((entry) => {
+          const isLocal = entry.address === '127.0.0.1' || entry.address === 'localhost';
+          if (isLocal && (!entry.amiSecret || entry.amiSecret === 'llcgi')) {
+            return { ...entry, amiSecret: diskSecret };
+          }
+          return entry;
+        });
       }
     } catch {
       // Non-fatal fallback
@@ -4405,6 +4428,35 @@ async function deployAnalogReflectorConfiguration(
 
   const targetDir = isLive ? '/opt/Analog_Reflector' : DEPLOYED_CONFIG_DIR;
   const targetFile = path.join(targetDir, 'Analog_Reflector.json');
+
+  // Auto-sync local ASL bridge AMI secret with /etc/asterisk/manager.conf [admin] secret if still placeholder
+  let liveManagerSecret = sanitizeManagerSecret(state.allstar.managerAdminSecret || '');
+  if (isLive && fs.existsSync('/etc/asterisk/manager.conf')) {
+    try {
+      const diskSecret = parseManagerAdminSecret(
+        fs.readFileSync('/etc/asterisk/manager.conf', 'utf8')
+      );
+      if (diskSecret) {
+        liveManagerSecret = diskSecret;
+        state.allstar.managerAdminSecret = diskSecret;
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+  if (liveManagerSecret && liveManagerSecret !== 'llcgi') {
+    state.analogReflector = {
+      ...state.analogReflector,
+      aslBridges: (state.analogReflector.aslBridges ?? []).map((entry) => {
+        const isLocal = entry.address === '127.0.0.1' || entry.address === 'localhost';
+        if (isLocal && (!entry.amiSecret || entry.amiSecret === 'llcgi')) {
+          return { ...entry, amiSecret: liveManagerSecret };
+        }
+        return entry;
+      }),
+    };
+  }
+
   const jsonContent = generateAnalogReflectorJson(state.analogReflector, state.station);
 
   try {
@@ -7631,7 +7683,7 @@ async function startServer() {
       },
     };
 
-    // Sync local Allmon3 AMI Password (pass) with /etc/asterisk/manager.conf [admin] secret
+    // Sync local Allmon3 & Analog_Reflector AMI passwords with /etc/asterisk/manager.conf [admin] secret
     if (nextManagerSecret && Array.isArray(state.allmon3.nodes)) {
       state.allmon3.nodes = state.allmon3.nodes.map((node) => {
         const isLocalAdmin =
@@ -7641,6 +7693,21 @@ async function startServer() {
             node.pass === prevManagerSecret);
         return isLocalAdmin ? { ...node, pass: nextManagerSecret } : node;
       });
+    }
+    if (nextManagerSecret && Array.isArray(state.analogReflector?.aslBridges)) {
+      state.analogReflector = {
+        ...state.analogReflector,
+        aslBridges: state.analogReflector.aslBridges.map((entry) => {
+          const isLocalAdmin =
+            (entry.amiUserName.trim().toLowerCase() || 'admin') === 'admin' &&
+            (entry.address.trim() === '127.0.0.1' ||
+              entry.address.trim().toLowerCase() === 'localhost') &&
+            (!entry.amiSecret ||
+              entry.amiSecret === 'llcgi' ||
+              entry.amiSecret === prevManagerSecret);
+          return isLocalAdmin ? { ...entry, amiSecret: nextManagerSecret } : entry;
+        }),
+      };
     }
 
     // Immediately clean up deleted ASL node files & [nodes] entries in /etc/asterisk/rpt.conf on live Debian
