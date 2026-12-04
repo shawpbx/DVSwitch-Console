@@ -117,8 +117,7 @@ export function SimpleUsbTunePanel({
   const [signals, setSignals] = useState<SimpleUsbTuneSignals>(DEFAULT_SIGNALS);
   const [rxLevel, setRxLevel] = useState<SimpleUsbTuneRxLevel>(DEFAULT_RX_LEVEL);
   const [peakHoldKhz, setPeakHoldKhz] = useState(0);
-  const [monitoring, setMonitoring] = useState(true);
-  const [userPausedMeter, setUserPausedMeter] = useState(false);
+  const [monitoring, setMonitoring] = useState(false);
   const [lastMeterRaw, setLastMeterRaw] = useState('');
   const [echoMode, setEchoMode] = useState(false);
   const [flashActive, setFlashActive] = useState(false);
@@ -187,9 +186,6 @@ export function SimpleUsbTunePanel({
           return;
         }
         setStatus(data);
-        if (data.available && !userPausedMeter) {
-          setMonitoring(true);
-        }
         setSignals(data.signals ?? DEFAULT_SIGNALS);
         setEchoMode(Boolean(data.echoMode));
         setFlashActive(Boolean(data.flashActive));
@@ -211,9 +207,16 @@ export function SimpleUsbTunePanel({
     [cleanNode]
   );
 
-  // Load status when panel mounts or selected node changes
+  const stopMeterBackend = useCallback(() => {
+    void authFetch('/api/allstar/simpleusb-tune/meter/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    }).catch(() => undefined);
+  }, []);
+
+  // Load status when panel mounts or selected node changes (keep live meter OFF until started)
   useEffect(() => {
-    setUserPausedMeter(false);
+    setMonitoring(false);
     setPeakHoldKhz(0);
     setRxLevel(DEFAULT_RX_LEVEL);
     setLastMeterRaw('');
@@ -221,9 +224,10 @@ export function SimpleUsbTunePanel({
     void fetchStatus(cleanNode);
   }, [cleanNode, fetchStatus]);
 
-  // Safety unkey on unmount or node change if TX was active
+  // Safety unkey & stop live meter PTY on unmount or node change
   useEffect(() => {
     return () => {
+      stopMeterBackend();
       if (txActiveRef.current) {
         void authFetch('/api/allstar/simpleusb-tune/action', {
           method: 'POST',
@@ -232,7 +236,7 @@ export function SimpleUsbTunePanel({
         }).catch(() => undefined);
       }
     };
-  }, [cleanNode]);
+  }, [cleanNode, stopMeterBackend]);
 
   // Live 250ms polling loop for RX meter & COS/CTCSS/PTT signals
   useEffect(() => {
@@ -463,7 +467,11 @@ export function SimpleUsbTunePanel({
                 onClick={() => {
                   setMonitoring((prev) => {
                     const next = !prev;
-                    setUserPausedMeter(!next);
+                    if (!next) {
+                      stopMeterBackend();
+                      setRxLevel(DEFAULT_RX_LEVEL);
+                      setPeakHoldKhz(0);
+                    }
                     return next;
                   });
                 }}
@@ -474,7 +482,7 @@ export function SimpleUsbTunePanel({
                 }`}
               >
                 <Activity className="h-3.5 w-3.5" />
-                <span>{monitoring ? 'Pause Live Meter' : 'Start Live Meter'}</span>
+                <span>{monitoring ? 'Stop Live Meter' : 'Start Live Meter'}</span>
               </button>
 
               <button
@@ -583,7 +591,7 @@ export function SimpleUsbTunePanel({
                       Peak {peakHoldKhz.toFixed(2)} kHz
                     </span>
                     <span className={`font-semibold ${rxZone.color}`}>
-                      {monitoring ? rxZone.label : 'METER PAUSED'}
+                      {monitoring ? rxZone.label : 'METER OFF'}
                     </span>
                   </div>
                 </div>
