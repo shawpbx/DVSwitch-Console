@@ -1155,4 +1155,13 @@ export interface GoogleDriveStatusResponse {
   note?: string;
 }
 
+export interface GoogleDriveAuthSession {
+  sessionId: string;
+  googleAuthUrl: string;
+  remoteName: string;
+  folderName: string;
+  expiresInSeconds: number;
+}
+
+
 

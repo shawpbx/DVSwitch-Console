@@ -8,6 +8,7 @@ import {
   CloudUpload,
   Copy,
   Download,
+  ExternalLink,
   HardDrive,
   RefreshCw,
   RotateCcw,
@@ -24,6 +25,7 @@ import type {
   BackupRecord,
   BackupRestoreResult,
   BackupScope,
+  GoogleDriveAuthSession,
   GoogleDriveBackupFile,
   GoogleDriveStatusResponse,
   HostEnvironment,
@@ -147,6 +149,9 @@ export function BackupRestoreView({
   const [driveStatus, setDriveStatus] = useState<GoogleDriveStatusResponse | null>(null);
   const [driveLoading, setDriveLoading] = useState(false);
   const [installingRclone, setInstallingRclone] = useState(false);
+  const [startingDriveAuth, setStartingDriveAuth] = useState(false);
+  const [driveAuthSession, setDriveAuthSession] = useState<GoogleDriveAuthSession | null>(null);
+  const [callbackUrlInput, setCallbackUrlInput] = useState('');
   const [connectingDrive, setConnectingDrive] = useState(false);
   const [driveBusy, setDriveBusy] = useState(false);
   const [driveStatusMsg, setDriveStatusMsg] = useState<string | null>(null);
@@ -233,6 +238,41 @@ export function BackupRestoreView({
     void handleScanUsb();
     void fetchDriveStatus();
   }, [fetchBackups, handleScanUsb, fetchDriveStatus]);
+
+  // Auto-detect direct completion when the browser runs directly on the Raspberry Pi / Debian host
+  useEffect(() => {
+    if (!driveAuthSession) return;
+    let stopped = false;
+    const timer = window.setInterval(() => {
+      void (async () => {
+        try {
+          const res = await authFetch('/api/backups/gdrive/auth/status');
+          if (!res.ok || stopped) return;
+          const body = (await res.json()) as {
+            active?: boolean;
+            completed?: boolean;
+            error?: string | null;
+          };
+          if (stopped) return;
+          if (body.completed) {
+            setDriveAuthSession(null);
+            setCallbackUrlInput('');
+            await fetchBackups();
+            await fetchDriveStatus();
+            onNotice('Connected personal Google Drive automatically');
+          } else if (body.error) {
+            setDriveStatusMsg(body.error);
+          }
+        } catch {
+          // Ignore transient poll errors
+        }
+      })();
+    }, 2500);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [driveAuthSession, fetchBackups, fetchDriveStatus, onNotice]);
 
   const toggleScope = (scope: BackupScope) => {
     setSelectedScopes((prev) => {
@@ -440,6 +480,72 @@ export function BackupRestoreView({
     }
   };
 
+  const handleStartGoogleSignIn = async () => {
+    setStartingDriveAuth(true);
+    setDriveStatusMsg(null);
+    try {
+      const res = await authFetch('/api/backups/gdrive/auth/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          remoteName: remoteNameInput.trim() || 'gdrive',
+          folderName: folderNameInput.trim() || 'DVSwitch-Backups',
+        }),
+      });
+      const body = (await res.json()) as GoogleDriveAuthSession & { error?: string };
+      if (!res.ok) {
+        setDriveStatusMsg(body.error || 'Could not start Google Drive sign-in.');
+        return;
+      }
+      setDriveAuthSession(body);
+      setCallbackUrlInput('');
+    } catch (err) {
+      setDriveStatusMsg((err as Error).message || 'Failed to start Google Drive sign-in.');
+    } finally {
+      setStartingDriveAuth(false);
+    }
+  };
+
+  const handleCompleteGoogleSignIn = async () => {
+    if (!driveAuthSession) return;
+    setConnectingDrive(true);
+    setDriveStatusMsg(null);
+    try {
+      const res = await authFetch('/api/backups/gdrive/auth/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: driveAuthSession.sessionId,
+          callbackUrl: callbackUrlInput,
+        }),
+      });
+      const body = (await res.json()) as GoogleDriveStatusResponse & { error?: string };
+      if (!res.ok) {
+        setDriveStatusMsg(body.error || 'Could not finish Google Drive sign-in.');
+        return;
+      }
+      setDriveAuthSession(null);
+      setCallbackUrlInput('');
+      setDriveStatus(body);
+      await fetchBackups();
+      onNotice(`Connected personal Google Drive (${body.activeRemote}:${body.folderName})`);
+    } catch (err) {
+      setDriveStatusMsg((err as Error).message || 'Failed to finish Google Drive sign-in.');
+    } finally {
+      setConnectingDrive(false);
+    }
+  };
+
+  const handleCancelGoogleSignIn = async () => {
+    setDriveAuthSession(null);
+    setCallbackUrlInput('');
+    try {
+      await authFetch('/api/backups/gdrive/auth/cancel', { method: 'POST' });
+    } catch {
+      // Non-fatal
+    }
+  };
+
   const handleConnectGoogleDrive = async () => {
     setConnectingDrive(true);
     setDriveStatusMsg(null);
@@ -459,6 +565,7 @@ export function BackupRestoreView({
         return;
       }
       setTokenJsonInput('');
+      setDriveAuthSession(null);
       setDriveStatus(body);
       await fetchBackups();
       onNotice(`Connected personal Google Drive (${body.activeRemote}:${body.folderName})`);
@@ -1099,100 +1206,179 @@ export function BackupRestoreView({
             <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] p-4 space-y-3.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-[#EEF2F6]">
-                  Connect Personal Google Drive (Works on Any LAN IP / Headless Pi)
+                  Connect Your Personal Google Drive
                 </span>
                 <span className="font-mono text-[10px] text-[#22C55E]">
                   {driveStatus.rcloneVersion || 'rclone installed'}
                 </span>
               </div>
 
-              <div className="space-y-2 text-xs text-[#CBD5E1]">
-                <div>
-                  <span className="font-semibold text-[#38BDF8]">Step 1:</span> On any computer with a web browser (Windows, Mac, or Linux with{' '}
-                  <span className="font-mono">rclone</span>), run this command and sign into your personal Google account:
-                </div>
-                <div className="flex items-center justify-between gap-2 rounded border border-[#222B38] bg-[#11161D] px-3 py-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Terminal className="h-3.5 w-3.5 shrink-0 text-[#38BDF8]" />
-                    <code className="font-mono text-xs text-[#EEF2F6] truncate">
-                      {RCLONE_AUTH_CMD}
-                    </code>
+              {!driveAuthSession ? (
+                <div className="space-y-3 text-xs">
+                  <p className="text-[#94A3B8]">
+                    Sign into your personal Google account directly from this browser—no terminal commands or extra software needed on your computer.
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[11px] text-[#94A3B8] mb-1">
+                        Remote Name
+                      </label>
+                      <input
+                        type="text"
+                        value={remoteNameInput}
+                        onChange={(e) => setRemoteNameInput(e.target.value)}
+                        placeholder="gdrive"
+                        className="w-full rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-[#94A3B8] mb-1">
+                        Google Drive Folder Name
+                      </label>
+                      <input
+                        type="text"
+                        value={folderNameInput}
+                        onChange={(e) => setFolderNameInput(e.target.value)}
+                        placeholder="DVSwitch-Backups"
+                        className="w-full rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      />
+                    </div>
                   </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={startingDriveAuth}
+                      onClick={() => void handleStartGoogleSignIn()}
+                      className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
+                    >
+                      <Cloud className="h-3.5 w-3.5" />
+                      <span>
+                        {startingDriveAuth
+                          ? 'Preparing Google Sign-In...'
+                          : 'Sign in with Personal Google Account'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3.5 text-xs">
+                  {/* Step 1: Clickable Google Sign-In Link */}
+                  <div className="rounded-md border border-[#38BDF8]/30 bg-[#0C2438]/40 p-3 space-y-2">
+                    <div className="font-semibold text-[#EEF2F6]">
+                      <span className="text-[#38BDF8]">Step 1:</span> Open Google Sign-In and click Allow
+                    </div>
+                    <a
+                      href={driveAuthSession.googleAuthUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-medium text-white hover:bg-[#0369A1]"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>Open Google Sign-In Page</span>
+                    </a>
+                    <p className="text-[11px] text-[#CBD5E1] leading-relaxed">
+                      Sign into your personal Google account and click{' '}
+                      <span className="font-semibold text-white">Allow</span>. After you click Allow, Chrome will jump to a{' '}
+                      <span className="font-mono text-[#38BDF8]">http://127.0.0.1:53682/...</span>{' '}
+                      page that says <span className="font-semibold text-[#FDE68A]">&ldquo;This site can&apos;t be reached&rdquo;</span> —{' '}
+                      <span className="font-semibold text-[#86EFAC]">that is completely normal!</span>
+                    </p>
+                  </div>
+
+                  {/* Step 2: Paste the Chrome address bar URL */}
+                  <div className="space-y-2">
+                    <div className="font-semibold text-[#EEF2F6]">
+                      <span className="text-[#38BDF8]">Step 2:</span> Copy the address from Chrome&apos;s address bar and paste it here
+                    </div>
+                    <p className="text-[11px] text-[#94A3B8]">
+                      Click the address bar of that <span className="font-mono text-[#CBD5E1]">127.0.0.1:53682</span> tab, press{' '}
+                      <span className="font-mono text-[#CBD5E1]">Ctrl+C</span> (or right-click → Copy), and paste the full address below:
+                    </p>
+                    <input
+                      type="text"
+                      value={callbackUrlInput}
+                      onChange={(e) => setCallbackUrlInput(e.target.value)}
+                      placeholder="http://127.0.0.1:53682/?state=...&code=..."
+                      className="w-full rounded border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-[11px] text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={connectingDrive || !callbackUrlInput.trim()}
+                        onClick={() => void handleCompleteGoogleSignIn()}
+                        className="inline-flex items-center gap-2 rounded-md bg-[#16A34A] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#15803D] disabled:opacity-50 cursor-pointer"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                        <span>{connectingDrive ? 'Connecting...' : 'Finish Connecting'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={connectingDrive}
+                        onClick={() => void handleCancelGoogleSignIn()}
+                        className="rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Optional power-user manual token fallback */}
+              <details className="border-t border-[#1E2734] pt-3 text-xs">
+                <summary className="cursor-pointer text-[11px] text-[#94A3B8] hover:text-[#CBD5E1] select-none">
+                  Advanced: Paste rclone token JSON from a command line (optional)
+                </summary>
+                <div className="mt-2.5 space-y-2">
+                  <div className="text-[11px] text-[#94A3B8]">
+                    Only needed if you prefer running <span className="font-mono text-[#CBD5E1]">rclone authorize &quot;drive&quot;</span> in a terminal (PowerShell / Command Prompt / Terminal—not Chrome&apos;s address bar) or <span className="font-mono text-[#CBD5E1]">sudo rclone config</span> on this server:
+                  </div>
+                  <div className="flex items-center justify-between gap-2 rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Terminal className="h-3 w-3 shrink-0 text-[#38BDF8]" />
+                      <code className="font-mono text-[11px] text-[#EEF2F6] truncate">
+                        {RCLONE_AUTH_CMD}
+                      </code>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(RCLONE_AUTH_CMD);
+                        setCopiedAuthCmd(true);
+                        window.setTimeout(() => setCopiedAuthCmd(false), 1800);
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#181F29] px-2 py-0.5 text-[10px] text-[#CBD5E1] hover:border-[#38BDF8] shrink-0 cursor-pointer"
+                    >
+                      {copiedAuthCmd ? (
+                        <>
+                          <Check className="h-3 w-3 text-[#22C55E]" />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          <span>Copy</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={tokenJsonInput}
+                    onChange={(e) => setTokenJsonInput(e.target.value)}
+                    placeholder='Paste {"access_token":"...","refresh_token":"..."} JSON here'
+                    className="w-full rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-[11px] text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                  />
                   <button
                     type="button"
-                    onClick={() => {
-                      void navigator.clipboard?.writeText(RCLONE_AUTH_CMD);
-                      setCopiedAuthCmd(true);
-                      window.setTimeout(() => setCopiedAuthCmd(false), 1800);
-                    }}
-                    className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#181F29] px-2 py-0.5 text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] shrink-0 cursor-pointer"
+                    disabled={connectingDrive || !tokenJsonInput.trim()}
+                    onClick={() => void handleConnectGoogleDrive()}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1 text-[11px] font-medium text-[#EEF2F6] hover:border-[#38BDF8] disabled:opacity-50 cursor-pointer"
                   >
-                    {copiedAuthCmd ? (
-                      <>
-                        <Check className="h-3 w-3 text-[#22C55E]" />
-                        <span>Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3 w-3" />
-                        <span>Copy</span>
-                      </>
-                    )}
+                    <span>{connectingDrive ? 'Connecting...' : 'Connect Using Token JSON'}</span>
                   </button>
                 </div>
-                <div className="text-[11px] text-[#94A3B8]">
-                  Already ran <span className="font-mono text-[#CBD5E1]">sudo rclone config</span> on this server? Just click <span className="text-[#EEF2F6]">Refresh</span> above to auto-detect your existing Google Drive remote.
-                </div>
-              </div>
-
-              <div className="space-y-2 text-xs">
-                <div className="text-[#CBD5E1]">
-                  <span className="font-semibold text-[#38BDF8]">Step 2:</span> Paste the{' '}
-                  <span className="font-mono">{`{"access_token": ...}`}</span> output printed by rclone below:
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <div>
-                    <label className="block text-[11px] text-[#94A3B8] mb-1">
-                      Remote Name
-                    </label>
-                    <input
-                      type="text"
-                      value={remoteNameInput}
-                      onChange={(e) => setRemoteNameInput(e.target.value)}
-                      placeholder="gdrive"
-                      className="w-full rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-[#94A3B8] mb-1">
-                      Google Drive Folder Name
-                    </label>
-                    <input
-                      type="text"
-                      value={folderNameInput}
-                      onChange={(e) => setFolderNameInput(e.target.value)}
-                      placeholder="DVSwitch-Backups"
-                      className="w-full rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                    />
-                  </div>
-                </div>
-                <textarea
-                  rows={3}
-                  value={tokenJsonInput}
-                  onChange={(e) => setTokenJsonInput(e.target.value)}
-                  placeholder='Paste the {"access_token":"...","refresh_token":"..."} block from rclone authorize "drive"'
-                  className="w-full rounded border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-[11px] text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
-                />
-                <button
-                  type="button"
-                  disabled={connectingDrive || !tokenJsonInput.trim()}
-                  onClick={() => void handleConnectGoogleDrive()}
-                  className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
-                >
-                  <Cloud className="h-3.5 w-3.5" />
-                  <span>{connectingDrive ? 'Connecting...' : 'Connect Personal Google Drive'}</span>
-                </button>
-              </div>
+              </details>
             </div>
           ) : (
             <div className="space-y-3">

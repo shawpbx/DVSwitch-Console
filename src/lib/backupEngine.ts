@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -14,6 +15,7 @@ import type {
   BackupScope,
   BackupSettings,
   BackupTrigger,
+  GoogleDriveAuthSession,
   GoogleDriveBackupFile,
   GoogleDriveStatusResponse,
   UsbFat32BackupFile,
@@ -1217,6 +1219,322 @@ export function registerBackupRoutes(
     return JSON.stringify(parsed);
   };
 
+  const sanitizeRcloneError = (err: unknown): string => {
+    const execErr = err as { stderr?: string; message?: string };
+    const rawDetail = String(execErr?.stderr || execErr?.message || 'Unknown error');
+    return (
+      rawDetail
+        .replace(/Command failed:[^\n]*/gi, 'rclone command failed')
+        .replace(/"(access_token|refresh_token)"\s*:\s*"[^"]*"/gi, '"$1":"[redacted]"')
+        .replace(/(code|token)=[^&\s]+/gi, '$1=[redacted]')
+        .trim()
+        .slice(0, 240) || 'Check network access and try again.'
+    );
+  };
+
+  const saveRcloneRemoteWithToken = async (
+    remoteName: string,
+    folderName: string,
+    cleanToken: string
+  ): Promise<GoogleDriveStatusResponse> => {
+    await execFileAsync(
+      'rclone',
+      ['config', 'create', remoteName, 'drive', 'token', cleanToken],
+      { timeout: 15000 }
+    );
+    await execFileAsync('rclone', ['mkdir', `${remoteName}:${folderName}`], {
+      timeout: 25000,
+    });
+    settings = {
+      ...settings,
+      googleDriveRemote: remoteName,
+      googleDriveFolder: folderName,
+    };
+    saveSettings();
+    deps.appendConsoleLog(
+      'dvswitch-webgui.service',
+      'INFO',
+      `Connected personal Google Drive remote "${remoteName}" (folder /${folderName})`
+    );
+    return inspectRcloneGoogleDrive();
+  };
+
+  // Hardcoded strictly to 127.0.0.1 loopback for talking only to our local rclone authorize server
+  const localLoopbackGet = (
+    port: number,
+    pathAndQuery: string,
+    timeoutMs = 10000
+  ): Promise<{ statusCode: number; location: string | null; body: string }> =>
+    new Promise((resolve, reject) => {
+      if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+        reject(new Error('Invalid local rclone auth port.'));
+        return;
+      }
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: pathAndQuery,
+          method: 'GET',
+          timeout: timeoutMs,
+        },
+        (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk: string) => {
+            if (body.length < 16384) body += chunk;
+          });
+          res.on('end', () => {
+            const loc = res.headers.location;
+            resolve({
+              statusCode: res.statusCode ?? 0,
+              location: typeof loc === 'string' ? loc : null,
+              body,
+            });
+          });
+        }
+      );
+      req.on('timeout', () => {
+        req.destroy(new Error('Timed out waiting for local rclone auth server.'));
+      });
+      req.on('error', (err) => reject(err));
+      req.end();
+    });
+
+  interface PendingGdriveAuth {
+    id: string;
+    child: ChildProcess;
+    port: number;
+    expectedState: string;
+    googleAuthUrl: string;
+    remoteName: string;
+    folderName: string;
+    startedAt: number;
+    timeoutHandle: NodeJS.Timeout;
+    stdoutBuf: string;
+    stderrBuf: string;
+    exited: boolean;
+    exitCode: number | null;
+    completed: boolean;
+    error: string | null;
+    finalizingPromise: Promise<GoogleDriveStatusResponse> | null;
+    waiters: Array<() => void>;
+  }
+
+  let pendingGdriveAuth: PendingGdriveAuth | null = null;
+
+  const cancelPendingGdriveAuth = (keepCompleted = false) => {
+    const current = pendingGdriveAuth;
+    if (!current) return;
+    if (keepCompleted && current.completed) return;
+    clearTimeout(current.timeoutHandle);
+    if (!current.exited && !current.child.killed) {
+      try {
+        current.child.kill('SIGTERM');
+      } catch {
+        // Non-fatal
+      }
+    }
+    pendingGdriveAuth = null;
+  };
+
+  const finalizePendingAuth = (session: PendingGdriveAuth): Promise<GoogleDriveStatusResponse> => {
+    if (session.finalizingPromise) return session.finalizingPromise;
+    session.finalizingPromise = (async () => {
+      const cleanToken = extractValidatedRcloneToken(session.stdoutBuf);
+      const status = await saveRcloneRemoteWithToken(
+        session.remoteName,
+        session.folderName,
+        cleanToken
+      );
+      session.completed = true;
+      session.error = null;
+      clearTimeout(session.timeoutHandle);
+      return status;
+    })().catch((err) => {
+      session.error = sanitizeRcloneError(err);
+      throw err;
+    });
+    return session.finalizingPromise;
+  };
+
+  const spawnRcloneAuthorizeAttempt = (
+    remoteName: string,
+    folderName: string,
+    useNoOpenFlag: boolean
+  ): Promise<PendingGdriveAuth> =>
+    new Promise((resolve, reject) => {
+      const args = useNoOpenFlag
+        ? ['authorize', 'drive', '--auth-no-open-browser']
+        : ['authorize', 'drive'];
+      const child = spawn('rclone', args, {
+        env: { ...process.env, BROWSER: '/bin/true', DISPLAY: '' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      const sessionId = crypto.randomBytes(12).toString('hex');
+      let settled = false;
+      let stdoutBuf = '';
+      let stderrBuf = '';
+
+      const startupTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // Non-fatal
+        }
+        reject(new Error('Timed out waiting for rclone to start Google sign-in server.'));
+      }, 15000);
+
+      const handleChunk = (chunk: Buffer, isStdout: boolean) => {
+        const text = chunk.toString('utf8');
+        if (isStdout) {
+          stdoutBuf += text;
+        } else {
+          stderrBuf += text;
+        }
+        if (pendingGdriveAuth && pendingGdriveAuth.id === sessionId) {
+          pendingGdriveAuth.stdoutBuf = stdoutBuf;
+          pendingGdriveAuth.stderrBuf = stderrBuf;
+        }
+        if (settled) return;
+
+        const combined = `${stdoutBuf}\n${stderrBuf}`;
+        const match = combined.match(
+          /http:\/\/(?:127\.0\.0\.1|localhost):(\d+)\/auth\?state=([A-Za-z0-9._~%=+-]+)/
+        );
+        if (!match) return;
+
+        settled = true;
+        clearTimeout(startupTimer);
+        const port = Number(match[1]);
+        const expectedState = decodeURIComponent(match[2]);
+
+        void (async () => {
+          try {
+            const redirectResp = await localLoopbackGet(
+              port,
+              `/auth?state=${encodeURIComponent(expectedState)}`,
+              8000
+            );
+            const googleAuthUrl = redirectResp.location || '';
+            if (!googleAuthUrl.startsWith('https://accounts.google.com/')) {
+              throw new Error(
+                'rclone did not return a Google sign-in URL. Ensure rclone is up to date.'
+              );
+            }
+
+            const timeoutHandle = setTimeout(() => {
+              if (pendingGdriveAuth && pendingGdriveAuth.id === sessionId) {
+                cancelPendingGdriveAuth(false);
+              }
+            }, 5 * 60 * 1000);
+
+            const session: PendingGdriveAuth = {
+              id: sessionId,
+              child,
+              port,
+              expectedState,
+              googleAuthUrl,
+              remoteName,
+              folderName,
+              startedAt: Date.now(),
+              timeoutHandle,
+              stdoutBuf,
+              stderrBuf,
+              exited: false,
+              exitCode: null,
+              completed: false,
+              error: null,
+              finalizingPromise: null,
+              waiters: [],
+            };
+            pendingGdriveAuth = session;
+            resolve(session);
+          } catch (err) {
+            try {
+              child.kill('SIGTERM');
+            } catch {
+              // Non-fatal
+            }
+            reject(err);
+          }
+        })();
+      };
+
+      child.stdout.on('data', (c: Buffer) => handleChunk(c, true));
+      child.stderr.on('data', (c: Buffer) => handleChunk(c, false));
+
+      child.on('error', (err) => {
+        clearTimeout(startupTimer);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+
+      child.on('close', (code) => {
+        clearTimeout(startupTimer);
+        if (!settled) {
+          settled = true;
+          const detail = stderrBuf.trim() || `rclone exited with code ${code ?? -1}`;
+          reject(new Error(detail));
+          return;
+        }
+        const active = pendingGdriveAuth;
+        if (active && active.id === sessionId) {
+          active.exited = true;
+          active.exitCode = code;
+          active.stdoutBuf = stdoutBuf;
+          active.stderrBuf = stderrBuf;
+          if (code === 0 && stdoutBuf.includes('"access_token"')) {
+            void finalizePendingAuth(active).catch(() => {
+              // Error recorded on active.error
+            });
+          } else if (code !== 0 && !active.completed) {
+            active.error = sanitizeRcloneError(
+              new Error(stderrBuf.trim() || `rclone authorization exited (code ${code ?? -1}).`)
+            );
+          }
+          const notifyList = active.waiters.splice(0, active.waiters.length);
+          for (const wake of notifyList) wake();
+        }
+      });
+    });
+
+  const startRcloneBrowserAuth = async (
+    remoteName: string,
+    folderName: string
+  ): Promise<GoogleDriveAuthSession> => {
+    const hadPrevious = Boolean(pendingGdriveAuth);
+    cancelPendingGdriveAuth(false);
+    if (hadPrevious) {
+      await new Promise((r) => setTimeout(r, 300));
+    }
+
+    let session: PendingGdriveAuth;
+    try {
+      session = await spawnRcloneAuthorizeAttempt(remoteName, folderName, true);
+    } catch (err) {
+      const msg = String((err as Error).message || '').toLowerCase();
+      if (msg.includes('unknown flag') && msg.includes('auth-no-open-browser')) {
+        session = await spawnRcloneAuthorizeAttempt(remoteName, folderName, false);
+      } else {
+        throw err;
+      }
+    }
+
+    return {
+      sessionId: session.id,
+      googleAuthUrl: session.googleAuthUrl,
+      remoteName: session.remoteName,
+      folderName: session.folderName,
+      expiresInSeconds: 300,
+    };
+  };
+
   // --------------------------------------------------------------------------
   // REST API Routes (/api/backups/*) — Admin-only
   // --------------------------------------------------------------------------
@@ -1786,37 +2104,192 @@ export function registerBackupRoutes(
     }
 
     try {
-      await execFileAsync(
-        'rclone',
-        ['config', 'create', remoteName, 'drive', 'token', cleanToken],
-        { timeout: 15000 }
-      );
-      await execFileAsync('rclone', ['mkdir', `${remoteName}:${folderName}`], {
-        timeout: 25000,
-      });
-      settings = {
-        ...settings,
-        googleDriveRemote: remoteName,
-        googleDriveFolder: folderName,
-      };
-      saveSettings();
-      deps.appendConsoleLog(
-        'dvswitch-webgui.service',
-        'INFO',
-        `Connected personal Google Drive remote "${remoteName}" (folder /${folderName})`
-      );
-      const status = await inspectRcloneGoogleDrive();
+      const status = await saveRcloneRemoteWithToken(remoteName, folderName, cleanToken);
       res.json(status);
     } catch (err) {
-      const execErr = err as { stderr?: string; message?: string };
-      const rawDetail = String(execErr.stderr || execErr.message || 'Unknown error');
-      const safeDetail = rawDetail
-        .replace(/Command failed:[^\n]*/gi, 'rclone command failed')
-        .replace(/"(access_token|refresh_token)"\s*:\s*"[^"]*"/gi, '"$1":"[redacted]"')
-        .trim()
-        .slice(0, 240);
       res.status(500).json({
-        error: `Could not connect Google Drive remote: ${safeDetail || 'Check token format and network access.'}`,
+        error: `Could not connect Google Drive remote: ${sanitizeRcloneError(err)}`,
+      });
+    }
+  });
+
+  app.post('/api/backups/gdrive/auth/start', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const body = (req.body ?? {}) as {
+      remoteName?: string;
+      folderName?: string;
+    };
+    const remoteName = String(body.remoteName ?? DEFAULT_GDRIVE_REMOTE).trim() || DEFAULT_GDRIVE_REMOTE;
+    const folderName = String(body.folderName ?? DEFAULT_GDRIVE_FOLDER).trim() || DEFAULT_GDRIVE_FOLDER;
+
+    if (!SAFE_RCLONE_REMOTE_RE.test(remoteName)) {
+      res.status(400).json({ error: 'Remote name must be 1–32 letters, numbers, dashes, or underscores.' });
+      return;
+    }
+    if (!SAFE_GDRIVE_FOLDER_RE.test(folderName)) {
+      res.status(400).json({ error: 'Google Drive folder name must be 1–64 letters, numbers, dots, dashes, or underscores.' });
+      return;
+    }
+
+    const preCheck = await inspectRcloneGoogleDrive();
+    if (!preCheck.rcloneInstalled) {
+      res.status(400).json({ error: 'Install rclone first before signing into Google Drive.' });
+      return;
+    }
+
+    try {
+      const session = await startRcloneBrowserAuth(remoteName, folderName);
+      res.json(session);
+    } catch (err) {
+      res.status(500).json({
+        error: `Could not start Google Drive sign-in: ${sanitizeRcloneError(err)}`,
+      });
+    }
+  });
+
+  app.get('/api/backups/gdrive/auth/status', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const active = pendingGdriveAuth;
+    if (!active) {
+      res.json({ active: false, completed: false, error: null });
+      return;
+    }
+    res.json({
+      active: !active.exited || active.completed,
+      sessionId: active.id,
+      completed: active.completed,
+      error: active.error,
+    });
+  });
+
+  app.post('/api/backups/gdrive/auth/cancel', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    cancelPendingGdriveAuth(false);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/backups/gdrive/auth/complete', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const body = (req.body ?? {}) as {
+      sessionId?: string;
+      callbackUrl?: string;
+    };
+    const sessionId = String(body.sessionId ?? '').trim();
+    const rawInput = String(body.callbackUrl ?? '').trim();
+
+    const active = pendingGdriveAuth;
+    if (!active || (sessionId && active.id !== sessionId)) {
+      res.status(400).json({
+        error: 'Google sign-in session expired. Click "Sign in to Personal Google Drive" to start a fresh link.',
+      });
+      return;
+    }
+
+    if (active.completed) {
+      const status = await inspectRcloneGoogleDrive();
+      cancelPendingGdriveAuth(false);
+      res.json(status);
+      return;
+    }
+
+    if (!rawInput) {
+      res.status(400).json({
+        error: 'Paste the http://127.0.0.1:53682/?state=...&code=... address from your browser address bar.',
+      });
+      return;
+    }
+
+    // Convenience: if user pasted a raw rclone JSON token directly, accept that too
+    if (rawInput.includes('{') && rawInput.includes('"access_token"')) {
+      try {
+        const cleanToken = extractValidatedRcloneToken(rawInput);
+        cancelPendingGdriveAuth(false);
+        const status = await saveRcloneRemoteWithToken(
+          active.remoteName,
+          active.folderName,
+          cleanToken
+        );
+        res.json(status);
+        return;
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+        return;
+      }
+    }
+
+    let normalizedUrl = rawInput;
+    if (/^(127\.0\.0\.1|localhost):\d+/i.test(normalizedUrl)) {
+      normalizedUrl = `http://${normalizedUrl}`;
+    } else if (normalizedUrl.startsWith('?')) {
+      normalizedUrl = `http://127.0.0.1:${active.port}/${normalizedUrl}`;
+    }
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(normalizedUrl);
+    } catch {
+      res.status(400).json({
+        error:
+          'That does not look like the redirect address. After clicking Allow on Google, copy the entire URL from Chrome’s address bar (it starts with http://127.0.0.1:53682/?state=...&code=...) and paste it here.',
+      });
+      return;
+    }
+
+    const oauthError = parsedUrl.searchParams.get('error');
+    if (oauthError) {
+      cancelPendingGdriveAuth(false);
+      res.status(400).json({
+        error: `Google sign-in was not completed (${oauthError.slice(0, 64)}). Please try again.`,
+      });
+      return;
+    }
+
+    const code = parsedUrl.searchParams.get('code')?.trim() || '';
+    const state = parsedUrl.searchParams.get('state')?.trim() || active.expectedState;
+    if (!code || code.length < 10 || code.length > 1024 || /\s/.test(code)) {
+      res.status(400).json({
+        error:
+          'Missing authorization code in the pasted URL. Make sure you copied the full http://127.0.0.1:53682/?state=...&code=... address after clicking Allow.',
+      });
+      return;
+    }
+    if (state !== active.expectedState) {
+      res.status(400).json({
+        error:
+          'That redirect link belongs to an older sign-in attempt. Click "Open Google Sign-In Page" from the current step and paste the new address.',
+      });
+      return;
+    }
+
+    try {
+      // Forward ONLY validated code & state to our local 127.0.0.1 rclone listener (never user-supplied host)
+      const cbQuery = `/?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`;
+      await localLoopbackGet(active.port, cbQuery, 15000);
+
+      if (!active.exited) {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            reject(new Error('Timed out waiting for rclone to finish exchanging Google token.'));
+          }, 25000);
+          active.waiters.push(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+
+      if (active.exitCode !== 0 && !active.completed) {
+        throw new Error(active.error || 'rclone could not exchange the Google authorization code.');
+      }
+
+      const status = await finalizePendingAuth(active);
+      cancelPendingGdriveAuth(false);
+      res.json(status);
+    } catch (err) {
+      const safeErr = sanitizeRcloneError(err);
+      cancelPendingGdriveAuth(false);
+      res.status(500).json({
+        error: `Google Drive sign-in could not be completed: ${safeErr}`,
       });
     }
   });
