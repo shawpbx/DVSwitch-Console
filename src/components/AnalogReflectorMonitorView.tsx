@@ -1577,6 +1577,292 @@ export function AnalogReflectorMonitorView({
         </div>
       )}
 
+      {/* Live PTT & Microphone Transmit Bar (Audio Monitor Template) */}
+      <section className="rounded-md border border-[#222B38] bg-[#11161D] p-4 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            {pttActive ? (
+              <Radio className="h-4 w-4 text-[#F59E0B] animate-pulse shrink-0" />
+            ) : (
+              <Mic className="h-4 w-4 text-[#38BDF8] shrink-0" />
+            )}
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-xs font-semibold text-[#EEF2F6]">
+                  Live PTT Transmit · Analog_Reflector
+                </h3>
+                {pttActive ? (
+                  <span className="font-mono text-[11px] font-semibold text-[#F59E0B] tabular-nums">
+                    ON AIR ({pttActiveSource === 'qx18b' ? 'QX18B · F2' : 'Workstation Mic · Space'}) · {pttElapsedSec.toFixed(1)}s
+                  </span>
+                ) : (
+                  <span className="font-mono text-[11px] text-[#64748B]">
+                    Ready · Hold Spacebar (Mic) or F2 (QX18B)
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-[11px] text-[#94A3B8]">
+                Transmits 8 kHz USRP voice directly to{' '}
+                <span className="font-mono text-[#CBD5E1]">
+                  {isAslStandalone ? '127.0.0.1' : config.abAddress || '127.0.0.1'}:{effectiveUsrpRx}
+                </span>{' '}
+                {isAslStandalone
+                  ? `(AllStarLink Node ${activeAslNodeNum || 'USRP'}, auto-mutes local RX speaker during TX).`
+                  : '(auto-mutes local RX speaker during TX).'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-md border border-[#222B38] bg-[#0B0F14] p-0.5">
+              <button
+                type="button"
+                onClick={() => setTxSource('mic')}
+                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                  txSource === 'mic'
+                    ? 'bg-[#1D2736] text-[#EEF2F6]'
+                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                }`}
+              >
+                <Mic className="h-3.5 w-3.5 text-[#38BDF8]" />
+                <span>Workstation Mic</span>
+                <kbd className="rounded border border-[#334155] bg-[#11161D] px-1.5 py-0.5 font-mono text-[10px] text-[#CBD5E1]">
+                  Space
+                </kbd>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTxSource('qx18b')}
+                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                  txSource === 'qx18b'
+                    ? 'bg-[#1D2736] text-[#EEF2F6]'
+                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                }`}
+              >
+                <Keyboard className="h-3.5 w-3.5 text-[#38BDF8]" />
+                <span>QX18B</span>
+                <kbd className="rounded border border-[#334155] bg-[#11161D] px-1.5 py-0.5 font-mono text-[10px] text-[#CBD5E1]">
+                  F2
+                </kbd>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                void startPtt(txSource);
+              }}
+              onMouseUp={() => void stopPtt()}
+              onMouseLeave={() => {
+                if (pttActiveRef.current) void stopPtt();
+              }}
+              onTouchStart={(e) => {
+                e.preventDefault();
+                void startPtt(txSource);
+              }}
+              onTouchEnd={() => void stopPtt()}
+              className={`inline-flex items-center gap-2 rounded-md border px-4 py-2 text-xs font-semibold transition-colors select-none cursor-pointer ${
+                pttActive
+                  ? 'border-[#F59E0B] bg-[#B45309] text-white'
+                  : 'border-[#0284C7] bg-[#0C2438] text-[#EEF2F6] hover:bg-[#0284C7]'
+              }`}
+            >
+              {pttActive ? (
+                <>
+                  <Mic className="h-3.5 w-3.5" />
+                  <span>TRANSMITTING (Release to Unkey)</span>
+                </>
+              ) : (
+                <>
+                  <MicOff className="h-3.5 w-3.5 text-[#38BDF8]" />
+                  <span>
+                    Hold to PTT ({txSource === 'qx18b' ? 'QX18B · F2' : 'Mic · Spacebar'})
+                  </span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Device & Gain Controls Row */}
+        <div className="grid grid-cols-1 gap-3 border-t border-[#1E2734] pt-3 md:grid-cols-12 items-end">
+          {txSource === 'qx18b' ? (
+            <>
+              <div className="md:col-span-4">
+                <label className="block text-[11px] text-[#94A3B8]">QX18B Audio Connection</label>
+                <select
+                  value={qx18bLocation}
+                  onChange={(e) =>
+                    setQx18bLocation(e.target.value as 'workstation' | 'host-alsa')
+                  }
+                  className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  <option value="workstation">Plugged into this Workstation (Browser USB Mic)</option>
+                  <option value="host-alsa">
+                    Plugged into Debian Server Host ({qx18b?.alsaInputDevice || 'default'})
+                  </option>
+                </select>
+              </div>
+              <div className="md:col-span-5">
+                {qx18bLocation === 'workstation' ? (
+                  <>
+                    <div className="flex items-center justify-between">
+                      <label className="block text-[11px] text-[#94A3B8]">
+                        QX18B USB Microphone (F2 PTT)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => void refreshBrowserMicrophones(true)}
+                        className="inline-flex items-center gap-1 text-[10px] text-[#38BDF8] hover:underline cursor-pointer"
+                      >
+                        <RefreshCw className="h-2.5 w-2.5" />
+                        <span>Detect Mics</span>
+                      </button>
+                    </div>
+                    <select
+                      value={qx18bMicId}
+                      onChange={(e) => setQx18bMicId(e.target.value)}
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    >
+                      <option value="">System Default USB Mic</option>
+                      {audioInputs.map((dev, idx) => (
+                        <option key={dev.deviceId || idx} value={dev.deviceId}>
+                          {dev.label || `Audio Input ${idx + 1}`}
+                        </option>
+                      ))}
+                    </select>
+                  </>
+                ) : (
+                  <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] px-3 py-1.5 text-[11px] text-[#94A3B8]">
+                    Host ALSA capture:{' '}
+                    <span className="font-mono text-[#CBD5E1]">
+                      {qx18b?.alsaInputDevice || 'default'}
+                    </span>{' '}
+                    {isLiveHost ? '(live Debian 13 host)' : '(workbench preview)'}
+                  </div>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="md:col-span-9">
+              <div className="flex items-center justify-between">
+                <label className="block text-[11px] text-[#94A3B8]">
+                  Workstation Microphone Input (Spacebar PTT)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void refreshBrowserMicrophones(true)}
+                  className="inline-flex items-center gap-1 text-[10px] text-[#38BDF8] hover:underline cursor-pointer"
+                >
+                  <RefreshCw className="h-2.5 w-2.5" />
+                  <span>Detect Mics</span>
+                </button>
+              </div>
+              <select
+                value={workstationMicId}
+                onChange={(e) => setWorkstationMicId(e.target.value)}
+                className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              >
+                <option value="">System Default Workstation Microphone</option>
+                {audioInputs.map((dev, idx) => (
+                  <option key={dev.deviceId || idx} value={dev.deviceId}>
+                    {dev.label || `Audio Input ${idx + 1}`}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {/* Live TX Mic Gain & Input VU Bar */}
+          <div className="md:col-span-3 space-y-1.5">
+            <div className="flex items-center justify-between font-mono text-[11px] tabular-nums">
+              <span className="text-[#94A3B8]">Mic Gain</span>
+              <span className="text-[#EEF2F6]">{txMicGain.toFixed(2)}×</span>
+            </div>
+            <input
+              type="range"
+              min={0.2}
+              max={3.0}
+              step={0.05}
+              value={txMicGain}
+              onChange={(e) => setTxMicGain(Number(e.target.value))}
+              aria-label="PTT Microphone Gain"
+              className="console-slider w-full"
+            />
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#0B0F14] border border-[#1E2734]">
+              <div
+                className={`h-full transition-all duration-75 ${
+                  txInputLevel > 85
+                    ? 'bg-[#EF4444]'
+                    : pttActive
+                    ? 'bg-[#F59E0B]'
+                    : 'bg-[#334155]'
+                }`}
+                style={{ width: `${pttActive ? Math.max(6, txInputLevel) : 0}%` }}
+              />
+            </div>
+          </div>
+        </div>
+
+        {typeof window !== 'undefined' &&
+          (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) &&
+          !(txSource === 'qx18b' && qx18bLocation === 'host-alsa') &&
+          (() => {
+            const httpsPort = tls?.httpsPort || 8443;
+            const portSuffix = httpsPort === 443 ? '' : `:${httpsPort}`;
+            const httpsTargetUrl = `https://${window.location.hostname}${portSuffix}${window.location.pathname}${window.location.search}`;
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#F59E0B]/40 bg-[#231A0B] px-3.5 py-2.5 text-xs text-[#FDE68A]">
+                <div className="flex items-start gap-2 min-w-0">
+                  <Lock className="mt-0.5 h-4 w-4 shrink-0 text-[#F59E0B]" />
+                  <div className="min-w-0">
+                    <div className="font-semibold text-[#FEF3C7]">
+                      HTTPS Required for Browser Microphone &amp; Workstation USB QX18B
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[#FDE68A]/90">
+                      Browsers disable <span className="font-mono">navigator.mediaDevices.getUserMedia</span> over plain HTTP.
+                      {tls?.active
+                        ? ` Your console HTTPS listener is ready on TCP ${httpsPort} — accept the self-signed certificate on first visit (or download & trust it in System Installer).`
+                        : ` Enable HTTPS on TCP ${httpsPort} in System Installer (or access via localhost) to use browser microphone PTT.`}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {(tls?.active || tls?.enabled !== false) && (
+                    <a
+                      href={httpsTargetUrl}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-[#D97706] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#B45309] whitespace-nowrap"
+                    >
+                      <Lock className="h-3.5 w-3.5" />
+                      <span>Switch to HTTPS (:{httpsPort})</span>
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+                  {onOpenHttpsSettings && (
+                    <button
+                      type="button"
+                      onClick={onOpenHttpsSettings}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/50 bg-[#0B0F14] px-2.5 py-1.5 text-xs font-medium text-[#FDE68A] hover:border-[#F59E0B] whitespace-nowrap cursor-pointer"
+                    >
+                      <span>HTTPS Settings</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
+        {pttError && (
+          <div
+            role="alert"
+            className="rounded-md border border-[#DC2626]/40 bg-[#261114] px-3 py-2 text-xs text-[#FCA5A5]"
+          >
+            {pttError}
+          </div>
+        )}
+      </section>
+
       {/* Mode & Talkgroup / AllStarLink Standalone Tune Control */}
       <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2171,292 +2457,6 @@ export function AnalogReflectorMonitorView({
             className="rounded-md border border-[#DC2626]/40 bg-[#261114] px-3 py-2 text-xs text-[#FCA5A5]"
           >
             {tuneError}
-          </div>
-        )}
-      </section>
-
-      {/* Live PTT & Microphone Transmit Bar (Audio Monitor Template) */}
-      <section className="rounded-md border border-[#222B38] bg-[#11161D] p-4 space-y-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            {pttActive ? (
-              <Radio className="h-4 w-4 text-[#F59E0B] animate-pulse shrink-0" />
-            ) : (
-              <Mic className="h-4 w-4 text-[#38BDF8] shrink-0" />
-            )}
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-xs font-semibold text-[#EEF2F6]">
-                  Live PTT Transmit · Analog_Reflector
-                </h3>
-                {pttActive ? (
-                  <span className="font-mono text-[11px] font-semibold text-[#F59E0B] tabular-nums">
-                    ON AIR ({pttActiveSource === 'qx18b' ? 'QX18B · F2' : 'Workstation Mic · Space'}) · {pttElapsedSec.toFixed(1)}s
-                  </span>
-                ) : (
-                  <span className="font-mono text-[11px] text-[#64748B]">
-                    Ready · Hold Spacebar (Mic) or F2 (QX18B)
-                  </span>
-                )}
-              </div>
-              <p className="mt-0.5 text-[11px] text-[#94A3B8]">
-                Transmits 8 kHz USRP voice directly to{' '}
-                <span className="font-mono text-[#CBD5E1]">
-                  {isAslStandalone ? '127.0.0.1' : config.abAddress || '127.0.0.1'}:{effectiveUsrpRx}
-                </span>{' '}
-                {isAslStandalone
-                  ? `(AllStarLink Node ${activeAslNodeNum || 'USRP'}, auto-mutes local RX speaker during TX).`
-                  : '(auto-mutes local RX speaker during TX).'}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex rounded-md border border-[#222B38] bg-[#0B0F14] p-0.5">
-              <button
-                type="button"
-                onClick={() => setTxSource('mic')}
-                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                  txSource === 'mic'
-                    ? 'bg-[#1D2736] text-[#EEF2F6]'
-                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                }`}
-              >
-                <Mic className="h-3.5 w-3.5 text-[#38BDF8]" />
-                <span>Workstation Mic</span>
-                <kbd className="rounded border border-[#334155] bg-[#11161D] px-1.5 py-0.5 font-mono text-[10px] text-[#CBD5E1]">
-                  Space
-                </kbd>
-              </button>
-              <button
-                type="button"
-                onClick={() => setTxSource('qx18b')}
-                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                  txSource === 'qx18b'
-                    ? 'bg-[#1D2736] text-[#EEF2F6]'
-                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                }`}
-              >
-                <Keyboard className="h-3.5 w-3.5 text-[#38BDF8]" />
-                <span>QX18B</span>
-                <kbd className="rounded border border-[#334155] bg-[#11161D] px-1.5 py-0.5 font-mono text-[10px] text-[#CBD5E1]">
-                  F2
-                </kbd>
-              </button>
-            </div>
-
-            <button
-              type="button"
-              onMouseDown={(e) => {
-                e.preventDefault();
-                void startPtt(txSource);
-              }}
-              onMouseUp={() => void stopPtt()}
-              onMouseLeave={() => {
-                if (pttActiveRef.current) void stopPtt();
-              }}
-              onTouchStart={(e) => {
-                e.preventDefault();
-                void startPtt(txSource);
-              }}
-              onTouchEnd={() => void stopPtt()}
-              className={`inline-flex items-center gap-2 rounded-md border px-4 py-2 text-xs font-semibold transition-colors select-none cursor-pointer ${
-                pttActive
-                  ? 'border-[#F59E0B] bg-[#B45309] text-white'
-                  : 'border-[#0284C7] bg-[#0C2438] text-[#EEF2F6] hover:bg-[#0284C7]'
-              }`}
-            >
-              {pttActive ? (
-                <>
-                  <Mic className="h-3.5 w-3.5" />
-                  <span>TRANSMITTING (Release to Unkey)</span>
-                </>
-              ) : (
-                <>
-                  <MicOff className="h-3.5 w-3.5 text-[#38BDF8]" />
-                  <span>
-                    Hold to PTT ({txSource === 'qx18b' ? 'QX18B · F2' : 'Mic · Spacebar'})
-                  </span>
-                </>
-              )}
-            </button>
-          </div>
-        </div>
-
-        {/* Device & Gain Controls Row */}
-        <div className="grid grid-cols-1 gap-3 border-t border-[#1E2734] pt-3 md:grid-cols-12 items-end">
-          {txSource === 'qx18b' ? (
-            <>
-              <div className="md:col-span-4">
-                <label className="block text-[11px] text-[#94A3B8]">QX18B Audio Connection</label>
-                <select
-                  value={qx18bLocation}
-                  onChange={(e) =>
-                    setQx18bLocation(e.target.value as 'workstation' | 'host-alsa')
-                  }
-                  className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                >
-                  <option value="workstation">Plugged into this Workstation (Browser USB Mic)</option>
-                  <option value="host-alsa">
-                    Plugged into Debian Server Host ({qx18b?.alsaInputDevice || 'default'})
-                  </option>
-                </select>
-              </div>
-              <div className="md:col-span-5">
-                {qx18bLocation === 'workstation' ? (
-                  <>
-                    <div className="flex items-center justify-between">
-                      <label className="block text-[11px] text-[#94A3B8]">
-                        QX18B USB Microphone (F2 PTT)
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() => void refreshBrowserMicrophones(true)}
-                        className="inline-flex items-center gap-1 text-[10px] text-[#38BDF8] hover:underline cursor-pointer"
-                      >
-                        <RefreshCw className="h-2.5 w-2.5" />
-                        <span>Detect Mics</span>
-                      </button>
-                    </div>
-                    <select
-                      value={qx18bMicId}
-                      onChange={(e) => setQx18bMicId(e.target.value)}
-                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                    >
-                      <option value="">System Default USB Mic</option>
-                      {audioInputs.map((dev, idx) => (
-                        <option key={dev.deviceId || idx} value={dev.deviceId}>
-                          {dev.label || `Audio Input ${idx + 1}`}
-                        </option>
-                      ))}
-                    </select>
-                  </>
-                ) : (
-                  <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] px-3 py-1.5 text-[11px] text-[#94A3B8]">
-                    Host ALSA capture:{' '}
-                    <span className="font-mono text-[#CBD5E1]">
-                      {qx18b?.alsaInputDevice || 'default'}
-                    </span>{' '}
-                    {isLiveHost ? '(live Debian 13 host)' : '(workbench preview)'}
-                  </div>
-                )}
-              </div>
-            </>
-          ) : (
-            <div className="md:col-span-9">
-              <div className="flex items-center justify-between">
-                <label className="block text-[11px] text-[#94A3B8]">
-                  Workstation Microphone Input (Spacebar PTT)
-                </label>
-                <button
-                  type="button"
-                  onClick={() => void refreshBrowserMicrophones(true)}
-                  className="inline-flex items-center gap-1 text-[10px] text-[#38BDF8] hover:underline cursor-pointer"
-                >
-                  <RefreshCw className="h-2.5 w-2.5" />
-                  <span>Detect Mics</span>
-                </button>
-              </div>
-              <select
-                value={workstationMicId}
-                onChange={(e) => setWorkstationMicId(e.target.value)}
-                className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-              >
-                <option value="">System Default Workstation Microphone</option>
-                {audioInputs.map((dev, idx) => (
-                  <option key={dev.deviceId || idx} value={dev.deviceId}>
-                    {dev.label || `Audio Input ${idx + 1}`}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          {/* Live TX Mic Gain & Input VU Bar */}
-          <div className="md:col-span-3 space-y-1.5">
-            <div className="flex items-center justify-between font-mono text-[11px] tabular-nums">
-              <span className="text-[#94A3B8]">Mic Gain</span>
-              <span className="text-[#EEF2F6]">{txMicGain.toFixed(2)}×</span>
-            </div>
-            <input
-              type="range"
-              min={0.2}
-              max={3.0}
-              step={0.05}
-              value={txMicGain}
-              onChange={(e) => setTxMicGain(Number(e.target.value))}
-              aria-label="PTT Microphone Gain"
-              className="console-slider w-full"
-            />
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#0B0F14] border border-[#1E2734]">
-              <div
-                className={`h-full transition-all duration-75 ${
-                  txInputLevel > 85
-                    ? 'bg-[#EF4444]'
-                    : pttActive
-                    ? 'bg-[#F59E0B]'
-                    : 'bg-[#334155]'
-                }`}
-                style={{ width: `${pttActive ? Math.max(6, txInputLevel) : 0}%` }}
-              />
-            </div>
-          </div>
-        </div>
-
-        {typeof window !== 'undefined' &&
-          (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) &&
-          !(txSource === 'qx18b' && qx18bLocation === 'host-alsa') &&
-          (() => {
-            const httpsPort = tls?.httpsPort || 8443;
-            const portSuffix = httpsPort === 443 ? '' : `:${httpsPort}`;
-            const httpsTargetUrl = `https://${window.location.hostname}${portSuffix}${window.location.pathname}${window.location.search}`;
-            return (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#F59E0B]/40 bg-[#231A0B] px-3.5 py-2.5 text-xs text-[#FDE68A]">
-                <div className="flex items-start gap-2 min-w-0">
-                  <Lock className="mt-0.5 h-4 w-4 shrink-0 text-[#F59E0B]" />
-                  <div className="min-w-0">
-                    <div className="font-semibold text-[#FEF3C7]">
-                      HTTPS Required for Browser Microphone &amp; Workstation USB QX18B
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-[#FDE68A]/90">
-                      Browsers disable <span className="font-mono">navigator.mediaDevices.getUserMedia</span> over plain HTTP.
-                      {tls?.active
-                        ? ` Your console HTTPS listener is ready on TCP ${httpsPort} — accept the self-signed certificate on first visit (or download & trust it in System Installer).`
-                        : ` Enable HTTPS on TCP ${httpsPort} in System Installer (or access via localhost) to use browser microphone PTT.`}
-                    </p>
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {(tls?.active || tls?.enabled !== false) && (
-                    <a
-                      href={httpsTargetUrl}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-[#D97706] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#B45309] whitespace-nowrap"
-                    >
-                      <Lock className="h-3.5 w-3.5" />
-                      <span>Switch to HTTPS (:{httpsPort})</span>
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
-                  )}
-                  {onOpenHttpsSettings && (
-                    <button
-                      type="button"
-                      onClick={onOpenHttpsSettings}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/50 bg-[#0B0F14] px-2.5 py-1.5 text-xs font-medium text-[#FDE68A] hover:border-[#F59E0B] whitespace-nowrap cursor-pointer"
-                    >
-                      <span>HTTPS Settings</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })()}
-
-        {pttError && (
-          <div
-            role="alert"
-            className="rounded-md border border-[#DC2626]/40 bg-[#261114] px-3 py-2 text-xs text-[#FCA5A5]"
-          >
-            {pttError}
           </div>
         )}
       </section>
