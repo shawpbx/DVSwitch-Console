@@ -2022,6 +2022,82 @@ export function AslConfigView({
             </p>
           </div>
 
+          {/* Link Activity Timer (rpt.conf) */}
+          <div className="rounded-md border border-[#1E2734] bg-[#0B0F14]/70 p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-medium text-[#EEF2F6]">
+                Link Activity Timer (<span className="font-mono text-[#38BDF8]">lnkact*</span>)
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={Boolean(selectedNode.lnkActEnable)}
+                  onChange={(e) => updateSelectedNode({ lnkActEnable: e.target.checked })}
+                  className="h-3.5 w-3.5 accent-[#0284C7]"
+                />
+                <span>
+                  <span className="font-mono text-[#38BDF8]">lnkactenable</span> ={' '}
+                  {selectedNode.lnkActEnable ? '1' : '0'}
+                </span>
+              </label>
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div>
+                <label className="block text-[11px] font-mono text-[#94A3B8]">
+                  lnkacttime (sec)
+                </label>
+                <input
+                  type="number"
+                  min={60}
+                  max={86400}
+                  step={60}
+                  value={selectedNode.lnkActTime ?? 1800}
+                  onChange={(e) =>
+                    updateSelectedNode({
+                      lnkActTime: Math.max(60, Math.min(86400, Number(e.target.value) || 60)),
+                    })
+                  }
+                  className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-mono text-[#94A3B8]">
+                  lnkactmacro
+                </label>
+                <input
+                  type="text"
+                  value={selectedNode.lnkActMacro ?? ''}
+                  onChange={(e) =>
+                    updateSelectedNode({
+                      lnkActMacro: e.target.value.replace(/[\r\n;[\]]/g, '').slice(0, 64),
+                    })
+                  }
+                  placeholder="e.g. *52 or *76"
+                  className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-mono text-[#94A3B8]">
+                  lnkacttimerwarn
+                </label>
+                <input
+                  type="text"
+                  value={selectedNode.lnkActTimerWarn ?? ''}
+                  onChange={(e) =>
+                    updateSelectedNode({
+                      lnkActTimerWarn: e.target.value.replace(/[\r\n;[\]]/g, '').slice(0, 160),
+                    })
+                  }
+                  placeholder="e.g. 30seconds"
+                  className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+            </div>
+            <p className="text-[11px] text-[#94A3B8]">
+              Time in seconds before executing <span className="font-mono text-[#CBD5E1]">lnkactmacro</span> when no local RF activity is heard. Can also be toggled dynamically via scheduled crontab entries (<span className="font-mono text-[#CBD5E1]">cop 45</span> / <span className="font-mono text-[#CBD5E1]">cop 46</span>).
+            </p>
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#1E2734] pt-3.5">
             <label className="inline-flex items-center gap-2.5 text-xs text-[#CBD5E1] cursor-pointer">
               <input

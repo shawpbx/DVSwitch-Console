@@ -2067,6 +2067,9 @@ export default function App() {
                     allstar={snapshot.allstar}
                     bridges={snapshot.bridges}
                     isLiveHost={snapshot.host.mode === 'live-debian'}
+                    onAllStarUpdated={(nextAllstar) =>
+                      setSnapshot((prev) => (prev ? { ...prev, allstar: nextAllstar } : prev))
+                    }
                     onNotify={(msg) => showNotice(msg)}
                   />
                 )}

@@ -1569,6 +1569,10 @@ export function getAllStarNodes(allstar: AllStarConfig): AllStarNodeConfig[] {
       statpostEnabled: allstar.statpostEnabled ?? true,
       statpostUrl: allstar.statpostUrl || 'http://stats.allstarlink.org/uhandler',
       startupMacro: allstar.startupMacro ?? '',
+      lnkActEnable: allstar.lnkActEnable ?? false,
+      lnkActTime: allstar.lnkActTime ?? 1800,
+      lnkActMacro: allstar.lnkActMacro ?? '',
+      lnkActTimerWarn: allstar.lnkActTimerWarn ?? '',
     },
   ];
 }
@@ -1839,6 +1843,43 @@ export function generateSingleAslNodeRptConf(
     ? `startup_macro = ${cleanStartupMacro}`
     : `; startup_macro = *31998`;
 
+  const cleanLnkActMacro = (n.lnkActMacro ?? '')
+    .replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '')
+    .trim()
+    .slice(0, 64);
+  const cleanLnkActTimerWarn = (n.lnkActTimerWarn ?? '')
+    .replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '')
+    .trim()
+    .slice(0, 160);
+  const lnkActEnabled = Boolean(n.lnkActEnable);
+  const hasCustomLat =
+    lnkActEnabled ||
+    Boolean(cleanLnkActMacro) ||
+    Boolean(cleanLnkActTimerWarn) ||
+    (typeof n.lnkActTime === 'number' && Number.isFinite(n.lnkActTime) && n.lnkActTime > 0);
+  const effectiveLnkActTime =
+    typeof n.lnkActTime === 'number' && Number.isFinite(n.lnkActTime) && n.lnkActTime >= 60
+      ? Math.min(86400, Math.round(n.lnkActTime))
+      : 1800;
+
+  const linkActivityTimerLines = hasCustomLat
+    ? [
+        '; Link Activity Timer (LAT) — can also be toggled live via cop 45 (enable) / cop 46 (disable)',
+        `lnkactenable = ${lnkActEnabled ? 1 : 0}`,
+        `lnkacttime = ${effectiveLnkActTime}`,
+        cleanLnkActMacro ? `lnkactmacro = ${cleanLnkActMacro}` : `; lnkactmacro = *52`,
+        cleanLnkActTimerWarn
+          ? `lnkacttimerwarn = ${cleanLnkActTimerWarn}`
+          : `; lnkacttimerwarn = 30seconds`,
+      ].join('\n')
+    : [
+        '; Link Activity Timer (LAT)',
+        'lnkactenable = 0',
+        `; lnkacttime = 1800`,
+        `; lnkactmacro = *52`,
+        `; lnkacttimerwarn = 30seconds`,
+      ].join('\n');
+
   const isEchoNode = node === echoTargetNode;
   const echolinkLines = isEchoNode
     ? allstar.echolink.enabled
@@ -1873,6 +1914,7 @@ hangtime = ${effectiveHangTimeMs}
 totime = ${toTimeMs}
 ${usrpSilentLines}
 ${startupMacroLine}
+${linkActivityTimerLines}
 ${statpostLines}${echolinkLines}
 
 ; Local node mapping managed in /etc/asterisk/rpt.conf under [nodes]:

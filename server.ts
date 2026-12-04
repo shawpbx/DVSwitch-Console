@@ -27,6 +27,9 @@ import type {
   AslConnectedPeer,
   AslConnectionsResponse,
   AslNodeConnectionStatus,
+  AslScheduleAfterAction,
+  AslScheduleConnectMode,
+  AslScheduledConnection,
   AslSoundCard,
   AudioStreamTelemetry,
   AuthStatusResponse,
@@ -64,6 +67,13 @@ import {
   scanExistingAsl3Configs,
 } from './src/lib/aslImporter.ts';
 import { collectSystemHealth } from './src/lib/systemHealth.ts';
+import {
+  buildAslScheduleCronLines,
+  LIVE_ASL_SCHED_SCRIPT_PATH,
+  sanitizeAslScheduleId,
+  sanitizeDaysOfWeek,
+  syncAslSchedulesToCrontab,
+} from './src/lib/aslScheduler.ts';
 import {
   buildSa818CliArgs,
   dbToAnalogGain,
@@ -6338,6 +6348,22 @@ async function startServer() {
             typeof raw.startupMacro === 'string'
               ? raw.startupMacro.replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '').trim().slice(0, 64)
               : fallback?.startupMacro ?? '',
+          lnkActEnable:
+            typeof raw.lnkActEnable === 'boolean'
+              ? raw.lnkActEnable
+              : fallback?.lnkActEnable ?? false,
+          lnkActTime:
+            raw.lnkActTime !== undefined && Number.isFinite(Number(raw.lnkActTime))
+              ? Math.max(60, Math.min(86400, Math.round(Number(raw.lnkActTime))))
+              : fallback?.lnkActTime ?? 1800,
+          lnkActMacro:
+            typeof raw.lnkActMacro === 'string'
+              ? raw.lnkActMacro.replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '').trim().slice(0, 64)
+              : fallback?.lnkActMacro ?? '',
+          lnkActTimerWarn:
+            typeof raw.lnkActTimerWarn === 'string'
+              ? raw.lnkActTimerWarn.replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '').trim().slice(0, 160)
+              : fallback?.lnkActTimerWarn ?? '',
           managedByBridgeId: fallback?.managedByBridgeId,
         });
       }
@@ -6410,6 +6436,22 @@ async function startServer() {
           typeof patch.startupMacro === 'string'
             ? patch.startupMacro.replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '').trim().slice(0, 64)
             : state.allstar.startupMacro ?? '',
+        lnkActEnable:
+          typeof patch.lnkActEnable === 'boolean'
+            ? patch.lnkActEnable
+            : existingNodes[0]?.lnkActEnable ?? state.allstar.lnkActEnable ?? false,
+        lnkActTime:
+          patch.lnkActTime !== undefined && Number.isFinite(Number(patch.lnkActTime))
+            ? Math.max(60, Math.min(86400, Math.round(Number(patch.lnkActTime))))
+            : existingNodes[0]?.lnkActTime ?? state.allstar.lnkActTime ?? 1800,
+        lnkActMacro:
+          typeof patch.lnkActMacro === 'string'
+            ? patch.lnkActMacro.replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '').trim().slice(0, 64)
+            : existingNodes[0]?.lnkActMacro ?? state.allstar.lnkActMacro ?? '',
+        lnkActTimerWarn:
+          typeof patch.lnkActTimerWarn === 'string'
+            ? patch.lnkActTimerWarn.replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '').trim().slice(0, 160)
+            : existingNodes[0]?.lnkActTimerWarn ?? state.allstar.lnkActTimerWarn ?? '',
       };
       sanitizedNodes = [primaryUpdated, ...existingNodes.slice(1)];
     }
@@ -6453,6 +6495,10 @@ async function startServer() {
       statpostEnabled: primary.statpostEnabled,
       statpostUrl: primary.statpostUrl,
       startupMacro: primary.startupMacro ?? '',
+      lnkActEnable: primary.lnkActEnable ?? false,
+      lnkActTime: primary.lnkActTime ?? 1800,
+      lnkActMacro: primary.lnkActMacro ?? '',
+      lnkActTimerWarn: primary.lnkActTimerWarn ?? '',
       nodes: sanitizedNodes,
       remoteNodes: Array.isArray(patch.remoteNodes)
         ? patch.remoteNodes
@@ -7123,7 +7169,14 @@ async function startServer() {
     const body = req.body as {
       localNode?: string;
       targetNode?: string;
-      action?: 'connect' | 'permanent-connect' | 'monitor' | 'disconnect' | 'disconnect-all';
+      action?:
+        | 'connect'
+        | 'permanent-connect'
+        | 'monitor'
+        | 'disconnect'
+        | 'disconnect-all'
+        | 'lat-enable'
+        | 'lat-disable';
     };
     const localNode = String(body?.localNode ?? '').replace(/\D/g, '').slice(0, 7);
     const targetNode = String(body?.targetNode ?? '').replace(/\D/g, '').slice(0, 7);
@@ -7134,14 +7187,48 @@ async function startServer() {
       return;
     }
 
-    const ilinkMap: Record<string, { code: number; needsTarget: boolean; label: string }> = {
-      connect: { code: 3, needsTarget: true, label: 'Connect (*3)' },
-      'permanent-connect': { code: 13, needsTarget: true, label: 'Permanent Connect (*73)' },
-      monitor: { code: 2, needsTarget: true, label: 'Monitor (*2)' },
-      disconnect: { code: 1, needsTarget: true, label: 'Disconnect (*1)' },
-      'disconnect-all': { code: 6, needsTarget: false, label: 'Disconnect All (*76)' },
+    const actionSpecMap: Record<
+      string,
+      { needsTarget: boolean; label: string; buildCmd: () => string }
+    > = {
+      connect: {
+        needsTarget: true,
+        label: 'Connect (*3)',
+        buildCmd: () => `rpt fun ${localNode} *3${targetNode}`,
+      },
+      'permanent-connect': {
+        needsTarget: true,
+        label: 'Permanent Connect (*73)',
+        buildCmd: () => `rpt fun ${localNode} *73${targetNode}`,
+      },
+      monitor: {
+        needsTarget: true,
+        label: 'Monitor (*2)',
+        buildCmd: () => `rpt fun ${localNode} *2${targetNode}`,
+      },
+      disconnect: {
+        needsTarget: true,
+        label: 'Disconnect (*1)',
+        buildCmd: () => `rpt fun ${localNode} *1${targetNode}`,
+      },
+      'disconnect-all': {
+        needsTarget: false,
+        label: 'Disconnect All (*76)',
+        buildCmd: () => `rpt cmd ${localNode} ilink 6 0`,
+      },
+      'lat-enable': {
+        needsTarget: false,
+        label: 'Link Activity Timer Enable (cop 45)',
+        buildCmd: () => `rpt cmd ${localNode} cop 45 0`,
+      },
+      'lat-disable': {
+        needsTarget: false,
+        label: 'Link Activity Timer Disable (cop 46)',
+        buildCmd: () => `rpt cmd ${localNode} cop 46 0`,
+      },
     };
-    const spec = action ? ilinkMap[action] : undefined;
+
+    const spec = action ? actionSpecMap[action] : undefined;
     if (!spec) {
       res.status(400).json({ error: 'Invalid ASL connection action.' });
       return;
@@ -7151,9 +7238,7 @@ async function startServer() {
       return;
     }
 
-    const rptArg = spec.needsTarget
-      ? `rpt cmd ${localNode} ilink ${spec.code} ${targetNode}`
-      : `rpt cmd ${localNode} ilink ${spec.code} 0`;
+    const rptArg = spec.buildCmd();
 
     refreshHostEnv();
     if (hostEnv.mode !== 'live-debian') {
@@ -7167,22 +7252,403 @@ async function startServer() {
     }
 
     try {
+      const executedCommands: string[] = [rptArg];
       const { stdout, stderr } = await execFileAsync('asterisk', ['-rx', rptArg], { timeout: 8000 });
+      let combinedOut = `${stdout || ''}${stderr ? `\n${stderr}` : ''}`.trim();
+
+      // For individual disconnect, verify whether a permanent link (*73 / ilink 13) is still active;
+      // if so, also issue permanent-link disconnect (ilink 11 / *71) so single-node disconnect always succeeds.
+      if (action === 'disconnect') {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        try {
+          const checkRes = await execFileAsync('asterisk', ['-rx', `rpt lstats ${localNode}`], {
+            timeout: 5000,
+          });
+          const remaining = parseRptLstatsOutput(checkRes.stdout || '');
+          const stillLinked = remaining.some((p) => p.nodeNumber === targetNode);
+          if (stillLinked) {
+            const permDiscArg = `rpt cmd ${localNode} ilink 11 ${targetNode}`;
+            executedCommands.push(permDiscArg);
+            const permRes = await execFileAsync('asterisk', ['-rx', permDiscArg], { timeout: 8000 });
+            const permOut = `${permRes.stdout || ''}${permRes.stderr ? `\n${permRes.stderr}` : ''}`.trim();
+            if (permOut) combinedOut = [combinedOut, permOut].filter(Boolean).join('\n');
+          }
+        } catch {
+          // Non-fatal fallback check
+        }
+      }
+
       appendLog(
         'asterisk.service',
         'INFO',
-        `ASL ${spec.label} on node ${localNode}${spec.needsTarget ? ` → ${targetNode}` : ''}`
+        `ASL ${spec.label} on node ${localNode}${spec.needsTarget ? ` → ${targetNode}` : ''} (${executedCommands.join(' ; ')})`
       );
       res.json({
         ok: true,
-        command: rptArg,
-        output: `${stdout || ''}${stderr ? `\n${stderr}` : ''}`.trim(),
+        command: executedCommands.join(' && '),
+        output: combinedOut,
         message: `${spec.label} sent to ASL node ${localNode}${spec.needsTarget ? ` (target ${targetNode})` : ''}.`,
       });
     } catch (err) {
       res.status(500).json({
         ok: false,
         error: `Asterisk command failed: ${(err as Error).message}`,
+      });
+    }
+  });
+
+  // Update & deploy per-node Link Activity Timer (lnkactenable, lnkacttime, lnkactmacro, lnkacttimerwarn) in rpt.conf
+  app.put('/api/allstar/nodes/:nodeNumber/link-activity-timer', async (req, res) => {
+    const cleanNode = String(req.params.nodeNumber ?? '').replace(/\D/g, '').slice(0, 7);
+    if (!/^\d{1,7}$/.test(cleanNode)) {
+      res.status(400).json({ error: 'Valid numeric ASL node number is required.' });
+      return;
+    }
+
+    const body = req.body as {
+      lnkActEnable?: boolean;
+      lnkActTime?: number;
+      lnkActMacro?: string;
+      lnkActTimerWarn?: string;
+    };
+
+    const nodes = getAllStarNodes(state.allstar);
+    const idx = nodes.findIndex((n) => n.nodeNumber.replace(/\D/g, '') === cleanNode);
+    if (idx === -1) {
+      res.status(404).json({ error: `ASL node ${cleanNode} is not configured in the console.` });
+      return;
+    }
+
+    const lnkActEnable = Boolean(body?.lnkActEnable);
+    const rawTime = Number(body?.lnkActTime ?? nodes[idx].lnkActTime ?? 1800);
+    const lnkActTime = Number.isFinite(rawTime) ? Math.max(60, Math.min(86400, Math.round(rawTime))) : 1800;
+    const lnkActMacro = String(body?.lnkActMacro ?? '')
+      .replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '')
+      .trim()
+      .slice(0, 64);
+    const lnkActTimerWarn = String(body?.lnkActTimerWarn ?? '')
+      .replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '')
+      .trim()
+      .slice(0, 160);
+
+    const updatedNode: AllStarNodeConfig = {
+      ...nodes[idx],
+      lnkActEnable,
+      lnkActTime,
+      lnkActMacro,
+      lnkActTimerWarn,
+    };
+    const nextNodes = nodes.map((n, i) => (i === idx ? updatedNode : n));
+    state.allstar = {
+      ...state.allstar,
+      nodes: nextNodes,
+      ...(idx === 0
+        ? {
+            lnkActEnable,
+            lnkActTime,
+            lnkActMacro,
+            lnkActTimerWarn,
+          }
+        : {}),
+    };
+    persistState();
+
+    // Write the updated per-node rpt.d config and reload app_rpt cleanly
+    refreshHostEnv();
+    const isLive = hostEnv.mode === 'live-debian';
+    const fileName = getAslNodeFileName(cleanNode);
+    const content = generateSingleAslNodeRptConf(state.station, state.allstar, updatedNode, state.bridges, idx);
+    const targetPath = isLive
+      ? `/etc/asterisk/rpt.d/${fileName}`
+      : path.join(DEPLOYED_CONFIG_DIR, 'asterisk', 'rpt.d', fileName);
+
+    let reloaded = false;
+    let warning: string | undefined;
+    try {
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      fs.writeFileSync(targetPath, content, 'utf8');
+      if (isLive) {
+        try {
+          await execFileAsync('asterisk', ['-rx', 'rpt reload'], { timeout: 8000 });
+          reloaded = true;
+        } catch (err) {
+          warning = `Saved ${targetPath}, but "asterisk -rx rpt reload" failed: ${(err as Error).message}`;
+        }
+      }
+    } catch (err) {
+      warning = `Saved to console state, but could not write ${targetPath}: ${(err as Error).message}`;
+    }
+
+    appendLog(
+      'asterisk.service',
+      warning ? 'WARN' : 'INFO',
+      `Updated Link Activity Timer for ASL node ${cleanNode} (lnkactenable=${lnkActEnable ? 1 : 0}, lnkacttime=${lnkActTime}s, lnkactmacro=${lnkActMacro || 'none'}, lnkacttimerwarn=${lnkActTimerWarn || 'none'})${reloaded ? ' and reloaded app_rpt' : ''}`
+    );
+
+    res.json({
+      ok: true,
+      node: updatedNode,
+      allstar: state.allstar,
+      filePath: targetPath,
+      reloaded,
+      warning,
+      message: isLive
+        ? reloaded
+          ? `Link Activity Timer saved to ${targetPath} and reloaded in Asterisk (rpt reload).`
+          : warning || `Saved Link Activity Timer to ${targetPath}.`
+        : `Workbench preview: saved Link Activity Timer for node ${cleanNode} to ${targetPath}.`,
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // Scheduled ASL Node Connections (Crontab + Link Activity Timer Handoff)
+  // --------------------------------------------------------------------------
+  const getScheduledConnections = (): AslScheduledConnection[] =>
+    Array.isArray(state.allstar.scheduledConnections) ? state.allstar.scheduledConnections : [];
+
+  const getAslScheduleWorkbenchDir = (): string => path.join(DEPLOYED_CONFIG_DIR, 'asl-schedules');
+
+  const syncSchedulesNow = async () => {
+    refreshHostEnv();
+    return syncAslSchedulesToCrontab({
+      schedules: getScheduledConnections(),
+      isLiveMode: hostEnv.mode === 'live-debian',
+      workbenchDir: getAslScheduleWorkbenchDir(),
+      onLog: (level, msg) => appendLog('asterisk.service', level, msg),
+    });
+  };
+
+  app.get('/api/allstar/schedules', (_req, res) => {
+    refreshHostEnv();
+    const isLive = hostEnv.mode === 'live-debian';
+    const schedules = getScheduledConnections();
+    const scriptPath = isLive
+      ? LIVE_ASL_SCHED_SCRIPT_PATH
+      : path.join(getAslScheduleWorkbenchDir(), 'asl_scheduled_link.sh');
+    const crontabPreview = schedules.flatMap((s) => buildAslScheduleCronLines(s, scriptPath));
+    res.json({
+      mode: hostEnv.mode,
+      scriptPath,
+      schedules,
+      crontabPreview,
+    });
+  });
+
+  app.post('/api/allstar/schedules', async (req, res) => {
+    const body = req.body as Partial<AslScheduledConnection>;
+    const localNode = String(body?.localNode ?? '').replace(/\D/g, '').slice(0, 7);
+    const targetNode = String(body?.targetNode ?? '').replace(/\D/g, '').slice(0, 7);
+    if (!/^\d{1,7}$/.test(localNode) || !/^\d{1,7}$/.test(targetNode)) {
+      res.status(400).json({ error: 'Valid numeric local and target ASL node numbers are required.' });
+      return;
+    }
+    if (localNode === targetNode) {
+      res.status(400).json({ error: 'Local node and target node cannot be the same.' });
+      return;
+    }
+
+    const connectMode: AslScheduleConnectMode =
+      body?.connectMode === 'permanent-connect' || body?.connectMode === 'monitor'
+        ? body.connectMode
+        : 'connect';
+    const afterDurationAction: AslScheduleAfterAction =
+      body?.afterDurationAction === 'disconnect' || body?.afterDurationAction === 'none'
+        ? body.afterDurationAction
+        : 'enable_lat';
+    const daysOfWeek = sanitizeDaysOfWeek(body?.daysOfWeek);
+    const hour = Math.max(0, Math.min(23, Math.floor(Number(body?.hour ?? 20))));
+    const minute = Math.max(0, Math.min(59, Math.floor(Number(body?.minute ?? 0))));
+    const durationMinutes = Math.max(0, Math.min(1440, Math.floor(Number(body?.durationMinutes ?? 60))));
+    const label = String(body?.label ?? '')
+      .replace(/[\r\n\x00-\x1f\x7f]/g, ' ')
+      .trim()
+      .slice(0, 80);
+
+    const nowIso = new Date().toISOString();
+    const entry: AslScheduledConnection = {
+      id: sanitizeAslScheduleId(`asl_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`),
+      label: label || undefined,
+      enabled: body?.enabled !== false,
+      localNode,
+      targetNode,
+      connectMode,
+      daysOfWeek,
+      hour,
+      minute,
+      durationMinutes,
+      afterDurationAction,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const nextList = [...getScheduledConnections(), entry];
+    state.allstar = { ...state.allstar, scheduledConnections: nextList };
+    persistState();
+
+    const syncResult = await syncSchedulesNow();
+    res.status(201).json({
+      ok: true,
+      schedule: entry,
+      schedules: nextList,
+      scriptPath: syncResult.scriptPath,
+      crontabPreview: syncResult.cronLines,
+      syncedToHostCrontab: syncResult.syncedToHostCrontab,
+      warning: syncResult.warning,
+      message: syncResult.syncedToHostCrontab
+        ? `Scheduled connection added and installed in system crontab (${syncResult.cronLines.length} total entry line(s)).`
+        : syncResult.warning || `Scheduled connection saved (${hostEnv.mode}).`,
+    });
+  });
+
+  app.put('/api/allstar/schedules/:id', async (req, res) => {
+    const id = sanitizeAslScheduleId(req.params.id);
+    const current = getScheduledConnections();
+    const idx = current.findIndex((item) => item.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Scheduled connection not found.' });
+      return;
+    }
+
+    const prev = current[idx];
+    const body = req.body as Partial<AslScheduledConnection>;
+    const localNode =
+      body?.localNode !== undefined
+        ? String(body.localNode).replace(/\D/g, '').slice(0, 7)
+        : prev.localNode;
+    const targetNode =
+      body?.targetNode !== undefined
+        ? String(body.targetNode).replace(/\D/g, '').slice(0, 7)
+        : prev.targetNode;
+
+    if (!/^\d{1,7}$/.test(localNode) || !/^\d{1,7}$/.test(targetNode) || localNode === targetNode) {
+      res.status(400).json({ error: 'Valid distinct local and target ASL node numbers are required.' });
+      return;
+    }
+
+    const updated: AslScheduledConnection = {
+      ...prev,
+      label:
+        body?.label !== undefined
+          ? String(body.label).replace(/[\r\n\x00-\x1f\x7f]/g, ' ').trim().slice(0, 80) || undefined
+          : prev.label,
+      enabled: typeof body?.enabled === 'boolean' ? body.enabled : prev.enabled,
+      localNode,
+      targetNode,
+      connectMode:
+        body?.connectMode === 'connect' ||
+        body?.connectMode === 'permanent-connect' ||
+        body?.connectMode === 'monitor'
+          ? body.connectMode
+          : prev.connectMode,
+      daysOfWeek: body?.daysOfWeek !== undefined ? sanitizeDaysOfWeek(body.daysOfWeek) : prev.daysOfWeek,
+      hour:
+        body?.hour !== undefined
+          ? Math.max(0, Math.min(23, Math.floor(Number(body.hour))))
+          : prev.hour,
+      minute:
+        body?.minute !== undefined
+          ? Math.max(0, Math.min(59, Math.floor(Number(body.minute))))
+          : prev.minute,
+      durationMinutes:
+        body?.durationMinutes !== undefined
+          ? Math.max(0, Math.min(1440, Math.floor(Number(body.durationMinutes))))
+          : prev.durationMinutes,
+      afterDurationAction:
+        body?.afterDurationAction === 'enable_lat' ||
+        body?.afterDurationAction === 'disconnect' ||
+        body?.afterDurationAction === 'none'
+          ? body.afterDurationAction
+          : prev.afterDurationAction,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const nextList = current.map((item, i) => (i === idx ? updated : item));
+    state.allstar = { ...state.allstar, scheduledConnections: nextList };
+    persistState();
+
+    const syncResult = await syncSchedulesNow();
+    res.json({
+      ok: true,
+      schedule: updated,
+      schedules: nextList,
+      scriptPath: syncResult.scriptPath,
+      crontabPreview: syncResult.cronLines,
+      syncedToHostCrontab: syncResult.syncedToHostCrontab,
+      warning: syncResult.warning,
+      message: syncResult.syncedToHostCrontab
+        ? 'Scheduled connection updated and synced to crontab.'
+        : syncResult.warning || 'Scheduled connection updated.',
+    });
+  });
+
+  app.delete('/api/allstar/schedules/:id', async (req, res) => {
+    const id = sanitizeAslScheduleId(req.params.id);
+    const current = getScheduledConnections();
+    const nextList = current.filter((item) => item.id !== id);
+    if (nextList.length === current.length) {
+      res.status(404).json({ error: 'Scheduled connection not found.' });
+      return;
+    }
+
+    state.allstar = { ...state.allstar, scheduledConnections: nextList };
+    persistState();
+
+    const syncResult = await syncSchedulesNow();
+    res.json({
+      ok: true,
+      schedules: nextList,
+      scriptPath: syncResult.scriptPath,
+      crontabPreview: syncResult.cronLines,
+      syncedToHostCrontab: syncResult.syncedToHostCrontab,
+      warning: syncResult.warning,
+      message: syncResult.syncedToHostCrontab
+        ? 'Scheduled connection deleted and removed from system crontab.'
+        : syncResult.warning || 'Scheduled connection deleted.',
+    });
+  });
+
+  app.post('/api/allstar/schedules/:id/run', async (req, res) => {
+    const id = sanitizeAslScheduleId(req.params.id);
+    const sched = getScheduledConnections().find((item) => item.id === id);
+    if (!sched) {
+      res.status(404).json({ error: 'Scheduled connection not found.' });
+      return;
+    }
+
+    const phase = req.body?.phase === 'finish' ? 'finish' : 'connect';
+    const syncResult = await syncSchedulesNow();
+
+    refreshHostEnv();
+    if (hostEnv.mode !== 'live-debian') {
+      const cmdDesc = `${syncResult.scriptPath} ${phase} ${sched.id} ${sched.localNode} ${sched.targetNode} ${sched.connectMode} ${sched.afterDurationAction}`;
+      appendLog('asterisk.service', 'INFO', `[Workbench] Would run scheduled action: ${cmdDesc}`);
+      res.json({
+        ok: true,
+        message: `Workbench preview: would run "${phase}" for Node ${sched.localNode} → ${sched.targetNode}.`,
+      });
+      return;
+    }
+
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        syncResult.scriptPath,
+        [phase, sched.id, sched.localNode, sched.targetNode, sched.connectMode, sched.afterDurationAction],
+        { timeout: 15_000 }
+      );
+      res.json({
+        ok: true,
+        output: `${stdout || ''}${stderr ? `\n${stderr}` : ''}`.trim(),
+        message:
+          phase === 'finish'
+            ? sched.afterDurationAction === 'enable_lat'
+              ? `Activated Link Activity Timer (cop 45) on Node ${sched.localNode}.`
+              : `Executed post-duration action (${sched.afterDurationAction}) for Node ${sched.localNode} → ${sched.targetNode}.`
+            : `Executed scheduled connect on Node ${sched.localNode} → ${sched.targetNode}.`,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: `Scheduled runner failed: ${(err as Error).message}`,
       });
     }
   });
@@ -13657,6 +14123,20 @@ WantedBy=multi-user.target
     } catch {
       // Non-fatal if /etc/asterisk/modules.conf is read-only
     }
+  }
+
+  // Keep ASL scheduled connection wrapper script & crontab synced on startup in live mode
+  if (
+    hostEnv.mode === 'live-debian' &&
+    Array.isArray(state.allstar.scheduledConnections) &&
+    state.allstar.scheduledConnections.length > 0
+  ) {
+    void syncAslSchedulesToCrontab({
+      schedules: state.allstar.scheduledConnections,
+      isLiveMode: true,
+      workbenchDir: path.join(DEPLOYED_CONFIG_DIR, 'asl-schedules'),
+      onLog: (level, msg) => appendLog('asterisk.service', level, msg),
+    });
   }
 }
 

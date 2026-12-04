@@ -1,32 +1,134 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  CalendarClock,
+  Clock,
   Link2,
   Link2Off,
+  Play,
+  Plus,
   Radio,
   RefreshCw,
+  Save,
   Server,
+  Timer,
+  Trash2,
   Unlink,
 } from 'lucide-react';
 import type {
   AllStarConfig,
+  AllStarNodeConfig,
   AslConnectionsResponse,
   AslNodeConnectionStatus,
+  AslScheduleAfterAction,
+  AslScheduleConnectMode,
+  AslScheduledConnection,
   BridgeConfig,
 } from '../types/dvswitch';
 import { authFetch } from '../lib/auth';
+import { getAllStarNodes, getAslNodeFileName } from '../lib/generators';
 
 interface AslConnectionsViewProps {
   allstar: AllStarConfig;
   bridges: BridgeConfig[];
   isLiveHost: boolean;
+  onAllStarUpdated?: (allstar: AllStarConfig) => void;
   onNotify?: (message: string, tone?: 'info' | 'success' | 'error') => void;
+}
+
+interface SchedulesApiResponse {
+  mode: 'live-debian' | 'workbench';
+  scriptPath: string;
+  schedules: AslScheduledConnection[];
+  crontabPreview: string[];
+}
+
+const DAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+
+function pad2(n: number): string {
+  return String(Math.max(0, Math.floor(n))).padStart(2, '0');
+}
+
+function formatDaysSummary(days: number[]): string {
+  const unique = Array.from(new Set(days)).sort((a, b) => a - b);
+  if (unique.length === 7) return 'Every day';
+  if (unique.length === 5 && unique.join(',') === '1,2,3,4,5') return 'Weekdays (Mon–Fri)';
+  if (unique.length === 2 && unique.join(',') === '0,6') return 'Weekends (Sat–Sun)';
+  return unique.map((d) => DAY_LABELS[d] ?? String(d)).join(', ');
+}
+
+function formatDurationLabel(minutes: number): string {
+  const m = Math.max(0, Math.floor(minutes));
+  if (m === 0) return 'Immediately';
+  const hrs = Math.floor(m / 60);
+  const rem = m % 60;
+  if (hrs > 0 && rem > 0) return `${hrs}h ${rem}m`;
+  if (hrs > 0) return `${hrs}h`;
+  return `${rem}m`;
+}
+
+function formatEndClock(days: number[], hour: number, minute: number, durationMinutes: number): string {
+  const total = hour * 60 + minute + Math.max(0, durationMinutes);
+  const dayOffset = Math.floor(total / 1440);
+  const rem = total % 1440;
+  const endH = Math.floor(rem / 60);
+  const endM = rem % 60;
+  if (dayOffset === 0) return `${pad2(endH)}:${pad2(endM)}`;
+  const shiftedDays = Array.from(new Set(days.map((d) => (d + dayOffset) % 7))).sort((a, b) => a - b);
+  return `${pad2(endH)}:${pad2(endM)} (${formatDaysSummary(shiftedDays)})`;
+}
+
+function formatConnectModeLabel(mode: AslScheduleConnectMode): string {
+  if (mode === 'permanent-connect') return 'Perm Connect (*73)';
+  if (mode === 'monitor') return 'Monitor (*2)';
+  return 'Connect (*3)';
+}
+
+function formatAfterActionLabel(action: AslScheduleAfterAction): string {
+  if (action === 'enable_lat') return 'Start Link Activity Timer (cop 45)';
+  if (action === 'disconnect') return 'Disconnect Target (*1)';
+  return 'Keep Connected (No Action)';
+}
+
+function buildPreviewCronLines(
+  localNode: string,
+  targetNode: string,
+  connectMode: AslScheduleConnectMode,
+  days: number[],
+  hour: number,
+  minute: number,
+  durationMinutes: number,
+  afterAction: AslScheduleAfterAction,
+  scriptPath: string
+): string[] {
+  const cleanLocal = localNode.replace(/\D/g, '').slice(0, 7) || '<local_node>';
+  const cleanTarget = targetNode.replace(/\D/g, '').slice(0, 7) || '<target_node>';
+  const sortedDays = Array.from(new Set(days)).sort((a, b) => a - b);
+  const startDow = sortedDays.length === 0 || sortedDays.length === 7 ? '*' : sortedDays.join(',');
+  const connectPhase = durationMinutes === 0 && afterAction === 'enable_lat' ? 'connect_and_lat' : 'connect';
+  const lines = [
+    `${minute} ${hour} * * ${startDow} ${scriptPath} ${connectPhase} <id> ${cleanLocal} ${cleanTarget} ${connectMode} ${afterAction}`,
+  ];
+  if (durationMinutes > 0 && afterAction !== 'none') {
+    const total = hour * 60 + minute + durationMinutes;
+    const dayOffset = Math.floor(total / 1440);
+    const rem = total % 1440;
+    const endH = Math.floor(rem / 60);
+    const endM = rem % 60;
+    const shifted = Array.from(new Set(sortedDays.map((d) => (d + dayOffset) % 7))).sort((a, b) => a - b);
+    const endDow = shifted.length === 0 || shifted.length === 7 ? '*' : shifted.join(',');
+    lines.push(
+      `${endM} ${endH} * * ${endDow} ${scriptPath} finish <id> ${cleanLocal} ${cleanTarget} ${connectMode} ${afterAction}`
+    );
+  }
+  return lines;
 }
 
 export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
   allstar,
   bridges,
   isLiveHost,
+  onAllStarUpdated,
   onNotify,
 }) => {
   const [data, setData] = useState<AslConnectionsResponse | null>(null);
@@ -35,6 +137,72 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
   const [targetInputs, setTargetInputs] = useState<Record<string, string>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Scheduled Node Connections (Crontab) state
+  const [schedules, setSchedules] = useState<AslScheduledConnection[]>(
+    allstar.scheduledConnections ?? []
+  );
+  const [cronScriptPath, setCronScriptPath] = useState<string>(
+    '/etc/asterisk/local/asl_scheduled_link.sh'
+  );
+  const [crontabPreview, setCrontabPreview] = useState<string[]>([]);
+  const [schedBusy, setSchedBusy] = useState<string | null>(null);
+
+  const configuredNodes = useMemo(() => getAllStarNodes(allstar), [allstar]);
+  const defaultLocalNode = configuredNodes[0]?.nodeNumber ?? allstar.nodeNumber ?? '';
+
+  // New schedule form state (defaults to Friday 20:00, 1h duration -> Start Link Activity Timer)
+  const [newLabel, setNewLabel] = useState('');
+  const [newLocalNode, setNewLocalNode] = useState(defaultLocalNode);
+  const [newTargetNode, setNewTargetNode] = useState('');
+  const [newConnectMode, setNewConnectMode] = useState<AslScheduleConnectMode>('connect');
+  const [newDays, setNewDays] = useState<number[]>([5]); // Friday default
+  const [newTime, setNewTime] = useState('20:00');
+  const [newDurationMin, setNewDurationMin] = useState(60);
+  const [newAfterAction, setNewAfterAction] = useState<AslScheduleAfterAction>('enable_lat');
+
+  // Link Activity Timer (rpt.conf) form state
+  const [selectedLatNode, setSelectedLatNode] = useState<string>(defaultLocalNode);
+  const [latEnable, setLatEnable] = useState(false);
+  const [latTime, setLatTime] = useState(1800);
+  const [latMacro, setLatMacro] = useState('*52');
+  const [latTimerWarn, setLatTimerWarn] = useState('');
+  const [savingLat, setSavingLat] = useState(false);
+
+  // Keep default local node synced when configured nodes change
+  useEffect(() => {
+    if (configuredNodes.length === 0) return;
+    if (!configuredNodes.some((n) => n.nodeNumber === newLocalNode)) {
+      setNewLocalNode(configuredNodes[0].nodeNumber);
+    }
+    if (!configuredNodes.some((n) => n.nodeNumber === selectedLatNode)) {
+      setSelectedLatNode(configuredNodes[0].nodeNumber);
+    }
+  }, [configuredNodes, newLocalNode, selectedLatNode]);
+
+  // Populate Link Activity Timer form when selected node or allstar config changes
+  const activeLatNodeConfig: AllStarNodeConfig | undefined = useMemo(
+    () => configuredNodes.find((n) => n.nodeNumber === selectedLatNode) ?? configuredNodes[0],
+    [configuredNodes, selectedLatNode]
+  );
+
+  useEffect(() => {
+    if (!activeLatNodeConfig) return;
+    setLatEnable(Boolean(activeLatNodeConfig.lnkActEnable));
+    setLatTime(
+      typeof activeLatNodeConfig.lnkActTime === 'number' && activeLatNodeConfig.lnkActTime >= 60
+        ? activeLatNodeConfig.lnkActTime
+        : 1800
+    );
+    setLatMacro(activeLatNodeConfig.lnkActMacro ?? '');
+    setLatTimerWarn(activeLatNodeConfig.lnkActTimerWarn ?? '');
+  }, [
+    activeLatNodeConfig?.nodeNumber,
+    activeLatNodeConfig?.lnkActEnable,
+    activeLatNodeConfig?.lnkActTime,
+    activeLatNodeConfig?.lnkActMacro,
+    activeLatNodeConfig?.lnkActTimerWarn,
+  ]);
 
   const fetchConnections = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -53,9 +221,23 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
     }
   }, []);
 
+  const fetchSchedules = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/allstar/schedules');
+      if (!res.ok) return;
+      const payload = (await res.json()) as SchedulesApiResponse;
+      setSchedules(Array.isArray(payload.schedules) ? payload.schedules : []);
+      if (payload.scriptPath) setCronScriptPath(payload.scriptPath);
+      setCrontabPreview(Array.isArray(payload.crontabPreview) ? payload.crontabPreview : []);
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
   useEffect(() => {
     void fetchConnections(false);
-  }, [fetchConnections, allstar.nodes?.length, bridges.length]);
+    void fetchSchedules();
+  }, [fetchConnections, fetchSchedules, allstar.nodes?.length, bridges.length]);
 
   useEffect(() => {
     if (!autoRefresh) return;
@@ -67,11 +249,23 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
 
   const handleLinkAction = async (
     localNode: string,
-    action: 'connect' | 'permanent-connect' | 'monitor' | 'disconnect' | 'disconnect-all',
+    action:
+      | 'connect'
+      | 'permanent-connect'
+      | 'monitor'
+      | 'disconnect'
+      | 'disconnect-all'
+      | 'lat-enable'
+      | 'lat-disable',
     targetNode?: string
   ) => {
+    const needsTarget =
+      action === 'connect' ||
+      action === 'permanent-connect' ||
+      action === 'monitor' ||
+      action === 'disconnect';
     const cleanTarget = (targetNode ?? targetInputs[localNode] ?? '').replace(/\D/g, '').trim();
-    if (action !== 'disconnect-all' && !cleanTarget) {
+    if (needsTarget && !cleanTarget) {
       onNotify?.('Enter a target ASL node number first.', 'error');
       return;
     }
@@ -84,7 +278,7 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           localNode,
-          targetNode: action === 'disconnect-all' ? undefined : cleanTarget,
+          targetNode: needsTarget ? cleanTarget : undefined,
           action,
         }),
       });
@@ -93,7 +287,7 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
         throw new Error(payload.error || 'ASL link action failed');
       }
       onNotify?.(payload.message || 'Command sent to Asterisk.', 'success');
-      if (action !== 'disconnect' && action !== 'disconnect-all') {
+      if (action === 'connect' || action === 'permanent-connect' || action === 'monitor') {
         setTargetInputs((prev) => ({ ...prev, [localNode]: '' }));
       }
       window.setTimeout(() => {
@@ -106,13 +300,230 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
     }
   };
 
+  const toggleDay = (dayIndex: number) => {
+    setNewDays((prev) => {
+      if (prev.includes(dayIndex)) {
+        const next = prev.filter((d) => d !== dayIndex);
+        return next.length > 0 ? next : prev; // keep at least 1 day selected
+      }
+      return [...prev, dayIndex].sort((a, b) => a - b);
+    });
+  };
+
+  const handleAddSchedule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanLocal = newLocalNode.replace(/\D/g, '').slice(0, 7);
+    const cleanTarget = newTargetNode.replace(/\D/g, '').slice(0, 7);
+    if (!cleanLocal || !cleanTarget) {
+      onNotify?.('Select a local ASL node and enter a numeric target ASL node.', 'error');
+      return;
+    }
+    if (cleanLocal === cleanTarget) {
+      onNotify?.('Local node and target node cannot be the same.', 'error');
+      return;
+    }
+    const [hStr, mStr] = newTime.split(':');
+    const hour = Math.max(0, Math.min(23, Number.parseInt(hStr ?? '20', 10) || 0));
+    const minute = Math.max(0, Math.min(59, Number.parseInt(mStr ?? '0', 10) || 0));
+
+    setSchedBusy('create');
+    try {
+      const res = await authFetch('/api/allstar/schedules', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: newLabel.trim(),
+          localNode: cleanLocal,
+          targetNode: cleanTarget,
+          connectMode: newConnectMode,
+          daysOfWeek: newDays,
+          hour,
+          minute,
+          durationMinutes: Math.max(0, Math.min(1440, Math.floor(newDurationMin || 0))),
+          afterDurationAction: newAfterAction,
+          enabled: true,
+        }),
+      });
+      const payload = (await res.json()) as {
+        ok?: boolean;
+        schedules?: AslScheduledConnection[];
+        crontabPreview?: string[];
+        scriptPath?: string;
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(payload.error || 'Failed to add crontab schedule');
+      }
+      if (Array.isArray(payload.schedules)) setSchedules(payload.schedules);
+      if (Array.isArray(payload.crontabPreview)) setCrontabPreview(payload.crontabPreview);
+      if (payload.scriptPath) setCronScriptPath(payload.scriptPath);
+      setNewLabel('');
+      setNewTargetNode('');
+      onNotify?.(payload.message || 'Scheduled connection added to crontab.', 'success');
+    } catch (err) {
+      onNotify?.((err as Error).message, 'error');
+    } finally {
+      setSchedBusy(null);
+    }
+  };
+
+  const handleToggleSchedule = async (sched: AslScheduledConnection) => {
+    setSchedBusy(`toggle:${sched.id}`);
+    try {
+      const res = await authFetch(`/api/allstar/schedules/${encodeURIComponent(sched.id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !sched.enabled }),
+      });
+      const payload = (await res.json()) as {
+        schedules?: AslScheduledConnection[];
+        crontabPreview?: string[];
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(payload.error || 'Failed to update schedule');
+      if (Array.isArray(payload.schedules)) setSchedules(payload.schedules);
+      if (Array.isArray(payload.crontabPreview)) setCrontabPreview(payload.crontabPreview);
+      onNotify?.(payload.message || 'Schedule updated.', 'success');
+    } catch (err) {
+      onNotify?.((err as Error).message, 'error');
+    } finally {
+      setSchedBusy(null);
+    }
+  };
+
+  const handleDeleteSchedule = async (sched: AslScheduledConnection) => {
+    setSchedBusy(`delete:${sched.id}`);
+    try {
+      const res = await authFetch(`/api/allstar/schedules/${encodeURIComponent(sched.id)}`, {
+        method: 'DELETE',
+      });
+      const payload = (await res.json()) as {
+        schedules?: AslScheduledConnection[];
+        crontabPreview?: string[];
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(payload.error || 'Failed to delete schedule');
+      if (Array.isArray(payload.schedules)) setSchedules(payload.schedules);
+      if (Array.isArray(payload.crontabPreview)) setCrontabPreview(payload.crontabPreview);
+      onNotify?.(payload.message || 'Scheduled connection deleted from crontab.', 'success');
+    } catch (err) {
+      onNotify?.((err as Error).message, 'error');
+    } finally {
+      setSchedBusy(null);
+    }
+  };
+
+  const handleRunScheduleNow = async (sched: AslScheduledConnection, phase: 'connect' | 'finish') => {
+    setSchedBusy(`run:${sched.id}:${phase}`);
+    try {
+      const res = await authFetch(`/api/allstar/schedules/${encodeURIComponent(sched.id)}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phase }),
+      });
+      const payload = (await res.json()) as { message?: string; error?: string };
+      if (!res.ok) throw new Error(payload.error || 'Failed to execute schedule action');
+      onNotify?.(payload.message || 'Executed scheduled action.', 'success');
+      window.setTimeout(() => {
+        void fetchConnections(true);
+      }, 900);
+    } catch (err) {
+      onNotify?.((err as Error).message, 'error');
+    } finally {
+      setSchedBusy(null);
+    }
+  };
+
+  const handleSaveLatConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetNodeNum = activeLatNodeConfig?.nodeNumber;
+    if (!targetNodeNum) {
+      onNotify?.('No configured ASL node selected.', 'error');
+      return;
+    }
+    setSavingLat(true);
+    try {
+      const res = await authFetch(
+        `/api/allstar/nodes/${encodeURIComponent(targetNodeNum)}/link-activity-timer`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            lnkActEnable: latEnable,
+            lnkActTime: Math.max(60, Math.min(86400, Math.round(latTime || 1800))),
+            lnkActMacro: latMacro.trim(),
+            lnkActTimerWarn: latTimerWarn.trim(),
+          }),
+        }
+      );
+      const payload = (await res.json()) as {
+        ok?: boolean;
+        allstar?: AllStarConfig;
+        message?: string;
+        warning?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(payload.error || 'Failed to save Link Activity Timer settings');
+      }
+      if (payload.allstar) {
+        onAllStarUpdated?.(payload.allstar);
+      }
+      onNotify?.(
+        payload.message || 'Link Activity Timer saved to rpt.conf.',
+        payload.warning ? 'info' : 'success'
+      );
+    } catch (err) {
+      onNotify?.((err as Error).message, 'error');
+    } finally {
+      setSavingLat(false);
+    }
+  };
+
+  const [parsedHour, parsedMinute] = useMemo(() => {
+    const [hStr, mStr] = newTime.split(':');
+    return [
+      Math.max(0, Math.min(23, Number.parseInt(hStr ?? '20', 10) || 0)),
+      Math.max(0, Math.min(59, Number.parseInt(mStr ?? '0', 10) || 0)),
+    ];
+  }, [newTime]);
+
+  const draftCronPreview = useMemo(
+    () =>
+      buildPreviewCronLines(
+        newLocalNode,
+        newTargetNode || '2060',
+        newConnectMode,
+        newDays,
+        parsedHour,
+        parsedMinute,
+        newDurationMin,
+        newAfterAction,
+        cronScriptPath
+      ),
+    [
+      newLocalNode,
+      newTargetNode,
+      newConnectMode,
+      newDays,
+      parsedHour,
+      parsedMinute,
+      newDurationMin,
+      newAfterAction,
+      cronScriptPath,
+    ]
+  );
+
   const nodes: AslNodeConnectionStatus[] = data?.nodes ?? [];
   const totalConnectedPeers = nodes.reduce((sum, n) => sum + n.connectedNodes.length, 0);
   const privateCount = nodes.filter((n) => n.isPrivate).length;
   const publicCount = nodes.length - privateCount;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       {/* Header & Controls */}
       <div className="bg-[#11161D] border border-[#222B38] rounded-xl p-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
@@ -122,7 +533,8 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
               <h2 className="text-base font-semibold text-[#E6EDF3]">ASL Connections</h2>
             </div>
             <p className="text-xs text-[#8B98A5] mt-1">
-              Live view of all configured AllStarLink 3 nodes (public and Analog_Bridge private USRP nodes) and their currently linked peers.
+              Live AllStarLink 3 node links, recurring crontab schedules with Link Activity Timer handoff, and per-node{' '}
+              <code className="font-mono text-[#CBD5E1]">rpt.conf</code> Link Activity Timer settings.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5">
@@ -139,7 +551,7 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
               type="button"
               onClick={() => void fetchConnections(false)}
               disabled={loading}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-xs font-medium text-[#E6EDF3] disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-xs font-medium text-[#E6EDF3] disabled:opacity-50 cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
               Refresh
@@ -164,17 +576,19 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
             <div className="text-xl font-semibold text-[#38BDF8] tabular-nums mt-0.5">{totalConnectedPeers}</div>
           </div>
           <div className="bg-[#0B0F14] border border-[#1E2631] rounded-lg px-3.5 py-2.5">
-            <div className="text-[11px] text-[#8B98A5] uppercase tracking-wide">Last Poll</div>
-            <div className="text-xs font-mono text-[#E6EDF3] tabular-nums mt-1.5">
-              {data?.polledAt ? new Date(data.polledAt).toLocaleTimeString() : '—'}
+            <div className="text-[11px] text-[#8B98A5] uppercase tracking-wide">Cron Schedules</div>
+            <div className="text-xl font-semibold text-[#E6EDF3] tabular-nums mt-0.5">
+              {schedules.filter((s) => s.enabled).length}{' '}
+              <span className="text-xs font-normal text-[#8B98A5]">/ {schedules.length}</span>
             </div>
           </div>
         </div>
 
         {!isLiveHost && (
           <div className="mt-3 text-xs text-[#8B98A5] bg-[#0B0F14] border border-[#222B38] rounded-lg px-3 py-2">
-            Workbench preview mode — on your live Debian 13 ASL3 host, connected nodes are polled directly via Asterisk{' '}
-            <code className="font-mono text-[#E6EDF3]">rpt lstats</code> / <code className="font-mono text-[#E6EDF3]">rpt stats</code>.
+            Workbench preview mode — on your live Debian 13 ASL3 host, connected nodes are polled via Asterisk{' '}
+            <code className="font-mono text-[#E6EDF3]">rpt lstats</code> and schedules install directly into system{' '}
+            <code className="font-mono text-[#E6EDF3]">crontab</code>.
           </div>
         )}
         {errorMsg && (
@@ -184,7 +598,7 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
         )}
       </div>
 
-      {/* Nodes List */}
+      {/* Live Nodes List */}
       {nodes.length === 0 ? (
         <div className="bg-[#11161D] border border-[#222B38] rounded-xl p-8 text-center">
           <Server className="w-8 h-8 text-[#8B98A5] mx-auto mb-2.5 opacity-60" />
@@ -233,15 +647,34 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs font-mono text-[#8B98A5] tabular-nums">
                       {node.connectedNodes.length} connected
                     </span>
                     <button
                       type="button"
+                      onClick={() => void handleLinkAction(node.nodeNumber, 'lat-enable')}
+                      disabled={busyKey !== null}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] font-medium text-[#CBD5E1] disabled:opacity-50 cursor-pointer"
+                      title={`Enable Link Activity Timer now (rpt cmd ${node.nodeNumber} cop 45 0)`}
+                    >
+                      <Timer className="w-3 h-3 text-[#38BDF8]" />
+                      LAT On
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleLinkAction(node.nodeNumber, 'lat-disable')}
+                      disabled={busyKey !== null}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] font-medium text-[#94A3B8] disabled:opacity-50 cursor-pointer"
+                      title={`Disable Link Activity Timer now (rpt cmd ${node.nodeNumber} cop 46 0)`}
+                    >
+                      LAT Off
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => void handleLinkAction(node.nodeNumber, 'disconnect-all')}
                       disabled={isDisconnectingAll}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#2A1519] hover:bg-[#3A1C22] border border-[#5B212A] text-[11px] font-medium text-[#FCA5A5] disabled:opacity-50"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#2A1519] hover:bg-[#3A1C22] border border-[#5B212A] text-[11px] font-medium text-[#FCA5A5] disabled:opacity-50 cursor-pointer"
                       title="Disconnect all connected nodes on this ASL node (*76)"
                     >
                       <Unlink className="w-3 h-3" />
@@ -322,10 +755,11 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                                       )
                                     }
                                     disabled={isDisconnecting}
-                                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#1A222D] hover:bg-[#2A1519] border border-[#2D3848] hover:border-[#5B212A] text-[11px] text-[#E6EDF3] hover:text-[#FCA5A5] disabled:opacity-50"
+                                    title={`Disconnect node ${peer.nodeNumber} via rpt fun ${node.nodeNumber} *1${peer.nodeNumber} (with permanent link fallback)`}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#1A222D] hover:bg-[#2A1519] border border-[#2D3848] hover:border-[#5B212A] text-[11px] text-[#E6EDF3] hover:text-[#FCA5A5] disabled:opacity-50 cursor-pointer"
                                   >
                                     <Link2Off className="w-3 h-3" />
-                                    Disconnect
+                                    {isDisconnecting ? 'Disconnecting...' : 'Disconnect (*1)'}
                                   </button>
                                 </td>
                               </tr>
@@ -348,14 +782,14 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                           [node.nodeNumber]: e.target.value.replace(/\D/g, '').slice(0, 7),
                         }))
                       }
-                      placeholder="Target node (e.g. 55553 or 1001)"
+                      placeholder="Target node (e.g. 2060 or 55553)"
                       className="w-48 px-2.5 py-1.5 rounded-md bg-[#0B0F14] border border-[#222B38] text-xs font-mono text-[#E6EDF3] placeholder:text-[#64748B] focus:outline-none focus:border-[#38BDF8]"
                     />
                     <button
                       type="button"
                       onClick={() => void handleLinkAction(node.nodeNumber, 'connect')}
                       disabled={!targetVal || busyKey !== null}
-                      className="px-2.5 py-1.5 rounded-md bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#0B0F14] text-xs font-semibold disabled:opacity-40"
+                      className="px-2.5 py-1.5 rounded-md bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#0B0F14] text-xs font-semibold disabled:opacity-40 cursor-pointer"
                     >
                       Connect (*3)
                     </button>
@@ -363,7 +797,7 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                       type="button"
                       onClick={() => void handleLinkAction(node.nodeNumber, 'permanent-connect')}
                       disabled={!targetVal || busyKey !== null}
-                      className="px-2.5 py-1.5 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[#E6EDF3] text-xs font-medium disabled:opacity-40"
+                      className="px-2.5 py-1.5 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[#E6EDF3] text-xs font-medium disabled:opacity-40 cursor-pointer"
                     >
                       Perm Connect (*73)
                     </button>
@@ -371,9 +805,18 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                       type="button"
                       onClick={() => void handleLinkAction(node.nodeNumber, 'monitor')}
                       disabled={!targetVal || busyKey !== null}
-                      className="px-2.5 py-1.5 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[#E6EDF3] text-xs font-medium disabled:opacity-40"
+                      className="px-2.5 py-1.5 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[#E6EDF3] text-xs font-medium disabled:opacity-40 cursor-pointer"
                     >
                       Monitor (*2)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleLinkAction(node.nodeNumber, 'disconnect')}
+                      disabled={!targetVal || busyKey !== null}
+                      className="px-2.5 py-1.5 rounded-md bg-[#2A1519] hover:bg-[#3A1C22] border border-[#5B212A] text-[#FCA5A5] text-xs font-medium disabled:opacity-40 cursor-pointer"
+                      title="Disconnect a specific target node (*1)"
+                    >
+                      Disconnect (*1)
                     </button>
                   </div>
                 </div>
@@ -382,6 +825,585 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
           })}
         </div>
       )}
+
+      {/* ===================================================================== */}
+      {/* Scheduled Node Connections (Crontab)                                  */}
+      {/* ===================================================================== */}
+      <section className="bg-[#11161D] border border-[#222B38] rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-[#222B38] bg-[#151C25] flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <CalendarClock className="w-4 h-4 text-[#38BDF8]" />
+              <h3 className="text-sm font-semibold text-[#E6EDF3]">
+                Scheduled Node Connections (Crontab)
+              </h3>
+            </div>
+            <p className="text-xs text-[#8B98A5] mt-1">
+              Schedule recurring Asterisk connections via system <code className="font-mono text-[#CBD5E1]">crontab</code>{' '}
+              — e.g., connect to ASL node <span className="font-mono text-[#E6EDF3]">2060</span> every Friday at{' '}
+              <span className="font-mono text-[#E6EDF3]">20:00</span> for 1 hour, then automatically start the Link Activity Timer (<code className="font-mono text-[#CBD5E1]">cop 45</code>).
+            </p>
+          </div>
+          <span className="font-mono text-[11px] text-[#8B98A5]">{cronScriptPath}</span>
+        </div>
+
+        <div className="p-5 space-y-5">
+          {/* Add Schedule Form */}
+          <form
+            onSubmit={handleAddSchedule}
+            className="bg-[#0B0F14] border border-[#1E2631] rounded-lg p-4 space-y-4"
+          >
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3.5">
+              <div>
+                <label className="block text-[11px] font-medium text-[#94A3B8] mb-1">
+                  Local ASL Node
+                </label>
+                <select
+                  value={newLocalNode}
+                  onChange={(e) => setNewLocalNode(e.target.value)}
+                  className="w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#E6EDF3] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  {configuredNodes.length === 0 ? (
+                    <option value="">No local nodes configured</option>
+                  ) : (
+                    configuredNodes.map((n) => (
+                      <option key={n.id} value={n.nodeNumber}>
+                        Node {n.nodeNumber} {n.label ? `(${n.label})` : ''}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-[#94A3B8] mb-1">
+                  Target ASL Node
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={newTargetNode}
+                  onChange={(e) => setNewTargetNode(e.target.value.replace(/\D/g, '').slice(0, 7))}
+                  placeholder="e.g. 2060"
+                  className="w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#E6EDF3] placeholder:text-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-[#94A3B8] mb-1">
+                  Link Mode
+                </label>
+                <select
+                  value={newConnectMode}
+                  onChange={(e) => setNewConnectMode(e.target.value as AslScheduleConnectMode)}
+                  className="w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs text-[#E6EDF3] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  <option value="connect">Connect (*3)</option>
+                  <option value="permanent-connect">Permanent Connect (*73)</option>
+                  <option value="monitor">Monitor Only (*2)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-[#94A3B8] mb-1">
+                  Label (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={newLabel}
+                  onChange={(e) => setNewLabel(e.target.value.slice(0, 80))}
+                  placeholder="e.g. Friday Night Net"
+                  className="w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs text-[#E6EDF3] placeholder:text-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
+              {/* Days of week selector */}
+              <div className="lg:col-span-5">
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-[11px] font-medium text-[#94A3B8]">Days of Week</label>
+                  <div className="flex items-center gap-1.5 text-[10px]">
+                    <button
+                      type="button"
+                      onClick={() => setNewDays([0, 1, 2, 3, 4, 5, 6])}
+                      className="text-[#38BDF8] hover:underline cursor-pointer"
+                    >
+                      Every Day
+                    </button>
+                    <span className="text-[#334155]">·</span>
+                    <button
+                      type="button"
+                      onClick={() => setNewDays([1, 2, 3, 4, 5])}
+                      className="text-[#38BDF8] hover:underline cursor-pointer"
+                    >
+                      Weekdays
+                    </button>
+                    <span className="text-[#334155]">·</span>
+                    <button
+                      type="button"
+                      onClick={() => setNewDays([5])}
+                      className="text-[#38BDF8] hover:underline cursor-pointer"
+                    >
+                      Fri Only
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-7 gap-1.5">
+                  {DAY_LABELS.map((dayName, idx) => {
+                    const active = newDays.includes(idx);
+                    return (
+                      <button
+                        key={dayName}
+                        type="button"
+                        onClick={() => toggleDay(idx)}
+                        className={`py-1.5 rounded-md border text-[11px] font-medium transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-[#0284C7]/25 border-[#38BDF8] text-[#E6EDF3]'
+                            : 'bg-[#11161D] border-[#222B38] text-[#64748B] hover:text-[#CBD5E1]'
+                        }`}
+                      >
+                        {dayName}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Start Time */}
+              <div className="lg:col-span-2">
+                <label className="block text-[11px] font-medium text-[#94A3B8] mb-1">
+                  Start Time (24h)
+                </label>
+                <input
+                  type="time"
+                  value={newTime}
+                  onChange={(e) => setNewTime(e.target.value)}
+                  className="w-full rounded-md border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-xs text-[#E6EDF3] focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+
+              {/* Duration Before Post-Action */}
+              <div className="lg:col-span-2">
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[11px] font-medium text-[#94A3B8]">Duration (min)</label>
+                  <span className="font-mono text-[10px] text-[#38BDF8]">
+                    {formatDurationLabel(newDurationMin)}
+                  </span>
+                </div>
+                <input
+                  type="number"
+                  min={0}
+                  max={1440}
+                  step={5}
+                  value={newDurationMin}
+                  onChange={(e) =>
+                    setNewDurationMin(Math.max(0, Math.min(1440, Number(e.target.value) || 0)))
+                  }
+                  className="w-full rounded-md border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-xs text-[#E6EDF3] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                />
+              </div>
+
+              {/* After-Duration Action */}
+              <div className="lg:col-span-3">
+                <label className="block text-[11px] font-medium text-[#94A3B8] mb-1">
+                  After Duration Expires
+                </label>
+                <select
+                  value={newAfterAction}
+                  onChange={(e) => setNewAfterAction(e.target.value as AslScheduleAfterAction)}
+                  className="w-full rounded-md border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 text-xs text-[#E6EDF3] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  <option value="enable_lat">Start Link Activity Timer (cop 45)</option>
+                  <option value="disconnect">Disconnect Target Node (*1)</option>
+                  <option value="none">Stay Connected (No Action)</option>
+                </select>
+              </div>
+            </div>
+
+            {/* Quick Duration Presets + Live Crontab Preview */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#1E2631]">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-[#64748B] mr-1">Quick duration:</span>
+                {[30, 60, 90, 120, 180].map((mins) => (
+                  <button
+                    key={mins}
+                    type="button"
+                    onClick={() => setNewDurationMin(mins)}
+                    className={`px-2 py-0.5 rounded border font-mono text-[10px] cursor-pointer ${
+                      newDurationMin === mins
+                        ? 'border-[#38BDF8] bg-[#0284C7]/20 text-[#38BDF8]'
+                        : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:text-[#E6EDF3]'
+                    }`}
+                  >
+                    {formatDurationLabel(mins)}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="submit"
+                disabled={schedBusy !== null || !newLocalNode || !newTargetNode}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#0284C7] hover:bg-[#0369A1] text-white text-xs font-medium disabled:opacity-40 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {schedBusy === 'create' ? 'Installing Crontab...' : 'Add Crontab Entry'}
+              </button>
+            </div>
+
+            {/* Draft Crontab Line Preview */}
+            <div className="rounded-md bg-[#070A0E] border border-[#1A222E] px-3 py-2 space-y-1">
+              <div className="text-[10px] uppercase tracking-wider text-[#64748B] font-semibold">
+                Crontab Entry Preview (
+                {formatDaysSummary(newDays)} {pad2(parsedHour)}:{pad2(parsedMinute)}
+                {newDurationMin > 0 && newAfterAction !== 'none'
+                  ? ` → ${formatEndClock(newDays, parsedHour, parsedMinute, newDurationMin)}`
+                  : ''}
+                )
+              </div>
+              {draftCronPreview.map((line, i) => (
+                <div key={i} className="font-mono text-[11px] text-[#94A3B8] break-all">
+                  {line}
+                </div>
+              ))}
+            </div>
+          </form>
+
+          {/* Existing Crontab Schedules Table */}
+          {schedules.length === 0 ? (
+            <div className="text-xs text-[#8B98A5] bg-[#0B0F14] border border-[#1E2631] rounded-lg px-4 py-4 flex items-center gap-2.5">
+              <Clock className="w-4 h-4 text-[#64748B] shrink-0" />
+              <span>
+                No scheduled ASL connections configured yet. Add one above to automatically install recurring{' '}
+                <code className="font-mono text-[#CBD5E1]">crontab</code> entries.
+              </span>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {schedules.map((sched) => {
+                const isBusy = schedBusy?.includes(sched.id) ?? false;
+                const endLabel =
+                  sched.durationMinutes > 0 && sched.afterDurationAction !== 'none'
+                    ? formatEndClock(sched.daysOfWeek, sched.hour, sched.minute, sched.durationMinutes)
+                    : null;
+
+                return (
+                  <div
+                    key={sched.id}
+                    className={`rounded-lg border p-3.5 transition-colors ${
+                      sched.enabled
+                        ? 'bg-[#0B0F14] border-[#1E2631]'
+                        : 'bg-[#0B0F14]/50 border-[#1A222E] opacity-70'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-xs font-semibold text-[#E6EDF3] tabular-nums">
+                            Node {sched.localNode} → {sched.targetNode}
+                          </span>
+                          <span className="text-[11px] font-mono text-[#38BDF8]">
+                            {formatConnectModeLabel(sched.connectMode)}
+                          </span>
+                          {sched.label && (
+                            <span className="text-xs text-[#CBD5E1] border-l border-[#222B38] pl-2">
+                              {sched.label}
+                            </span>
+                          )}
+                          {!sched.enabled && (
+                            <span className="text-[10px] font-mono uppercase text-[#F59E0B] border-l border-[#222B38] pl-2">
+                              Paused
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs text-[#94A3B8] flex flex-wrap items-center gap-x-3 gap-y-1">
+                          <span>
+                            <strong className="text-[#CBD5E1] font-medium">
+                              {formatDaysSummary(sched.daysOfWeek)}
+                            </strong>{' '}
+                            at{' '}
+                            <span className="font-mono text-[#E6EDF3]">
+                              {pad2(sched.hour)}:{pad2(sched.minute)}
+                            </span>
+                          </span>
+                          <span className="text-[#334155]">•</span>
+                          <span>
+                            Duration:{' '}
+                            <span className="font-mono text-[#E6EDF3]">
+                              {formatDurationLabel(sched.durationMinutes)}
+                            </span>
+                            {endLabel ? (
+                              <span className="text-[#64748B]"> (until {endLabel})</span>
+                            ) : null}
+                          </span>
+                          <span className="text-[#334155]">•</span>
+                          <span>
+                            Then:{' '}
+                            <span className="text-[#38BDF8]">
+                              {formatAfterActionLabel(sched.afterDurationAction)}
+                            </span>
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleRunScheduleNow(sched, 'connect')}
+                          title="Run the connect phase right now"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] text-[#E6EDF3] disabled:opacity-50 cursor-pointer"
+                        >
+                          <Play className="w-3 h-3 text-[#22C55E]" />
+                          Test Connect
+                        </button>
+                        {sched.afterDurationAction !== 'none' && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleRunScheduleNow(sched, 'finish')}
+                            title={
+                              sched.afterDurationAction === 'enable_lat'
+                                ? 'Trigger Link Activity Timer enable (cop 45) right now'
+                                : 'Trigger post-duration disconnect right now'
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] text-[#CBD5E1] disabled:opacity-50 cursor-pointer"
+                          >
+                            <Timer className="w-3 h-3 text-[#38BDF8]" />
+                            {sched.afterDurationAction === 'enable_lat' ? 'Test LAT' : 'Test Disc'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleToggleSchedule(sched)}
+                          className="px-2 py-1 rounded bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] text-[#CBD5E1] disabled:opacity-50 cursor-pointer"
+                        >
+                          {sched.enabled ? 'Pause' : 'Enable'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleDeleteSchedule(sched)}
+                          title="Delete this scheduled connection and remove from crontab"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#2A1519] hover:bg-[#3A1C22] border border-[#5B212A] text-[11px] text-[#FCA5A5] disabled:opacity-50 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {crontabPreview.length > 0 && (
+                <div className="rounded-lg bg-[#070A0E] border border-[#1A222E] p-3">
+                  <div className="text-[10px] uppercase tracking-wider text-[#64748B] font-semibold mb-1.5">
+                    Installed System Crontab Lines ({crontabPreview.length})
+                  </div>
+                  <pre className="font-mono text-[11px] text-[#94A3B8] whitespace-pre-wrap break-all leading-relaxed">
+                    {crontabPreview.join('\n')}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* ===================================================================== */}
+      {/* Link Activity Timer (rpt.conf) Configuration                          */}
+      {/* ===================================================================== */}
+      <section className="bg-[#11161D] border border-[#222B38] rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-[#222B38] bg-[#151C25] flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Timer className="w-4 h-4 text-[#38BDF8]" />
+              <h3 className="text-sm font-semibold text-[#E6EDF3]">
+                Link Activity Timer (<code className="font-mono text-[#38BDF8]">rpt.conf</code>)
+              </h3>
+            </div>
+            <p className="text-xs text-[#8B98A5] mt-1">
+              Configure <code className="font-mono text-[#CBD5E1]">lnkactenable</code>,{' '}
+              <code className="font-mono text-[#CBD5E1]">lnkacttime</code>,{' '}
+              <code className="font-mono text-[#CBD5E1]">lnkactmacro</code>, and{' '}
+              <code className="font-mono text-[#CBD5E1]">lnkacttimerwarn</code> for each local AllStarLink node.
+            </p>
+          </div>
+
+          {configuredNodes.length > 0 && (
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] text-[#8B98A5]">Configure Node:</span>
+              <select
+                value={activeLatNodeConfig?.nodeNumber ?? ''}
+                onChange={(e) => setSelectedLatNode(e.target.value)}
+                className="rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#E6EDF3] focus:border-[#38BDF8] focus:outline-none"
+              >
+                {configuredNodes.map((n) => (
+                  <option key={n.id} value={n.nodeNumber}>
+                    Node {n.nodeNumber} {n.label ? `(${n.label})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+
+        {!activeLatNodeConfig ? (
+          <div className="p-5 text-xs text-[#8B98A5]">
+            Configure an AllStarLink node under ASL Configuration first to edit its Link Activity Timer settings.
+          </div>
+        ) : (
+          <form onSubmit={handleSaveLatConfig} className="p-5 space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+              {/* lnkactenable */}
+              <div className="bg-[#0B0F14] border border-[#1E2631] rounded-lg p-3.5 flex flex-col justify-between">
+                <div>
+                  <label className="text-xs font-mono font-semibold text-[#38BDF8]">
+                    lnkactenable
+                  </label>
+                  <p className="text-[11px] text-[#8B98A5] mt-1">
+                    Enable timer on Asterisk boot. Even if <span className="font-mono text-[#CBD5E1]">0</span>, crontab schedules can activate it via <span className="font-mono text-[#CBD5E1]">cop 45</span>.
+                  </p>
+                </div>
+                <label className="mt-3 inline-flex items-center gap-2.5 text-xs text-[#E6EDF3] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={latEnable}
+                    onChange={(e) => setLatEnable(e.target.checked)}
+                    className="h-4 w-4 accent-[#0284C7]"
+                  />
+                  <span>{latEnable ? 'Enabled at startup (1)' : 'Disabled at startup (0)'}</span>
+                </label>
+              </div>
+
+              {/* lnkacttime */}
+              <div className="bg-[#0B0F14] border border-[#1E2631] rounded-lg p-3.5 space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-mono font-semibold text-[#38BDF8]">
+                    lnkacttime
+                  </label>
+                  <span className="font-mono text-[11px] text-[#94A3B8]">
+                    {Math.round(latTime / 60)} min
+                  </span>
+                </div>
+                <input
+                  type="number"
+                  min={60}
+                  max={86400}
+                  step={60}
+                  value={latTime}
+                  onChange={(e) =>
+                    setLatTime(Math.max(60, Math.min(86400, Number(e.target.value) || 60)))
+                  }
+                  className="w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#E6EDF3] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                />
+                <div className="flex flex-wrap gap-1 pt-0.5">
+                  {[
+                    { label: '10m', sec: 600 },
+                    { label: '15m', sec: 900 },
+                    { label: '30m', sec: 1800 },
+                    { label: '60m', sec: 3600 },
+                  ].map((p) => (
+                    <button
+                      key={p.sec}
+                      type="button"
+                      onClick={() => setLatTime(p.sec)}
+                      className={`px-1.5 py-0.5 rounded border font-mono text-[10px] cursor-pointer ${
+                        latTime === p.sec
+                          ? 'border-[#38BDF8] bg-[#0284C7]/20 text-[#38BDF8]'
+                          : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:text-[#E6EDF3]'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[11px] text-[#8B98A5]">
+                  Idle time in seconds (local RF resets timer) before firing macro.
+                </p>
+              </div>
+
+              {/* lnkactmacro */}
+              <div className="bg-[#0B0F14] border border-[#1E2631] rounded-lg p-3.5 space-y-2">
+                <label className="block text-xs font-mono font-semibold text-[#38BDF8]">
+                  lnkactmacro
+                </label>
+                <input
+                  type="text"
+                  value={latMacro}
+                  onChange={(e) =>
+                    setLatMacro(e.target.value.replace(/[\r\n;[\]]/g, '').slice(0, 64))
+                  }
+                  placeholder="e.g. *52 or *76"
+                  className="w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#E6EDF3] placeholder:text-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                />
+                <p className="text-[11px] text-[#8B98A5]">
+                  DTMF macro or function run on timeout (e.g. <span className="font-mono text-[#CBD5E1]">*52</span> for macro 2, or <span className="font-mono text-[#CBD5E1]">*76</span> to disconnect all).
+                </p>
+              </div>
+
+              {/* lnkacttimerwarn */}
+              <div className="bg-[#0B0F14] border border-[#1E2631] rounded-lg p-3.5 space-y-2">
+                <label className="block text-xs font-mono font-semibold text-[#38BDF8]">
+                  lnkacttimerwarn
+                </label>
+                <input
+                  type="text"
+                  value={latTimerWarn}
+                  onChange={(e) =>
+                    setLatTimerWarn(e.target.value.replace(/[\r\n;[\]]/g, '').slice(0, 160))
+                  }
+                  placeholder="e.g. 30seconds (optional)"
+                  className="w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#E6EDF3] placeholder:text-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                />
+                <p className="text-[11px] text-[#8B98A5]">
+                  Optional sound file (no extension) played 30 seconds before timer expiration.
+                </p>
+              </div>
+            </div>
+
+            {/* Live rpt.conf Preview + Save/Test Actions */}
+            <div className="flex flex-wrap items-center justify-between gap-4 bg-[#070A0E] border border-[#1A222E] rounded-lg p-3.5">
+              <pre className="font-mono text-[11px] text-[#94A3B8] leading-relaxed">
+{`; /etc/asterisk/rpt.d/${getAslNodeFileName(activeLatNodeConfig.nodeNumber)} — [${activeLatNodeConfig.nodeNumber}]
+lnkactenable = ${latEnable ? 1 : 0}
+lnkacttime = ${Math.max(60, Math.min(86400, Math.round(latTime || 1800)))}
+${latMacro.trim() ? `lnkactmacro = ${latMacro.trim()}` : '; lnkactmacro = *52'}
+${latTimerWarn.trim() ? `lnkacttimerwarn = ${latTimerWarn.trim()}` : '; lnkacttimerwarn = 30seconds'}`}
+              </pre>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busyKey !== null}
+                  onClick={() => void handleLinkAction(activeLatNodeConfig.nodeNumber, 'lat-enable')}
+                  className="px-3 py-2 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-xs font-medium text-[#E6EDF3] disabled:opacity-50 cursor-pointer"
+                >
+                  Enable Now (cop 45)
+                </button>
+                <button
+                  type="button"
+                  disabled={busyKey !== null}
+                  onClick={() => void handleLinkAction(activeLatNodeConfig.nodeNumber, 'lat-disable')}
+                  className="px-3 py-2 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-xs font-medium text-[#CBD5E1] disabled:opacity-50 cursor-pointer"
+                >
+                  Disable Now (cop 46)
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingLat}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#0284C7] hover:bg-[#0369A1] text-white text-xs font-medium disabled:opacity-50 cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  {savingLat ? 'Saving & Reloading...' : 'Save & Reload rpt.conf'}
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+      </section>
     </div>
   );
 };

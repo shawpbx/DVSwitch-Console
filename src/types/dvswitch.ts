@@ -390,7 +390,32 @@ export interface AllStarNodeConfig {
   statpostEnabled: boolean;
   statpostUrl: string;
   startupMacro?: string;
+  lnkActEnable?: boolean;
+  lnkActTime?: number;
+  lnkActMacro?: string;
+  lnkActTimerWarn?: string;
   managedByBridgeId?: string;
+}
+
+export type AslScheduleConnectMode = 'connect' | 'permanent-connect' | 'monitor';
+export type AslScheduleAfterAction = 'enable_lat' | 'disconnect' | 'none';
+
+export interface AslScheduledConnection {
+  id: string;
+  label?: string;
+  enabled: boolean;
+  localNode: string;
+  targetNode: string;
+  connectMode: AslScheduleConnectMode;
+  /** 0 = Sunday .. 6 = Saturday */
+  daysOfWeek: number[];
+  hour: number;
+  minute: number;
+  /** Duration in minutes before triggering afterDurationAction (e.g. 60 = 1 hour) */
+  durationMinutes: number;
+  afterDurationAction: AslScheduleAfterAction;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface AslConnectedPeer {
@@ -513,8 +538,13 @@ export interface AllStarConfig {
   statpostEnabled: boolean;
   statpostUrl: string;
   startupMacro?: string;
+  lnkActEnable?: boolean;
+  lnkActTime?: number;
+  lnkActMacro?: string;
+  lnkActTimerWarn?: string;
   nodes?: AllStarNodeConfig[];
   remoteNodes?: RemoteAslNodeEntry[];
+  scheduledConnections?: AslScheduledConnection[];
   echolink: EchoLinkConfig;
 }
 

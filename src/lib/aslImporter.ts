@@ -624,6 +624,10 @@ export function scanExistingAsl3Configs(opts: {
     const statpostUrl = (kv.statpost_url ?? 'http://stats.allstarlink.org/uhandler').trim().slice(0, 256);
     const statpostEnabled = Boolean(kv.statpost_url && kv.statpost_url.trim().length > 0);
     const startupMacro = (kv.startup_macro ?? '').trim().slice(0, 64);
+    const lnkActEnable = kv.lnkactenable !== undefined ? parseIniBool(kv.lnkactenable, false) : false;
+    const lnkActTime = kv.lnkacttime !== undefined ? parseIniInt(kv.lnkacttime, 1800, 60, 86400) : undefined;
+    const lnkActMacro = (kv.lnkactmacro ?? '').trim().slice(0, 64);
+    const lnkActTimerWarn = (kv.lnkacttimerwarn ?? '').trim().slice(0, 160);
 
     const reg = httpRegs.get(nodeNum) ?? iaxRegs.get(nodeNum);
     if (reg) {
@@ -666,6 +670,10 @@ export function scanExistingAsl3Configs(opts: {
       statpostEnabled,
       statpostUrl,
       startupMacro,
+      lnkActEnable,
+      ...(lnkActTime !== undefined ? { lnkActTime } : {}),
+      ...(lnkActMacro ? { lnkActMacro } : {}),
+      ...(lnkActTimerWarn ? { lnkActTimerWarn } : {}),
     };
 
     candidates.push({
