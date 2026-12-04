@@ -3814,7 +3814,8 @@ async function waitForAsteriskNodesReady(
 async function linkAslNodesWithRetry(
   fromNode: string,
   toNode: string,
-  retries = 3
+  retries = 3,
+  ilinkCode: 13 | 3 | 2 = 13
 ): Promise<{ linked: boolean; error?: string }> {
   if (hostEnv.mode !== 'live-debian') return { linked: false };
   const cleanFrom = fromNode.replace(/\D/g, '').trim();
@@ -3823,12 +3824,19 @@ async function linkAslNodesWithRetry(
     return { linked: false, error: 'Invalid source/target ASL node numbers' };
   }
 
+  const modeLabel =
+    ilinkCode === 13
+      ? 'permanent transceive (*73)'
+      : ilinkCode === 2
+      ? 'monitor (*2)'
+      : 'transceive (*3)';
+
   let lastErr = '';
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
       await execFileAsync(
         'asterisk',
-        ['-rx', `rpt cmd ${cleanFrom} ilink 13 ${cleanTo}`],
+        ['-rx', `rpt cmd ${cleanFrom} ilink ${ilinkCode} ${cleanTo}`],
         { timeout: 6000 }
       );
       await new Promise((resolve) => setTimeout(resolve, 1400));
@@ -3850,7 +3858,7 @@ async function linkAslNodesWithRetry(
         appendLog(
           'asterisk.service',
           'INFO',
-          `Verified permanent ASL3 transceive link (*73): Node ${cleanFrom} ↔ Node ${cleanTo}`
+          `Verified ASL3 ${modeLabel} link: Node ${cleanFrom} ↔ Node ${cleanTo}`
         );
         return { linked: true };
       }
@@ -9213,6 +9221,9 @@ async function startServer() {
     const input = req.body as Partial<BridgeConfig> & {
       aslNodeSetup?: {
         nodeNumber?: string;
+        useTemporaryNode?: boolean;
+        connectToAslNode?: string;
+        connectMode?: 'permanent' | 'transceive' | 'monitor';
         startupMacro?: string;
         iaxPort?: number;
       };
@@ -9237,6 +9248,24 @@ async function startServer() {
       resolvedUsrpRxPort = resolvedUsrpTxPort + 2000 <= 65535 ? resolvedUsrpTxPort + 2000 : resolvedUsrpTxPort + 1;
     }
 
+    // Optional target ASL node to connect to on startup + live after Asterisk reloads
+    const connectToAslNode = (input.aslNodeSetup?.connectToAslNode ?? '')
+      .replace(/\D/g, '')
+      .slice(0, 7);
+    const connectMode: 'permanent' | 'transceive' | 'monitor' =
+      input.aslNodeSetup?.connectMode === 'transceive' ||
+      input.aslNodeSetup?.connectMode === 'monitor'
+        ? input.aslNodeSetup.connectMode
+        : 'permanent';
+    const connectDtmfPrefix =
+      connectMode === 'monitor' ? '*2' : connectMode === 'transceive' ? '*3' : '*73';
+    const connectIlinkCode: 13 | 3 | 2 =
+      connectMode === 'monitor' ? 2 : connectMode === 'transceive' ? 3 : 13;
+    const rawStartupMacro =
+      typeof input.aslNodeSetup?.startupMacro === 'string'
+        ? input.aslNodeSetup.startupMacro.replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '').trim().slice(0, 64)
+        : '';
+
     // Optional IAX2 port configuration during Analog_Bridge creation
     if (input.aslNodeSetup?.iaxPort !== undefined) {
       const requestedIax = Number(input.aslNodeSetup.iaxPort);
@@ -9249,83 +9278,120 @@ async function startServer() {
       }
     }
 
+    const cleanInputName =
+      typeof input.name === 'string'
+        ? input.name.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 64)
+        : '';
+
     if (targetMode === 'local') {
       const setupNodeRaw = (input.aslNodeSetup?.nodeNumber ?? '').replace(/\D/g, '').slice(0, 7);
-      const allUsedNodeNumbers = new Set<string>();
-      for (const n of existingNodes) {
-        const clean = n.nodeNumber.replace(/\D/g, '').trim();
-        if (clean) allUsedNodeNumbers.add(clean);
-      }
+      const useTempNode = Boolean(input.aslNodeSetup?.useTemporaryNode);
+      const bridgeUsedNodeNumbers = new Set<string>();
       for (const b of state.bridges) {
         const clean = (b.aslNodeNumber ?? '').replace(/\D/g, '').trim();
-        if (clean) allUsedNodeNumbers.add(clean);
+        if (clean) bridgeUsedNodeNumbers.add(clean);
       }
+      const remoteNodeNumbers = new Set<string>();
       for (const r of state.allstar.remoteNodes ?? []) {
         const clean = r.nodeNumber.replace(/\D/g, '').trim();
-        if (clean) allUsedNodeNumbers.add(clean);
+        if (clean) remoteNodeNumbers.add(clean);
       }
 
-      if (setupNodeRaw) {
-        const numVal = Number(setupNodeRaw);
-        if (!Number.isInteger(numVal) || numVal < 1001 || numVal > 1899) {
+      const resolveStartupMacroForNode = (localNodeNum: string): string => {
+        if (connectToAslNode && connectToAslNode !== localNodeNum) {
+          return `${connectDtmfPrefix}${connectToAslNode}`;
+        }
+        return rawStartupMacro;
+      };
+
+      const requestedLocalNode =
+        setupNodeRaw ||
+        (useTempNode
+          ? existingNodes.find((n) => {
+              const clean = n.nodeNumber.replace(/\D/g, '').trim();
+              const val = Number(clean);
+              return (
+                clean !== '' &&
+                Number.isInteger(val) &&
+                val >= 1001 &&
+                val <= 1999 &&
+                !bridgeUsedNodeNumbers.has(clean)
+              );
+            })?.nodeNumber.replace(/\D/g, '').trim() ||
+            suggestNextPrivateAslNode(state.allstar, state.bridges, 1001, 1999)
+          : '');
+
+      if (requestedLocalNode) {
+        const numVal = Number(requestedLocalNode);
+        if (!Number.isInteger(numVal) || numVal < 1001 || numVal > 1999) {
           res.status(400).json({
-            error: `Private USRP ASL node number must be between 1001 and 1899 to prevent conflicts with other ASL nodes on the network.`,
+            error: `Temporary/private USRP ASL node number must be between 1001 and 1999 (including 1999).`,
           });
           return;
         }
-        if (allUsedNodeNumbers.has(setupNodeRaw)) {
-          const suggested = suggestNextPrivateAslNode(state.allstar, state.bridges, 1001, 1899);
+        if (bridgeUsedNodeNumbers.has(requestedLocalNode) || remoteNodeNumbers.has(requestedLocalNode)) {
+          const suggested = suggestNextPrivateAslNode(state.allstar, state.bridges, 1001, 1999);
           res.status(400).json({
-            error: `ASL node ${setupNodeRaw} is already in use on this system. Try available node ${suggested}.`,
+            error: `ASL node ${requestedLocalNode} is already assigned to another bridge or remote node. Try available node ${suggested}.`,
           });
           return;
         }
-        resolvedAslNodeNumber = setupNodeRaw;
-        const cleanStartupMacro =
-          typeof input.aslNodeSetup?.startupMacro === 'string'
-            ? input.aslNodeSetup.startupMacro.replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '').trim().slice(0, 64)
-            : '';
 
-        // Allocate crossed USRP ports (Bridge TX -> ASL RX, Bridge RX -> ASL TX)
-        const cleanLabel =
-          typeof input.name === 'string' && input.name.trim()
-            ? `${input.name.trim().slice(0, 36)} (USRP)`
-            : `Analog_Bridge Node ${setupNodeRaw}`;
+        const existingLocalMatch = existingNodes.find(
+          (n) => n.nodeNumber.replace(/\D/g, '').trim() === requestedLocalNode
+        );
+        resolvedAslNodeNumber = requestedLocalNode;
+        const cleanStartupMacro = resolveStartupMacroForNode(requestedLocalNode);
 
-        createdPrivateAslNode = {
-          id: `asl-node-${setupNodeRaw}-${Date.now().toString(36)}`,
-          label: cleanLabel,
-          nodeNumber: setupNodeRaw,
-          nodePassword: '',
-          registrationServer: 'register.allstarlink.org',
-          enableHttpRegistration: false,
-          rxChannel: 'usrp',
-          usrpTxPort: resolvedUsrpRxPort,
-          usrpRxPort: resolvedUsrpTxPort,
-          duplex: 0,
-          idRecording: `|i${(state.station.callsign || 'N0CALL').toUpperCase()}`,
-          idTimeSec: 540,
-          politeIdMs: 30000,
-          hangTimeMs: 100,
-          txTimeoutSec: 180,
-          statpostEnabled: false,
-          statpostUrl: 'http://stats.allstarlink.org/uhandler',
-          startupMacro: cleanStartupMacro,
-          managedByBridgeId: id,
-        };
+        if (existingLocalMatch) {
+          // Reuse existing unassigned temporary/private ASL node (e.g. default node 1999)
+          existingLocalMatch.rxChannel = 'usrp';
+          existingLocalMatch.usrpTxPort = resolvedUsrpRxPort;
+          existingLocalMatch.usrpRxPort = resolvedUsrpTxPort;
+          existingLocalMatch.enableHttpRegistration = false;
+          existingLocalMatch.statpostEnabled = false;
+          if (cleanStartupMacro) {
+            existingLocalMatch.startupMacro = cleanStartupMacro;
+          }
+          if (cleanInputName && (!existingLocalMatch.label || existingLocalMatch.label === 'Primary Node' || existingLocalMatch.label === 'New ASL Node')) {
+            existingLocalMatch.label = `${cleanInputName.slice(0, 36)} (USRP)`;
+          }
+          syncedExistingAslNode = true;
+        } else {
+          // Create a new dedicated private/temporary USRP ASL node (1001-1999)
+          const cleanLabel = cleanInputName
+            ? `${cleanInputName.slice(0, 36)} (USRP)`
+            : `Analog_Bridge Node ${requestedLocalNode}`;
+
+          createdPrivateAslNode = {
+            id: `asl-node-${requestedLocalNode}-${Date.now().toString(36)}`,
+            label: cleanLabel,
+            nodeNumber: requestedLocalNode,
+            nodePassword: '',
+            registrationServer: 'register.allstarlink.org',
+            enableHttpRegistration: false,
+            rxChannel: 'usrp',
+            usrpTxPort: resolvedUsrpRxPort,
+            usrpRxPort: resolvedUsrpTxPort,
+            duplex: 0,
+            idRecording: `|i${(state.station.callsign || 'N0CALL').toUpperCase()}`,
+            idTimeSec: 540,
+            politeIdMs: 30000,
+            hangTimeMs: 100,
+            txTimeoutSec: 180,
+            statpostEnabled: false,
+            statpostUrl: 'http://stats.allstarlink.org/uhandler',
+            startupMacro: cleanStartupMacro,
+            managedByBridgeId: id,
+          };
+        }
       } else {
         const configuredLocalNodes = existingNodes.filter((n) => {
           const clean = n.nodeNumber.replace(/\D/g, '').trim();
           return clean !== '' && Number(clean) > 0;
         });
-        const assignedLocalNodeNums = new Set(
-          state.bridges
-            .filter((b) => isLocalAslBridge(b))
-            .map((b) => (b.aslNodeNumber ?? '').replace(/\D/g, '').trim())
-            .filter(Boolean)
-        );
         const freeLocalNodes = configuredLocalNodes.filter(
-          (n) => !assignedLocalNodeNums.has(n.nodeNumber.replace(/\D/g, '').trim())
+          (n) => !bridgeUsedNodeNumbers.has(n.nodeNumber.replace(/\D/g, '').trim())
         );
 
         if (freeLocalNodes.length > 0) {
@@ -9339,6 +9405,11 @@ async function startServer() {
             freeLocalNodes.find((n) => n.rxChannel === 'usrp') ??
             freeLocalNodes[0];
           resolvedAslNodeNumber = chosenNode.nodeNumber.replace(/\D/g, '').trim();
+          const cleanStartupMacro = resolveStartupMacroForNode(resolvedAslNodeNumber);
+          if (cleanStartupMacro && chosenNode.startupMacro !== cleanStartupMacro) {
+            chosenNode.startupMacro = cleanStartupMacro;
+            syncedExistingAslNode = true;
+          }
           if (chosenNode.rxChannel === 'usrp') {
             if (input.usrpTxPort !== undefined || input.usrpRxPort !== undefined) {
               if (
@@ -9365,12 +9436,13 @@ async function startServer() {
             }
           }
         } else {
-          // Auto-provision an available private USRP node in 1001-1899
-          const suggested = suggestNextPrivateAslNode(state.allstar, state.bridges, 1001, 1899);
+          // Auto-provision an available private USRP node in 1001-1999
+          const suggested = suggestNextPrivateAslNode(state.allstar, state.bridges, 1001, 1999);
           resolvedAslNodeNumber = suggested;
+          const cleanStartupMacro = resolveStartupMacroForNode(suggested);
           createdPrivateAslNode = {
             id: `asl-node-${suggested}-${Date.now().toString(36)}`,
-            label: `${typeof input.name === 'string' && input.name.trim() ? input.name.trim().slice(0, 36) : 'Analog_Bridge'} (USRP)`,
+            label: `${cleanInputName ? cleanInputName.slice(0, 36) : 'Analog_Bridge'} (USRP)`,
             nodeNumber: suggested,
             nodePassword: '',
             registrationServer: 'register.allstarlink.org',
@@ -9386,7 +9458,7 @@ async function startServer() {
             txTimeoutSec: 180,
             statpostEnabled: false,
             statpostUrl: 'http://stats.allstarlink.org/uhandler',
-            startupMacro: '',
+            startupMacro: cleanStartupMacro,
             managedByBridgeId: id,
           };
         }
@@ -9460,7 +9532,7 @@ async function startServer() {
     const newBridge: BridgeConfig = {
       id,
       instanceSlug: uniqueSlug,
-      name: typeof input.name === 'string' && input.name.trim() ? input.name.trim().slice(0, 64) : 'New Digital Bridge',
+      name: cleanInputName || `${mode} Bridge ${resolvedAslNodeNumber || uniqueSlug}`,
       enabled: input.enabled ?? true,
       mode,
       endpointType: input.endpointType ?? 'AllStar USRP',
@@ -9589,6 +9661,19 @@ async function startServer() {
           nodeNumber: newBridge.aslNodeNumber,
           forceRestart: Boolean(createdPrivateAslNode || syncedExistingAslNode || iaxPortUpdated),
         });
+        if (connectToAslNode && newBridge.aslNodeNumber && connectToAslNode !== newBridge.aslNodeNumber) {
+          const linkRes = await linkAslNodesWithRetry(
+            newBridge.aslNodeNumber,
+            connectToAslNode,
+            3,
+            connectIlinkCode
+          );
+          if (!linkRes.linked && linkRes.error) {
+            provision.warnings.push(
+              `ASL node ${newBridge.aslNodeNumber} → ${connectToAslNode} link queued via startup_macro (${linkRes.error})`
+            );
+          }
+        }
       }
       if (provision.isLive) {
         scheduleBridgeAutoTune(newBridge, startTs);
@@ -9601,8 +9686,14 @@ async function startServer() {
       getAnalogBridgeUnitName(newBridge),
       provision.warnings.length > 0 ? 'WARN' : 'INFO',
       `Added bridge "${newBridge.name}" in ${getBridgeInstanceDir(uniqueSlug)}/ — wrote ${provision.writtenFiles.length} file(s)${
-        createdPrivateAslNode ? ` + private ASL node ${createdPrivateAslNode.nodeNumber}` : ''
-      }${startedUnits.length > 0 ? ` · started ${startedUnits.join(', ')}` : ''}`
+        createdPrivateAslNode
+          ? ` + private ASL node ${createdPrivateAslNode.nodeNumber}`
+          : syncedExistingAslNode
+          ? ` + paired ASL node ${newBridge.aslNodeNumber}`
+          : ''
+      }${connectToAslNode ? ` → target ASL ${connectToAslNode} (${connectDtmfPrefix}${connectToAslNode})` : ''}${
+        startedUnits.length > 0 ? ` · started ${startedUnits.join(', ')}` : ''
+      }`
     );
     persistState();
     res.setHeader('X-DVSwitch-Written-Files', String(provision.writtenFiles.length));
@@ -10054,10 +10145,16 @@ async function startServer() {
         ? patch.usrpHost
         : existing.usrpHost;
 
+    const sanitizedName =
+      typeof patch.name === 'string'
+        ? patch.name.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 64)
+        : existing.name;
+
     const updated: BridgeConfig = {
       ...existing,
       ...patch,
       id: existing.id,
+      name: sanitizedName || existing.name || `Analog_Bridge-${oldSlug}`,
       aslTargetMode: resolvedTargetMode,
       usrpHost: resolvedUsrpHost,
       instanceSlug:
@@ -10266,6 +10363,39 @@ async function startServer() {
       !nonAudioServiceConfigChanged &&
       audioGainConfigChanged;
 
+    const displayNameOnlyChange =
+      updated.enabled &&
+      existing.enabled &&
+      !aslConfigNeedsReload &&
+      !nonAudioServiceConfigChanged &&
+      !audioGainConfigChanged &&
+      updated.name !== existing.name;
+
+    if (displayNameOnlyChange) {
+      // Keep paired managed private ASL node label in sync on display-name rename (zero-downtime)
+      const aslNodes = getAllStarNodes(state.allstar);
+      const managedIdx = aslNodes.findIndex((n) => n.managedByBridgeId === existing.id);
+      if (managedIdx !== -1) {
+        const nextNodes = [...aslNodes];
+        nextNodes[managedIdx] = {
+          ...nextNodes[managedIdx],
+          label: `${updated.name.slice(0, 36)} (USRP)`,
+        };
+        state.allstar = {
+          ...state.allstar,
+          nodes: nextNodes,
+        };
+      }
+      appendLog(
+        getAnalogBridgeUnitName(updated),
+        'INFO',
+        `Renamed Analog_Bridge-${newSlug} display name to "${updated.name}" (no service restart required)`
+      );
+      persistState();
+      res.json(updated);
+      return;
+    }
+
     if (!audioGainOnlyChange && (aslNodePortsSynced || isLocalAslBridge(updated))) {
       try {
         await deployAllStarConfigurations(false);
@@ -10287,8 +10417,7 @@ async function startServer() {
     // Stop all services when an instance is disabled; apply live gain via dvswitch.sh or reload services
     const serviceConfigChanged =
       nonAudioServiceConfigChanged ||
-      audioGainConfigChanged ||
-      updated.mode === 'STFU';
+      audioGainConfigChanged;
 
     if (!updated.enabled) {
       if (isLocalAslBridge(updated) && updated.aslNodeNumber?.trim()) {

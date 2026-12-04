@@ -8,6 +8,7 @@ import {
   FolderOpen,
   Globe,
   Link2,
+  Pencil,
   Plus,
   Power,
   PowerOff,
@@ -38,6 +39,7 @@ import {
   getAnalogBridgeFileName,
   getAnalogBridgeUnitName,
   getAslNodeFileName,
+  getBridgeDisplayName,
   getBridgeInstanceDir,
   getBridgeInstanceLogDir,
   getBridgeInstanceSlug,
@@ -130,8 +132,10 @@ const STFU_BM_SERVERS: BrandMeisterServerOption[] = [
 export type AddBridgePayload = Partial<BridgeConfig> & {
   aslNodeSetup?: {
     nodeNumber?: string;
+    useTemporaryNode?: boolean;
+    connectToAslNode?: string;
+    connectMode?: 'permanent' | 'transceive' | 'monitor';
     startupMacro?: string;
-    iaxPort?: number;
   };
 };
 
@@ -182,7 +186,22 @@ const TLV_AUDIO_MODES: AnalogAudioMode[] = [
   'AUDIO_BPF',
 ];
 
-const AMBE_MODES = ['DMR', 'STFU', 'DMR_IPSC', 'YSFN', 'YSFW', 'DSTAR', 'P25', 'NXDN'];
+function getAllowedAmbeModes(mode: DigitalMode): string[] {
+  switch (mode) {
+    case 'DMR':
+      return ['DMR', 'DMR_IPSC'];
+    case 'STFU':
+      return ['STFU'];
+    case 'YSF':
+      return ['YSFN', 'YSFW'];
+    case 'P25':
+      return ['P25'];
+    case 'NXDN':
+      return ['NXDN'];
+    case 'DSTAR':
+      return ['DSTAR'];
+  }
+}
 
 const MODE_PORT_DEFAULTS: Record<DigitalMode, { tlvBase: number; masterPort: number; tg: string; label: string }> = {
   DMR: { tlvBase: 31100, masterPort: 62031, tg: '3100', label: 'USA Nationwide' },
@@ -219,7 +238,6 @@ export function AnalogBridgeView({
   onStopDisabledInstances,
   onDeployConfigs,
   onCrossModeCreated,
-  onNavigateToAddAslNode,
 }: AnalogBridgeViewProps) {
   const selectedBridge =
     bridges.find((b) => b.id === selectedBridgeId) ?? bridges[0];
@@ -231,8 +249,11 @@ export function AnalogBridgeView({
   );
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [createNodeNumber, setCreateNodeNumber] = useState('');
-  const [createStartupMacro, setCreateStartupMacro] = useState('');
-  const [createIaxPort, setCreateIaxPort] = useState<number>(allstar.iaxPort || 4569);
+  const [createConnectTargetMode, setCreateConnectTargetMode] = useState('');
+  const [createConnectCustomNode, setCreateConnectCustomNode] = useState('');
+  const [createConnectLinkMode, setCreateConnectLinkMode] = useState<
+    'permanent' | 'transceive' | 'monitor'
+  >('permanent');
   const [createName, setCreateName] = useState('');
   const [createNameTouched, setCreateNameTouched] = useState(false);
   const [createSlug, setCreateSlug] = useState('');
@@ -247,6 +268,9 @@ export function AnalogBridgeView({
   const [createRemoteHost, setCreateRemoteHost] = useState('192.168.1.50');
   const [createError, setCreateError] = useState<string | null>(null);
   const [creatingBridge, setCreatingBridge] = useState(false);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [renamingSaving, setRenamingSaving] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [deployReport, setDeployReport] = useState<DeployConfigResult | null>(null);
@@ -470,24 +494,41 @@ export function AnalogBridgeView({
 
   const localAslNodes = useMemo(() => getAllStarNodes(allstar), [allstar]);
 
-  const assignedLocalNodeNums = useMemo(
+  const bridgeUsedNodeNumbers = useMemo(
     () =>
       new Set(
         bridges
-          .filter((b) => isLocalAslBridge(b))
           .map((b) => (b.aslNodeNumber ?? '').replace(/\D/g, '').trim())
           .filter((num) => num !== '' && Number(num) > 0)
       ),
     [bridges]
   );
 
-  const freeLocalAslNodes = useMemo(
+  // Existing unassigned temporary/private ASL nodes (1001-1999, e.g. default node 1999)
+  const unassignedTemporaryAslNodes = useMemo(
     () =>
       localAslNodes.filter((n) => {
         const clean = n.nodeNumber.replace(/\D/g, '').trim();
-        return clean !== '' && Number(clean) > 0 && !assignedLocalNodeNums.has(clean);
+        const val = Number(clean);
+        return (
+          clean !== '' &&
+          Number.isInteger(val) &&
+          val >= 1001 &&
+          val <= 1999 &&
+          !bridgeUsedNodeNumbers.has(clean)
+        );
       }),
-    [localAslNodes, assignedLocalNodeNums]
+    [localAslNodes, bridgeUsedNodeNumbers]
+  );
+
+  const remoteAslNodeNumbers = useMemo(
+    () =>
+      new Set(
+        (allstar.remoteNodes ?? [])
+          .map((r) => r.nodeNumber.replace(/\D/g, '').trim())
+          .filter(Boolean)
+      ),
+    [allstar.remoteNodes]
   );
 
   const matchedLocalAslNode = useMemo<AllStarNodeConfig | undefined>(() => {
@@ -671,30 +712,35 @@ export function AnalogBridgeView({
     }
   };
 
-  const allUsedNodeNumbers = useMemo(() => {
-    const used = new Set<string>();
-    for (const n of getAllStarNodes(allstar)) {
-      const clean = n.nodeNumber.replace(/\D/g, '').trim();
-      if (clean) used.add(clean);
-    }
-    for (const b of bridges) {
-      const clean = (b.aslNodeNumber ?? '').replace(/\D/g, '').trim();
-      if (clean) used.add(clean);
-    }
-    for (const r of allstar.remoteNodes ?? []) {
-      const clean = r.nodeNumber.replace(/\D/g, '').trim();
-      if (clean) used.add(clean);
-    }
-    return used;
-  }, [allstar, bridges]);
+  const handleStartRename = (bridge: BridgeConfig) => {
+    setRenamingId(bridge.id);
+    setRenameValue(getBridgeDisplayName(bridge));
+  };
 
-  const firstPublicAslNode = useMemo(() => {
-    const pub = getAllStarNodes(allstar).find((n) => {
-      const num = Number(n.nodeNumber.replace(/\D/g, ''));
-      return Number.isInteger(num) && num >= 2000;
-    });
-    return pub?.nodeNumber.replace(/\D/g, '').trim() || '';
-  }, [allstar]);
+  const handleCancelRename = () => {
+    setRenamingId(null);
+    setRenameValue('');
+  };
+
+  const handleCommitRename = async (bridge: BridgeConfig) => {
+    const trimmed = renameValue.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 64);
+    if (!trimmed) {
+      handleCancelRename();
+      return;
+    }
+    if (trimmed === bridge.name) {
+      handleCancelRename();
+      return;
+    }
+    setRenamingSaving(true);
+    try {
+      await onUpdateBridge(bridge.id, { name: trimmed });
+      setRenamingId(null);
+      setRenameValue('');
+    } finally {
+      setRenamingSaving(false);
+    }
+  };
 
   const getDefaultMasterForMode = (mode: DigitalMode) => {
     const defaults = MODE_PORT_DEFAULTS[mode];
@@ -720,14 +766,21 @@ export function AnalogBridgeView({
   };
 
   const openCreateModal = () => {
-    const suggestedNode = suggestNextPrivateAslNode(allstar, bridges, 1001, 1899);
+    // Prefer an existing unassigned temporary ASL node (e.g. 1999) if available, otherwise suggest next free 1001-1999
+    const existingTempNode =
+      unassignedTemporaryAslNodes.find((n) => n.nodeNumber.trim() === '1999')?.nodeNumber.trim() ??
+      unassignedTemporaryAslNodes[0]?.nodeNumber.trim() ??
+      '';
+    const suggestedNode =
+      existingTempNode || suggestNextPrivateAslNode(allstar, bridges, 1001, 1999);
     const defaults = MODE_PORT_DEFAULTS[newInstanceMode];
     const masterDefaults = getDefaultMasterForMode(newInstanceMode);
     const defaultName = `${newInstanceMode} Bridge ${suggestedNode}`;
     const defaultSlug = `${newInstanceMode.toLowerCase()}_${suggestedNode}`;
     setCreateNodeNumber(suggestedNode);
-    setCreateStartupMacro('');
-    setCreateIaxPort(allstar.iaxPort || 4569);
+    setCreateConnectTargetMode('');
+    setCreateConnectCustomNode('');
+    setCreateConnectLinkMode('permanent');
     setCreateName(defaultName);
     setCreateNameTouched(false);
     setCreateSlug(defaultSlug);
@@ -854,15 +907,17 @@ export function AnalogBridgeView({
     const nodeNumInt = Number(cleanNode);
 
     if (isLocal) {
-      if (!cleanNode || !Number.isInteger(nodeNumInt) || nodeNumInt < 1001 || nodeNumInt > 1899) {
+      if (!cleanNode || !Number.isInteger(nodeNumInt) || nodeNumInt < 1001 || nodeNumInt > 1999) {
         setCreateError(
-          'Private USRP ASL node number must be between 1001 and 1899 to prevent conflicts with other ASL nodes on your network.'
+          'Temporary / private USRP ASL node number must be between 1001 and 1999 (including temporary node 1999).'
         );
         return;
       }
-      if (allUsedNodeNumbers.has(cleanNode)) {
-        const nextAvail = suggestNextPrivateAslNode(allstar, bridges, 1001, 1899);
-        setCreateError(`ASL node ${cleanNode} is already in use. Suggested available node: ${nextAvail}.`);
+      if (bridgeUsedNodeNumbers.has(cleanNode) || remoteAslNodeNumbers.has(cleanNode)) {
+        const nextAvail = suggestNextPrivateAslNode(allstar, bridges, 1001, 1999);
+        setCreateError(
+          `ASL node ${cleanNode} is already assigned to another bridge or remote node. Suggested available node: ${nextAvail}.`
+        );
         return;
       }
     } else if (!cleanNode) {
@@ -870,10 +925,30 @@ export function AnalogBridgeView({
       return;
     }
 
-    if (!Number.isInteger(createIaxPort) || createIaxPort < 1024 || createIaxPort > 65535) {
-      setCreateError('IAX2 port must be between 1024 and 65535.');
+    const resolvedConnectTarget = isLocal
+      ? (createConnectTargetMode === '__custom__'
+          ? createConnectCustomNode
+          : createConnectTargetMode
+        )
+          .replace(/\D/g, '')
+          .slice(0, 7)
+      : '';
+
+    if (isLocal && createConnectTargetMode === '__custom__' && !resolvedConnectTarget) {
+      setCreateError('Enter a target ASL node number to connect to, or select "None (Standalone)".');
       return;
     }
+    if (isLocal && resolvedConnectTarget && resolvedConnectTarget === cleanNode) {
+      setCreateError('Target ASL node to connect to cannot be the same as this bridge\'s own USRP node.');
+      return;
+    }
+
+    const connectPrefix =
+      createConnectLinkMode === 'monitor'
+        ? '*2'
+        : createConnectLinkMode === 'transceive'
+        ? '*3'
+        : '*73';
 
     const customName = createName.trim() || `${newInstanceMode} Bridge ${cleanNode}`;
     const existingSlugs = new Set(bridges.map((b) => getBridgeInstanceSlug(b)));
@@ -937,8 +1012,14 @@ export function AnalogBridgeView({
           ? {
               aslNodeSetup: {
                 nodeNumber: cleanNode,
-                startupMacro: createStartupMacro.trim(),
-                iaxPort: createIaxPort,
+                useTemporaryNode: true,
+                ...(resolvedConnectTarget
+                  ? {
+                      connectToAslNode: resolvedConnectTarget,
+                      connectMode: createConnectLinkMode,
+                      startupMacro: `${connectPrefix}${resolvedConnectTarget}`,
+                    }
+                  : {}),
               },
             }
           : {}),
@@ -963,8 +1044,39 @@ export function AnalogBridgeView({
   const renderCreateModal = () => {
     if (!showCreateModal) return null;
     const isLocal = newInstanceTarget === 'local';
-    const suggestedAvail = suggestNextPrivateAslNode(allstar, bridges, 1001, 1899);
-    const macroRefNode = firstPublicAslNode || '2000';
+    const suggestedAvail = suggestNextPrivateAslNode(allstar, bridges, 1001, 1999);
+    const existingTempNode =
+      unassignedTemporaryAslNodes.find((n) => n.nodeNumber.trim() === '1999') ??
+      unassignedTemporaryAslNodes[0];
+    const cleanCreateNode = createNodeNumber.replace(/\D/g, '').trim();
+    const isReusingExistingTempNode = Boolean(
+      isLocal &&
+        cleanCreateNode &&
+        unassignedTemporaryAslNodes.some((n) => n.nodeNumber.trim() === cleanCreateNode)
+    );
+    const localPublicTargets = localAslNodes.filter((n) => {
+      const clean = n.nodeNumber.replace(/\D/g, '').trim();
+      return clean !== '' && Number(clean) >= 2000 && clean !== cleanCreateNode;
+    });
+    const localPrivateTargets = localAslNodes.filter((n) => {
+      const clean = n.nodeNumber.replace(/\D/g, '').trim();
+      const val = Number(clean);
+      return clean !== '' && val > 0 && val < 2000 && clean !== cleanCreateNode;
+    });
+    const remoteTargets = (allstar.remoteNodes ?? []).filter(
+      (r) => r.enabled && r.nodeNumber.replace(/\D/g, '').trim() !== '' && r.nodeNumber.replace(/\D/g, '').trim() !== cleanCreateNode
+    );
+    const previewConnectTarget = (
+      createConnectTargetMode === '__custom__' ? createConnectCustomNode : createConnectTargetMode
+    )
+      .replace(/\D/g, '')
+      .slice(0, 7);
+    const previewConnectPrefix =
+      createConnectLinkMode === 'monitor'
+        ? '*2'
+        : createConnectLinkMode === 'transceive'
+        ? '*3'
+        : '*73';
 
     return (
       <div
@@ -981,7 +1093,7 @@ export function AnalogBridgeView({
                 Add New Analog_Bridge Instance
               </h3>
               <p className="text-xs text-[#94A3B8] mt-0.5">
-                Step 1: Configure the USRP ASL Node (1001–1899) · Step 2: Name &amp; Digital Mode
+                Step 1: Temporary / Private USRP ASL Node (1001–1999) &amp; Optional Target ASL Link · Step 2: Name &amp; Digital Mode
               </p>
             </div>
             <button
@@ -1002,7 +1114,7 @@ export function AnalogBridgeView({
               </div>
             )}
 
-            {/* Step 1: USRP ASL Node Setup */}
+            {/* Step 1: USRP ASL Node Setup & Optional Target ASL Connection */}
             <div className="rounded-lg border border-[#1E2734] bg-[#0B0F14] p-4 space-y-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E2734] pb-2.5">
                 <div className="flex items-center gap-2">
@@ -1021,7 +1133,7 @@ export function AnalogBridgeView({
                         : 'border-[#222B38] bg-[#11161D] text-[#94A3B8]'
                     }`}
                   >
-                    Local ASL3 (Private 1001–1899)
+                    Local ASL3 (1001–1999)
                   </button>
                   <button
                     type="button"
@@ -1039,23 +1151,46 @@ export function AnalogBridgeView({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <label className="text-xs text-[#94A3B8]">
-                      {isLocal ? 'Private USRP ASL Node # (1001–1899)' : 'Remote ASL Node #'}
+                      {isLocal ? 'Temporary / Private USRP ASL Node #' : 'Remote ASL Node #'}
                     </label>
                     {isLocal && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCreateNodeNumber(suggestedAvail);
-                          if (!createSlugTouched) {
-                            setCreateSlug(`${newInstanceMode.toLowerCase()}_${suggestedAvail}`);
-                          }
-                        }}
-                        className="text-[11px] font-mono text-[#38BDF8] hover:underline cursor-pointer"
-                      >
-                        Use suggested ({suggestedAvail})
-                      </button>
+                      <div className="flex items-center gap-2">
+                        {existingTempNode && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const num = existingTempNode.nodeNumber.trim();
+                              setCreateNodeNumber(num);
+                              if (!createSlugTouched) {
+                                setCreateSlug(`${newInstanceMode.toLowerCase()}_${num}`);
+                              }
+                              if (!createNameTouched) {
+                                setCreateName(`${newInstanceMode} Bridge ${num}`);
+                              }
+                            }}
+                            className="text-[11px] font-mono text-[#22C55E] hover:underline cursor-pointer"
+                          >
+                            Use temp ({existingTempNode.nodeNumber.trim()})
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCreateNodeNumber(suggestedAvail);
+                            if (!createSlugTouched) {
+                              setCreateSlug(`${newInstanceMode.toLowerCase()}_${suggestedAvail}`);
+                            }
+                            if (!createNameTouched) {
+                              setCreateName(`${newInstanceMode} Bridge ${suggestedAvail}`);
+                            }
+                          }}
+                          className="text-[11px] font-mono text-[#38BDF8] hover:underline cursor-pointer"
+                        >
+                          Next free ({suggestedAvail})
+                        </button>
+                      </div>
                     )}
                   </div>
                   <input
@@ -1067,13 +1202,18 @@ export function AnalogBridgeView({
                       if (!createSlugTouched && val) {
                         setCreateSlug(`${newInstanceMode.toLowerCase()}_${val}`);
                       }
+                      if (!createNameTouched && val) {
+                        setCreateName(`${newInstanceMode} Bridge ${val}`);
+                      }
                     }}
-                    placeholder={suggestedAvail}
+                    placeholder={existingTempNode?.nodeNumber.trim() || suggestedAvail}
                     className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
                   />
                   {isLocal && (
                     <p className="mt-1 text-[11px] text-[#64748B]">
-                      Restricted to 1001–1899 to prevent conflicts with other ASL nodes on your local network.
+                      {isReusingExistingTempNode
+                        ? `Reusing existing unassigned temporary ASL node ${cleanCreateNode} (USRP ports will be synced automatically).`
+                        : 'Accepts private/temporary nodes 1001–1999 (including 1999). New nodes are created automatically with registration & statpost disabled.'}
                     </p>
                   )}
                 </div>
@@ -1081,18 +1221,59 @@ export function AnalogBridgeView({
                 {isLocal ? (
                   <div>
                     <label className="block text-xs text-[#94A3B8]">
-                      Custom IAX2 Port (Asterisk iax.conf)
+                      Connect to Target ASL Node <span className="text-[#64748B]">(Optional)</span>
                     </label>
-                    <input
-                      type="number"
-                      min={1024}
-                      max={65535}
-                      value={createIaxPort}
-                      onChange={(e) => setCreateIaxPort(Number(e.target.value) || 4569)}
-                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                    />
+                    <select
+                      value={createConnectTargetMode}
+                      onChange={(e) => {
+                        setCreateConnectTargetMode(e.target.value);
+                        if (e.target.value !== '__custom__') {
+                          setCreateConnectCustomNode('');
+                        }
+                      }}
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    >
+                      <option value="">None (Standalone — do not auto-connect)</option>
+                      {localPublicTargets.length > 0 && (
+                        <optgroup label="Local Public ASL3 Nodes (2000+)">
+                          {localPublicTargets.map((n) => {
+                            const num = n.nodeNumber.replace(/\D/g, '').trim();
+                            return (
+                              <option key={`pub-${n.id}`} value={num}>
+                                {num} — {n.label?.trim() || 'Public Node'}
+                              </option>
+                            );
+                          })}
+                        </optgroup>
+                      )}
+                      {localPrivateTargets.length > 0 && (
+                        <optgroup label="Local Private ASL3 Nodes (0001–1999)">
+                          {localPrivateTargets.map((n) => {
+                            const num = n.nodeNumber.replace(/\D/g, '').trim();
+                            return (
+                              <option key={`priv-${n.id}`} value={num}>
+                                {num} — {n.label?.trim() || 'Private Node'}
+                              </option>
+                            );
+                          })}
+                        </optgroup>
+                      )}
+                      {remoteTargets.length > 0 && (
+                        <optgroup label="Remote / LAN Nodes (nodes.conf)">
+                          {remoteTargets.map((r) => {
+                            const num = r.nodeNumber.replace(/\D/g, '').trim();
+                            return (
+                              <option key={`rem-${r.id}`} value={num}>
+                                {num} — {r.comment?.trim() || r.host}
+                              </option>
+                            );
+                          })}
+                        </optgroup>
+                      )}
+                      <option value="__custom__">Enter Custom ASL Node #...</option>
+                    </select>
                     <p className="mt-1 text-[11px] text-[#64748B]">
-                      Default 4569; change if running multiple ASL hosts behind the same router.
+                      Optionally auto-link this bridge&apos;s USRP node to an ASL node on startup &amp; immediately after creation.
                     </p>
                   </div>
                 ) : (
@@ -1109,61 +1290,68 @@ export function AnalogBridgeView({
                 )}
               </div>
 
-              {isLocal && (
-                <>
-                  <div>
-                    <label className="block text-xs text-[#94A3B8]">
-                      <span className="font-mono text-[#CBD5E1]">startup_macro =</span> (optional auto-connect on boot)
-                    </label>
-                    <input
-                      type="text"
-                      value={createStartupMacro}
-                      onChange={(e) => setCreateStartupMacro(e.target.value)}
-                      placeholder={`e.g. *73${macroRefNode} or *3${macroRefNode}`}
-                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder:text-[#64748B] focus:border-[#38BDF8] focus:outline-none"
-                    />
-                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11px] text-[#64748B]">Suggested:</span>
-                      <button
-                        type="button"
-                        onClick={() => setCreateStartupMacro(`*73${macroRefNode}`)}
-                        className="px-2 py-0.5 rounded bg-[#181F29] hover:bg-[#222B38] border border-[#2D3848] font-mono text-[11px] text-[#38BDF8] cursor-pointer"
-                      >
-                        *73{macroRefNode} (Permanent Connect)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setCreateStartupMacro(`*3${macroRefNode}`)}
-                        className="px-2 py-0.5 rounded bg-[#181F29] hover:bg-[#222B38] border border-[#2D3848] font-mono text-[11px] text-[#CBD5E1] cursor-pointer"
-                      >
-                        *3{macroRefNode} (Connect)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setCreateStartupMacro(`*2${macroRefNode}`)}
-                        className="px-2 py-0.5 rounded bg-[#181F29] hover:bg-[#222B38] border border-[#2D3848] font-mono text-[11px] text-[#CBD5E1] cursor-pointer"
-                      >
-                        *2{macroRefNode} (Monitor)
-                      </button>
-                      {createStartupMacro && (
-                        <button
-                          type="button"
-                          onClick={() => setCreateStartupMacro('')}
-                          className="px-2 py-0.5 rounded bg-[#11161D] border border-[#222B38] text-[11px] text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
-                        >
-                          Clear
-                        </button>
-                      )}
+              {isLocal && createConnectTargetMode !== '' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-md border border-[#1E2734] bg-[#11161D] p-3">
+                  {createConnectTargetMode === '__custom__' && (
+                    <div>
+                      <label className="block text-[11px] text-[#94A3B8]">
+                        Custom Target ASL Node #
+                      </label>
+                      <input
+                        type="text"
+                        value={createConnectCustomNode}
+                        onChange={(e) =>
+                          setCreateConnectCustomNode(e.target.value.replace(/\D/g, '').slice(0, 7))
+                        }
+                        placeholder="e.g. 20801 or 54321"
+                        className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                      />
                     </div>
+                  )}
+                  <div className={createConnectTargetMode === '__custom__' ? '' : 'sm:col-span-2'}>
+                    <label className="block text-[11px] text-[#94A3B8]">
+                      ASL Link Mode
+                    </label>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          { id: 'permanent', label: '*73 Permanent Transceive' },
+                          { id: 'transceive', label: '*3 Transceive' },
+                          { id: 'monitor', label: '*2 Monitor Only' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setCreateConnectLinkMode(opt.id)}
+                          className={`rounded border px-2.5 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
+                            createConnectLinkMode === opt.id
+                              ? 'border-[#38BDF8] bg-[#17202D] text-[#38BDF8]'
+                              : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8] hover:text-[#EEF2F6]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    {previewConnectTarget && (
+                      <p className="mt-1.5 font-mono text-[11px] text-[#22C55E]">
+                        Sets startup_macro = {previewConnectPrefix}
+                        {previewConnectTarget} and links Node {cleanCreateNode || suggestedAvail} → Node{' '}
+                        {previewConnectTarget} automatically.
+                      </p>
+                    )}
                   </div>
+                </div>
+              )}
 
-                  <div className="flex items-start gap-2 rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2 text-[11px] text-[#94A3B8]">
-                    <Shield className="h-3.5 w-3.5 shrink-0 text-[#22C55E] mt-0.5" />
-                    <span>
-                      Private nodes (<span className="font-mono text-[#CBD5E1]">1001–1899</span>) automatically disable ASL HTTP registration and status reporting (<span className="font-mono text-[#CBD5E1]">statpost</span>). Disabling this bridge disconnects all linked ASL nodes; deleting it removes this private ASL node automatically.
-                    </span>
-                  </div>
-                </>
+              {isLocal && (
+                <div className="flex items-start gap-2 rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2 text-[11px] text-[#94A3B8]">
+                  <Shield className="h-3.5 w-3.5 shrink-0 text-[#22C55E] mt-0.5" />
+                  <span>
+                    Private &amp; temporary nodes (<span className="font-mono text-[#CBD5E1]">1001–1999</span>) keep ASL HTTP registration and <span className="font-mono text-[#CBD5E1]">statpost</span> disabled. Disabling this bridge disconnects linked ASL nodes; deleting a bridge removes any auto-created private node automatically.
+                  </span>
+                </div>
               )}
             </div>
 
@@ -1178,15 +1366,16 @@ export function AnalogBridgeView({
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="sm:col-span-2">
-                  <label className="block text-xs text-[#94A3B8]">Custom Analog_Bridge Name</label>
+                  <label className="block text-xs text-[#94A3B8]">Custom Display Name</label>
                   <input
                     type="text"
+                    maxLength={64}
                     value={createName}
                     onChange={(e) => {
                       setCreateNameTouched(true);
                       setCreateName(e.target.value);
                     }}
-                    placeholder="e.g. BrandMeister Worldwide"
+                    placeholder="e.g. YSF to P25 or BrandMeister Worldwide"
                     className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                   />
                 </div>
@@ -2429,38 +2618,94 @@ export function AnalogBridgeView({
               {bridges.map((bridge) => {
                 const isSelected = bridge.id === effectiveDraft.id;
                 const slug = getBridgeInstanceSlug(bridge);
+                const displayName = getBridgeDisplayName(bridge);
                 const fileName = getAnalogBridgeFileName(bridge);
                 const unitName = getAnalogBridgeUnitName(bridge);
                 const bridgeLocal = isLocalAslBridge(bridge);
                 const isToggling = togglingId === bridge.id;
+                const isRenaming = renamingId === bridge.id;
                 return (
                   <tr
                     key={bridge.id}
-                    onClick={() => onSelectBridge(bridge.id)}
+                    onClick={() => !isRenaming && onSelectBridge(bridge.id)}
                     className={`cursor-pointer transition-colors ${
                       isSelected ? 'bg-[#17202D]' : 'hover:bg-[#141B25]'
                     } ${!bridge.enabled ? 'opacity-70' : ''}`}
                   >
                     <td className="px-5 py-2.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-semibold text-[#EEF2F6]">
-                          {bridge.name || `Analog_Bridge-${slug}`}
-                        </span>
-                        {(bridge.crossModeGroupId || bridge.endpointType === 'Cross-Mode Bridge') && (
-                          <span className="inline-flex items-center gap-1 rounded border border-[#38BDF8]/30 bg-[#0F2436] px-1.5 py-0.5 font-mono text-[10px] text-[#7DD3FC]">
-                            <Link2 className="h-2.5 w-2.5" />
-                            <span>
-                              {bridge.crossModeLinkType === 'direct-usrp'
-                                ? 'Cross-Mode · Direct USRP'
-                                : bridge.crossModeHubNode
-                                ? `Cross-Mode · Hub ${bridge.crossModeHubNode}`
-                                : 'Cross-Mode'}
+                      {isRenaming ? (
+                        <div
+                          className="flex items-center gap-1.5"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <input
+                            type="text"
+                            autoFocus
+                            maxLength={64}
+                            value={renameValue}
+                            onChange={(e) => setRenameValue(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void handleCommitRename(bridge);
+                              } else if (e.key === 'Escape') {
+                                handleCancelRename();
+                              }
+                            }}
+                            placeholder="e.g. YSF to P25"
+                            className="w-56 rounded border border-[#38BDF8] bg-[#0B0F14] px-2 py-1 text-xs font-medium text-[#EEF2F6] focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={renamingSaving}
+                            onClick={() => void handleCommitRename(bridge)}
+                            title="Save display name"
+                            className="inline-flex items-center gap-1 rounded border border-[#22C55E]/50 bg-[#0D2118] px-2 py-1 text-[11px] font-medium text-[#86EFAC] hover:border-[#22C55E] disabled:opacity-50 cursor-pointer"
+                          >
+                            <Check className="h-3 w-3" />
+                            <span>{renamingSaving ? 'Saving...' : 'Save'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={renamingSaving}
+                            onClick={handleCancelRename}
+                            title="Cancel rename"
+                            className="rounded border border-[#222B38] bg-[#0B0F14] p-1 text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-[#EEF2F6]">{displayName}</span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleStartRename(bridge);
+                            }}
+                            title={`Rename "${displayName}"`}
+                            aria-label={`Rename ${displayName}`}
+                            className="rounded p-0.5 text-[#64748B] hover:bg-[#1E2734] hover:text-[#38BDF8] cursor-pointer"
+                          >
+                            <Pencil className="h-3 w-3" />
+                          </button>
+                          {(bridge.crossModeGroupId || bridge.endpointType === 'Cross-Mode Bridge') && (
+                            <span className="inline-flex items-center gap-1 rounded border border-[#38BDF8]/30 bg-[#0F2436] px-1.5 py-0.5 font-mono text-[10px] text-[#7DD3FC]">
+                              <Link2 className="h-2.5 w-2.5" />
+                              <span>
+                                {bridge.crossModeLinkType === 'direct-usrp'
+                                  ? 'Cross-Mode · Direct USRP'
+                                  : bridge.crossModeHubNode
+                                  ? `Cross-Mode · Hub ${bridge.crossModeHubNode}`
+                                  : 'Cross-Mode'}
+                              </span>
                             </span>
-                          </span>
-                        )}
-                      </div>
+                          )}
+                        </div>
+                      )}
                       <div className="font-mono text-[11px] text-[#64748B]">
-                        {getBridgeInstanceDir(slug)}/{fileName} · {unitName}
+                        Analog_Bridge-{slug} · {getBridgeInstanceDir(slug)}/{fileName} · {unitName}
                         {bridge.crossModeGroupName ? ` · ${bridge.crossModeGroupName}` : ''}
                       </div>
                     </td>
@@ -2505,12 +2750,21 @@ export function AnalogBridgeView({
                       <div className="inline-flex items-center gap-1.5">
                         <button
                           type="button"
+                          onClick={() => handleStartRename(bridge)}
+                          title={`Rename ${displayName}`}
+                          aria-label={`Rename ${displayName}`}
+                          className="rounded border border-[#222B38] bg-[#0B0F14] p-1 text-[#94A3B8] hover:border-[#38BDF8] hover:text-[#38BDF8] cursor-pointer"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
                           disabled={isToggling}
                           onClick={() => void handleToggleEnabled(bridge)}
                           title={
                             bridge.enabled
-                              ? `Disable Analog_Bridge-${slug} and stop its services`
-                              : `Enable Analog_Bridge-${slug} and start its services`
+                              ? `Disable ${displayName} and stop its services`
+                              : `Enable ${displayName} and start its services`
                           }
                           className={`inline-flex items-center gap-1 rounded border px-2.5 py-1 text-[11px] font-medium disabled:opacity-50 cursor-pointer ${
                             bridge.enabled
@@ -2552,8 +2806,8 @@ export function AnalogBridgeView({
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteId(bridge.id)}
-                            aria-label={`Delete Analog_Bridge-${slug} and stop its service`}
-                            title={`Delete Analog_Bridge-${slug} and stop/remove its services`}
+                            aria-label={`Delete ${displayName} and stop its service`}
+                            title={`Delete ${displayName} and stop/remove its services`}
                             className="rounded border border-[#222B38] bg-[#0B0F14] p-1 text-[#94A3B8] hover:border-[#EF4444] hover:text-[#EF4444] cursor-pointer"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -2621,12 +2875,28 @@ export function AnalogBridgeView({
               <Globe className="h-4 w-4 text-[#38BDF8]" />
             )}
             <h3 className="text-sm font-semibold text-[#EEF2F6]">
-              {instanceFileName} · USRP Routing Topology
+              {getBridgeDisplayName(effectiveDraft)}{' '}
+              <span className="font-mono text-xs font-normal text-[#94A3B8]">
+                ({instanceFileName})
+              </span>{' '}
+              · USRP Routing Topology
             </h3>
           </div>
           <span className="font-mono text-xs tabular-nums">
-            <span className={isLocalTarget ? 'text-[#22C55E]' : 'text-[#38BDF8]'}>
-              {isLocalTarget ? 'Local AllStarLink 3 (asterisk.service)' : 'Remote AllStarLink Server'}
+            <span
+              className={
+                effectiveDraft.crossModeLinkType === 'direct-usrp'
+                  ? 'text-[#7DD3FC]'
+                  : isLocalTarget
+                  ? 'text-[#22C55E]'
+                  : 'text-[#38BDF8]'
+              }
+            >
+              {effectiveDraft.crossModeLinkType === 'direct-usrp'
+                ? 'Direct USRP Cross-Mode Loopback'
+                : isLocalTarget
+                ? 'Local AllStarLink 3 (asterisk.service)'
+                : 'Remote AllStarLink Server'}
             </span>
             <span className="mx-2 text-[#475569]">·</span>
             <span className="text-[#94A3B8]">{instanceUnitName}</span>
@@ -2637,7 +2907,7 @@ export function AnalogBridgeView({
           <div className="md:col-span-2">
             <div className="text-xs text-[#94A3B8]">Debian 13 Instance ({effectiveDraft.mode})</div>
             <div className="mt-1 font-mono text-xs font-semibold text-[#EEF2F6]">
-              {isLocalTarget
+              {isLocalTarget || effectiveDraft.crossModeLinkType === 'direct-usrp'
                 ? '127.0.0.1 (Local Loopback)'
                 : effectiveDraft.dvswitchPublicIp?.trim() || '<DEBIAN13_DVSWITCH_IP>'}
             </div>
@@ -2648,24 +2918,38 @@ export function AnalogBridgeView({
 
           <div className="md:col-span-3 flex flex-col items-center justify-center text-center font-mono text-[11px] tabular-nums">
             <div className="text-[#38BDF8]">
-              TX PCM → {isLocalTarget ? '127.0.0.1' : effectiveDraft.usrpHost}:{effectiveDraft.usrpTxPort}
+              TX PCM → {isLocalTarget || effectiveDraft.crossModeLinkType === 'direct-usrp' ? '127.0.0.1' : effectiveDraft.usrpHost}:{effectiveDraft.usrpTxPort}
             </div>
             <div className="my-1 text-[#475569]">USRP 8kHz Signed Linear PCM (UDP)</div>
             <div className="text-[#22C55E]">
-              ← RX PCM on :{effectiveDraft.usrpRxPort} from {isLocalTarget ? '127.0.0.1' : effectiveDraft.usrpHost}
+              ← RX PCM on :{effectiveDraft.usrpRxPort} from {isLocalTarget || effectiveDraft.crossModeLinkType === 'direct-usrp' ? '127.0.0.1' : effectiveDraft.usrpHost}
             </div>
           </div>
 
           <div className="md:col-span-2 md:text-right">
-            <div className="text-xs text-[#94A3B8]">
-              {isLocalTarget ? 'Local ASL3' : 'Remote AllStarLink'} (Node {effectiveDraft.aslNodeNumber?.trim() || '1999'})
-            </div>
-            <div className="mt-1 font-mono text-xs font-semibold text-[#EEF2F6]">
-              {isLocalTarget ? '127.0.0.1 · asterisk.service' : effectiveDraft.usrpHost}
-            </div>
-            <div className="mt-0.5 font-mono text-[11px] text-[#64748B] tabular-nums">
-              rxchannel = USRP/{isLocalTarget ? '127.0.0.1' : effectiveDraft.dvswitchPublicIp?.trim() || '<IP>'}:{effectiveDraft.usrpRxPort}:{effectiveDraft.usrpTxPort}
-            </div>
+            {effectiveDraft.crossModeLinkType === 'direct-usrp' ? (
+              <>
+                <div className="text-xs text-[#94A3B8]">Paired Cross-Mode Peer</div>
+                <div className="mt-1 font-mono text-xs font-semibold text-[#7DD3FC]">
+                  127.0.0.1 · Direct USRP
+                </div>
+                <div className="mt-0.5 font-mono text-[11px] text-[#64748B] tabular-nums">
+                  Peer TX {effectiveDraft.usrpRxPort} ↔ Peer RX {effectiveDraft.usrpTxPort}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="text-xs text-[#94A3B8]">
+                  {isLocalTarget ? 'Local ASL3' : 'Remote AllStarLink'} (Node {effectiveDraft.aslNodeNumber?.trim() || '1999'})
+                </div>
+                <div className="mt-1 font-mono text-xs font-semibold text-[#EEF2F6]">
+                  {isLocalTarget ? '127.0.0.1 · asterisk.service' : effectiveDraft.usrpHost}
+                </div>
+                <div className="mt-0.5 font-mono text-[11px] text-[#64748B] tabular-nums">
+                  rxchannel = USRP/{isLocalTarget ? '127.0.0.1' : effectiveDraft.dvswitchPublicIp?.trim() || '<IP>'}:{effectiveDraft.usrpRxPort}:{effectiveDraft.usrpTxPort}
+                </div>
+              </>
+            )}
           </div>
         </div>
       </section>
@@ -2768,87 +3052,95 @@ export function AnalogBridgeView({
               </div>
             )}
 
-            {/* Local vs Remote AllStarLink Target Selector */}
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <button
-                type="button"
-                onClick={() => handleSetTargetMode('local')}
-                className={`flex items-start gap-2.5 rounded-md border p-3 text-left transition-colors cursor-pointer ${
-                  isLocalTarget
-                    ? 'border-[#22C55E] bg-[#0D2118]/70'
-                    : 'border-[#222B38] bg-[#0B0F14] hover:border-[#334155]'
-                }`}
-              >
-                <Server
-                  className={`mt-0.5 h-4 w-4 shrink-0 ${
-                    isLocalTarget ? 'text-[#22C55E]' : 'text-[#64748B]'
-                  }`}
-                />
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-[#EEF2F6]">
-                    Local AllStarLink 3 Service
+            {/* Local vs Remote AllStarLink Target Selector (hidden for Direct USRP cross-mode peers) */}
+            {effectiveDraft.crossModeLinkType === 'direct-usrp' ? (
+              <div className="flex items-start gap-2.5 rounded-md border border-[#38BDF8]/35 bg-[#0C2438]/40 px-3.5 py-2.5 text-xs text-[#BAE6FD]">
+                <Link2 className="mt-0.5 h-4 w-4 shrink-0 text-[#38BDF8]" />
+                <div>
+                  <div className="font-semibold text-[#EEF2F6]">
+                    Direct USRP Cross-Mode Bridge ({effectiveDraft.crossModeGroupName || 'Paired Peer'})
                   </div>
                   <div className="mt-0.5 text-[11px] text-[#94A3B8]">
-                    Loopback USRP on 127.0.0.1 to local asterisk.service
+                    Routes 8 kHz USRP audio directly to its paired <span className="font-mono text-[#CBD5E1]">Analog_Bridge</span> over <span className="font-mono text-[#CBD5E1]">127.0.0.1</span> without using an AllStarLink node.
                   </div>
                 </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handleSetTargetMode('remote')}
-                className={`flex items-start gap-2.5 rounded-md border p-3 text-left transition-colors cursor-pointer ${
-                  !isLocalTarget
-                    ? 'border-[#38BDF8] bg-[#0C2438]/60'
-                    : 'border-[#222B38] bg-[#0B0F14] hover:border-[#334155]'
-                }`}
-              >
-                <Globe
-                  className={`mt-0.5 h-4 w-4 shrink-0 ${
-                    !isLocalTarget ? 'text-[#38BDF8]' : 'text-[#64748B]'
-                  }`}
-                />
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-[#EEF2F6]">
-                    Remote AllStarLink Server
-                  </div>
-                  <div className="mt-0.5 text-[11px] text-[#94A3B8]">
-                    Route USRP over LAN/VPN/WAN to an external ASL node
-                  </div>
-                </div>
-              </button>
-            </div>
-
-            {isLocalTarget && !localAslEnabled && (
-              <div className="rounded-md border border-[#F59E0B]/40 bg-[#231A0B] px-3.5 py-2.5 text-xs text-[#FDE68A]">
-                Local AllStarLink 3 installation is currently disabled in the Systems Installer tab. Enable it there to install <span className="font-mono">asl3</span> and auto-deploy <span className="font-mono">/etc/asterisk/rpt.d/dvswitch-usrp.conf</span>.
               </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => handleSetTargetMode('local')}
+                    className={`flex items-start gap-2.5 rounded-md border p-3 text-left transition-colors cursor-pointer ${
+                      isLocalTarget
+                        ? 'border-[#22C55E] bg-[#0D2118]/70'
+                        : 'border-[#222B38] bg-[#0B0F14] hover:border-[#334155]'
+                    }`}
+                  >
+                    <Server
+                      className={`mt-0.5 h-4 w-4 shrink-0 ${
+                        isLocalTarget ? 'text-[#22C55E]' : 'text-[#64748B]'
+                      }`}
+                    />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-[#EEF2F6]">
+                        Local AllStarLink 3 Service
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-[#94A3B8]">
+                        Loopback USRP on 127.0.0.1 to local asterisk.service
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleSetTargetMode('remote')}
+                    className={`flex items-start gap-2.5 rounded-md border p-3 text-left transition-colors cursor-pointer ${
+                      !isLocalTarget
+                        ? 'border-[#38BDF8] bg-[#0C2438]/60'
+                        : 'border-[#222B38] bg-[#0B0F14] hover:border-[#334155]'
+                    }`}
+                  >
+                    <Globe
+                      className={`mt-0.5 h-4 w-4 shrink-0 ${
+                        !isLocalTarget ? 'text-[#38BDF8]' : 'text-[#64748B]'
+                      }`}
+                    />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-[#EEF2F6]">
+                        Remote AllStarLink Server
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-[#94A3B8]">
+                        Route USRP over LAN/VPN/WAN to an external ASL node
+                      </div>
+                    </div>
+                  </button>
+                </div>
+
+                {isLocalTarget && !localAslEnabled && (
+                  <div className="rounded-md border border-[#F59E0B]/40 bg-[#231A0B] px-3.5 py-2.5 text-xs text-[#FDE68A]">
+                    Local AllStarLink 3 installation is currently disabled in the Systems Installer tab. Enable it there to install <span className="font-mono">asl3</span> and auto-deploy <span className="font-mono">/etc/asterisk/rpt.d/dvswitch-usrp.conf</span>.
+                  </div>
+                )}
+              </>
             )}
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div>
-                <label className="block text-xs text-[#94A3B8]">Instance Slug (File Suffix)</label>
+                <label className="block text-xs text-[#94A3B8]">
+                  Display Name <span className="text-[#64748B]">(Shown in Sidebar &amp; Monitors)</span>
+                </label>
                 <input
                   type="text"
-                  value={effectiveDraft.instanceSlug ?? getBridgeInstanceSlug(effectiveDraft)}
-                  onChange={(e) =>
-                    setDraft({
-                      ...effectiveDraft,
-                      instanceSlug: e.target.value.toLowerCase().replace(/[^a-z0-9_-]+/g, '_'),
-                    })
-                  }
-                  placeholder="dmr_50001"
-                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-[#94A3B8]">Profile Label</label>
-                <input
-                  type="text"
+                  maxLength={64}
                   value={effectiveDraft.name}
                   onChange={(e) => setDraft({ ...effectiveDraft, name: e.target.value })}
+                  placeholder="e.g. YSF to P25"
                   className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                 />
+                <p className="mt-1 text-[11px] text-[#64748B]">
+                  Safe to rename anytime without restarting services.
+                </p>
               </div>
               <div>
                 <label className="block text-xs text-[#94A3B8]">Digital Mode</label>
@@ -2912,6 +3204,26 @@ export function AnalogBridgeView({
                   <option value="NXDN">NXDN</option>
                   <option value="DSTAR">D-STAR</option>
                 </select>
+              </div>
+              <div>
+                <label className="block text-xs text-[#94A3B8]">
+                  Instance Folder Slug <span className="text-[#64748B]">(Service / INI ID)</span>
+                </label>
+                <input
+                  type="text"
+                  value={effectiveDraft.instanceSlug ?? getBridgeInstanceSlug(effectiveDraft)}
+                  onChange={(e) =>
+                    setDraft({
+                      ...effectiveDraft,
+                      instanceSlug: e.target.value.toLowerCase().replace(/[^a-z0-9_-]+/g, '_'),
+                    })
+                  }
+                  placeholder="dmr_1001"
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                />
+                <p className="mt-1 text-[11px] text-[#64748B]">
+                  Controls <span className="font-mono">/opt/dvswitch/instances/&lt;slug&gt;</span> &amp; systemd unit name.
+                </p>
               </div>
             </div>
 
@@ -3574,7 +3886,46 @@ export function AnalogBridgeView({
               )}
             </div>
 
-            {isLocalTarget ? (
+            {effectiveDraft.crossModeLinkType === 'direct-usrp' ? (
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 items-end">
+                <div>
+                  <label className="block text-xs text-[#94A3B8]">
+                    USRP txPort (To Paired Cross-Mode Peer)
+                  </label>
+                  <input
+                    type="number"
+                    value={effectiveDraft.usrpTxPort}
+                    onChange={(e) =>
+                      setDraft({ ...effectiveDraft, usrpTxPort: Number(e.target.value) })
+                    }
+                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </div>
+                <div className="flex items-end gap-1.5">
+                  <div className="min-w-0 flex-1">
+                    <label className="block text-xs text-[#94A3B8]">
+                      USRP rxPort (From Paired Cross-Mode Peer)
+                    </label>
+                    <input
+                      type="number"
+                      value={effectiveDraft.usrpRxPort}
+                      onChange={(e) =>
+                        setDraft({ ...effectiveDraft, usrpRxPort: Number(e.target.value) })
+                      }
+                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleSwapPorts}
+                    title="Swap USRP txPort and rxPort"
+                    className="inline-flex h-[34px] items-center justify-center rounded-md border border-[#222B38] bg-[#181F29] px-2 text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                  >
+                    <ArrowLeftRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ) : isLocalTarget ? (
               <div className="space-y-3">
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 items-end">
                   <div>
@@ -3839,13 +4190,21 @@ export function AnalogBridgeView({
                 </select>
               </div>
               <div>
-                <label className="block text-xs text-[#94A3B8]">usrpAGC (Threshold, Slope, Decay)</label>
+                <label className="block text-xs text-[#94A3B8]">
+                  usrpAGC (Threshold, Slope, Decay)
+                </label>
                 <input
                   type="text"
+                  disabled={usrpAudioMode !== 'AUDIO_USE_AGC'}
                   value={effectiveDraft.usrpAgc ?? '-20,10,100'}
                   onChange={(e) => setDraft({ ...effectiveDraft, usrpAgc: e.target.value })}
-                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] disabled:opacity-45 disabled:cursor-not-allowed focus:border-[#38BDF8] focus:outline-none"
                 />
+                {usrpAudioMode !== 'AUDIO_USE_AGC' && (
+                  <p className="mt-1 text-[11px] text-[#64748B]">
+                    Active only when <span className="font-mono">usrpAudio = AUDIO_USE_AGC</span>.
+                  </p>
+                )}
               </div>
             </div>
 
@@ -3937,17 +4296,26 @@ export function AnalogBridgeView({
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
               <div>
                 <label className="block text-xs text-[#94A3B8]">ambeMode</label>
-                <select
-                  value={effectiveDraft.ambeMode}
-                  onChange={(e) => setDraft({ ...effectiveDraft, ambeMode: e.target.value })}
-                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                >
-                  {AMBE_MODES.map((mode) => (
-                    <option key={mode} value={mode}>
-                      {mode}
-                    </option>
-                  ))}
-                </select>
+                {(() => {
+                  const allowedAmbe = getAllowedAmbeModes(effectiveDraft.mode);
+                  const currentAmbe = allowedAmbe.includes(effectiveDraft.ambeMode)
+                    ? effectiveDraft.ambeMode
+                    : allowedAmbe[0];
+                  return (
+                    <select
+                      value={currentAmbe}
+                      disabled={allowedAmbe.length <= 1}
+                      onChange={(e) => setDraft({ ...effectiveDraft, ambeMode: e.target.value })}
+                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] disabled:opacity-70 focus:border-[#38BDF8] focus:outline-none"
+                    >
+                      {allowedAmbe.map((mode) => (
+                        <option key={mode} value={mode}>
+                          {mode}
+                        </option>
+                      ))}
+                    </select>
+                  );
+                })()}
               </div>
               <div>
                 <label className="block text-xs text-[#94A3B8]">TLV txPort</label>
@@ -3980,10 +4348,10 @@ export function AnalogBridgeView({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <label className="block text-xs text-[#94A3B8]">
-                  gatewayDmrId (Blank = Station ID)
+                  gatewayDmrId <span className="text-[#64748B]">(Blank = Station ID {station.dmrId})</span>
                 </label>
                 <input
                   type="text"
@@ -4000,28 +4368,12 @@ export function AnalogBridgeView({
               </div>
               <div>
                 <label className="block text-xs text-[#94A3B8]">
-                  Node Suffix (Blank = Station ID)
+                  {effectiveDraft.mode === 'STFU' ? 'Effective STFU UserID' : 'Effective repeaterID'}
                 </label>
-                <input
-                  type="text"
-                  maxLength={2}
-                  value={effectiveDraft.repeaterSuffixOverride ?? ''}
-                  placeholder={`Default: ${station.repeaterSuffix}`}
-                  onChange={(e) =>
-                    setDraft({
-                      ...effectiveDraft,
-                      repeaterSuffixOverride:
-                        e.target.value.replace(/\D/g, '').slice(0, 2) || undefined,
-                    })
-                  }
-                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder-[#64748B] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-[#94A3B8]">Effective repeaterID</label>
                 <div className="mt-1.5 rounded-md border border-[#1E2734] bg-[#0D1219] px-3 py-2 font-mono text-xs text-[#38BDF8] tabular-nums">
-                  {(effectiveDraft.dmrIdOverride || station.dmrId || '1234567').replace(/\D/g, '').slice(0, 7)}
-                  {(effectiveDraft.repeaterSuffixOverride || station.repeaterSuffix || '01').padStart(2, '0')}
+                  {effectiveDraft.mode === 'STFU'
+                    ? (effectiveDraft.dmrIdOverride || station.dmrId || '1234567').replace(/\D/g, '').slice(0, 7)
+                    : `${(effectiveDraft.dmrIdOverride || station.dmrId || '1234567').replace(/\D/g, '').slice(0, 7)}${(effectiveDraft.repeaterSuffixOverride || station.repeaterSuffix || '01').padStart(2, '0')}`}
                 </div>
               </div>
             </div>
@@ -4155,7 +4507,7 @@ export function AnalogBridgeView({
                 }
                 className="h-4 w-4 accent-[#0284C7]"
               />
-              <span>Export callsign & talkgroup metadata to remote AllStarLink USRP (exportMetadata = true)</span>
+              <span>Export callsign &amp; talkgroup metadata over USRP (exportMetadata = true)</span>
             </label>
           </section>
         </form>

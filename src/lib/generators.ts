@@ -98,6 +98,11 @@ export function getBridgeInstanceSlug(bridge: BridgeConfig): string {
   return cleaned || bridge.mode.toLowerCase();
 }
 
+export function getBridgeDisplayName(bridge: BridgeConfig): string {
+  const custom = bridge.name?.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim();
+  return custom || `Analog_Bridge-${getBridgeInstanceSlug(bridge)}`;
+}
+
 export function getBridgeInstanceDir(bridgeOrSlug: BridgeConfig | string): string {
   const slug = typeof bridgeOrSlug === 'string' ? bridgeOrSlug : getBridgeInstanceSlug(bridgeOrSlug);
   return `/opt/dvswitch/instances/${slug}`;
@@ -1711,7 +1716,7 @@ export function suggestNextPrivateAslNode(
   allstar: AllStarConfig,
   bridges: BridgeConfig[],
   minNode = 1001,
-  maxNode = 1899
+  maxNode = 1999
 ): string {
   const used = new Set<number>();
   for (const n of getAllStarNodes(allstar)) {

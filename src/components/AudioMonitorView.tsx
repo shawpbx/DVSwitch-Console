@@ -22,7 +22,7 @@ import type {
   Qx18bConfig,
   TlsStatusInfo,
 } from '../types/dvswitch';
-import { getBridgeInstanceSlug, isLocalAslBridge } from '../lib/generators';
+import { getBridgeDisplayName, getBridgeInstanceSlug, isLocalAslBridge } from '../lib/generators';
 import { authFetch } from '../lib/auth';
 import { AudioScopeCanvas } from './AudioScopeCanvas';
 
@@ -78,6 +78,7 @@ function BridgeAudioMonitorPanel({
   onOpenHttpsSettings,
 }: BridgeAudioMonitorPanelProps) {
   const slug = getBridgeInstanceSlug(bridge);
+  const displayName = getBridgeDisplayName(bridge);
   const [monitorAudioOn, setMonitorAudioOn] = useState(false);
   const [monitorVolume, setMonitorVolume] = useState(1.0);
   const [monitorStatus, setMonitorStatus] = useState<
@@ -300,7 +301,7 @@ function BridgeAudioMonitorPanel({
     async (source: 'mic' | 'qx18b') => {
       if (compact || pttActiveRef.current) return;
       if (!bridge.enabled) {
-        setPttError(`Analog_Bridge-${slug} is disabled. Enable it before transmitting.`);
+        setPttError(`${displayName} is disabled. Enable it before transmitting.`);
         return;
       }
 
@@ -808,13 +809,13 @@ function BridgeAudioMonitorPanel({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <span className="font-mono text-sm font-semibold text-[#EEF2F6] truncate">
-                Analog_Bridge-{slug}
+              <span className="text-sm font-semibold text-[#EEF2F6] truncate">
+                {displayName}
               </span>
               <span className="font-mono text-[11px] text-[#38BDF8]">{bridge.mode}</span>
             </div>
             <p className="mt-0.5 font-mono text-[11px] text-[#94A3B8] tabular-nums truncate">
-              {localAsl ? 'Local ASL3' : bridge.usrpHost} Node {bridge.aslNodeNumber || '1999'} · USRP {bridge.usrpTxPort}/{bridge.usrpRxPort}
+              Analog_Bridge-{slug} · {localAsl ? 'Local ASL3' : bridge.usrpHost} Node {bridge.aslNodeNumber || '1999'} · USRP {bridge.usrpTxPort}/{bridge.usrpRxPort}
             </p>
           </div>
 
@@ -1006,13 +1007,13 @@ function BridgeAudioMonitorPanel({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
-            <h2 className="font-mono text-base font-semibold text-[#EEF2F6]">
-              Analog_Bridge-{slug}
+            <h2 className="text-base font-semibold text-[#EEF2F6]">
+              {displayName}
             </h2>
             <span className="font-mono text-xs text-[#38BDF8]">{bridge.mode}</span>
           </div>
           <p className="mt-0.5 text-xs text-[#94A3B8] font-mono tabular-nums">
-            {bridge.name} · {localAsl ? 'Local ASL3' : bridge.usrpHost} Node {bridge.aslNodeNumber || '1999'} · USRP {bridge.usrpTxPort}/{bridge.usrpRxPort}
+            Analog_Bridge-{slug} · {localAsl ? 'Local ASL3' : bridge.usrpHost} Node {bridge.aslNodeNumber || '1999'} · USRP {bridge.usrpTxPort}/{bridge.usrpRxPort}
           </p>
         </div>
 
@@ -1083,7 +1084,7 @@ function BridgeAudioMonitorPanel({
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-xs font-semibold text-[#EEF2F6]">
-                  Live PTT Transmit · Analog_Bridge-{slug}
+                  Live PTT Transmit · {displayName}
                 </h3>
                 {pttActive ? (
                   <span className="font-mono text-[11px] font-semibold text-[#F59E0B] tabular-nums">
@@ -1674,12 +1675,14 @@ export function AudioMonitorView({
           {bridges.map((bridge) => {
             const st = streams.find((s) => s.bridgeId === bridge.id);
             const slug = getBridgeInstanceSlug(bridge);
+            const bridgeLabel = getBridgeDisplayName(bridge);
             const isSelected = viewMode === 'single' && bridge.id === activeBridge.id;
             const liveBusy = st && st.state !== 'idle';
             return (
               <button
                 key={bridge.id}
                 type="button"
+                title={`${bridgeLabel} (Analog_Bridge-${slug})`}
                 onClick={() => {
                   onSelectBridge(bridge.id);
                   onChangeViewMode('single');
@@ -1691,7 +1694,7 @@ export function AudioMonitorView({
                 }`}
               >
                 <span className="font-mono text-[11px] text-[#38BDF8]">{bridge.mode}</span>
-                <span className="font-mono">Analog_Bridge-{slug}</span>
+                <span>{bridgeLabel}</span>
                 {liveBusy && (
                   <span
                     className={`font-mono text-[11px] ${
@@ -1747,7 +1750,7 @@ export function AudioMonitorView({
           <div>
             <h3 className="text-sm font-semibold text-[#EEF2F6]">
               Last Heard Activity
-              {viewMode === 'single' ? ` · Analog_Bridge-${getBridgeInstanceSlug(activeBridge)}` : ''}
+              {viewMode === 'single' ? ` · ${getBridgeDisplayName(activeBridge)}` : ''}
             </h3>
             <p className="text-xs text-[#94A3B8] font-mono">
               {viewMode === 'single'

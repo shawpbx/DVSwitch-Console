@@ -60,6 +60,7 @@ import { AnnouncementsView } from './components/AnnouncementsView';
 import { UsersRolesView } from './components/UsersRolesView';
 import {
   DEFAULT_QX18B_CONFIG,
+  getBridgeDisplayName,
   getBridgeInstanceSlug,
 } from './lib/generators';
 import {
@@ -571,11 +572,11 @@ export default function App() {
     setMonitorViewMode('single');
     setActiveTab('monitor');
     await fetchSnapshot();
-    const slug = getBridgeInstanceSlug(created);
+    const displayName = getBridgeDisplayName(created);
     showNotice(
       warnings
-        ? `Added Analog_Bridge-${slug} (warnings: ${warnings})`
-        : `Added Analog_Bridge-${slug} — opened Audio-${slug} Monitor`
+        ? `Added ${displayName} (warnings: ${warnings})`
+        : `Added ${displayName} — opened Audio Monitor`
     );
   };
 
@@ -600,15 +601,18 @@ export default function App() {
         : prev
     );
     await fetchSnapshot();
-    const slug = getBridgeInstanceSlug(updated);
+    const displayName = getBridgeDisplayName(updated);
+    const patchKeys = Object.keys(patch);
     if (warnings) {
-      showNotice(`Updated Analog_Bridge-${slug} (warnings: ${warnings})`);
+      showNotice(`Updated ${displayName} (warnings: ${warnings})`);
+    } else if (patchKeys.length === 1 && patchKeys[0] === 'name') {
+      showNotice(`Renamed instance to "${displayName}"`);
     } else if (patch.enabled === false) {
-      showNotice(`Disabled & stopped Analog_Bridge-${slug}`);
+      showNotice(`Disabled & stopped ${displayName}`);
     } else if (patch.enabled === true) {
-      showNotice(`Enabled & started Analog_Bridge-${slug}`);
+      showNotice(`Enabled & started ${displayName}`);
     } else {
-      showNotice(`Updated Analog_Bridge-${slug}`);
+      showNotice(`Updated ${displayName}`);
     }
   };
 
@@ -1356,22 +1360,24 @@ export default function App() {
                           : bridge.enabled
                           ? 'bg-[#475569]'
                           : 'bg-[#334155]';
+                      const displayName = getBridgeDisplayName(bridge);
                       return (
                         <button
                           key={bridge.id}
                           type="button"
+                          title={`Audio Monitor · ${displayName} (Analog_Bridge-${slug})`}
                           onClick={() => {
                             setSelectedBridgeId(bridge.id);
                             setMonitorViewMode('single');
                             setActiveTab('monitor');
                           }}
-                          className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left font-mono text-xs transition-colors cursor-pointer ${
+                          className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
                             isMonitorActive
-                              ? 'bg-[#17202D] text-[#38BDF8]'
+                              ? 'bg-[#17202D] text-[#38BDF8] font-medium'
                               : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
                           }`}
                         >
-                          <span className="truncate">Audio-{slug}</span>
+                          <span className="truncate">{displayName}</span>
                           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotColor}`} />
                         </button>
                       );
@@ -1383,23 +1389,25 @@ export default function App() {
                   <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
                     {snapshot.bridges.map((bridge) => {
                       const slug = getBridgeInstanceSlug(bridge);
+                      const displayName = getBridgeDisplayName(bridge);
                       const isBridgeActive =
                         activeTab === 'analog-bridge' && selectedBridgeId === bridge.id;
                       return (
                         <button
                           key={bridge.id}
                           type="button"
+                          title={`${displayName} (Analog_Bridge-${slug})`}
                           onClick={() => {
                             setSelectedBridgeId(bridge.id);
                             setActiveTab('analog-bridge');
                           }}
-                          className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left font-mono text-xs transition-colors cursor-pointer ${
+                          className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
                             isBridgeActive
-                              ? 'bg-[#17202D] text-[#38BDF8]'
+                              ? 'bg-[#17202D] text-[#38BDF8] font-medium'
                               : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
                           }`}
                         >
-                          <span className="truncate">Analog_Bridge-{slug}</span>
+                          <span className="truncate">{displayName}</span>
                           <span
                             className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                               bridge.enabled ? 'bg-[#22C55E]' : 'bg-[#475569]'
@@ -1625,23 +1633,25 @@ export default function App() {
                               : bridge.enabled
                               ? 'bg-[#475569]'
                               : 'bg-[#334155]';
+                          const displayName = getBridgeDisplayName(bridge);
                           return (
                             <button
                               key={bridge.id}
                               type="button"
+                              title={`Audio Monitor · ${displayName} (Analog_Bridge-${slug})`}
                               onClick={() => {
                                 setSelectedBridgeId(bridge.id);
                                 setMonitorViewMode('single');
                                 setActiveTab('monitor');
                                 setMobileNavOpen(false);
                               }}
-                              className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left font-mono text-xs cursor-pointer ${
+                              className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs cursor-pointer ${
                                 isMonitorActive
-                                  ? 'bg-[#17202D] text-[#38BDF8]'
+                                  ? 'bg-[#17202D] text-[#38BDF8] font-medium'
                                   : 'text-[#94A3B8] hover:text-[#EEF2F6]'
                               }`}
                             >
-                              <span className="truncate">Audio-{slug}</span>
+                              <span className="truncate">{displayName}</span>
                               <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotColor}`} />
                             </button>
                           );
@@ -1653,24 +1663,26 @@ export default function App() {
                       <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
                         {snapshot.bridges.map((bridge) => {
                           const slug = getBridgeInstanceSlug(bridge);
+                          const displayName = getBridgeDisplayName(bridge);
                           const isBridgeActive =
                             activeTab === 'analog-bridge' && selectedBridgeId === bridge.id;
                           return (
                             <button
                               key={bridge.id}
                               type="button"
+                              title={`${displayName} (Analog_Bridge-${slug})`}
                               onClick={() => {
                                 setSelectedBridgeId(bridge.id);
                                 setActiveTab('analog-bridge');
                                 setMobileNavOpen(false);
                               }}
-                              className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left font-mono text-xs cursor-pointer ${
+                              className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs cursor-pointer ${
                                 isBridgeActive
-                                  ? 'bg-[#17202D] text-[#38BDF8]'
+                                  ? 'bg-[#17202D] text-[#38BDF8] font-medium'
                                   : 'text-[#94A3B8] hover:text-[#EEF2F6]'
                               }`}
                             >
-                              <span className="truncate">Analog_Bridge-{slug}</span>
+                              <span className="truncate">{displayName}</span>
                               <span
                                 className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                                   bridge.enabled ? 'bg-[#22C55E]' : 'bg-[#475569]'
