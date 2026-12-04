@@ -146,6 +146,7 @@ interface AnalogBridgeViewProps {
   allstar: AllStarConfig;
   selectedBridgeId: string;
   localAslEnabled?: boolean;
+  analogReflectorInstalled?: boolean;
   onSelectBridge: (id: string) => void;
   onAddBridge: (bridge: AddBridgePayload) => Promise<void>;
   onUpdateBridge: (id: string, patch: Partial<BridgeConfig>) => Promise<void>;
@@ -232,6 +233,7 @@ export function AnalogBridgeView({
   allstar,
   selectedBridgeId,
   localAslEnabled = true,
+  analogReflectorInstalled = false,
   onSelectBridge,
   onAddBridge,
   onUpdateBridge,
@@ -1158,7 +1160,14 @@ export function AnalogBridgeView({
                   </button>
                   <button
                     type="button"
+                    disabled={!analogReflectorInstalled}
+                    title={
+                      !analogReflectorInstalled
+                        ? 'Analog_Reflector is not installed. Install it from Systems Installer first.'
+                        : undefined
+                    }
                     onClick={() => {
+                      if (!analogReflectorInstalled) return;
                       setNewInstanceTarget('analog_reflector');
                       if (!createSlugTouched) {
                         setCreateSlug(`${newInstanceMode.toLowerCase()}_ar`);
@@ -1167,13 +1176,16 @@ export function AnalogBridgeView({
                         setCreateName(`${newInstanceMode} → Analog_Reflector`);
                       }
                     }}
-                    className={`px-2.5 py-1 rounded text-[11px] font-medium border cursor-pointer ${
-                      isAnalogReflector
-                        ? 'border-[#22C55E] bg-[#0F241A] text-[#22C55E]'
-                        : 'border-[#222B38] bg-[#11161D] text-[#94A3B8]'
+                    className={`px-2.5 py-1 rounded text-[11px] font-medium border ${
+                      !analogReflectorInstalled
+                        ? 'border-[#1E2734] bg-[#0D1117] text-[#475569] opacity-50 cursor-not-allowed'
+                        : isAnalogReflector
+                        ? 'border-[#22C55E] bg-[#0F241A] text-[#22C55E] cursor-pointer'
+                        : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] cursor-pointer'
                     }`}
                   >
                     Analog_Reflector (Direct USRP)
+                    {!analogReflectorInstalled ? ' · Not installed' : ''}
                   </button>
                   <button
                     type="button"

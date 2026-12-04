@@ -1165,9 +1165,23 @@ export default function App() {
   };
 
   const isQx18bInstalled = Boolean(snapshot?.host.qx18bInstalled);
+  const isAnalogReflectorInstalled = Boolean(snapshot?.host.analogReflectorInstalled);
+  const isP25ReflectorInstalled = Boolean(snapshot?.host.p25ReflectorInstalled);
+  const isYsfReflectorInstalled = Boolean(snapshot?.host.ysfReflectorInstalled);
+
   const visibleAslConfigSubTabs = ASL_CONFIG_SUB_TABS.filter(
     (item) => item.id !== 'qx18b' || isQx18bInstalled
   );
+
+  const isPrimaryTabDisabled = (tabId: PrimaryTab): boolean =>
+    tabId === 'analog-reflector' && !isAnalogReflectorInstalled;
+
+  const isAdvancedSubTabDisabled = (subId: AdvancedSubTab): boolean => {
+    if (subId === 'analog-reflector') return !isAnalogReflectorInstalled;
+    if (subId === 'p25-reflector') return !isP25ReflectorInstalled;
+    if (subId === 'ysf-reflector') return !isYsfReflectorInstalled;
+    return false;
+  };
 
   const currentPrimaryNav =
     PRIMARY_NAV_ITEMS.find((item) => item.id === activeTab) ?? PRIMARY_NAV_ITEMS[0];
@@ -1192,6 +1206,28 @@ export default function App() {
       setAslConfigSubTab('nodes');
     }
   }, [aslConfigSubTab, isQx18bInstalled]);
+
+  useEffect(() => {
+    if (!snapshot) return;
+    if (activeTab === 'analog-reflector' && !isAnalogReflectorInstalled) {
+      setActiveTab('monitor');
+    }
+    if (
+      activeTab === 'advanced' &&
+      ((advancedSubTab === 'analog-reflector' && !isAnalogReflectorInstalled) ||
+        (advancedSubTab === 'p25-reflector' && !isP25ReflectorInstalled) ||
+        (advancedSubTab === 'ysf-reflector' && !isYsfReflectorInstalled))
+    ) {
+      setAdvancedSubTab('station-id');
+    }
+  }, [
+    snapshot,
+    activeTab,
+    advancedSubTab,
+    isAnalogReflectorInstalled,
+    isP25ReflectorInstalled,
+    isYsfReflectorInstalled,
+  ]);
 
   if (authLoading) {
     return (
@@ -1353,28 +1389,49 @@ export default function App() {
           {visiblePrimaryNavItems.map((item) => {
             const Icon = item.icon;
             const active = item.id === activeTab;
+            const disabled = isPrimaryTabDisabled(item.id);
             return (
               <div key={item.id}>
                 <button
                   type="button"
+                  disabled={disabled}
+                  title={
+                    disabled
+                      ? `${item.label} is not installed. Install it from Systems Installer.`
+                      : undefined
+                  }
                   onClick={() => {
+                    if (disabled) return;
                     setActiveTab(item.id);
                     if (item.id === 'monitor') {
                       setMonitorViewMode('all');
                     }
                   }}
-                  className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                    active
-                      ? 'bg-[#17202D] text-[#EEF2F6]'
-                      : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+                  className={`flex w-full items-center justify-between gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
+                    disabled
+                      ? 'text-[#475569] opacity-50 cursor-not-allowed'
+                      : active
+                      ? 'bg-[#17202D] text-[#EEF2F6] cursor-pointer'
+                      : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6] cursor-pointer'
                   }`}
                 >
-                  <Icon
-                    className={`h-4 w-4 shrink-0 ${
-                      active ? 'text-[#38BDF8]' : 'text-[#64748B]'
-                    }`}
-                  />
-                  <span>{item.label}</span>
+                  <span className="flex items-center gap-3 min-w-0">
+                    <Icon
+                      className={`h-4 w-4 shrink-0 ${
+                        disabled
+                          ? 'text-[#475569]'
+                          : active
+                          ? 'text-[#38BDF8]'
+                          : 'text-[#64748B]'
+                      }`}
+                    />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {disabled && (
+                    <span className="font-mono text-[10px] text-[#64748B] shrink-0">
+                      Not installed
+                    </span>
+                  )}
                 </button>
 
                 {item.id === 'monitor' && snapshot && snapshot.bridges.length > 0 && (
@@ -1658,21 +1715,45 @@ export default function App() {
                   <div key={item.id}>
                     <button
                       type="button"
+                      disabled={isPrimaryTabDisabled(item.id)}
+                      title={
+                        isPrimaryTabDisabled(item.id)
+                          ? `${item.label} is not installed. Install it from Systems Installer.`
+                          : undefined
+                      }
                       onClick={() => {
+                        if (isPrimaryTabDisabled(item.id)) return;
                         setActiveTab(item.id);
                         if (item.id === 'monitor') {
                           setMonitorViewMode('all');
                         }
                         setMobileNavOpen(false);
                       }}
-                      className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium cursor-pointer ${
-                        active
-                          ? 'bg-[#17202D] text-[#EEF2F6]'
-                          : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                      className={`flex w-full items-center justify-between gap-2 rounded-md px-3 py-2.5 text-sm font-medium ${
+                        isPrimaryTabDisabled(item.id)
+                          ? 'text-[#475569] opacity-50 cursor-not-allowed'
+                          : active
+                          ? 'bg-[#17202D] text-[#EEF2F6] cursor-pointer'
+                          : 'text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer'
                       }`}
                     >
-                      <Icon className={`h-4 w-4 ${active ? 'text-[#38BDF8]' : 'text-[#64748B]'}`} />
-                      <span>{item.label}</span>
+                      <span className="flex items-center gap-3 min-w-0">
+                        <Icon
+                          className={`h-4 w-4 shrink-0 ${
+                            isPrimaryTabDisabled(item.id)
+                              ? 'text-[#475569]'
+                              : active
+                              ? 'text-[#38BDF8]'
+                              : 'text-[#64748B]'
+                          }`}
+                        />
+                        <span className="truncate">{item.label}</span>
+                      </span>
+                      {isPrimaryTabDisabled(item.id) && (
+                        <span className="font-mono text-[10px] text-[#64748B] shrink-0">
+                          Not installed
+                        </span>
+                      )}
                     </button>
 
                     {item.id === 'monitor' && snapshot && snapshot.bridges.length > 0 && (
@@ -2041,6 +2122,7 @@ export default function App() {
                     allstar={snapshot.allstar}
                     selectedBridgeId={selectedBridgeId}
                     localAslEnabled={snapshot.installer.installLocalAllStarLink}
+                    analogReflectorInstalled={isAnalogReflectorInstalled}
                     onSelectBridge={setSelectedBridgeId}
                     onAddBridge={handleAddBridge}
                     onUpdateBridge={handleUpdateBridge}
@@ -2163,25 +2245,45 @@ export default function App() {
                       {ADVANCED_SUB_TABS.map((sub) => {
                         const Icon = sub.icon;
                         const isActive = sub.id === advancedSubTab;
+                        const disabled = isAdvancedSubTabDisabled(sub.id);
                         return (
                           <button
                             key={sub.id}
                             type="button"
                             role="tab"
                             aria-selected={isActive}
-                            onClick={() => setAdvancedSubTab(sub.id)}
-                            className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer -mb-px ${
-                              isActive
-                                ? 'border-[#38BDF8] bg-[#11161D] text-[#EEF2F6]'
-                                : 'border-transparent text-[#94A3B8] hover:border-[#334155] hover:text-[#EEF2F6]'
+                            disabled={disabled}
+                            title={
+                              disabled
+                                ? `${sub.label} is not installed. Install it from Systems Installer.`
+                                : undefined
+                            }
+                            onClick={() => {
+                              if (!disabled) setAdvancedSubTab(sub.id);
+                            }}
+                            className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-medium transition-colors whitespace-nowrap -mb-px ${
+                              disabled
+                                ? 'border-transparent text-[#475569] opacity-50 cursor-not-allowed'
+                                : isActive
+                                ? 'border-[#38BDF8] bg-[#11161D] text-[#EEF2F6] cursor-pointer'
+                                : 'border-transparent text-[#94A3B8] hover:border-[#334155] hover:text-[#EEF2F6] cursor-pointer'
                             }`}
                           >
                             <Icon
                               className={`h-3.5 w-3.5 shrink-0 ${
-                                isActive ? 'text-[#38BDF8]' : 'text-[#64748B]'
+                                disabled
+                                  ? 'text-[#475569]'
+                                  : isActive
+                                  ? 'text-[#38BDF8]'
+                                  : 'text-[#64748B]'
                               }`}
                             />
                             <span>{sub.label}</span>
+                            {disabled && (
+                              <span className="font-mono text-[10px] text-[#64748B]">
+                                (Not installed)
+                              </span>
+                            )}
                           </button>
                         );
                       })}

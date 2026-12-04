@@ -912,6 +912,15 @@ function detectHostEnvironment(): HostEnvironment {
     }
   }
 
+  const detectBinaryOrUnit = (paths: string[]): boolean =>
+    paths.some((p) => {
+      try {
+        return fs.existsSync(p);
+      } catch {
+        return false;
+      }
+    });
+
   return {
     mode: isLiveMode ? 'live-debian' : 'workbench',
     hostname: os.hostname(),
@@ -920,6 +929,31 @@ function detectHostEnvironment(): HostEnvironment {
     architecture: os.arch() === 'x64' ? 'amd64' : os.arch(),
     dvswitchInstalled,
     qx18bInstalled: isLiveMode ? fs.existsSync('/opt/qx18b-usrp/qx18b_usrp.py') : false,
+    analogReflectorInstalled: isLiveMode
+      ? detectBinaryOrUnit([
+          '/opt/Analog_Reflector/Analog_Reflector',
+          '/usr/bin/Analog_Reflector',
+          '/lib/systemd/system/analog_reflector.service',
+          '/etc/systemd/system/analog_reflector.service',
+        ])
+      : false,
+    p25ReflectorInstalled: isLiveMode
+      ? detectBinaryOrUnit([
+          '/opt/P25Reflector/P25Reflector',
+          '/usr/bin/P25Reflector',
+          '/lib/systemd/system/p25reflector.service',
+          '/etc/systemd/system/p25reflector.service',
+        ])
+      : false,
+    ysfReflectorInstalled: isLiveMode
+      ? detectBinaryOrUnit([
+          '/usr/local/bin/YSFReflector',
+          '/usr/bin/YSFReflector',
+          '/opt/YSFReflector/YSFReflector',
+          '/etc/systemd/system/ysfreflector.service',
+          '/lib/systemd/system/ysfreflector.service',
+        ])
+      : false,
     configWritable,
   };
 }
@@ -1825,6 +1859,43 @@ function isQx18bComponentInstalled(): boolean {
   return Boolean(state.installer.installQx18b);
 }
 
+function isAnalogReflectorInstalled(): boolean {
+  if (hostEnv.mode === 'live-debian') {
+    return (
+      fs.existsSync('/opt/Analog_Reflector/Analog_Reflector') ||
+      fs.existsSync('/usr/bin/Analog_Reflector') ||
+      fs.existsSync('/lib/systemd/system/analog_reflector.service') ||
+      fs.existsSync('/etc/systemd/system/analog_reflector.service')
+    );
+  }
+  return Boolean(state.installer.installAnalogReflector);
+}
+
+function isP25ReflectorInstalled(): boolean {
+  if (hostEnv.mode === 'live-debian') {
+    return (
+      fs.existsSync('/opt/P25Reflector/P25Reflector') ||
+      fs.existsSync('/usr/bin/P25Reflector') ||
+      fs.existsSync('/lib/systemd/system/p25reflector.service') ||
+      fs.existsSync('/etc/systemd/system/p25reflector.service')
+    );
+  }
+  return Boolean(state.installer.installP25Reflector);
+}
+
+function isYsfReflectorInstalled(): boolean {
+  if (hostEnv.mode === 'live-debian') {
+    return (
+      fs.existsSync('/usr/local/bin/YSFReflector') ||
+      fs.existsSync('/usr/bin/YSFReflector') ||
+      fs.existsSync('/opt/YSFReflector/YSFReflector') ||
+      fs.existsSync('/etc/systemd/system/ysfreflector.service') ||
+      fs.existsSync('/lib/systemd/system/ysfreflector.service')
+    );
+  }
+  return Boolean(state.installer.installYsfReflector);
+}
+
 // Ensure existing installs with QX-18B installed that haven't provisioned a dedicated ASL node yet get node 1801 (34801/32801)
 if (isQx18bComponentInstalled()) {
   const bootNodes = getAllStarNodes(state.allstar);
@@ -2309,9 +2380,9 @@ function syncAnalogBridgeServices() {
     });
   }
 
-  // Always register Analog_Reflector explicitly with TCP wsPort, UDP mobilePort, and USRP TX/RX ports
+  // Only register Analog_Reflector, P25Reflector, and YSFReflector in Systemd Daemons when installed
   const reflectorUnits: ServiceUnit[] = [];
-  if (state.analogReflector) {
+  if (state.analogReflector && isAnalogReflectorInstalled()) {
     const prevAr = existingByUnit.get('analog_reflector.service');
     const arWs = state.analogReflector.wsPort || '8082';
     const arMobile = state.analogReflector.mobilePort || '52000';
@@ -2334,16 +2405,15 @@ function syncAnalogBridgeServices() {
       configPath: '/opt/Analog_Reflector/Analog_Reflector.json',
     });
   }
-  if (
-    state.installer.installP25Reflector ||
-    fs.existsSync('/opt/P25Reflector/P25Reflector.ini')
-  ) {
+  if (isP25ReflectorInstalled()) {
     const prevP25Ref = existingByUnit.get('p25reflector.service');
     reflectorUnits.push({
       unit: 'p25reflector.service',
       label: 'P25Reflector',
       description: 'DVSwitch APCO P25 Reflector Server',
       status: prevP25Ref ? prevP25Ref.status : 'stopped',
+      loadState: prevP25Ref?.loadState,
+      subState: prevP25Ref?.subState,
       pid: prevP25Ref ? prevP25Ref.pid : null,
       memoryMb: prevP25Ref ? prevP25Ref.memoryMb : 0,
       cpuPct: prevP25Ref ? prevP25Ref.cpuPct : 0,
@@ -2352,10 +2422,7 @@ function syncAnalogBridgeServices() {
       configPath: '/opt/P25Reflector/P25Reflector.ini',
     });
   }
-  if (
-    state.installer.installYsfReflector ||
-    fs.existsSync('/etc/YSFReflector/YSFReflector.ini')
-  ) {
+  if (isYsfReflectorInstalled()) {
     const prevYsfRef = existingByUnit.get('ysfreflector.service');
     reflectorUnits.push({
       unit: 'ysfreflector.service',
@@ -6666,6 +6733,9 @@ async function startServer() {
       host: {
         ...hostEnv,
         qx18bInstalled: isQx18bComponentInstalled(),
+        analogReflectorInstalled: isAnalogReflectorInstalled(),
+        p25ReflectorInstalled: isP25ReflectorInstalled(),
+        ysfReflectorInstalled: isYsfReflectorInstalled(),
         tls: buildTlsStatus(),
       },
       station: {

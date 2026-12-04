@@ -541,34 +541,55 @@ export function ServicesLogsView({
             </thead>
             <tbody className="divide-y divide-[#1A222E]">
               {services.map((svc) => {
-                const isRunning = svc.status === 'running';
-                const statusClass =
-                  svc.status === 'running'
-                    ? 'text-[#22C55E]'
-                    : svc.status === 'error'
-                    ? 'text-[#EF4444]'
-                    : 'text-[#94A3B8]';
-                const statusLabel =
-                  svc.status === 'running'
-                    ? 'Running'
-                    : svc.status === 'error'
-                    ? 'Fault'
-                    : 'Stopped';
+                const isNotInstalled = svc.loadState === 'not-found';
+                const isRunning = !isNotInstalled && svc.status === 'running';
+                const statusClass = isNotInstalled
+                  ? 'text-[#64748B]'
+                  : svc.status === 'running'
+                  ? 'text-[#22C55E]'
+                  : svc.status === 'error'
+                  ? 'text-[#EF4444]'
+                  : 'text-[#94A3B8]';
+                const statusLabel = isNotInstalled
+                  ? 'Not Installed'
+                  : svc.status === 'running'
+                  ? 'Running'
+                  : svc.status === 'error'
+                  ? 'Fault'
+                  : 'Stopped';
 
                 return (
-                  <tr key={svc.unit} className="hover:bg-[#151C26] transition-colors">
+                  <tr
+                    key={svc.unit}
+                    className={`transition-colors ${
+                      isNotInstalled ? 'opacity-50 bg-[#0D1117]' : 'hover:bg-[#151C26]'
+                    }`}
+                  >
                     <td className="px-5 py-3">
                       <div className="flex flex-wrap items-baseline gap-2">
-                        <span className="font-mono font-semibold text-[#EEF2F6]">{svc.label}</span>
-                        <span className="font-mono text-[11px] text-[#38BDF8]">{svc.unit}</span>
+                        <span
+                          className={`font-mono font-semibold ${
+                            isNotInstalled ? 'text-[#64748B]' : 'text-[#EEF2F6]'
+                          }`}
+                        >
+                          {svc.label}
+                        </span>
+                        <span
+                          className={`font-mono text-[11px] ${
+                            isNotInstalled ? 'text-[#475569]' : 'text-[#38BDF8]'
+                          }`}
+                        >
+                          {svc.unit}
+                        </span>
                       </div>
                       <div className="mt-0.5 text-[11px] text-[#94A3B8]">{svc.description}</div>
                     </td>
                     <td className={`px-4 py-3 font-mono font-medium whitespace-nowrap ${statusClass}`}>
                       <div>{statusLabel}</div>
-                      {svc.loadState === 'not-found' ? (
-                        <div className="text-[10px] text-[#F59E0B]">unit not installed</div>
-                      ) : svc.subState && svc.subState !== 'running' && svc.subState !== 'dead' ? (
+                      {!isNotInstalled &&
+                      svc.subState &&
+                      svc.subState !== 'running' &&
+                      svc.subState !== 'dead' ? (
                         <div className="text-[10px] text-[#94A3B8]">{svc.subState}</div>
                       ) : null}
                     </td>
@@ -588,7 +609,7 @@ export function ServicesLogsView({
                       <div className="inline-flex items-center gap-1.5">
                         <button
                           type="button"
-                          disabled={busyUnit !== null || isRunning}
+                          disabled={busyUnit !== null || isRunning || isNotInstalled}
                           onClick={() => handleAction(svc.unit, 'start')}
                           className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#22C55E] hover:border-[#22C55E] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
                         >
@@ -597,7 +618,7 @@ export function ServicesLogsView({
                         </button>
                         <button
                           type="button"
-                          disabled={busyUnit !== null}
+                          disabled={busyUnit !== null || isNotInstalled}
                           onClick={() => handleAction(svc.unit, 'restart')}
                           className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
                         >
@@ -606,7 +627,7 @@ export function ServicesLogsView({
                         </button>
                         <button
                           type="button"
-                          disabled={busyUnit !== null || !isRunning}
+                          disabled={busyUnit !== null || !isRunning || isNotInstalled}
                           onClick={() => handleAction(svc.unit, 'stop')}
                           className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#FCA5A5] hover:border-[#EF4444] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
                         >

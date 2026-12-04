@@ -301,6 +301,9 @@ export interface HostEnvironment {
   architecture: string;
   dvswitchInstalled: boolean;
   qx18bInstalled?: boolean;
+  analogReflectorInstalled?: boolean;
+  p25ReflectorInstalled?: boolean;
+  ysfReflectorInstalled?: boolean;
   configWritable: boolean;
   tls?: TlsStatusInfo;
 }

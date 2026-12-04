@@ -158,7 +158,11 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
   const [newConnectMode, setNewConnectMode] = useState<AslScheduleConnectMode>('connect');
   const [newDays, setNewDays] = useState<number[]>([5]); // Friday default
   const [newTime, setNewTime] = useState('20:00');
-  const [newDurationMin, setNewDurationMin] = useState(60);
+  const [newDurationInput, setNewDurationInput] = useState('60');
+  const newDurationMin = Math.max(
+    0,
+    Math.min(1440, Number.parseInt(newDurationInput, 10) || 0)
+  );
   const [newAfterAction, setNewAfterAction] = useState<AslScheduleAfterAction>('enable_lat');
 
   // Link Activity Timer (rpt.conf) form state
@@ -1038,14 +1042,23 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                   </span>
                 </div>
                 <input
-                  type="number"
-                  min={0}
-                  max={1440}
-                  step={5}
-                  value={newDurationMin}
-                  onChange={(e) =>
-                    setNewDurationMin(Math.max(0, Math.min(1440, Number(e.target.value) || 0)))
-                  }
+                  type="text"
+                  inputMode="numeric"
+                  value={newDurationInput}
+                  onChange={(e) => {
+                    const digits = e.target.value.replace(/\D/g, '').slice(0, 4);
+                    setNewDurationInput(digits);
+                  }}
+                  onBlur={() => {
+                    const parsed = Number.parseInt(newDurationInput, 10);
+                    if (!Number.isFinite(parsed)) {
+                      setNewDurationInput('0');
+                    } else {
+                      setNewDurationInput(String(Math.max(0, Math.min(1440, parsed))));
+                    }
+                  }}
+                  placeholder="60"
+                  aria-label="Duration in minutes"
                   className="w-full rounded-md border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-xs text-[#E6EDF3] tabular-nums focus:border-[#38BDF8] focus:outline-none"
                 />
               </div>
@@ -1075,7 +1088,7 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                   <button
                     key={mins}
                     type="button"
-                    onClick={() => setNewDurationMin(mins)}
+                    onClick={() => setNewDurationInput(String(mins))}
                     className={`px-2 py-0.5 rounded border font-mono text-[10px] cursor-pointer ${
                       newDurationMin === mins
                         ? 'border-[#38BDF8] bg-[#0284C7]/20 text-[#38BDF8]'
