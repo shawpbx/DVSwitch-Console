@@ -63,6 +63,7 @@ import {
   backupAndCleanThirdPartyRptFiles,
   scanExistingAsl3Configs,
 } from './src/lib/aslImporter.ts';
+import { collectSystemHealth } from './src/lib/systemHealth.ts';
 import {
   buildSa818CliArgs,
   dbToAnalogGain,
@@ -5719,7 +5720,8 @@ async function startServer() {
     if (
       session.role === 'announcement_manager' &&
       !req.path.startsWith('/announcements/') &&
-      !req.path.startsWith('/auth/')
+      !req.path.startsWith('/auth/') &&
+      req.path !== '/system/health'
     ) {
       res.status(403).json({
         error: 'Forbidden: Announcement Manager users can only access the Announcement Manager module.',
@@ -13048,6 +13050,16 @@ WantedBy=multi-user.target
     }
     return null;
   };
+
+  app.get('/api/system/health', (_req, res) => {
+    try {
+      res.json(collectSystemHealth());
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to collect system health metrics',
+      });
+    }
+  });
 
   app.get('/api/system/github-update', async (_req, res) => {
     refreshHostEnv();

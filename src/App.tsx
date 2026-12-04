@@ -58,6 +58,7 @@ import { ConfigFilesView } from './components/ConfigFilesView';
 import { LoginView } from './components/LoginView';
 import { AnnouncementsView } from './components/AnnouncementsView';
 import { UsersRolesView } from './components/UsersRolesView';
+import { SystemHealthBar } from './components/SystemHealthBar';
 import {
   DEFAULT_QX18B_CONFIG,
   getBridgeDisplayName,
@@ -1796,79 +1797,82 @@ export default function App() {
 
       {/* Main Content Column */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Contextual Top Bar (Breadcrumb on left + 1 Primary Action on right) */}
-        <header className="flex h-14 items-center justify-between gap-8 border-b border-[#222B38] bg-[#0B0F14] px-6 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileNavOpen(true)}
-              aria-label="Open navigation"
-              className="rounded p-2 text-[#94A3B8] hover:text-[#EEF2F6] lg:hidden"
-            >
-              <Menu className="h-5 w-5" />
-            </button>
-            <div className="flex items-center gap-2 text-sm truncate">
-              <span className="font-mono font-semibold text-[#94A3B8] whitespace-nowrap">
-                {isAnnouncementManager
-                  ? authStatus.username || 'Announcement Manager'
-                  : snapshot?.station.callsign || 'Station'}
-              </span>
-              <span className="text-[#475569]">/</span>
-              {isAdmin && activeTab === 'advanced' ? (
-                <>
-                  <span className="text-[#94A3B8] whitespace-nowrap">Advanced Settings</span>
-                  <span className="text-[#475569]">/</span>
-                  <h1 className="font-semibold text-[#EEF2F6] truncate">
-                    {currentAdvancedSub.breadcrumb}
-                  </h1>
-                </>
-              ) : isAdmin && activeTab === 'asl-config' ? (
-                <>
-                  <span className="text-[#94A3B8] whitespace-nowrap">ASL Configuration</span>
-                  <span className="text-[#475569]">/</span>
-                  <h1 className="font-semibold text-[#EEF2F6] truncate">
-                    {currentAslSub.breadcrumb}
-                  </h1>
-                </>
-              ) : (
-                <h1 className="font-semibold text-[#EEF2F6] truncate">
+        {/* Contextual Top Bar (Breadcrumb on left + 1 Primary Action on right) + Live System Health Bar */}
+        <div className="shrink-0 border-b border-[#222B38] bg-[#0B0F14]">
+          <header className="flex h-14 items-center justify-between gap-8 px-6">
+            <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => setMobileNavOpen(true)}
+                aria-label="Open navigation"
+                className="rounded p-2 text-[#94A3B8] hover:text-[#EEF2F6] lg:hidden"
+              >
+                <Menu className="h-5 w-5" />
+              </button>
+              <div className="flex items-center gap-2 text-sm truncate">
+                <span className="font-mono font-semibold text-[#94A3B8] whitespace-nowrap">
                   {isAnnouncementManager
-                    ? 'Announcement Manager (AllStarLink 3)'
-                    : currentPrimaryNav.breadcrumb}
-                </h1>
+                    ? authStatus.username || 'Announcement Manager'
+                    : snapshot?.station.callsign || 'Station'}
+                </span>
+                <span className="text-[#475569]">/</span>
+                {isAdmin && activeTab === 'advanced' ? (
+                  <>
+                    <span className="text-[#94A3B8] whitespace-nowrap">Advanced Settings</span>
+                    <span className="text-[#475569]">/</span>
+                    <h1 className="font-semibold text-[#EEF2F6] truncate">
+                      {currentAdvancedSub.breadcrumb}
+                    </h1>
+                  </>
+                ) : isAdmin && activeTab === 'asl-config' ? (
+                  <>
+                    <span className="text-[#94A3B8] whitespace-nowrap">ASL Configuration</span>
+                    <span className="text-[#475569]">/</span>
+                    <h1 className="font-semibold text-[#EEF2F6] truncate">
+                      {currentAslSub.breadcrumb}
+                    </h1>
+                  </>
+                ) : (
+                  <h1 className="font-semibold text-[#EEF2F6] truncate">
+                    {isAnnouncementManager
+                      ? 'Announcement Manager (AllStarLink 3)'
+                      : currentPrimaryNav.breadcrumb}
+                  </h1>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3 shrink-0">
+              {notice && (
+                <span className="hidden md:inline text-xs font-mono text-[#38BDF8] whitespace-nowrap">
+                  {notice}
+                </span>
+              )}
+              {isAdmin && (
+                <button
+                  type="button"
+                  disabled={deployingConfigs || !snapshot}
+                  onClick={handleDeployConfigs}
+                  className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${deployingConfigs ? 'animate-spin' : ''}`} />
+                  <span>{deployingConfigs ? 'Saving...' : 'Save & Reload Configs'}</span>
+                </button>
+              )}
+              {isAnnouncementManager && (
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span>Sign Out</span>
+                </button>
               )}
             </div>
-          </div>
-
-          <div className="flex items-center gap-3 shrink-0">
-            {notice && (
-              <span className="hidden md:inline text-xs font-mono text-[#38BDF8] whitespace-nowrap">
-                {notice}
-              </span>
-            )}
-            {isAdmin && (
-              <button
-                type="button"
-                disabled={deployingConfigs || !snapshot}
-                onClick={handleDeployConfigs}
-                className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${deployingConfigs ? 'animate-spin' : ''}`} />
-                <span>{deployingConfigs ? 'Saving...' : 'Save & Reload Configs'}</span>
-              </button>
-            )}
-            {isAnnouncementManager && (
-              <button
-                type="button"
-                onClick={() => void handleLogout()}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                <span>Sign Out</span>
-              </button>
-            )}
-          </div>
-        </header>
+          </header>
+          <SystemHealthBar />
+        </div>
 
         {/* Main Viewport */}
         <main className="flex-1 overflow-y-auto px-6 py-6">

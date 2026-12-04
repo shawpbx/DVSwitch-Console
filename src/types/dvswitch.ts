@@ -977,3 +977,39 @@ export interface AnnouncementStateResponse {
   canUseCustomNode: boolean;
   engineStatus?: AnnouncementEngineStatus;
 }
+
+export interface SystemHealthMetrics {
+  sampledAt: string;
+  uptimeSec: number;
+  cpu: {
+    usagePct: number;
+    loadAvg1m: number;
+    loadAvg5m: number;
+    loadAvg15m: number;
+    cores: number;
+    tempC: number | null;
+    tempSource: string | null;
+  };
+  memory: {
+    totalBytes: number;
+    usedBytes: number;
+    freeBytes: number;
+    usedPct: number;
+  };
+  disk: {
+    mountPoint: string;
+    totalBytes: number;
+    usedBytes: number;
+    freeBytes: number;
+    usedPct: number;
+  };
+  network: {
+    interfaceName: string | null;
+    rxBytesPerSec: number;
+    txBytesPerSec: number;
+    totalBytesPerSec: number;
+    totalRxBytes: number;
+    totalTxBytes: number;
+  };
+}
+
