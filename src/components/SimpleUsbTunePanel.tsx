@@ -750,31 +750,35 @@ export function SimpleUsbTunePanel({
                 ))}
               </div>
 
-              {/* 4. Live TX & Loopback Tests (Options E, F, K) */}
+              {/* 4. Live TX & Loopback Tests (Options E, F, T) */}
               <div className="pt-4 border-t border-[#1E2734] flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <div className="text-xs font-semibold text-[#EEF2F6]">
                     Transmitter &amp; Audio Loopback Tests
                   </div>
                   <div className="text-[11px] text-[#94A3B8]">
-                    PTT &amp; Flash Tone include an automatic 15-second server safety unkey timer.
+                    Flash pulses PTT &amp; tone automatically; TX Test Tone includes a 15-second auto-off safety timer.
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     disabled={busyAction !== null}
-                    onClick={() => void runAction(flashActive ? 'flash-stop' : 'flash-start')}
-                    className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
-                      flashActive
-                        ? 'border-[#EF4444] bg-[#7F1D1D] text-white'
+                    onClick={() => void runAction('flash-start')}
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+                      busyAction === 'flash-start'
+                        ? 'border-[#F59E0B] bg-[#231B0B] text-[#FBBF24]'
                         : 'border-[#222B38] bg-[#181F29] text-[#FBBF24] hover:border-[#F59E0B]'
                     }`}
                   >
-                    {flashActive ? <Square className="h-3.5 w-3.5" /> : <Zap className="h-3.5 w-3.5" />}
+                    {busyAction === 'flash-start' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Zap className="h-3.5 w-3.5" />
+                    )}
                     <span>
-                      {flashActive
-                        ? `Stop Flash / Tone (${txSafetySec}s)`
+                      {busyAction === 'flash-start'
+                        ? 'Flashing PTT & Tone...'
                         : 'Flash PTT & Test Tone (F)'}
                     </span>
                   </button>
@@ -783,15 +787,15 @@ export function SimpleUsbTunePanel({
                     type="button"
                     disabled={busyAction !== null}
                     onClick={() => void runAction(pttKeyed ? 'unkey' : 'key')}
-                    className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
-                      pttKeyed && !flashActive
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+                      pttKeyed
                         ? 'border-[#EF4444] bg-[#7F1D1D] text-white'
                         : 'border-[#222B38] bg-[#181F29] text-[#CBD5E1] hover:border-[#EF4444] hover:text-[#FCA5A5]'
                     }`}
                   >
-                    <Radio className="h-3.5 w-3.5" />
+                    {pttKeyed ? <Square className="h-3.5 w-3.5" /> : <Radio className="h-3.5 w-3.5" />}
                     <span>
-                      {pttKeyed && !flashActive ? `Unkey PTT (${txSafetySec}s)` : 'Key PTT Test'}
+                      {pttKeyed ? `Stop TX Test Tone (${txSafetySec}s)` : 'TX Test Tone / Key PTT'}
                     </span>
                   </button>
 
@@ -799,7 +803,7 @@ export function SimpleUsbTunePanel({
                     type="button"
                     disabled={busyAction !== null}
                     onClick={() => void runAction('echo-toggle')}
-                    className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
                       echoMode
                         ? 'border-[#38BDF8] bg-[#0C2538] text-[#38BDF8]'
                         : 'border-[#222B38] bg-[#181F29] text-[#CBD5E1] hover:border-[#38BDF8]'
