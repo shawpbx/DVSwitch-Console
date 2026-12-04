@@ -245,9 +245,9 @@ export function AnalogBridgeView({
 
   const [draft, setDraft] = useState<BridgeConfig | null>(selectedBridge ?? null);
   const [newInstanceMode, setNewInstanceMode] = useState<DigitalMode>('STFU');
-  const [newInstanceTarget, setNewInstanceTarget] = useState<AslTargetMode>(
-    localAslEnabled ? 'local' : 'remote'
-  );
+  const [newInstanceTarget, setNewInstanceTarget] = useState<
+    AslTargetMode | 'analog_reflector'
+  >(localAslEnabled ? 'local' : 'remote');
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [createNodeNumber, setCreateNodeNumber] = useState('');
   const [createConnectTargetMode, setCreateConnectTargetMode] = useState('');
@@ -905,7 +905,10 @@ export function AnalogBridgeView({
   const handleSubmitCreateInstance = async (e: React.FormEvent) => {
     e.preventDefault();
     const isLocal = newInstanceTarget === 'local';
-    const cleanNode = createNodeNumber.replace(/\D/g, '').slice(0, 7);
+    const isAnalogReflector = newInstanceTarget === 'analog_reflector';
+    const cleanNode = isAnalogReflector
+      ? ''
+      : createNodeNumber.replace(/\D/g, '').slice(0, 7);
     const nodeNumInt = Number(cleanNode);
 
     if (isLocal) {
@@ -922,7 +925,7 @@ export function AnalogBridgeView({
         );
         return;
       }
-    } else if (!cleanNode) {
+    } else if (!isAnalogReflector && !cleanNode) {
       setCreateError('Enter a target Remote ASL node number.');
       return;
     }
@@ -952,18 +955,26 @@ export function AnalogBridgeView({
         ? '*3'
         : '*73';
 
-    const customName = createName.trim() || `${newInstanceMode} Bridge ${cleanNode}`;
+    const customName =
+      createName.trim() ||
+      (isAnalogReflector
+        ? `${newInstanceMode} → Analog_Reflector`
+        : `${newInstanceMode} Bridge ${cleanNode}`);
     const existingSlugs = new Set(bridges.map((b) => getBridgeInstanceSlug(b)));
-    let slug = derivedCreateSlug;
+    const baseSlug =
+      isAnalogReflector && !createSlugTouched
+        ? `${newInstanceMode.toLowerCase()}_ar`
+        : derivedCreateSlug;
+    let slug = baseSlug;
     let suffix = 2;
     while (existingSlugs.has(slug)) {
-      slug = `${derivedCreateSlug.slice(0, 28)}_${suffix}`;
+      slug = `${baseSlug.slice(0, 28)}_${suffix}`;
       suffix += 1;
     }
 
     const defaults = MODE_PORT_DEFAULTS[newInstanceMode];
     const { tlvRxPort, tlvTxPort } = generateFreeTlvPorts(newInstanceMode);
-    const freeUsrp = generateFreeUsrpPorts(undefined, cleanNode);
+    const freeUsrp = generateFreeUsrpPorts(undefined, cleanNode || undefined);
 
     setCreateError(null);
     setCreatingBridge(true);
@@ -972,8 +983,8 @@ export function AnalogBridgeView({
         name: customName,
         instanceSlug: slug,
         mode: newInstanceMode,
-        endpointType: 'AllStar USRP',
-        aslTargetMode: newInstanceTarget,
+        endpointType: isAnalogReflector ? 'Analog_Reflector' : 'AllStar USRP',
+        aslTargetMode: isAnalogReflector ? 'local' : newInstanceTarget,
         masterAddress:
           createMasterAddress.trim() ||
           (newInstanceMode === 'STFU'
@@ -994,13 +1005,14 @@ export function AnalogBridgeView({
         talkgroupLabel: createTalkgroupLabel.trim() || createTalkgroup.trim() || defaults.label,
         tlvRxPort,
         tlvTxPort,
-        usrpHost: isLocal ? '127.0.0.1' : createRemoteHost.trim() || '192.168.1.50',
+        usrpHost: isLocal || isAnalogReflector ? '127.0.0.1' : createRemoteHost.trim() || '192.168.1.50',
         usrpTxPort: freeUsrp.usrpTxPort,
         usrpRxPort: freeUsrp.usrpRxPort,
         aslNodeNumber: cleanNode,
-        dvswitchPublicIp: isLocal
-          ? ''
-          : bridges.find((b) => b.dvswitchPublicIp)?.dvswitchPublicIp || '192.168.1.25',
+        dvswitchPublicIp:
+          isLocal || isAnalogReflector
+            ? ''
+            : bridges.find((b) => b.dvswitchPublicIp)?.dvswitchPublicIp || '192.168.1.25',
         usrpAudioMode: 'AUDIO_USE_GAIN',
         tlvAudioMode: 'AUDIO_USE_GAIN',
         usrpAgc: '-20,10,100',
@@ -1046,6 +1058,7 @@ export function AnalogBridgeView({
   const renderCreateModal = () => {
     if (!showCreateModal) return null;
     const isLocal = newInstanceTarget === 'local';
+    const isAnalogReflector = newInstanceTarget === 'analog_reflector';
     const suggestedAvail = suggestNextPrivateAslNode(allstar, bridges, 1001, 1999);
     const existingTempNode =
       unassignedTemporaryAslNodes.find((n) => n.nodeNumber.trim() === '1999') ??
@@ -1131,7 +1144,7 @@ export function AnalogBridgeView({
                     1. USRP AllStarLink Node Setup
                   </span>
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => setNewInstanceTarget('local')}
@@ -1145,9 +1158,28 @@ export function AnalogBridgeView({
                   </button>
                   <button
                     type="button"
+                    onClick={() => {
+                      setNewInstanceTarget('analog_reflector');
+                      if (!createSlugTouched) {
+                        setCreateSlug(`${newInstanceMode.toLowerCase()}_ar`);
+                      }
+                      if (!createNameTouched) {
+                        setCreateName(`${newInstanceMode} → Analog_Reflector`);
+                      }
+                    }}
+                    className={`px-2.5 py-1 rounded text-[11px] font-medium border cursor-pointer ${
+                      isAnalogReflector
+                        ? 'border-[#22C55E] bg-[#0F241A] text-[#22C55E]'
+                        : 'border-[#222B38] bg-[#11161D] text-[#94A3B8]'
+                    }`}
+                  >
+                    Analog_Reflector (Direct USRP)
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setNewInstanceTarget('remote')}
                     className={`px-2.5 py-1 rounded text-[11px] font-medium border cursor-pointer ${
-                      !isLocal
+                      !isLocal && !isAnalogReflector
                         ? 'border-[#38BDF8] bg-[#17202D] text-[#38BDF8]'
                         : 'border-[#222B38] bg-[#11161D] text-[#94A3B8]'
                     }`}
@@ -1157,6 +1189,12 @@ export function AnalogBridgeView({
                 </div>
               </div>
 
+              {isAnalogReflector ? (
+                <div className="rounded-md border border-[#22C55E]/35 bg-[#0E1E17] px-3.5 py-2.5 text-xs text-[#CBD5E1]">
+                  Creates a dedicated <span className="font-mono text-[#EEF2F6]">Analog_Bridge</span> instance linked directly to{' '}
+                  <span className="font-mono text-[#22C55E]">Analog_Reflector</span> over loopback USRP (<span className="font-mono">127.0.0.1</span>). Skips Asterisk <span className="font-mono">chan_usrp</span> so UDP ports never collide, and automatically crosses Analog_Reflector&apos;s <span className="font-mono">usrpTxPort / usrpRxPort</span>.
+                </div>
+              ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <div className="flex items-center justify-between gap-2">
@@ -1309,6 +1347,7 @@ export function AnalogBridgeView({
                   </div>
                 )}
               </div>
+              )}
 
               {isLocal && createConnectTargetMode !== '' && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-md border border-[#1E2734] bg-[#11161D] p-3">

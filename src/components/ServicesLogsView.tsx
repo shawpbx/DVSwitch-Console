@@ -53,6 +53,8 @@ interface ServicesLogsViewProps {
   logs: LogEntry[];
   githubCheckTrigger?: number;
   onServiceAction: (unit: string, action: 'start' | 'stop' | 'restart') => Promise<void>;
+  onRefreshSnapshot?: () => Promise<void> | void;
+  onNotice?: (message: string) => void;
 }
 
 function formatUptime(seconds: number): string {
@@ -84,8 +86,15 @@ export function ServicesLogsView({
   logs,
   githubCheckTrigger,
   onServiceAction,
+  onRefreshSnapshot,
+  onNotice,
 }: ServicesLogsViewProps) {
   const [busyUnit, setBusyUnit] = useState<string | null>(null);
+  const [provisioningUnits, setProvisioningUnits] = useState(false);
+  const [provisionSummary, setProvisionSummary] = useState<{
+    message: string;
+    warnings: string[];
+  } | null>(null);
   const [unitFilter, setUnitFilter] = useState<string>('ALL');
   const [levelFilter, setLevelFilter] = useState<string>('ALL');
   const [searchTerm, setSearchTerm] = useState('');
@@ -200,6 +209,45 @@ export function ServicesLogsView({
     setTimeout(() => setCopiedModules(false), 1800);
   };
 
+  const handleProvisionAllUnits = async () => {
+    setProvisioningUnits(true);
+    setProvisionSummary(null);
+    try {
+      const res = await authFetch('/api/services/provision-all', { method: 'POST' });
+      const payload = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        writtenCount?: number;
+        restartedServices?: string[];
+        warnings?: string[];
+        error?: string;
+      };
+      if (!res.ok) {
+        setProvisionSummary({
+          message: payload.error ?? `Provisioning failed (HTTP ${res.status}).`,
+          warnings: payload.warnings ?? [],
+        });
+        return;
+      }
+      const msg = `Synced ${payload.writtenCount ?? 0} config/unit file(s) and refreshed ${
+        (payload.restartedServices ?? []).length
+      } systemd service(s).`;
+      setProvisionSummary({
+        message: msg,
+        warnings: payload.warnings ?? [],
+      });
+      onNotice?.(msg);
+      await onRefreshSnapshot?.();
+    } catch (err) {
+      setProvisionSummary({
+        message:
+          err instanceof Error ? err.message : 'Unable to reach backend to provision systemd units.',
+        warnings: [],
+      });
+    } finally {
+      setProvisioningUnits(false);
+    }
+  };
+
   const runningCount = services.filter((s) => s.status === 'running').length;
 
   return (
@@ -219,6 +267,17 @@ export function ServicesLogsView({
                 ? 'Live systemctl control active'
                 : 'Workbench simulation · Deploy to Debian 13 for live systemctl'}
             </span>
+            <button
+              type="button"
+              disabled={provisioningUnits || busyUnit !== null}
+              onClick={() => void handleProvisionAllUnits()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#22C55E]/50 bg-[#0F241A] px-3 py-1.5 text-xs font-medium text-[#EEF2F6] hover:border-[#22C55E] hover:bg-[#143022] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 text-[#22C55E] ${provisioningUnits ? 'animate-spin' : ''}`}
+              />
+              <span>{provisioningUnits ? 'Syncing Units...' : 'Sync & Provision Units'}</span>
+            </button>
             <GitHubUpdateButton
               checking={githubUpdate.checking}
               applying={githubUpdate.applying}
@@ -256,6 +315,29 @@ export function ServicesLogsView({
             </button>
           </div>
         </div>
+
+        {provisionSummary && (
+          <div className="border-b border-[#222B38] bg-[#0D131B] px-5 py-3 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-[#EEF2F6]">{provisionSummary.message}</span>
+              <button
+                type="button"
+                onClick={() => setProvisionSummary(null)}
+                aria-label="Dismiss provision status"
+                className="text-[#64748B] hover:text-[#CBD5E1] cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            {provisionSummary.warnings.length > 0 && (
+              <ul className="mt-1.5 space-y-0.5 font-mono text-[11px] text-[#F59E0B]">
+                {provisionSummary.warnings.map((w, idx) => (
+                  <li key={idx}>• {w}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
 
         <GitHubUpdateBanner
           status={githubUpdate.status}
@@ -476,11 +558,19 @@ export function ServicesLogsView({
                 return (
                   <tr key={svc.unit} className="hover:bg-[#151C26] transition-colors">
                     <td className="px-5 py-3">
-                      <div className="font-mono font-semibold text-[#EEF2F6]">{svc.label}</div>
+                      <div className="flex flex-wrap items-baseline gap-2">
+                        <span className="font-mono font-semibold text-[#EEF2F6]">{svc.label}</span>
+                        <span className="font-mono text-[11px] text-[#38BDF8]">{svc.unit}</span>
+                      </div>
                       <div className="mt-0.5 text-[11px] text-[#94A3B8]">{svc.description}</div>
                     </td>
                     <td className={`px-4 py-3 font-mono font-medium whitespace-nowrap ${statusClass}`}>
-                      {statusLabel}
+                      <div>{statusLabel}</div>
+                      {svc.loadState === 'not-found' ? (
+                        <div className="text-[10px] text-[#F59E0B]">unit not installed</div>
+                      ) : svc.subState && svc.subState !== 'running' && svc.subState !== 'dead' ? (
+                        <div className="text-[10px] text-[#94A3B8]">{svc.subState}</div>
+                      ) : null}
                     </td>
                     <td className="px-4 py-3 font-mono text-[11px] text-[#CBD5E1] tabular-nums">
                       {svc.ports.join(' · ')}

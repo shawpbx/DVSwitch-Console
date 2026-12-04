@@ -2250,6 +2250,8 @@ export default function App() {
                         logs={snapshot.logs}
                         githubCheckTrigger={githubCheckTrigger}
                         onServiceAction={handleServiceAction}
+                        onRefreshSnapshot={fetchSnapshot}
+                        onNotice={showNotice}
                       />
                     )}
 

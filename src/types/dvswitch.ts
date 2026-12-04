@@ -244,6 +244,8 @@ export interface ServiceUnit {
   label: string;
   description: string;
   status: ServiceStatus;
+  loadState?: string;
+  subState?: string;
   pid: number | null;
   memoryMb: number;
   cpuPct: number;

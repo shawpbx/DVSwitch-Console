@@ -222,10 +222,108 @@ export function AnalogReflectorMonitorView({
     );
   }, [bridges, activeMode, isAslStandalone]);
 
-  const activeTelemetry = useMemo(
-    () => (matchedBridge ? streams.find((s) => s.bridgeId === matchedBridge.id) : undefined),
-    [matchedBridge, streams]
+  const sseTelemetry = useMemo(() => {
+    const arStream = streams.find((s) => s.bridgeId === 'analog-reflector');
+    const bridgeStream = matchedBridge
+      ? streams.find((s) => s.bridgeId === matchedBridge.id)
+      : undefined;
+    if (isAslStandalone) return arStream;
+    if (arStream && arStream.state !== 'idle') return arStream;
+    return bridgeStream ?? arStream;
+  }, [matchedBridge, streams, isAslStandalone]);
+
+  const [localScope, setLocalScope] = useState<{
+    direction: 'rx' | 'tx';
+    levelDb: number;
+    waveform: number[];
+    updatedAt: number;
+  } | null>(null);
+  const lastLocalScopeAtRef = useRef(0);
+  const localScopeClearTimerRef = useRef<number | null>(null);
+
+  const pushLocalScope = useCallback(
+    (direction: 'rx' | 'tx', samples: ArrayLike<number>, rms: number, scale = 1) => {
+      const now = Date.now();
+      if (now - lastLocalScopeAtRef.current < 65) return;
+      lastLocalScopeAtRef.current = now;
+      const n = samples.length;
+      if (n === 0) return;
+      const db = rms > 1e-5 ? Math.max(-60, Math.min(0, 20 * Math.log10(rms))) : -60;
+      const waveform: number[] = [];
+      for (let i = 0; i < 48; i++) {
+        const idx = Math.min(n - 1, Math.floor((i * n) / 48));
+        const val = Math.max(-1, Math.min(1, samples[idx] * scale));
+        waveform.push(Number(val.toFixed(3)));
+      }
+      setLocalScope({
+        direction,
+        levelDb: Number(db.toFixed(1)),
+        waveform,
+        updatedAt: now,
+      });
+      if (localScopeClearTimerRef.current !== null) {
+        window.clearTimeout(localScopeClearTimerRef.current);
+      }
+      localScopeClearTimerRef.current = window.setTimeout(() => {
+        localScopeClearTimerRef.current = null;
+        setLocalScope(null);
+      }, 650);
+    },
+    []
   );
+
+  useEffect(() => {
+    return () => {
+      if (localScopeClearTimerRef.current !== null) {
+        window.clearTimeout(localScopeClearTimerRef.current);
+        localScopeClearTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const activeTelemetry = useMemo<AudioStreamTelemetry | undefined>(() => {
+    if (!localScope) return sseTelemetry;
+    const base: AudioStreamTelemetry = sseTelemetry ?? {
+      bridgeId: 'analog-reflector',
+      state: localScope.direction,
+      rxLevelDb: -60,
+      txLevelDb: -60,
+      rxPeakDb: -60,
+      txPeakDb: -60,
+      clipping: false,
+      vocoderLatencyMs: 0,
+      jitterMs: 0,
+      packetLossPct: 0,
+      berPct: 0,
+      bitrateKbps: isAslStandalone ? 128 : 3.6,
+      sampleRateHz: 8000,
+      activeCallsign: null,
+      activeDmrId: null,
+      activeOperator: null,
+      activeTalkgroup: activeTalkgroupLabel,
+      activeSlot: 2,
+      streamDurationSec: 0,
+      codecPipeline: isAslStandalone
+        ? 'AllStarLink USRP PCM 8kHz 16-bit ↔ Analog_Reflector'
+        : 'USRP PCM 8kHz 16-bit ↔ Analog_Reflector',
+      waveform: localScope.waveform,
+      updatedAt: localScope.updatedAt,
+    };
+    const isLocalTx = localScope.direction === 'tx';
+    const rxDb = isLocalTx ? base.rxLevelDb : localScope.levelDb;
+    const txDb = isLocalTx ? localScope.levelDb : base.txLevelDb;
+    return {
+      ...base,
+      state: localScope.direction,
+      rxLevelDb: rxDb,
+      txLevelDb: txDb,
+      rxPeakDb: Math.max(base.rxPeakDb, rxDb),
+      txPeakDb: Math.max(base.txPeakDb, txDb),
+      clipping: rxDb > -1.2 || txDb > -1.2,
+      waveform: localScope.waveform,
+      updatedAt: localScope.updatedAt,
+    };
+  }, [sseTelemetry, localScope, isAslStandalone, activeTalkgroupLabel]);
 
   // --------------------------------------------------------------------------
   // Tune Control State (Digital Modes + AllStarLink Standalone Mode)
@@ -970,6 +1068,7 @@ export function AnalogReflectorMonitorView({
 
           const rms = Math.sqrt(sumSq / outLen);
           setTxInputLevel(Math.min(100, Math.round(rms * 240)));
+          pushLocalScope('tx', pcm16, rms, 1 / 32768);
           txPcmChunksRef.current.push(pcm16);
           txPcmSamplesRef.current += outLen;
         };
@@ -1262,6 +1361,7 @@ export function AnalogReflectorMonitorView({
           const rms = Math.sqrt(sumSq / sampleCount);
           if (rms < 1e-6) continue;
 
+          pushLocalScope('rx', samples, rms, 1);
           pendingChunks.push(samples);
           pendingSamples += sampleCount;
 
@@ -1306,7 +1406,7 @@ export function AnalogReflectorMonitorView({
         receivingTimerRef.current = null;
       }
     };
-  }, [monitorAudioOn, activeMode, activeAslNodeNum]);
+  }, [monitorAudioOn, activeMode, activeAslNodeNum, pushLocalScope]);
 
   // --------------------------------------------------------------------------
   // Last Heard Filter State

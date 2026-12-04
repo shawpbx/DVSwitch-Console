@@ -391,17 +391,29 @@ export function generateMd380EmuTemplateUnit(
   binaryPath = '/opt/md380-emu/md380-emu',
   qemuWrapper = '/opt/md380-emu/qemu-arm-static'
 ): string {
-  const safeBin =
+  const preferredBin =
     binaryPath === '/usr/bin/md380-emu' ? '/usr/bin/md380-emu' : '/opt/md380-emu/md380-emu';
-  const safeQemu =
+  const preferredQemu =
     qemuWrapper === '/opt/md380-emu/qemu-arm-static' ||
     qemuWrapper === '/usr/bin/qemu-arm-static' ||
     qemuWrapper === '/usr/bin/qemu-arm'
       ? qemuWrapper
       : '';
-  const workDirLine =
-    safeBin === '/opt/md380-emu/md380-emu' ? 'WorkingDirectory=/opt/md380-emu\n' : '';
-  const execCmd = safeQemu ? `${safeQemu} ${safeBin}` : safeBin;
+
+  const startScript = [
+    `BIN="${preferredBin}"`,
+    '[ -x "$BIN" ] || BIN="/opt/md380-emu/md380-emu"',
+    '[ -x "$BIN" ] || BIN="/usr/bin/md380-emu"',
+    'if [ ! -x "$BIN" ]; then echo "md380-emu binary not found" >&2; exit 127; fi',
+    'ARCH="$(dpkg --print-architecture 2>/dev/null || uname -m)"',
+    'if [ "$ARCH" = "armhf" ] || [ "$ARCH" = "armv7l" ]; then exec "$BIN" -S "${MD380_EMU_PORT}"; fi',
+    `QEMU="${preferredQemu}"`,
+    '[ -n "$QEMU" ] && [ -x "$QEMU" ] || QEMU="/usr/bin/qemu-arm-static"',
+    '[ -x "$QEMU" ] || QEMU="/opt/md380-emu/qemu-arm-static"',
+    '[ -x "$QEMU" ] || QEMU="/usr/bin/qemu-arm"',
+    'if [ -x "$QEMU" ]; then exec "$QEMU" "$BIN" -S "${MD380_EMU_PORT}"; fi',
+    'exec "$BIN" -S "${MD380_EMU_PORT}"',
+  ].join('; ');
 
   return `[Unit]
 Description=DVSwitch md380-emu Software Vocoder Multi-Instance (%i)
@@ -410,10 +422,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-${workDirLine}Environment=MD380_EMU_PORT=2470
+WorkingDirectory=-/opt/md380-emu
+Environment=MD380_EMU_PORT=2470
 EnvironmentFile=-/etc/default/md380-emu-%i
 EnvironmentFile=-/opt/dvswitch/instances/%i/md380-emu-%i.env
-ExecStart=${execCmd} -S \${MD380_EMU_PORT}
+ExecStart=/bin/sh -c '${startScript}'
 Restart=on-failure
 RestartSec=3
 
@@ -430,10 +443,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/Analog_Bridge
+WorkingDirectory=-/opt/Analog_Bridge
 Environment=AB_LOG_DIR=/opt/dvswitch/instances/%i/logs
 ExecStartPre=/bin/mkdir -p /opt/dvswitch/instances/%i/logs
-ExecStart=/bin/sh -c 'CFG="/opt/dvswitch/instances/%i/Analog_Bridge_%i.ini"; [ -f "$CFG" ] || CFG="/opt/Analog_Bridge/Analog_Bridge_%i.ini"; exec /opt/Analog_Bridge/Analog_Bridge "$CFG"'
+ExecStart=/bin/sh -c 'CFG="/opt/dvswitch/instances/%i/Analog_Bridge_%i.ini"; [ -f "$CFG" ] || CFG="/opt/Analog_Bridge/Analog_Bridge_%i.ini"; BIN="/opt/Analog_Bridge/Analog_Bridge"; [ -x "$BIN" ] || BIN="/usr/bin/Analog_Bridge"; exec "$BIN" "$CFG"'
 Restart=on-failure
 RestartSec=3
 
@@ -443,6 +456,7 @@ WantedBy=multi-user.target
 }
 
 export function isLocalAslBridge(bridge: BridgeConfig): boolean {
+  if (bridge.endpointType === 'Analog_Reflector') return false;
   if (bridge.aslTargetMode === 'local') return true;
   if (bridge.aslTargetMode === 'remote') return false;
   const host = (bridge.usrpHost ?? '').trim().toLowerCase();

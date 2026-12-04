@@ -109,8 +109,60 @@ export function AnalogReflectorView({
         `dmrID is still set to placeholder 1234567 (your Station Identity DMR ID is ${station.dmrId}).`
       );
     }
+
+    // Detect UDP port collision between Analog_Reflector top-level USRP listen port and local Asterisk chan_usrp nodes
+    const arRx = Number(draft.usrpRxPort);
+    const arTx = Number(draft.usrpTxPort);
+    if (Number.isInteger(arRx) && arRx > 0) {
+      const collidingAsl = localAslNodes.find(
+        (n) =>
+          n.rxChannel === 'usrp' &&
+          (n.usrpRxPort === arRx || n.usrpTxPort === arRx)
+      );
+      if (collidingAsl) {
+        warns.push(
+          `usrpRxPort (${arRx}) collides with local Asterisk chan_usrp Node ${collidingAsl.nodeNumber} (RX ${collidingAsl.usrpRxPort} / TX ${collidingAsl.usrpTxPort}). Two daemons cannot bind the same UDP port on 127.0.0.1 — create a dedicated Analog_Bridge with target "Analog_Reflector" or assign unique USRP ports.`
+        );
+      }
+    }
+
+    // Detect uncrossed Analog_Bridge <-> Analog_Reflector port mapping (rxPort == AB.usrpRxPort instead of crossed)
+    if (Number.isInteger(arRx) && Number.isInteger(arTx) && arRx > 0 && arTx > 0 && arRx !== arTx) {
+      const uncrossedBridge = bridges.find(
+        (b) => b.enabled && b.usrpRxPort === arRx && b.usrpTxPort === arTx && b.usrpRxPort !== b.usrpTxPort
+      );
+      if (uncrossedBridge) {
+        warns.push(
+          `Top-level USRP ports (TX ${arTx} / RX ${arRx}) are identical to "${uncrossedBridge.name}" instead of crossed! Swap them to TX ${uncrossedBridge.usrpRxPort} / RX ${uncrossedBridge.usrpTxPort} (or click "Pull from Analog_Bridge Profiles") so audio passes.`
+        );
+      }
+    }
+
+    const hasUncrossedAbEntry = draft.abBridges.some((ab) =>
+      bridges.some(
+        (b) =>
+          b.usrpRxPort !== b.usrpTxPort &&
+          ab.rxPort === String(b.usrpRxPort) &&
+          ab.txPort === String(b.usrpTxPort)
+      )
+    );
+    if (hasUncrossedAbEntry) {
+      warns.push(
+        'One or more Analog_Bridge (AB) entries have uncrossed RX/TX ports (same as Analog_Bridge.ini instead of swapped). Click "Pull from Analog_Bridge Profiles" to automatically cross them.'
+      );
+    }
     return warns;
-  }, [draft.wsPort, draft.dmrID, webGuiPort, station.dmrId]);
+  }, [
+    draft.wsPort,
+    draft.dmrID,
+    draft.usrpRxPort,
+    draft.usrpTxPort,
+    draft.abBridges,
+    webGuiPort,
+    station.dmrId,
+    localAslNodes,
+    bridges,
+  ]);
 
   const updateDraft = (patch: Partial<AnalogReflectorConfig>) => {
     setSavedFeedback(false);
@@ -215,15 +267,30 @@ export function AnalogReflectorView({
 
   const handleSyncAbFromBridges = () => {
     if (bridges.length === 0) return;
+    // Cross USRP ports: Analog_Reflector listens on Analog_Bridge's txPort and transmits to Analog_Bridge's rxPort
     const mapped: AnalogReflectorAbBridge[] = bridges.map((b, idx) => ({
       id: `ar-ab-sync-${idx + 1}`,
       name: b.mode === 'DSTAR' ? 'D-Star' : b.mode,
       address: '127.0.0.1',
-      rxPort: String(b.usrpRxPort),
-      txPort: String(b.usrpTxPort),
+      rxPort: String(b.usrpTxPort),
+      txPort: String(b.usrpRxPort),
       rights: 1,
     }));
-    updateDraft({ abBridges: mapped });
+    // Prefer a dedicated Analog_Reflector bridge for top-level usrpTxPort/usrpRxPort, otherwise first enabled bridge
+    const primary =
+      bridges.find((b) => b.enabled && b.endpointType === 'Analog_Reflector') ??
+      bridges.find((b) => b.endpointType === 'Analog_Reflector') ??
+      bridges.find((b) => b.enabled) ??
+      bridges[0];
+    updateDraft({
+      abBridges: mapped,
+      ...(primary
+        ? {
+            usrpTxPort: String(primary.usrpRxPort),
+            usrpRxPort: String(primary.usrpTxPort),
+          }
+        : {}),
+    });
   };
 
   const updateAbBridge = (id: string, patch: Partial<AnalogReflectorAbBridge>) => {

@@ -189,6 +189,54 @@ function BridgeAudioMonitorPanel({
   const txPcmSamplesRef = useRef(0);
   const txFlushTimerRef = useRef<number | null>(null);
   const pttTimerRef = useRef<number | null>(null);
+  const [localScope, setLocalScope] = useState<{
+    direction: 'rx' | 'tx';
+    levelDb: number;
+    waveform: number[];
+    updatedAt: number;
+  } | null>(null);
+  const lastLocalScopeAtRef = useRef(0);
+  const localScopeClearTimerRef = useRef<number | null>(null);
+
+  const pushLocalScope = useCallback(
+    (direction: 'rx' | 'tx', samples: ArrayLike<number>, rms: number, scale = 1) => {
+      const now = Date.now();
+      if (now - lastLocalScopeAtRef.current < 65) return;
+      lastLocalScopeAtRef.current = now;
+      const n = samples.length;
+      if (n === 0) return;
+      const db = rms > 1e-5 ? Math.max(-60, Math.min(0, 20 * Math.log10(rms))) : -60;
+      const waveform: number[] = [];
+      for (let i = 0; i < 48; i++) {
+        const idx = Math.min(n - 1, Math.floor((i * n) / 48));
+        const val = Math.max(-1, Math.min(1, samples[idx] * scale));
+        waveform.push(Number(val.toFixed(3)));
+      }
+      setLocalScope({
+        direction,
+        levelDb: Number(db.toFixed(1)),
+        waveform,
+        updatedAt: now,
+      });
+      if (localScopeClearTimerRef.current !== null) {
+        window.clearTimeout(localScopeClearTimerRef.current);
+      }
+      localScopeClearTimerRef.current = window.setTimeout(() => {
+        localScopeClearTimerRef.current = null;
+        setLocalScope(null);
+      }, 650);
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (localScopeClearTimerRef.current !== null) {
+        window.clearTimeout(localScopeClearTimerRef.current);
+        localScopeClearTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     txMicGainRef.current = txMicGain;
@@ -419,6 +467,7 @@ function BridgeAudioMonitorPanel({
 
           const rms = Math.sqrt(sumSq / outLen);
           setTxInputLevel(Math.min(100, Math.round(rms * 240)));
+          pushLocalScope('tx', pcm16, rms, 1 / 32768);
           txPcmChunksRef.current.push(pcm16);
           txPcmSamplesRef.current += outLen;
         };
@@ -733,6 +782,7 @@ function BridgeAudioMonitorPanel({
             continue;
           }
 
+          pushLocalScope('rx', samples, rms, 1);
           pendingChunks.push(samples);
           pendingSamples += sampleCount;
 
@@ -778,9 +828,51 @@ function BridgeAudioMonitorPanel({
         receivingTimerRef.current = null;
       }
     };
-  }, [monitorAudioOn, bridge.id]);
+  }, [monitorAudioOn, bridge.id, pushLocalScope]);
 
-  const streamState = telemetry?.state ?? 'idle';
+  const effectiveTelemetry = useMemo<AudioStreamTelemetry | undefined>(() => {
+    if (!localScope) return telemetry;
+    const base: AudioStreamTelemetry = telemetry ?? {
+      bridgeId: bridge.id,
+      state: localScope.direction,
+      rxLevelDb: -60,
+      txLevelDb: -60,
+      rxPeakDb: -60,
+      txPeakDb: -60,
+      clipping: false,
+      vocoderLatencyMs: 0,
+      jitterMs: 0,
+      packetLossPct: 0,
+      berPct: 0,
+      bitrateKbps: 3.6,
+      sampleRateHz: 8000,
+      activeCallsign: null,
+      activeDmrId: null,
+      activeOperator: null,
+      activeTalkgroup: bridge.talkgroupLabel || bridge.talkgroup,
+      activeSlot: bridge.timeslot,
+      streamDurationSec: 0,
+      codecPipeline: 'AMBE+2 ↔ PCM 8kHz 16-bit',
+      waveform: localScope.waveform,
+      updatedAt: localScope.updatedAt,
+    };
+    const isLocalTx = localScope.direction === 'tx';
+    const rxDb = isLocalTx ? base.rxLevelDb : localScope.levelDb;
+    const txDb = isLocalTx ? localScope.levelDb : base.txLevelDb;
+    return {
+      ...base,
+      state: localScope.direction,
+      rxLevelDb: rxDb,
+      txLevelDb: txDb,
+      rxPeakDb: Math.max(base.rxPeakDb, rxDb),
+      txPeakDb: Math.max(base.txPeakDb, txDb),
+      clipping: rxDb > -1.2 || txDb > -1.2,
+      waveform: localScope.waveform,
+      updatedAt: localScope.updatedAt,
+    };
+  }, [telemetry, localScope, bridge.id, bridge.talkgroupLabel, bridge.talkgroup, bridge.timeslot]);
+
+  const streamState = pttActive ? 'tx' : effectiveTelemetry?.state ?? 'idle';
   const stateLabel =
     streamState === 'tx'
       ? 'TX Keyed'
@@ -910,7 +1002,7 @@ function BridgeAudioMonitorPanel({
           )}
         </div>
 
-        <AudioScopeCanvas telemetry={telemetry} />
+        <AudioScopeCanvas telemetry={effectiveTelemetry} />
 
         {/* Compact Telemetry + Quick Gain */}
         <div className="grid grid-cols-4 gap-2 border-t border-[#1E2734] pt-3 font-mono text-[11px] tabular-nums">
@@ -1367,18 +1459,18 @@ function BridgeAudioMonitorPanel({
               </p>
             </div>
             <div className="flex items-center gap-3 font-mono text-xs tabular-nums">
-              {telemetry?.clipping && (
+              {effectiveTelemetry?.clipping && (
                 <span className="font-semibold text-[#EF4444]">CLIPPING</span>
               )}
               <span className={`font-semibold ${stateTextClass}`}>{stateLabel}</span>
               <span className="text-[#475569]">/</span>
               <span className="text-[#CBD5E1]">
-                {telemetry?.activeTalkgroup ?? bridge.talkgroupLabel}
+                {effectiveTelemetry?.activeTalkgroup ?? bridge.talkgroupLabel}
               </span>
             </div>
           </div>
 
-          <AudioScopeCanvas telemetry={telemetry} />
+          <AudioScopeCanvas telemetry={effectiveTelemetry} />
 
           {/* Live Numeric Telemetry Strip */}
           <div className="mt-4 grid grid-cols-2 gap-4 border-t border-[#1E2734] pt-4 sm:grid-cols-5">

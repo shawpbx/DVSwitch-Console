@@ -7,7 +7,7 @@ import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import type {
@@ -2081,6 +2081,7 @@ function syncAnalogBridgeServices() {
       !s.unit.startsWith('p25gateway@') &&
       s.unit !== 'asterisk.service' &&
       s.unit !== 'allmon3.service' &&
+      s.unit !== 'analog_reflector.service' &&
       s.unit !== 'p25reflector.service' &&
       s.unit !== 'ysfreflector.service' &&
       s.unit !== 'qx18b-usrp.service'
@@ -2308,16 +2309,31 @@ function syncAnalogBridgeServices() {
     });
   }
 
-  // Keep Analog_Reflector bound sockets aligned with configured wsPort / mobilePort / usrpTxPort
-  const arUnit = nonManaged.find((s) => s.unit === 'analog_reflector.service');
-  if (arUnit && state.analogReflector) {
-    arUnit.ports = [
-      `TCP ${state.analogReflector.wsPort || '8082'}`,
-      `UDP ${state.analogReflector.mobilePort || '52000'}`,
-    ];
-  }
-
+  // Always register Analog_Reflector explicitly with TCP wsPort, UDP mobilePort, and USRP TX/RX ports
   const reflectorUnits: ServiceUnit[] = [];
+  if (state.analogReflector) {
+    const prevAr = existingByUnit.get('analog_reflector.service');
+    const arWs = state.analogReflector.wsPort || '8082';
+    const arMobile = state.analogReflector.mobilePort || '52000';
+    const arTx = state.analogReflector.usrpTxPort || '31001';
+    const arRx = state.analogReflector.usrpRxPort || '31001';
+    reflectorUnits.push({
+      unit: 'analog_reflector.service',
+      label: 'Analog_Reflector',
+      description: `WebRTC hUC / DVSwitch Mobile Reflector (${
+        state.analogReflector.enableAtBoot ? 'boot enabled' : 'manual start'
+      } · USRP TX ${arTx} / RX ${arRx})`,
+      status: prevAr ? prevAr.status : 'stopped',
+      loadState: prevAr?.loadState,
+      subState: prevAr?.subState,
+      pid: prevAr ? prevAr.pid : null,
+      memoryMb: prevAr ? prevAr.memoryMb : 0,
+      cpuPct: prevAr ? prevAr.cpuPct : 0,
+      uptimeSec: prevAr ? prevAr.uptimeSec : 0,
+      ports: [`TCP ${arWs}`, `UDP ${arMobile}`, `USRP ${arTx}/${arRx}`],
+      configPath: '/opt/Analog_Reflector/Analog_Reflector.json',
+    });
+  }
   if (
     state.installer.installP25Reflector ||
     fs.existsSync('/opt/P25Reflector/P25Reflector.ini')
@@ -4118,6 +4134,8 @@ async function reloadAsteriskForLocalAsl(options?: {
 async function deployAnalogReflectorConfiguration(
   restartService: boolean
 ): Promise<DeployConfigResult> {
+  refreshHostEnv();
+  syncAnalogBridgeServices();
   const writtenFiles: string[] = [];
   const restartedServices: string[] = [];
   const warnings: string[] = [];
@@ -4127,6 +4145,18 @@ async function deployAnalogReflectorConfiguration(
     process.getuid() === 0 &&
     (process.env.DVSWITCH_LIVE_MODE === 'true' || hostEnv.mode === 'live-debian') &&
     fs.existsSync('/opt/Analog_Reflector');
+
+  if (
+    process.platform === 'linux' &&
+    typeof process.getuid === 'function' &&
+    process.getuid() === 0 &&
+    hostEnv.mode === 'live-debian' &&
+    !fs.existsSync('/opt/Analog_Reflector')
+  ) {
+    warnings.push(
+      '/opt/Analog_Reflector was not found on this host. Install Analog_Reflector from System Installer or Backup & Restore -> Check & Install Missing Services first.'
+    );
+  }
 
   const targetDir = isLive ? '/opt/Analog_Reflector' : DEPLOYED_CONFIG_DIR;
   const targetFile = path.join(targetDir, 'Analog_Reflector.json');
@@ -4944,6 +4974,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
       for (const enabledBridge of enabledBridges) {
         scheduleBridgeAutoTune(enabledBridge, restartStartedAt);
       }
+      await refreshLiveSystemdStatus();
     } else {
       for (const unit of unitsToRestart) {
         const svc = state.services.find((s) => s.unit === unit);
@@ -4956,6 +4987,8 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
       }
     }
   }
+
+  refreshUsrpScopeTapIfActive();
 
   appendLog(
     'mmdvm_bridge.service',
@@ -5053,14 +5086,43 @@ if (hostEnv.mode !== 'live-debian' && state.bridges[0]?.enabled) {
 }
 
 interface LiveTapTelemetry {
-  levelDb: number;
+  rxLevelDb: number;
+  txLevelDb: number;
+  direction: 'rx' | 'tx';
   waveform: number[];
   updatedAt: number;
 }
 
 const liveTapTelemetry = new Map<string, LiveTapTelemetry>();
 
-// Passive Linux AF_PACKET USRP voice tap (SOCK_DGRAM ETH_P_ALL: captures BOTH TX and RX across lo, eth0, wlan0, wg0, tun0 with zero port conflicts)
+// Shared Linux cBPF snippet for AF_PACKET + SOCK_DGRAM: accept only IPv4 UDP (proto 17) or IPv6 UDP (next-header 17)
+const PYTHON_ATTACH_UDP_BPF = `
+try:
+    import ctypes
+    class _SockFilter(ctypes.Structure):
+        _fields_ = [("code", ctypes.c_uint16), ("jt", ctypes.c_uint8), ("jf", ctypes.c_uint8), ("k", ctypes.c_uint32)]
+    class _SockFprog(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_uint16), ("filter", ctypes.POINTER(_SockFilter))]
+    _bpf_insns = [
+        (0x30, 0, 0, 0),
+        (0x74, 0, 0, 4),
+        (0x15, 0, 2, 4),
+        (0x30, 0, 0, 9),
+        (0x15, 3, 4, 17),
+        (0x15, 0, 3, 6),
+        (0x30, 0, 0, 6),
+        (0x15, 0, 1, 17),
+        (0x06, 0, 0, 65535),
+        (0x06, 0, 0, 0),
+    ]
+    _arr = (_SockFilter * len(_bpf_insns))(*(_SockFilter(*i) for i in _bpf_insns))
+    _prog = _SockFprog(len(_bpf_insns), _arr)
+    sock.setsockopt(socket.SOL_SOCKET, 26, bytes(_prog))
+except Exception:
+    pass
+`;
+
+// Passive Linux AF_PACKET USRP voice tap (SOCK_DGRAM ETH_P_ALL + kernel UDP BPF filter: zero port conflicts & minimal CPU)
 const USRP_AUDIO_TAP_PYTHON = `
 import socket, struct, sys
 
@@ -5081,13 +5143,12 @@ for _b in range(256):
     _sample -= 0x84
     ULAW_TABLE.append(-_sample if _sign else _sample)
 
-# AF_PACKET + SOCK_DGRAM + ETH_P_ALL (0x0003): kernel strips L2 headers AND delivers both TX (PACKET_OUTGOING) and RX (PACKET_HOST)
 sock = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x0003))
 try:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
 except OSError:
     pass
-
+${PYTHON_ATTACH_UDP_BPF}
 sys.stderr.write("READY\\n")
 sys.stderr.flush()
 
@@ -5135,13 +5196,11 @@ while True:
     ptype_le = struct.unpack('<I', pkt[payload_off + 20:payload_off + 24])[0]
 
     if ptype_be == 0 or ptype_le == 0:
-        # USRP_TYPE_VOICE: 8kHz 16-bit signed little-endian PCM (normally 320 bytes = 160 samples)
         pcm_len = min(320, ((payload_len - 32) // 2) * 2)
         if pcm_len < 2:
             continue
         pcm = pkt[payload_off + 32:payload_off + 32 + pcm_len]
     elif ptype_be == 6 or ptype_le == 6:
-        # USRP_TYPE_VOICE_ULAW: 160 bytes G.711 u-law -> 320 bytes s16le PCM
         if payload_len < 192:
             continue
         ulaw_bytes = pkt[payload_off + 32:payload_off + 192]
@@ -5149,7 +5208,6 @@ while True:
     else:
         continue
 
-    # Lightweight dedupe for bridged interfaces and dual-targeted local WebUI PTT (Bridge + ASL3)
     key = (seq, pcm[:12])
     if key in seen_set:
         continue
@@ -5171,7 +5229,327 @@ while True:
         break
 `;
 
-function updateLiveTapTelemetryFromPcm(bridgeId: string, pcm: Buffer) {
+// Passive background USRP scope telemetry tap: computes RMS dB + 48-point waveform per UDP port (~12Hz) while SSE clients are connected
+const USRP_SCOPE_TELEMETRY_PYTHON = `
+import json, math, socket, struct, sys, time
+
+ports = {int(p) for p in sys.argv[1:] if p.isdigit()}
+if not ports:
+    sys.exit(0)
+
+ULAW_TABLE = []
+for _b in range(256):
+    _u = (~_b) & 0xFF
+    _sign = _u & 0x80
+    _exp = (_u >> 4) & 0x07
+    _mant = _u & 0x0F
+    _sample = ((_mant << 3) + 0x84) << _exp
+    _sample -= 0x84
+    ULAW_TABLE.append(-_sample if _sign else _sample)
+
+sock = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x0003))
+try:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
+except OSError:
+    pass
+${PYTHON_ATTACH_UDP_BPF}
+
+last_emit = {}
+while True:
+    pkt, addr = sock.recvfrom(65535)
+    if len(pkt) < 62:
+        continue
+    if addr and len(addr) >= 3 and addr[0] == 'lo' and addr[2] == 4:
+        continue
+
+    ver = pkt[0] >> 4
+    if ver == 4:
+        ihl = (pkt[0] & 0x0F) * 4
+        if ihl < 20 or len(pkt) < ihl + 40 or pkt[9] != 17:
+            continue
+        udp_off = ihl
+    elif ver == 6:
+        if len(pkt) < 80 or pkt[6] != 17:
+            continue
+        udp_off = 40
+    else:
+        continue
+
+    src_port, dst_port, udp_len = struct.unpack('!HHH', pkt[udp_off:udp_off + 6])
+    if dst_port not in ports and src_port not in ports:
+        continue
+    payload_off = udp_off + 8
+    payload_end = len(pkt) if udp_len == 0 else min(len(pkt), udp_off + udp_len)
+    payload_len = payload_end - payload_off
+    if payload_len < 34 or pkt[payload_off:payload_off + 4] != b'USRP':
+        continue
+
+    now = time.monotonic()
+    key_port = dst_port if dst_port in ports else src_port
+    if now - last_emit.get(key_port, 0.0) < 0.075:
+        continue
+
+    ptype_be = struct.unpack('!I', pkt[payload_off + 20:payload_off + 24])[0]
+    ptype_le = struct.unpack('<I', pkt[payload_off + 20:payload_off + 24])[0]
+    if ptype_be == 0 or ptype_le == 0:
+        n_samples = min(160, (payload_len - 32) // 2)
+        if n_samples < 8:
+            continue
+        samples = struct.unpack_from(f'<{n_samples}h', pkt, payload_off + 32)
+    elif ptype_be == 6 or ptype_le == 6:
+        if payload_len < 192:
+            continue
+        samples = [ULAW_TABLE[b] for b in pkt[payload_off + 32:payload_off + 192]]
+        n_samples = len(samples)
+    else:
+        continue
+
+    sum_sq = 0.0
+    for s in samples:
+        nf = s / 32768.0
+        sum_sq += nf * nf
+    rms = math.sqrt(sum_sq / n_samples)
+    db = max(-60.0, min(0.0, 20.0 * math.log10(rms))) if rms > 1e-5 else -60.0
+    step = n_samples / 48.0
+    wf = [round(samples[min(n_samples - 1, int(i * step))] / 32768.0, 3) for i in range(48)]
+    last_emit[key_port] = now
+    try:
+        sys.stdout.write(json.dumps({"p": dst_port, "sp": src_port, "db": round(db, 1), "w": wf}, separators=(',', ':')) + "\\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        break
+`;
+
+let activeSseClientCount = 0;
+let usrpScopeTapProc: ChildProcess | null = null;
+let usrpScopeTapPortsKey = '';
+let usrpScopeTapStopTimer: ReturnType<typeof setTimeout> | null = null;
+let usrpScopeTapBackoffUntil = 0;
+
+function collectAllMonitoredUsrpPorts(): number[] {
+  const ports = new Set<number>();
+  const addPort = (p: unknown) => {
+    const n = Number(p);
+    if (Number.isInteger(n) && n >= 1024 && n <= 65535) {
+      ports.add(n);
+    }
+  };
+  for (const b of state.bridges) {
+    addPort(b.usrpRxPort);
+    addPort(b.usrpTxPort);
+    if (hostEnv.mode === 'live-debian') {
+      for (const lp of readLiveAnalogBridgeUsrpPorts(b)) {
+        addPort(lp);
+      }
+    }
+  }
+  const ar = state.analogReflector;
+  if (ar) {
+    addPort(ar.usrpRxPort);
+    addPort(ar.usrpTxPort);
+    for (const ab of ar.abBridges ?? []) {
+      addPort(ab.rxPort);
+      addPort(ab.txPort);
+    }
+    for (const asl of ar.aslBridges ?? []) {
+      addPort(asl.rxPort);
+      addPort(asl.txPort);
+    }
+  }
+  for (const node of getAllStarNodes(state.allstar)) {
+    if (node.rxChannel === 'usrp') {
+      addPort(node.usrpRxPort);
+      addPort(node.usrpTxPort);
+    }
+  }
+  return Array.from(ports).sort((a, b) => a - b);
+}
+
+function applyScopePacketTelemetry(
+  dstPort: number,
+  srcPort: number,
+  levelDb: number,
+  waveform: number[]
+) {
+  const now = Date.now();
+  const updateTarget = (key: string, direction: 'rx' | 'tx') => {
+    const prev = liveTapTelemetry.get(key);
+    const prevFresh = Boolean(prev && now - prev.updatedAt < 650);
+    liveTapTelemetry.set(key, {
+      rxLevelDb: direction === 'rx' ? levelDb : prevFresh && prev ? prev.rxLevelDb : -60,
+      txLevelDb: direction === 'tx' ? levelDb : prevFresh && prev ? prev.txLevelDb : -60,
+      direction,
+      waveform,
+      updatedAt: now,
+    });
+  };
+
+  for (const bridge of state.bridges) {
+    if (dstPort === bridge.usrpRxPort) {
+      updateTarget(bridge.id, 'tx');
+    } else if (dstPort === bridge.usrpTxPort || srcPort === bridge.usrpTxPort) {
+      updateTarget(bridge.id, 'rx');
+    } else if (srcPort === bridge.usrpRxPort) {
+      updateTarget(bridge.id, 'tx');
+    }
+  }
+
+  const ar = state.analogReflector;
+  if (ar) {
+    const arRxPorts = new Set<number>();
+    const arTxPorts = new Set<number>();
+    const pushIfValid = (set: Set<number>, val: unknown) => {
+      const n = Number(val);
+      if (Number.isInteger(n) && n > 0 && n <= 65535) set.add(n);
+    };
+    pushIfValid(arRxPorts, ar.usrpRxPort);
+    pushIfValid(arTxPorts, ar.usrpTxPort);
+    for (const ab of ar.abBridges ?? []) {
+      pushIfValid(arRxPorts, ab.rxPort);
+      pushIfValid(arTxPorts, ab.txPort);
+    }
+    for (const asl of ar.aslBridges ?? []) {
+      pushIfValid(arRxPorts, asl.rxPort);
+      pushIfValid(arTxPorts, asl.txPort);
+    }
+    if (arRxPorts.has(dstPort)) {
+      updateTarget('analog-reflector', 'rx');
+    } else if (arTxPorts.has(dstPort)) {
+      updateTarget('analog-reflector', 'tx');
+    } else if (arRxPorts.has(srcPort)) {
+      updateTarget('analog-reflector', 'tx');
+    } else if (arTxPorts.has(srcPort)) {
+      updateTarget('analog-reflector', 'rx');
+    }
+  }
+}
+
+function stopUsrpScopeTapNow() {
+  if (usrpScopeTapStopTimer) {
+    clearTimeout(usrpScopeTapStopTimer);
+    usrpScopeTapStopTimer = null;
+  }
+  if (usrpScopeTapProc && !usrpScopeTapProc.killed) {
+    try {
+      usrpScopeTapProc.kill('SIGTERM');
+    } catch {
+      // Ignore
+    }
+  }
+  usrpScopeTapProc = null;
+  usrpScopeTapPortsKey = '';
+}
+
+function ensureUsrpScopeTapRunning() {
+  if (usrpScopeTapStopTimer) {
+    clearTimeout(usrpScopeTapStopTimer);
+    usrpScopeTapStopTimer = null;
+  }
+  if (activeSseClientCount <= 0) return;
+  if (process.platform !== 'linux' || typeof process.getuid !== 'function' || process.getuid() !== 0) {
+    return;
+  }
+  if (Date.now() < usrpScopeTapBackoffUntil) return;
+
+  const ports = collectAllMonitoredUsrpPorts();
+  if (ports.length === 0) {
+    stopUsrpScopeTapNow();
+    return;
+  }
+  const key = ports.join(',');
+  if (usrpScopeTapProc && !usrpScopeTapProc.killed && usrpScopeTapPortsKey === key) {
+    return;
+  }
+
+  stopUsrpScopeTapNow();
+  usrpScopeTapPortsKey = key;
+
+  try {
+    const proc = spawn('python3', ['-u', '-c', USRP_SCOPE_TELEMETRY_PYTHON, ...ports.map(String)], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    usrpScopeTapProc = proc;
+    let lineBuf = '';
+
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      lineBuf += chunk.toString('utf8');
+      let nlIdx = lineBuf.indexOf('\n');
+      while (nlIdx >= 0) {
+        const raw = lineBuf.slice(0, nlIdx).trim();
+        lineBuf = lineBuf.slice(nlIdx + 1);
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw) as {
+              p?: number;
+              sp?: number;
+              db?: number;
+              w?: number[];
+            };
+            if (
+              typeof parsed.p === 'number' &&
+              typeof parsed.sp === 'number' &&
+              typeof parsed.db === 'number' &&
+              Array.isArray(parsed.w) &&
+              parsed.w.length === 48
+            ) {
+              applyScopePacketTelemetry(parsed.p, parsed.sp, parsed.db, parsed.w);
+            }
+          } catch {
+            // Ignore malformed JSON telemetry line
+          }
+        }
+        nlIdx = lineBuf.indexOf('\n');
+      }
+      if (lineBuf.length > 16384) {
+        lineBuf = '';
+      }
+    });
+
+    proc.on('error', () => {
+      if (usrpScopeTapProc === proc) {
+        usrpScopeTapProc = null;
+        usrpScopeTapPortsKey = '';
+      }
+      usrpScopeTapBackoffUntil = Date.now() + 30_000;
+    });
+
+    proc.on('close', () => {
+      if (usrpScopeTapProc === proc) {
+        usrpScopeTapProc = null;
+        usrpScopeTapPortsKey = '';
+      }
+      if (activeSseClientCount > 0) {
+        usrpScopeTapBackoffUntil = Date.now() + 5_000;
+      }
+    });
+  } catch {
+    usrpScopeTapProc = null;
+    usrpScopeTapPortsKey = '';
+    usrpScopeTapBackoffUntil = Date.now() + 30_000;
+  }
+}
+
+function refreshUsrpScopeTapIfActive() {
+  if (activeSseClientCount > 0) {
+    ensureUsrpScopeTapRunning();
+  }
+}
+
+function stopUsrpScopeTapIfIdle() {
+  if (activeSseClientCount > 0) return;
+  if (usrpScopeTapStopTimer) clearTimeout(usrpScopeTapStopTimer);
+  usrpScopeTapStopTimer = setTimeout(() => {
+    if (activeSseClientCount <= 0) {
+      stopUsrpScopeTapNow();
+    }
+  }, 3000);
+}
+
+function updateLiveTapTelemetryFromPcm(
+  bridgeId: string,
+  pcm: Buffer,
+  direction: 'rx' | 'tx' = 'rx'
+) {
   const sampleCount = Math.floor(pcm.length / 2);
   if (sampleCount === 0) return;
 
@@ -5189,10 +5567,16 @@ function updateLiveTapTelemetryFromPcm(bridgeId: string, pcm: Buffer) {
     waveform.push(Number((pcm.readInt16LE(idx * 2) / 32768).toFixed(3)));
   }
 
+  const now = Date.now();
+  const prev = liveTapTelemetry.get(bridgeId);
+  const prevFresh = Boolean(prev && now - prev.updatedAt < 650);
+  const roundedDb = Number(levelDb.toFixed(1));
   liveTapTelemetry.set(bridgeId, {
-    levelDb: Number(levelDb.toFixed(1)),
+    rxLevelDb: direction === 'rx' ? roundedDb : prevFresh && prev ? prev.rxLevelDb : -60,
+    txLevelDb: direction === 'tx' ? roundedDb : prevFresh && prev ? prev.txLevelDb : -60,
+    direction,
     waveform,
-    updatedAt: Date.now(),
+    updatedAt: now,
   });
 }
 
@@ -5210,7 +5594,7 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
   const defaultMmdvmRunning = state.services.find((s) => s.unit === 'mmdvm_bridge.service')?.status === 'running';
   const defaultVocoderRunning = state.services.find((s) => s.unit === 'md380-emu.service')?.status === 'running';
 
-  return state.bridges.map((bridge) => {
+  const bridgeStreams: AudioStreamTelemetry[] = state.bridges.map((bridge) => {
     const rt = ensureRuntimeStream(bridge.id);
     const transportInstanceUnit =
       bridge.mode === 'STFU' ? getStfuUnitName(bridge) : getMmdvmBridgeUnitName(bridge);
@@ -5295,15 +5679,14 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
     const liveLogActive = bridge.enabled ? liveLogActiveStreams.get(bridge.id) : undefined;
 
     rt.phase += 0.42;
-    const effectiveState = liveLogActive
+    const effectiveState = hasFreshLiveTap && liveTap
+      ? liveTap.direction
+      : liveLogActive
       ? liveLogActive.direction
-      : hasFreshLiveTap
-      ? 'rx'
       : rt.state;
     const isActive = effectiveState !== 'idle';
     const isTx = effectiveState === 'tx';
 
-    // Speech-like cadence modulation (syllabic envelope + micro pauses)
     const syllabicEnvelope = isActive
       ? Math.max(
           0.12,
@@ -5316,12 +5699,14 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
 
     const agcCompression = bridge.agcEnabled ? 0.45 : 1.0;
     const rxRawDb = hasFreshLiveTap && liveTap
-      ? liveTap.levelDb
+      ? liveTap.rxLevelDb
       : isActive && !isTx
       ? -18 + syllabicEnvelope * 14 + bridge.rxAudioGain * agcCompression
       : -56 + Math.random() * 2.5;
 
-    const txRawDb = isActive && isTx
+    const txRawDb = hasFreshLiveTap && liveTap
+      ? liveTap.txLevelDb
+      : isActive && isTx
       ? -16 + syllabicEnvelope * 15 + bridge.txAudioGain * agcCompression
       : isActive && effectiveState === 'transcoding'
       ? -20 + syllabicEnvelope * 12 + bridge.txAudioGain * agcCompression
@@ -5330,7 +5715,6 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
     const rxLevelDb = Number(Math.max(-60, Math.min(0, rxRawDb)).toFixed(1));
     const txLevelDb = Number(Math.max(-60, Math.min(0, txRawDb)).toFixed(1));
 
-    // Peak hold with smooth decay
     rt.rxPeakDb = rxLevelDb >= rt.rxPeakDb ? rxLevelDb : Number(Math.max(rxLevelDb, rt.rxPeakDb - 0.6).toFixed(1));
     rt.txPeakDb = txLevelDb >= rt.txPeakDb ? txLevelDb : Number(Math.max(txLevelDb, rt.txPeakDb - 0.6).toFixed(1));
 
@@ -5393,15 +5777,109 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
       updatedAt: now,
     };
   });
+
+  // Always emit a dedicated Analog_Reflector telemetry stream (works in both Digital modes and ASL Standalone mode)
+  const arRt = ensureRuntimeStream('analog-reflector');
+  const arTap = liveTapTelemetry.get('analog-reflector');
+  const hasFreshArTap = Boolean(arTap && now - arTap.updatedAt < 850);
+  const arMode = (state.analogReflector?.activeMode || 'DMR').toUpperCase();
+  const matchedArBridge =
+    arMode !== 'ASL'
+      ? state.bridges.find((b) => b.enabled && b.endpointType === 'Analog_Reflector' && b.mode === arMode) ??
+        state.bridges.find((b) => b.enabled && b.mode === arMode) ??
+        state.bridges.find((b) => b.mode === arMode)
+      : undefined;
+  const matchedArStream = matchedArBridge
+    ? bridgeStreams.find((s) => s.bridgeId === matchedArBridge.id)
+    : undefined;
+
+  if (hasFreshArTap && arTap) {
+    const rxDb = Number(Math.max(-60, Math.min(0, arTap.rxLevelDb)).toFixed(1));
+    const txDb = Number(Math.max(-60, Math.min(0, arTap.txLevelDb)).toFixed(1));
+    arRt.rxPeakDb = rxDb >= arRt.rxPeakDb ? rxDb : Number(Math.max(rxDb, arRt.rxPeakDb - 0.6).toFixed(1));
+    arRt.txPeakDb = txDb >= arRt.txPeakDb ? txDb : Number(Math.max(txDb, arRt.txPeakDb - 0.6).toFixed(1));
+    bridgeStreams.push({
+      bridgeId: 'analog-reflector',
+      state: arTap.direction,
+      rxLevelDb: rxDb,
+      txLevelDb: txDb,
+      rxPeakDb: arRt.rxPeakDb,
+      txPeakDb: arRt.txPeakDb,
+      clipping: rxDb > -1.2 || txDb > -1.2,
+      vocoderLatencyMs: matchedArStream?.vocoderLatencyMs ?? 16.5,
+      jitterMs: matchedArStream?.jitterMs ?? 2.8,
+      packetLossPct: matchedArStream?.packetLossPct ?? 0,
+      berPct: matchedArStream?.berPct ?? 0,
+      bitrateKbps: arMode === 'ASL' ? 128 : matchedArStream?.bitrateKbps || 3.6,
+      sampleRateHz: 8000,
+      activeCallsign: matchedArStream?.activeCallsign ?? null,
+      activeDmrId: matchedArStream?.activeDmrId ?? null,
+      activeOperator: matchedArStream?.activeOperator ?? null,
+      activeTalkgroup:
+        state.analogReflector?.activeTalkgroupLabel ||
+        state.analogReflector?.activeTalkgroup ||
+        matchedArStream?.activeTalkgroup ||
+        arMode,
+      activeSlot: matchedArStream?.activeSlot ?? 2,
+      streamDurationSec: matchedArStream?.streamDurationSec ?? 0,
+      codecPipeline:
+        arMode === 'ASL'
+          ? 'AllStarLink USRP PCM 8kHz 16-bit ↔ Analog_Reflector'
+          : matchedArStream?.codecPipeline ?? 'USRP PCM 8kHz 16-bit ↔ Analog_Reflector',
+      waveform: arTap.waveform,
+      updatedAt: now,
+    });
+  } else if (matchedArStream) {
+    bridgeStreams.push({
+      ...matchedArStream,
+      bridgeId: 'analog-reflector',
+    });
+  } else {
+    arRt.rxPeakDb = Number(Math.max(-60, arRt.rxPeakDb - 0.6).toFixed(1));
+    arRt.txPeakDb = Number(Math.max(-60, arRt.txPeakDb - 0.6).toFixed(1));
+    bridgeStreams.push({
+      bridgeId: 'analog-reflector',
+      state: 'idle',
+      rxLevelDb: -58,
+      txLevelDb: -58,
+      rxPeakDb: arRt.rxPeakDb,
+      txPeakDb: arRt.txPeakDb,
+      clipping: false,
+      vocoderLatencyMs: 0,
+      jitterMs: 0.6,
+      packetLossPct: 0,
+      berPct: 0,
+      bitrateKbps: 0,
+      sampleRateHz: 8000,
+      activeCallsign: null,
+      activeDmrId: null,
+      activeOperator: null,
+      activeTalkgroup:
+        state.analogReflector?.activeTalkgroupLabel ||
+        state.analogReflector?.activeTalkgroup ||
+        arMode,
+      activeSlot: 2,
+      streamDurationSec: 0,
+      codecPipeline:
+        arMode === 'ASL'
+          ? 'AllStarLink USRP PCM 8kHz 16-bit ↔ Analog_Reflector'
+          : 'USRP PCM 8kHz 16-bit ↔ Analog_Reflector',
+      waveform: Array.from({ length: 48 }, () => Number(((Math.random() - 0.5) * 0.03).toFixed(3))),
+      updatedAt: now,
+    });
+  }
+
+  return bridgeStreams;
 }
 
 async function refreshLiveSystemdStatus(): Promise<void> {
+  refreshHostEnv();
   if (hostEnv.mode !== 'live-debian' || state.services.length === 0) return;
   try {
     const units = state.services.map((s) => s.unit);
     const { stdout } = await execFileAsync('systemctl', [
       'show',
-      '--property=Id,ActiveState,MainPID,MemoryCurrent,ActiveEnterTimestampMonotonic',
+      '--property=Id,LoadState,ActiveState,SubState,MainPID,MemoryCurrent,ActiveEnterTimestampMonotonic',
       ...units,
     ]);
     const blocks = stdout.trim().split(/\n\n+/);
@@ -5420,7 +5898,12 @@ async function refreshLiveSystemdStatus(): Promise<void> {
       const svc = state.services.find((s) => s.unit === id);
       if (!svc) continue;
 
+      const loadState = props.get('LoadState') ?? '';
+      const subState = props.get('SubState') ?? '';
       const activeState = props.get('ActiveState') ?? 'inactive';
+      svc.loadState = loadState || undefined;
+      svc.subState = subState || undefined;
+
       if (activeState === 'active' || activeState === 'reloading' || activeState === 'activating') {
         svc.status = 'running';
         const pid = Number(props.get('MainPID') ?? 0);
@@ -5946,6 +6429,15 @@ async function startServer() {
             warnings.push(...dep.warnings);
           } catch (err) {
             warnings.push(`DVSwitch reload warning: ${(err as Error).message}`);
+          }
+          if (state.analogReflector?.enableAtBoot || fs.existsSync('/opt/Analog_Reflector')) {
+            try {
+              const arDep = await deployAnalogReflectorConfiguration(true);
+              reloadedServices.push(...arDep.restartedServices);
+              warnings.push(...arDep.warnings);
+            } catch (err) {
+              warnings.push(`Analog_Reflector reload warning: ${(err as Error).message}`);
+            }
           }
         }
         if (restoredScopes.includes('allstarlink')) {
@@ -10371,12 +10863,13 @@ async function startServer() {
       }
     }
 
+    const isAnalogReflectorBridge = input.endpointType === 'Analog_Reflector';
     const cleanInputName =
       typeof input.name === 'string'
         ? input.name.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 64)
         : '';
 
-    if (targetMode === 'local') {
+    if (targetMode === 'local' && !isAnalogReflectorBridge) {
       const setupNodeRaw = (input.aslNodeSetup?.nodeNumber ?? '').replace(/\D/g, '').slice(0, 7);
       const useTempNode = Boolean(input.aslNodeSetup?.useTemporaryNode);
       const bridgeUsedNodeNumbers = new Set<string>();
@@ -10564,7 +11057,7 @@ async function startServer() {
           };
         }
       }
-    } else if (!resolvedAslNodeNumber) {
+    } else if (!isAnalogReflectorBridge && !resolvedAslNodeNumber) {
       resolvedAslNodeNumber = '1999';
     }
 
@@ -10781,7 +11274,42 @@ async function startServer() {
       }
     }
 
+    if (isAnalogReflectorBridge && state.analogReflector) {
+      // Cross Analog_Reflector USRP ports with this dedicated Analog_Bridge so audio passes immediately
+      const modeName = newBridge.mode === 'DSTAR' ? 'D-Star' : newBridge.mode;
+      const existingAb = state.analogReflector.abBridges ?? [];
+      const crossedEntry = {
+        id: `ar-ab-${newBridge.id}`,
+        name: modeName,
+        address: '127.0.0.1',
+        rxPort: String(newBridge.usrpTxPort),
+        txPort: String(newBridge.usrpRxPort),
+        rights: 1,
+      };
+      const matchIdx = existingAb.findIndex(
+        (ab) => ab.name.replace(/[^a-zA-Z0-9]/g, '').toUpperCase() === newBridge.mode
+      );
+      const nextAb =
+        matchIdx >= 0
+          ? existingAb.map((ab, idx) => (idx === matchIdx ? crossedEntry : ab))
+          : [...existingAb, crossedEntry];
+      state.analogReflector = {
+        ...state.analogReflector,
+        usrpTxPort: String(newBridge.usrpRxPort),
+        usrpRxPort: String(newBridge.usrpTxPort),
+        abBridges: nextAb,
+      };
+      if (provision.isLive && fs.existsSync('/opt/Analog_Reflector')) {
+        try {
+          await deployAnalogReflectorConfiguration(Boolean(state.analogReflector.enableAtBoot));
+        } catch (err) {
+          provision.warnings.push(`Analog_Reflector sync warning: ${(err as Error).message}`);
+        }
+      }
+    }
+
     syncAnalogBridgeServices();
+    refreshUsrpScopeTapIfActive();
 
     appendLog(
       getAnalogBridgeUnitName(newBridge),
@@ -10791,6 +11319,8 @@ async function startServer() {
           ? ` + private ASL node ${createdPrivateAslNode.nodeNumber}`
           : syncedExistingAslNode
           ? ` + paired ASL node ${newBridge.aslNodeNumber}`
+          : isAnalogReflectorBridge
+          ? ` + crossed Analog_Reflector USRP TX ${newBridge.usrpRxPort}/RX ${newBridge.usrpTxPort}`
           : ''
       }${connectToAslNode ? ` → target ASL ${connectToAslNode} (${connectDtmfPrefix}${connectToAslNode})` : ''}${
         startedUnits.length > 0 ? ` · started ${startedUnits.join(', ')}` : ''
@@ -12108,7 +12638,13 @@ async function startServer() {
           sess.socket.send(pkt, 0, pkt.length, sess.aslRxPort, '127.0.0.1', () => {});
         }
       }
-      updateLiveTapTelemetryFromPcm(bridge.id, frame);
+      updateLiveTapTelemetryFromPcm(bridge.id, frame, 'tx');
+      if (
+        bridge.id.startsWith('analog-reflector-') ||
+        bridge.endpointType === 'Analog_Reflector'
+      ) {
+        updateLiveTapTelemetryFromPcm('analog-reflector', frame, 'tx');
+      }
     }, 20);
 
     activeUsrpTxSessions.set(bridge.id, sess);
@@ -12424,7 +12960,7 @@ async function startServer() {
       return;
     }
 
-    const { tapPorts } = resolveAnalogReflectorAudioTarget();
+    const { targetBridge, tapPorts } = resolveAnalogReflectorAudioTarget();
     if (tapPorts.length === 0) {
       res.status(400).json({ error: 'Analog_Reflector has no valid USRP UDP ports configured.' });
       return;
@@ -12478,6 +13014,14 @@ async function startServer() {
       if (!headersSent) {
         clearTimeout(readyTimer);
         beginStream();
+      }
+      updateLiveTapTelemetryFromPcm('analog-reflector', chunk, 'rx');
+      if (
+        targetBridge &&
+        !targetBridge.id.startsWith('analog-reflector-') &&
+        targetBridge.id !== 'analog-reflector-virtual'
+      ) {
+        updateLiveTapTelemetryFromPcm(targetBridge.id, chunk, 'rx');
       }
       if (!res.writableEnded) {
         res.write(chunk);
@@ -12639,6 +13183,41 @@ async function startServer() {
     res.json({ ok: true, bridgeId: bridge.id, direction, durationMs });
   });
 
+  app.post('/api/services/provision-all', async (_req, res) => {
+    refreshHostEnv();
+    syncAnalogBridgeServices();
+    const dep = await deployAllConfigurations(true);
+    const warnings = [...dep.warnings];
+    const restarted = [...dep.restartedServices];
+    let writtenCount = dep.writtenFiles.length;
+
+    if (
+      state.analogReflector &&
+      (state.analogReflector.enableAtBoot || fs.existsSync('/opt/Analog_Reflector'))
+    ) {
+      try {
+        const arDep = await deployAnalogReflectorConfiguration(true);
+        writtenCount += arDep.writtenFiles.length;
+        restarted.push(...arDep.restartedServices);
+        warnings.push(...arDep.warnings);
+      } catch (err) {
+        warnings.push(`Analog_Reflector provision warning: ${(err as Error).message}`);
+      }
+    }
+
+    syncAnalogBridgeServices();
+    await refreshLiveSystemdStatus();
+    refreshUsrpScopeTapIfActive();
+    persistState();
+    res.json({
+      ok: true,
+      writtenCount,
+      restartedServices: Array.from(new Set(restarted)),
+      warnings,
+      services: state.services,
+    });
+  });
+
   app.post('/api/services/:unit/:action', async (req, res) => {
     const { unit, action } = req.params;
     if (!isAllowedSystemdUnit(unit)) {
@@ -12650,6 +13229,9 @@ async function startServer() {
       return;
     }
 
+    refreshHostEnv();
+    syncAnalogBridgeServices();
+
     const service = state.services.find((s) => s.unit === unit);
     if (!service) {
       res.status(404).json({ error: 'Service not registered' });
@@ -12657,11 +13239,31 @@ async function startServer() {
     }
 
     if (hostEnv.mode === 'live-debian') {
+      // Auto-provision missing template units and instance configs before starting/restarting
+      if (action === 'start' || action === 'restart') {
+        const tmplMatch = unit.match(
+          /^(analog_bridge|mmdvm_bridge|md380-emu|stfu|ysfgateway|p25gateway)@([a-z0-9_-]+)\.service$/
+        );
+        if (tmplMatch) {
+          const slug = tmplMatch[2];
+          const matchedBridge = state.bridges.find((b) => getBridgeInstanceSlug(b) === slug);
+          if (matchedBridge) {
+            provisionBridgeInstanceFiles(matchedBridge, { writeSharedConfigs: false });
+            try {
+              await execFileAsync('systemctl', ['daemon-reload']);
+            } catch {
+              // Non-fatal
+            }
+          }
+        } else if (unit === 'analog_reflector.service' && fs.existsSync('/opt/Analog_Reflector')) {
+          await deployAnalogReflectorConfiguration(false);
+        }
+      }
       try {
         await execFileAsync('systemctl', [action, unit]);
       } catch (err) {
         appendLog(unit, 'ERROR', `systemctl ${action} ${unit} failed: ${(err as Error).message}`);
-        res.status(500).json({ error: `Failed to ${action} ${unit}` });
+        res.status(500).json({ error: `Failed to ${action} ${unit}: ${(err as Error).message}` });
         return;
       }
       await refreshLiveSystemdStatus();
@@ -13558,7 +14160,21 @@ WantedBy=multi-user.target
       await runLoggedCommand('systemctl', ['enable', 'asterisk.service'], pushLog);
       await deployAllStarConfigurations(true);
     } else if (action === 'install') {
-      await runLoggedCommand('systemctl', ['enable', '--now', comp.unit], pushLog);
+      const multiInstanceKeys = new Set([
+        'analog-bridge',
+        'mmdvm-bridge',
+        'md380-emu',
+        'ysfgateway',
+        'p25gateway',
+      ]);
+      if (multiInstanceKeys.has(comp.key) && state.bridges.some((b) => b.enabled)) {
+        // Avoid legacy single-instance daemon hijacking UDP ports; provision & start configured @<slug> instances instead
+        pushLog(`Disabling legacy single-instance ${comp.unit} and provisioning configured multi-instance units...`);
+        await runLoggedCommand('systemctl', ['disable', '--now', comp.unit], pushLog).catch(() => 0);
+        await deployAllConfigurations(true);
+      } else {
+        await runLoggedCommand('systemctl', ['enable', '--now', comp.unit], pushLog);
+      }
     } else if (action === 'upgrade') {
       try {
         const { stdout } = await execFileAsync('systemctl', ['is-active', comp.unit]);
@@ -13573,6 +14189,7 @@ WantedBy=multi-user.target
     refreshHostEnv();
     syncAnalogBridgeServices();
     await refreshLiveSystemdStatus();
+    refreshUsrpScopeTapIfActive();
     persistState();
     return 0;
   }
@@ -14922,6 +15539,9 @@ WantedBy=multi-user.target
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
+    activeSseClientCount += 1;
+    ensureUsrpScopeTapRunning();
+
     const push = () => {
       const payload = {
         streams: buildTelemetrySnapshot(),
@@ -14937,6 +15557,8 @@ WantedBy=multi-user.target
 
     req.on('close', () => {
       clearInterval(timer);
+      activeSseClientCount = Math.max(0, activeSseClientCount - 1);
+      stopUsrpScopeTapIfIdle();
     });
   });
 
