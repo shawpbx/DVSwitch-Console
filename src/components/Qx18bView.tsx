@@ -284,7 +284,10 @@ export const Qx18bView: React.FC<Qx18bViewProps> = ({
             prev.alsaInputDevice === 'default' && likelyIn ? likelyIn.alsaId : prev.alsaInputDevice,
           alsaOutputDevice:
             prev.alsaOutputDevice === 'default' && likelyOut ? likelyOut.alsaId : prev.alsaOutputDevice,
-          hidDevicePath: !prev.hidDevicePath && likelyHid ? likelyHid.path : prev.hidDevicePath,
+          hidDevicePath:
+            (!prev.hidDevicePath || prev.hidDevicePath === '/dev/input/by-id/usb-QX18B-event-kbd') && likelyHid
+              ? likelyHid.path
+              : prev.hidDevicePath,
         }));
       }
     } finally {
@@ -704,7 +707,8 @@ export const Qx18bView: React.FC<Qx18bViewProps> = ({
                       <option value="">Auto-detect QX-18B / USB Audio HID</option>
                       {devices.inputDevices.map((d) => (
                         <option key={d.path} value={d.path}>
-                          {d.path} ({d.type})
+                          {d.isLikelyQx18b ? '★ ' : ''}
+                          {d.type === 'hidraw' ? d.name : `${d.path}`} ({d.type})
                         </option>
                       ))}
                     </select>

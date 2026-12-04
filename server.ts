@@ -7795,67 +7795,233 @@ async function startServer() {
       return;
     }
 
+    const QX18B_AUDIO_RE =
+      /uacdemo|jieli|7273:8378|c-?media|cm108|cm119|usb[-\s]*audio|qx-?18|kt\s*usb|pnp\s*sound|speaker/i;
+    const QX18B_HID_RE =
+      /uacdemo|jieli|7273:8378|c-?media|cm108|cm119|usb.*audio|pnp.*sound|qx-?18|kt/i;
+
+    const readTrimmed = (filePath: string): string => {
+      try {
+        return fs.readFileSync(filePath, 'utf8').trim();
+      } catch {
+        return '';
+      }
+    };
+
+    const addAudioDevice = (list: Qx18bAudioDevice[], item: Qx18bAudioDevice) => {
+      if (!list.some((d) => d.card === item.card && d.device === item.device)) {
+        list.push(item);
+      }
+    };
+
+    // 1) Primary ALSA discovery directly from Linux kernel /proc/asound (no alsa-utils required)
+    const cardInfo = new Map<number, { id: string; label: string; detail: string; usbId: string }>();
+    try {
+      const cardsText = readTrimmed('/proc/asound/cards');
+      let lastCard: number | null = null;
+      for (const line of cardsText.split(/\r?\n/)) {
+        const m = line.match(/^\s*(\d+)\s+\[([^\]]+)\]:\s*(.+)$/);
+        if (m) {
+          const card = Number(m[1]);
+          const id = m[2].trim();
+          const label = m[3].trim();
+          const usbId = readTrimmed(`/proc/asound/card${card}/usbid`);
+          cardInfo.set(card, { id, label, detail: '', usbId });
+          lastCard = card;
+        } else if (lastCard !== null && line.trim()) {
+          const info = cardInfo.get(lastCard);
+          if (info && !info.detail) {
+            info.detail = line.trim();
+          }
+        }
+      }
+
+      const pcmText = readTrimmed('/proc/asound/pcm');
+      for (const line of pcmText.split(/\r?\n/)) {
+        const m = line.match(/^(\d+)-(\d+):\s*([^:]+?)\s*:\s*([^:]+?)\s*:\s*(.+)$/);
+        if (!m) continue;
+        const card = Number(m[1]);
+        const device = Number(m[2]);
+        const pcmId = m[3].trim();
+        const pcmName = m[4].trim();
+        const caps = m[5].toLowerCase();
+        const info = cardInfo.get(card);
+        const cardId = info?.id || `card${card}`;
+        const cardLabel = info?.label || pcmId;
+        const usbTag = info?.usbId ? `, USB ${info.usbId}` : '';
+        const displayName = `${cardLabel} — ${pcmName} (${cardId}${usbTag})`;
+        const matchBlob = `${cardId} ${cardLabel} ${info?.detail || ''} ${pcmId} ${pcmName} ${info?.usbId || ''}`;
+        const isLikelyQx18b = QX18B_AUDIO_RE.test(matchBlob);
+
+        if (caps.includes('capture')) {
+          addAudioDevice(audioInputs, {
+            alsaId: `plughw:${card},${device}`,
+            card,
+            device,
+            name: displayName,
+            direction: 'input',
+            isLikelyQx18b,
+          });
+        }
+        if (caps.includes('playback')) {
+          addAudioDevice(audioOutputs, {
+            alsaId: `plughw:${card},${device}`,
+            card,
+            device,
+            name: displayName,
+            direction: 'output',
+            isLikelyQx18b,
+          });
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+
+    // 2) Supplement/merge with arecord -l / aplay -l (forced C locale)
     const parseAlsaCards = (stdout: string, direction: 'input' | 'output'): Qx18bAudioDevice[] => {
       const list: Qx18bAudioDevice[] = [];
       for (const line of stdout.split(/\r?\n/)) {
-        const m = line.match(/^card\s+(\d+):\s+([^\s\[]+)\s+\[([^\]]+)\],\s+device\s+(\d+):\s+(.+)$/i);
+        const m = line.match(/^card\s+(\d+):\s+([^\s[]+)\s+\[([^\]]+)\],\s+device\s+(\d+):\s+(.+)$/i);
         if (!m) continue;
         const card = Number(m[1]);
         const cardId = m[2];
         const cardName = m[3];
         const device = Number(m[4]);
         const desc = m[5].trim();
+        const usbId = cardInfo.get(card)?.usbId || '';
+        const usbTag = usbId ? `, USB ${usbId}` : '';
         list.push({
           alsaId: `plughw:${card},${device}`,
           card,
           device,
-          name: `${cardName} — ${desc} (${cardId})`,
+          name: `${cardName} — ${desc} (${cardId}${usbTag})`,
           direction,
-          isLikelyQx18b: /c-?media|cm108|cm119|usb\s*audio|qx-?18|kt\s*usb|pnp\s*sound|speaker/i.test(
-            `${cardName} ${desc} ${cardId}`
-          ),
+          isLikelyQx18b: QX18B_AUDIO_RE.test(`${cardName} ${desc} ${cardId} ${usbId}`),
         });
       }
       return list;
     };
 
     try {
+      const cmdEnv = { ...process.env, LC_ALL: 'C', LANG: 'C' };
       const [rec, play] = await Promise.all([
-        execFileAsync('arecord', ['-l'], { timeout: 5000 }).catch(() => ({ stdout: '' })),
-        execFileAsync('aplay', ['-l'], { timeout: 5000 }).catch(() => ({ stdout: '' })),
+        execFileAsync('arecord', ['-l'], { timeout: 5000, env: cmdEnv }).catch(() => ({ stdout: '' })),
+        execFileAsync('aplay', ['-l'], { timeout: 5000, env: cmdEnv }).catch(() => ({ stdout: '' })),
       ]);
-      audioInputs.push(...parseAlsaCards(rec.stdout || '', 'input'));
-      audioOutputs.push(...parseAlsaCards(play.stdout || '', 'output'));
+      for (const d of parseAlsaCards(rec.stdout || '', 'input')) {
+        addAudioDevice(audioInputs, d);
+      }
+      for (const d of parseAlsaCards(play.stdout || '', 'output')) {
+        addAudioDevice(audioOutputs, d);
+      }
     } catch {
       // Non-fatal
     }
 
+    // 3) Fallback via /sys/class/sound if /proc/asound and alsa-utils yielded nothing
+    if (audioInputs.length === 0 && audioOutputs.length === 0) {
+      try {
+        if (fs.existsSync('/sys/class/sound')) {
+          for (const entry of fs.readdirSync('/sys/class/sound')) {
+            const m = entry.match(/^pcmC(\d+)D(\d+)([cp])$/);
+            if (!m) continue;
+            const card = Number(m[1]);
+            const device = Number(m[2]);
+            const dir: 'input' | 'output' = m[3] === 'c' ? 'input' : 'output';
+            const cardId = readTrimmed(`/sys/class/sound/card${card}/id`) || `card${card}`;
+            const product = readTrimmed(`/sys/class/sound/card${card}/device/product`);
+            const name = product ? `${product} (${cardId})` : `${cardId} PCM ${device}`;
+            const item: Qx18bAudioDevice = {
+              alsaId: `plughw:${card},${device}`,
+              card,
+              device,
+              name,
+              direction: dir,
+              isLikelyQx18b: QX18B_AUDIO_RE.test(`${cardId} ${product}`),
+            };
+            addAudioDevice(dir === 'input' ? audioInputs : audioOutputs, item);
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    // 4) USB HID input devices (/dev/input/by-id and /dev/hidraw*)
     try {
       if (fs.existsSync('/dev/input/by-id')) {
-        for (const entry of fs.readdirSync('/dev/input/by-id')) {
+        for (const entry of fs.readdirSync('/dev/input/by-id').sort()) {
           if (!/event/i.test(entry)) continue;
           const fullPath = `/dev/input/by-id/${entry}`;
+          const isMouse = /event-mouse$/i.test(entry);
+          const isLikely = !isMouse && QX18B_HID_RE.test(entry);
           inputDevices.push({
             path: fullPath,
             name: entry,
             type: 'evdev',
-            isLikelyQx18b: /c-?media|cm108|cm119|usb.*audio|pnp.*sound|qx|kt|hid/i.test(entry),
+            isLikelyQx18b: isLikely,
           });
         }
       }
       if (fs.existsSync('/dev')) {
-        for (const entry of fs.readdirSync('/dev')) {
+        for (const entry of fs.readdirSync('/dev').sort()) {
           if (!/^hidraw\d+$/.test(entry)) continue;
+          const uevent = readTrimmed(`/sys/class/hidraw/${entry}/device/uevent`);
+          const hidName = uevent.match(/^HID_NAME=(.+)$/m)?.[1]?.trim() || '';
+          const hidId = uevent.match(/^HID_ID=(.+)$/m)?.[1]?.trim() || '';
+          const vidPidMatch = hidId.match(/^[0-9A-Fa-f]+:0*([0-9A-Fa-f]{4}):0*([0-9A-Fa-f]{4})$/);
+          const vidPid = vidPidMatch ? `${vidPidMatch[1].toLowerCase()}:${vidPidMatch[2].toLowerCase()}` : '';
+          const displayName = hidName
+            ? `${entry} — ${hidName}${vidPid ? ` (${vidPid})` : ''}`
+            : entry;
           inputDevices.push({
             path: `/dev/${entry}`,
-            name: entry,
+            name: displayName,
             type: 'hidraw',
-            isLikelyQx18b: false,
+            isLikelyQx18b: QX18B_HID_RE.test(`${hidName} ${vidPid}`),
           });
         }
       }
+      // Sort likely QX-18B devices first, preferring -event-kbd over other interfaces
+      inputDevices.sort((a, b) => {
+        const score = (d: Qx18bInputDevice) => {
+          let s = 0;
+          if (d.isLikelyQx18b) s += 100;
+          if (d.type === 'evdev') s += 20;
+          if (/event-kbd$/i.test(d.path)) s += 10;
+          return s;
+        };
+        return score(b) - score(a);
+      });
     } catch {
       // Non-fatal
+    }
+
+    // 5) Helpful diagnostic when USB mic is plugged in but no ALSA audio cards appear
+    let diagnosticSuffix = '';
+    if (audioInputs.length === 0 && audioOutputs.length === 0) {
+      try {
+        if (fs.existsSync('/sys/bus/usb/devices')) {
+          for (const entry of fs.readdirSync('/sys/bus/usb/devices').slice(0, 64)) {
+            if (entry.includes(':')) continue;
+            const base = `/sys/bus/usb/devices/${entry}`;
+            const vid = readTrimmed(`${base}/idVendor`).toLowerCase();
+            const pid = readTrimmed(`${base}/idProduct`).toLowerCase();
+            if (!vid || !pid) continue;
+            const prod = readTrimmed(`${base}/product`);
+            const mfr = readTrimmed(`${base}/manufacturer`);
+            const serial = readTrimmed(`${base}/serial`);
+            const blob = `${vid}:${pid} ${prod} ${mfr} ${serial}`;
+            if (QX18B_AUDIO_RE.test(blob)) {
+              diagnosticSuffix = ` Found USB device ${vid}:${pid} (${prod || mfr || 'USB Audio'}${serial ? ` / ${serial}` : ''}), but no ALSA sound card is bound — run "sudo modprobe snd-usb-audio" and check "cat /proc/asound/cards" (or pass /dev/snd through if running in a VM/container).`;
+              break;
+            }
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
     }
 
     const payload: Qx18bDevicesResponse = {
@@ -7863,7 +8029,7 @@ async function startServer() {
       audioInputs,
       audioOutputs,
       inputDevices,
-      message: `Detected ${audioInputs.length} audio capture device(s), ${audioOutputs.length} playback device(s), and ${inputDevices.length} USB HID input device(s).`,
+      message: `Detected ${audioInputs.length} audio capture device(s), ${audioOutputs.length} playback device(s), and ${inputDevices.length} USB HID input device(s).${diagnosticSuffix}`,
     };
     res.json(payload);
   });
