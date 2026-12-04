@@ -1068,6 +1068,9 @@ export interface BackupCategoryCounts {
 export interface BackupSettings {
   autoBackupOnChange: boolean;
   maxAutoBackups: number;
+  autoCopyToGoogleDrive?: boolean;
+  googleDriveRemote?: string;
+  googleDriveFolder?: string;
 }
 
 export interface BackupRecord {
@@ -1134,11 +1137,22 @@ export interface UsbScanResponse {
 }
 
 export interface GoogleDriveBackupFile {
-  id: string;
   name: string;
   sizeBytes: number;
   modifiedTime: string;
-  description?: string;
+}
+
+export interface GoogleDriveStatusResponse {
+  checkedAt: string;
+  mode: 'live-debian' | 'workbench';
+  rcloneInstalled: boolean;
+  rcloneVersion: string | null;
+  configuredRemotes: string[];
+  activeRemote: string;
+  folderName: string;
+  connected: boolean;
+  files: GoogleDriveBackupFile[];
+  note?: string;
 }
 
 

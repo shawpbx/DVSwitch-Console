@@ -14,6 +14,8 @@ import type {
   BackupScope,
   BackupSettings,
   BackupTrigger,
+  GoogleDriveBackupFile,
+  GoogleDriveStatusResponse,
   UsbFat32BackupFile,
   UsbFat32Drive,
   UsbScanResponse,
@@ -31,11 +33,15 @@ const ALL_SCOPES: BackupScope[] = [
 
 const SAFE_BACKUP_FILENAME_RE = /^[a-zA-Z0-9._-]{4,96}\.dvsbak\.gz$/;
 const SAFE_USB_DEVICE_RE = /^\/dev\/(sd[a-z]\d+|mmcblk\d+p\d+|nvme\d+n\d+p\d+)$/;
+const SAFE_RCLONE_REMOTE_RE = /^[a-zA-Z0-9_-]{1,32}$/;
+const SAFE_GDRIVE_FOLDER_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const MAX_UPLOAD_COMPRESSED_BYTES = 28 * 1024 * 1024;
 const MAX_UNCOMPRESSED_ARCHIVE_BYTES = 80 * 1024 * 1024;
 const MAX_SINGLE_FILE_BYTES = 12 * 1024 * 1024;
 const USB_TEMP_MOUNT_POINT = '/mnt/dvswitch-usb-backup';
 const USB_BACKUP_SUBDIR = 'DVSwitch-Backups';
+const DEFAULT_GDRIVE_REMOTE = 'gdrive';
+const DEFAULT_GDRIVE_FOLDER = 'DVSwitch-Backups';
 
 interface BackupFileEntry {
   scope: BackupScope;
@@ -247,10 +253,19 @@ export function registerBackupRoutes(
       if (fs.existsSync(settingsFile)) {
         const parsed = JSON.parse(fs.readFileSync(settingsFile, 'utf8')) as Partial<BackupSettings>;
         const maxAuto = Number(parsed.maxAutoBackups);
+        const rawRemote = String(parsed.googleDriveRemote ?? '').trim();
+        const rawFolder = String(parsed.googleDriveFolder ?? '').trim();
         return {
           autoBackupOnChange: parsed.autoBackupOnChange !== false,
           maxAutoBackups:
             Number.isInteger(maxAuto) && maxAuto >= 3 && maxAuto <= 100 ? maxAuto : 15,
+          autoCopyToGoogleDrive: Boolean(parsed.autoCopyToGoogleDrive),
+          googleDriveRemote: SAFE_RCLONE_REMOTE_RE.test(rawRemote)
+            ? rawRemote
+            : DEFAULT_GDRIVE_REMOTE,
+          googleDriveFolder: SAFE_GDRIVE_FOLDER_RE.test(rawFolder)
+            ? rawFolder
+            : DEFAULT_GDRIVE_FOLDER,
         };
       }
     } catch {
@@ -259,6 +274,9 @@ export function registerBackupRoutes(
     return {
       autoBackupOnChange: true,
       maxAutoBackups: 15,
+      autoCopyToGoogleDrive: false,
+      googleDriveRemote: DEFAULT_GDRIVE_REMOTE,
+      googleDriveFolder: DEFAULT_GDRIVE_FOLDER,
     };
   };
 
@@ -726,12 +744,21 @@ export function registerBackupRoutes(
       const uniqueReasons = Array.from(new Set(pendingAutoReasons)).slice(0, 3);
       pendingAutoReasons = [];
       try {
-        createBackupNow({
+        const record = createBackupNow({
           trigger: 'auto',
           label: 'Auto-Backup (After Changes)',
           reason: uniqueReasons.join('; ') || 'Configuration updated',
           scopes: [...ALL_SCOPES],
         });
+        if (settings.autoCopyToGoogleDrive) {
+          void copyBackupsToGoogleDrive([record.filename]).catch((err) => {
+            deps.appendConsoleLog(
+              'dvswitch-webgui.service',
+              'WARN',
+              `Auto-copy to Google Drive skipped: ${(err as Error).message}`
+            );
+          });
+        }
       } catch (err) {
         deps.appendConsoleLog(
           'dvswitch-webgui.service',
@@ -960,7 +987,13 @@ export function registerBackupRoutes(
     }
 
     if (matched.mountPoint) {
-      return await fn(matched.mountPoint);
+      const result = await fn(matched.mountPoint);
+      try {
+        await execFileAsync('sync', [], { timeout: 10000 });
+      } catch {
+        // Non-fatal
+      }
+      return result;
     }
 
     if (typeof process.getuid !== 'function' || process.getuid() !== 0) {
@@ -993,6 +1026,198 @@ export function registerBackupRoutes(
   };
 
   // --------------------------------------------------------------------------
+  // Server-Side Personal Google Drive Helpers (via rclone — no Firebase needed)
+  // --------------------------------------------------------------------------
+  const getSafeGdriveConfig = () => {
+    const remote =
+      settings.googleDriveRemote && SAFE_RCLONE_REMOTE_RE.test(settings.googleDriveRemote)
+        ? settings.googleDriveRemote
+        : DEFAULT_GDRIVE_REMOTE;
+    const folder =
+      settings.googleDriveFolder && SAFE_GDRIVE_FOLDER_RE.test(settings.googleDriveFolder)
+        ? settings.googleDriveFolder
+        : DEFAULT_GDRIVE_FOLDER;
+    return { remote, folder };
+  };
+
+  const inspectRcloneGoogleDrive = async (): Promise<GoogleDriveStatusResponse> => {
+    const mode = deps.isLiveMode() ? 'live-debian' : 'workbench';
+    const { remote: preferredRemote, folder } = getSafeGdriveConfig();
+
+    let rcloneInstalled = false;
+    let rcloneVersion: string | null = null;
+    try {
+      const { stdout } = await execFileAsync('rclone', ['version'], { timeout: 5000 });
+      rcloneInstalled = true;
+      const firstLine = stdout.split('\n')[0]?.trim() || 'rclone';
+      rcloneVersion = firstLine;
+    } catch {
+      rcloneInstalled = false;
+    }
+
+    if (!rcloneInstalled) {
+      return {
+        checkedAt: new Date().toISOString(),
+        mode,
+        rcloneInstalled: false,
+        rcloneVersion: null,
+        configuredRemotes: [],
+        activeRemote: preferredRemote,
+        folderName: folder,
+        connected: false,
+        files: [],
+        note:
+          mode === 'live-debian'
+            ? 'rclone is not installed yet on this Debian/Raspberry Pi host. Click "Install rclone" below (or run: sudo apt-get install -y rclone) to connect your personal Google Drive.'
+            : 'On your Raspberry Pi / Debian 13 server, DVSwitch Console uses rclone to back up directly to your personal Google Drive (no Firebase or domain name required).',
+      };
+    }
+
+    const configuredRemotes: string[] = [];
+    try {
+      const { stdout } = await execFileAsync('rclone', ['listremotes', '--long'], {
+        timeout: 6000,
+      });
+      for (const rawLine of stdout.split('\n')) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const match = line.match(/^([a-zA-Z0-9_-]+):\s+(\S+)/);
+        if (match && match[2].toLowerCase() === 'drive' && SAFE_RCLONE_REMOTE_RE.test(match[1])) {
+          configuredRemotes.push(match[1]);
+        }
+      }
+    } catch {
+      // No remotes configured yet
+    }
+
+    const activeRemote = configuredRemotes.includes(preferredRemote)
+      ? preferredRemote
+      : configuredRemotes[0] || preferredRemote;
+    const connected = configuredRemotes.includes(activeRemote);
+
+    if (!connected) {
+      return {
+        checkedAt: new Date().toISOString(),
+        mode,
+        rcloneInstalled: true,
+        rcloneVersion,
+        configuredRemotes,
+        activeRemote,
+        folderName: folder,
+        connected: false,
+        files: [],
+        note: 'rclone is installed. Connect your personal Google Drive below using the 2-step headless authorization.',
+      };
+    }
+
+    const files: GoogleDriveBackupFile[] = [];
+    let note: string | undefined;
+    try {
+      const { stdout } = await execFileAsync(
+        'rclone',
+        ['lsjson', `${activeRemote}:${folder}`, '--files-only'],
+        { timeout: 25000 }
+      );
+      const parsed = JSON.parse(stdout || '[]') as {
+        Name?: string;
+        Size?: number;
+        ModTime?: string;
+      }[];
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          const name = String(item.Name ?? '').trim();
+          if (!SAFE_BACKUP_FILENAME_RE.test(name)) continue;
+          files.push({
+            name,
+            sizeBytes: Number(item.Size ?? 0) || 0,
+            modifiedTime: String(item.ModTime ?? new Date().toISOString()),
+          });
+        }
+        files.sort((a, b) => new Date(b.modifiedTime).getTime() - new Date(a.modifiedTime).getTime());
+      }
+    } catch (err) {
+      const msg = (err as Error).message || '';
+      if (!msg.toLowerCase().includes('directory not found') && !msg.toLowerCase().includes('not found')) {
+        note = `Google Drive folder check notice: ${msg.slice(0, 180)}`;
+      }
+    }
+
+    return {
+      checkedAt: new Date().toISOString(),
+      mode,
+      rcloneInstalled: true,
+      rcloneVersion,
+      configuredRemotes,
+      activeRemote,
+      folderName: folder,
+      connected: true,
+      files,
+      note,
+    };
+  };
+
+  const copyBackupsToGoogleDrive = async (
+    filenames: string[]
+  ): Promise<{ remote: string; folder: string; copiedFiles: string[] }> => {
+    const status = await inspectRcloneGoogleDrive();
+    if (!status.rcloneInstalled || !status.connected) {
+      throw new Error('Personal Google Drive (rclone) is not connected yet.');
+    }
+    const validFiles = filenames.filter((f) => SAFE_BACKUP_FILENAME_RE.test(f));
+    if (validFiles.length === 0) {
+      throw new Error('No valid backup files selected.');
+    }
+    const remoteDir = `${status.activeRemote}:${status.folderName}`;
+    await execFileAsync('rclone', ['mkdir', remoteDir], { timeout: 20000 });
+    const copiedFiles: string[] = [];
+    for (const fname of validFiles) {
+      const srcPath = resolveConfinedPath(backupDir, fname);
+      if (!srcPath || !fs.existsSync(srcPath)) continue;
+      await execFileAsync('rclone', ['copyto', srcPath, `${remoteDir}/${fname}`], {
+        timeout: 120000,
+      });
+      copiedFiles.push(fname);
+    }
+    deps.appendConsoleLog(
+      'dvswitch-webgui.service',
+      'INFO',
+      `Copied ${copiedFiles.length} backup(s) to Google Drive (${remoteDir})`
+    );
+    return { remote: status.activeRemote, folder: status.folderName, copiedFiles };
+  };
+
+  const extractValidatedRcloneToken = (rawInput: string): string => {
+    const trimmed = String(rawInput ?? '').trim();
+    if (!trimmed) {
+      throw new Error('Paste the JSON token printed by `rclone authorize "drive"`.');
+    }
+    const startIdx = trimmed.indexOf('{');
+    const endIdx = trimmed.lastIndexOf('}');
+    if (startIdx === -1 || endIdx === -1 || endIdx <= startIdx) {
+      throw new Error(
+        'Could not find a valid JSON token block ({ ... }). Copy the entire {...} token output from rclone authorize "drive".'
+      );
+    }
+    const jsonSlice = trimmed.slice(startIdx, endIdx + 1);
+    let parsed: Record<string, unknown>;
+    try {
+      const obj = JSON.parse(jsonSlice);
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+        throw new Error('Token must be a JSON object.');
+      }
+      parsed = obj as Record<string, unknown>;
+    } catch {
+      throw new Error('Invalid JSON token format. Paste the exact {...} output from rclone authorize.');
+    }
+    const hasAccess = typeof parsed.access_token === 'string' && parsed.access_token.length > 10;
+    const hasRefresh = typeof parsed.refresh_token === 'string' && parsed.refresh_token.length > 10;
+    if (!hasAccess && !hasRefresh) {
+      throw new Error('Token JSON is missing access_token / refresh_token fields.');
+    }
+    return JSON.stringify(parsed);
+  };
+
+  // --------------------------------------------------------------------------
   // REST API Routes (/api/backups/*) — Admin-only
   // --------------------------------------------------------------------------
   app.get('/api/backups', (req, res) => {
@@ -1011,6 +1236,10 @@ export function registerBackupRoutes(
     if (!requireAdmin(req, res)) return;
     const body = (req.body ?? {}) as Partial<BackupSettings>;
     const nextMax = Number(body.maxAutoBackups);
+    const rawRemote =
+      typeof body.googleDriveRemote === 'string' ? body.googleDriveRemote.trim() : '';
+    const rawFolder =
+      typeof body.googleDriveFolder === 'string' ? body.googleDriveFolder.trim() : '';
     settings = {
       autoBackupOnChange:
         typeof body.autoBackupOnChange === 'boolean'
@@ -1020,6 +1249,18 @@ export function registerBackupRoutes(
         Number.isInteger(nextMax) && nextMax >= 3 && nextMax <= 100
           ? nextMax
           : settings.maxAutoBackups,
+      autoCopyToGoogleDrive:
+        typeof body.autoCopyToGoogleDrive === 'boolean'
+          ? body.autoCopyToGoogleDrive
+          : Boolean(settings.autoCopyToGoogleDrive),
+      googleDriveRemote:
+        rawRemote && SAFE_RCLONE_REMOTE_RE.test(rawRemote)
+          ? rawRemote
+          : settings.googleDriveRemote || DEFAULT_GDRIVE_REMOTE,
+      googleDriveFolder:
+        rawFolder && SAFE_GDRIVE_FOLDER_RE.test(rawFolder)
+          ? rawFolder
+          : settings.googleDriveFolder || DEFAULT_GDRIVE_FOLDER,
     };
     saveSettings();
     pruneAutoBackups();
@@ -1391,6 +1632,317 @@ export function registerBackupRoutes(
       res.status(201).json(imported);
     } catch (err) {
       res.status(500).json({ error: `USB import failed: ${(err as Error).message}` });
+    }
+  });
+
+  app.post('/api/backups/usb/eject', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const body = (req.body ?? {}) as { device?: string };
+    const device = String(body.device ?? '').trim();
+
+    if (!SAFE_USB_DEVICE_RE.test(device)) {
+      res.status(400).json({ error: 'Select a valid scanned FAT32 USB drive to unmount/eject.' });
+      return;
+    }
+
+    const scan = await scanFat32UsbDrives();
+    const matched = scan.drives.find((d) => d.device === device);
+    if (!matched) {
+      res.status(404).json({
+        error: `Device ${device} is not currently detected as a removable FAT32 USB drive.`,
+      });
+      return;
+    }
+
+    try {
+      try {
+        await execFileAsync('sync', [], { timeout: 10000 });
+      } catch {
+        // Non-fatal
+      }
+
+      let wasMounted = Boolean(matched.mounted && matched.mountPoint);
+      if (wasMounted) {
+        if (typeof process.getuid !== 'function' || process.getuid() !== 0) {
+          res.status(403).json({
+            error: `Cannot unmount ${matched.device} without root privileges on the Debian host.`,
+          });
+          return;
+        }
+        try {
+          await execFileAsync('umount', [matched.device], { timeout: 10000 });
+        } catch (err) {
+          const msg = (err as Error).message || '';
+          if (matched.mountPoint && !msg.toLowerCase().includes('busy')) {
+            await execFileAsync('umount', [matched.mountPoint], { timeout: 10000 });
+          } else {
+            throw err;
+          }
+        }
+        try {
+          await execFileAsync('sync', [], { timeout: 10000 });
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      deps.appendConsoleLog(
+        'dvswitch-webgui.service',
+        'INFO',
+        `Safely unmounted/ejected FAT32 USB drive ${matched.label} (${matched.device})`
+      );
+      res.json({
+        ok: true,
+        device: matched.device,
+        label: matched.label,
+        wasMounted,
+        message: wasMounted
+          ? `${matched.label} (${matched.device}) flushed and unmounted — safe to unplug.`
+          : `${matched.label} (${matched.device}) is already unmounted and flushed — safe to unplug.`,
+      });
+    } catch (err) {
+      const msg = (err as Error).message || 'Unmount failed';
+      const isBusy = msg.toLowerCase().includes('busy');
+      res.status(isBusy ? 409 : 500).json({
+        error: isBusy
+          ? `USB drive ${matched.device} is busy (another process or shell is using ${matched.mountPoint}). Close any open files/terminals on the drive and try again.`
+          : `Failed to unmount ${matched.device}: ${msg}`,
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // Server-Side Personal Google Drive (rclone) Endpoints
+  // --------------------------------------------------------------------------
+  app.get('/api/backups/gdrive/status', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const status = await inspectRcloneGoogleDrive();
+    res.json(status);
+  });
+
+  app.post('/api/backups/gdrive/install-rclone', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    if (!deps.isLiveMode() || typeof process.getuid !== 'function' || process.getuid() !== 0) {
+      res.status(400).json({
+        error:
+          'One-click rclone install runs on a live Debian 13 / Raspberry Pi host as root. Manually install with: sudo apt-get update && sudo apt-get install -y rclone',
+      });
+      return;
+    }
+    try {
+      await execFileAsync('apt-get', ['update', '-qq'], {
+        timeout: 60000,
+        env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
+      });
+      await execFileAsync('apt-get', ['install', '-y', '--no-install-recommends', 'rclone'], {
+        timeout: 120000,
+        env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
+      });
+      deps.appendConsoleLog(
+        'dvswitch-webgui.service',
+        'INFO',
+        'Installed rclone package for personal Google Drive backups'
+      );
+      const status = await inspectRcloneGoogleDrive();
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({
+        error: `Failed to install rclone: ${(err as Error).message}`,
+      });
+    }
+  });
+
+  app.post('/api/backups/gdrive/connect', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const body = (req.body ?? {}) as {
+      remoteName?: string;
+      folderName?: string;
+      tokenJson?: string;
+    };
+    const remoteName = String(body.remoteName ?? DEFAULT_GDRIVE_REMOTE).trim() || DEFAULT_GDRIVE_REMOTE;
+    const folderName = String(body.folderName ?? DEFAULT_GDRIVE_FOLDER).trim() || DEFAULT_GDRIVE_FOLDER;
+
+    if (!SAFE_RCLONE_REMOTE_RE.test(remoteName)) {
+      res.status(400).json({ error: 'Remote name must be 1–32 letters, numbers, dashes, or underscores.' });
+      return;
+    }
+    if (!SAFE_GDRIVE_FOLDER_RE.test(folderName)) {
+      res.status(400).json({ error: 'Google Drive folder name must be 1–64 letters, numbers, dots, dashes, or underscores.' });
+      return;
+    }
+
+    let cleanToken: string;
+    try {
+      cleanToken = extractValidatedRcloneToken(String(body.tokenJson ?? ''));
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+      return;
+    }
+
+    const preCheck = await inspectRcloneGoogleDrive();
+    if (!preCheck.rcloneInstalled) {
+      res.status(400).json({ error: 'Install rclone first before connecting Google Drive.' });
+      return;
+    }
+
+    try {
+      await execFileAsync(
+        'rclone',
+        ['config', 'create', remoteName, 'drive', 'token', cleanToken],
+        { timeout: 15000 }
+      );
+      await execFileAsync('rclone', ['mkdir', `${remoteName}:${folderName}`], {
+        timeout: 25000,
+      });
+      settings = {
+        ...settings,
+        googleDriveRemote: remoteName,
+        googleDriveFolder: folderName,
+      };
+      saveSettings();
+      deps.appendConsoleLog(
+        'dvswitch-webgui.service',
+        'INFO',
+        `Connected personal Google Drive remote "${remoteName}" (folder /${folderName})`
+      );
+      const status = await inspectRcloneGoogleDrive();
+      res.json(status);
+    } catch (err) {
+      const execErr = err as { stderr?: string; message?: string };
+      const rawDetail = String(execErr.stderr || execErr.message || 'Unknown error');
+      const safeDetail = rawDetail
+        .replace(/Command failed:[^\n]*/gi, 'rclone command failed')
+        .replace(/"(access_token|refresh_token)"\s*:\s*"[^"]*"/gi, '"$1":"[redacted]"')
+        .trim()
+        .slice(0, 240);
+      res.status(500).json({
+        error: `Could not connect Google Drive remote: ${safeDetail || 'Check token format and network access.'}`,
+      });
+    }
+  });
+
+  app.post('/api/backups/gdrive/copy', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const body = (req.body ?? {}) as { filenames?: string[] };
+    const requested = Array.isArray(body.filenames)
+      ? body.filenames.map((f) => String(f ?? '').trim()).filter((f) => SAFE_BACKUP_FILENAME_RE.test(f))
+      : [];
+    if (requested.length === 0) {
+      res.status(400).json({ error: 'Select at least one backup file to copy to Google Drive.' });
+      return;
+    }
+    try {
+      const result = await copyBackupsToGoogleDrive(requested);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({ error: `Google Drive copy failed: ${(err as Error).message}` });
+    }
+  });
+
+  app.post('/api/backups/gdrive/import', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const body = (req.body ?? {}) as { filename?: string };
+    const filename = String(body.filename ?? '').trim();
+    if (!SAFE_BACKUP_FILENAME_RE.test(filename)) {
+      res.status(400).json({ error: 'Invalid backup filename.' });
+      return;
+    }
+
+    const status = await inspectRcloneGoogleDrive();
+    if (!status.rcloneInstalled || !status.connected) {
+      res.status(400).json({ error: 'Personal Google Drive (rclone) is not connected.' });
+      return;
+    }
+
+    const tmpName = `.import-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.tmp`;
+    const tmpPath = path.resolve(backupDir, tmpName);
+    const destPath = resolveConfinedPath(backupDir, filename);
+    if (!destPath || !tmpPath.startsWith(path.resolve(backupDir) + path.sep)) {
+      res.status(400).json({ error: 'Could not resolve local backup path.' });
+      return;
+    }
+
+    try {
+      fs.mkdirSync(backupDir, { recursive: true, mode: 0o750 });
+      await execFileAsync(
+        'rclone',
+        ['copyto', `${status.activeRemote}:${status.folderName}/${filename}`, tmpPath],
+        { timeout: 120000 }
+      );
+      const buf = fs.readFileSync(tmpPath);
+      parseArchiveBuffer(buf); // Validate archive format & size limits before keeping
+      fs.writeFileSync(destPath, buf, { mode: 0o600 });
+      const record = readBackupRecordFromFile(filename);
+      if (!record) {
+        throw new Error('Downloaded archive could not be verified.');
+      }
+      deps.appendConsoleLog(
+        'dvswitch-webgui.service',
+        'INFO',
+        `Pulled backup ${filename} from Google Drive (${status.activeRemote}:${status.folderName})`
+      );
+      res.status(201).json(record);
+    } catch (err) {
+      res.status(500).json({ error: `Google Drive download failed: ${(err as Error).message}` });
+    } finally {
+      if (fs.existsSync(tmpPath)) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+  });
+
+  app.delete('/api/backups/gdrive/files/:filename', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const filename = String(req.params.filename ?? '').trim();
+    if (!SAFE_BACKUP_FILENAME_RE.test(filename)) {
+      res.status(400).json({ error: 'Invalid backup filename.' });
+      return;
+    }
+    const status = await inspectRcloneGoogleDrive();
+    if (!status.rcloneInstalled || !status.connected) {
+      res.status(400).json({ error: 'Personal Google Drive (rclone) is not connected.' });
+      return;
+    }
+    try {
+      await execFileAsync(
+        'rclone',
+        ['deletefile', `${status.activeRemote}:${status.folderName}/${filename}`],
+        { timeout: 25000 }
+      );
+      deps.appendConsoleLog(
+        'dvswitch-webgui.service',
+        'INFO',
+        `Deleted ${filename} from Google Drive (${status.activeRemote}:${status.folderName})`
+      );
+      res.json({ ok: true, filename });
+    } catch (err) {
+      res.status(500).json({ error: `Google Drive delete failed: ${(err as Error).message}` });
+    }
+  });
+
+  app.post('/api/backups/gdrive/disconnect', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const status = await inspectRcloneGoogleDrive();
+    if (!status.rcloneInstalled || !status.connected) {
+      res.json({ ok: true });
+      return;
+    }
+    try {
+      await execFileAsync('rclone', ['config', 'delete', status.activeRemote], { timeout: 10000 });
+      settings = { ...settings, autoCopyToGoogleDrive: false };
+      saveSettings();
+      deps.appendConsoleLog(
+        'dvswitch-webgui.service',
+        'INFO',
+        `Disconnected Google Drive remote "${status.activeRemote}"`
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: `Failed to disconnect remote: ${(err as Error).message}` });
     }
   });
 

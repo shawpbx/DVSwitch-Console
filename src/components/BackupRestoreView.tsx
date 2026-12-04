@@ -1,17 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { User } from 'firebase/auth';
 import {
   AlertTriangle,
   Archive,
+  Check,
   CheckCircle2,
   Cloud,
   CloudUpload,
+  Copy,
   Download,
   HardDrive,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
+  Terminal,
   Trash2,
+  Unplug,
   Upload,
   Usb,
   X,
@@ -22,23 +25,11 @@ import type {
   BackupRestoreResult,
   BackupScope,
   GoogleDriveBackupFile,
+  GoogleDriveStatusResponse,
   HostEnvironment,
   UsbScanResponse,
 } from '../types/dvswitch';
 import { authFetch, downloadAuthenticatedFile } from '../lib/auth';
-import {
-  getGoogleDriveAccessToken,
-  googleDriveSignIn,
-  googleDriveSignOut,
-  initGoogleDriveAuth,
-} from '../lib/googleDriveAuth';
-import {
-  deleteGoogleDriveBackup,
-  downloadGoogleDriveBackup,
-  GOOGLE_DRIVE_BACKUP_FOLDER,
-  listGoogleDriveBackups,
-  uploadBackupBlobToGoogleDrive,
-} from '../lib/googleDriveBackup';
 
 interface BackupRestoreViewProps {
   host: HostEnvironment;
@@ -74,6 +65,7 @@ const SCOPE_META: {
 ];
 
 const ALL_SCOPES: BackupScope[] = SCOPE_META.map((s) => s.id);
+const RCLONE_AUTH_CMD = 'rclone authorize "drive"';
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -123,6 +115,10 @@ type PendingConfirmModal =
   | {
       kind: 'gdrive-delete';
       file: GoogleDriveBackupFile;
+    }
+  | {
+      kind: 'gdrive-disconnect';
+      remoteName: string;
     };
 
 export function BackupRestoreView({
@@ -145,16 +141,19 @@ export function BackupRestoreView({
   const [scanningUsb, setScanningUsb] = useState(false);
   const [selectedUsbDevice, setSelectedUsbDevice] = useState<string>('');
   const [usbBusy, setUsbBusy] = useState(false);
+  const [usbStatusMsg, setUsbStatusMsg] = useState<string | null>(null);
 
-  // Google Drive state
-  const [driveUser, setDriveUser] = useState<User | null>(null);
-  const [driveToken, setDriveToken] = useState<string | null>(() => getGoogleDriveAccessToken());
-  const [driveNeedsAuth, setDriveNeedsAuth] = useState<boolean>(() => !getGoogleDriveAccessToken());
-  const [driveSigningIn, setDriveSigningIn] = useState(false);
-  const [driveFolderId, setDriveFolderId] = useState<string | null>(null);
-  const [driveFiles, setDriveFiles] = useState<GoogleDriveBackupFile[]>([]);
+  // Personal Google Drive (server-side rclone) state
+  const [driveStatus, setDriveStatus] = useState<GoogleDriveStatusResponse | null>(null);
+  const [driveLoading, setDriveLoading] = useState(false);
+  const [installingRclone, setInstallingRclone] = useState(false);
+  const [connectingDrive, setConnectingDrive] = useState(false);
   const [driveBusy, setDriveBusy] = useState(false);
   const [driveStatusMsg, setDriveStatusMsg] = useState<string | null>(null);
+  const [remoteNameInput, setRemoteNameInput] = useState('gdrive');
+  const [folderNameInput, setFolderNameInput] = useState('DVSwitch-Backups');
+  const [tokenJsonInput, setTokenJsonInput] = useState('');
+  const [copiedAuthCmd, setCopiedAuthCmd] = useState(false);
 
   // Confirmation modal state
   const [confirmModal, setConfirmModal] = useState<PendingConfirmModal | null>(null);
@@ -172,6 +171,12 @@ export function BackupRestoreView({
       }
       const parsed = (await res.json()) as BackupListResponse;
       setData(parsed);
+      if (parsed.settings.googleDriveRemote) {
+        setRemoteNameInput(parsed.settings.googleDriveRemote);
+      }
+      if (parsed.settings.googleDriveFolder) {
+        setFolderNameInput(parsed.settings.googleDriveFolder);
+      }
       setErrorMsg(null);
     } catch (err) {
       setErrorMsg((err as Error).message || 'Failed to load backups.');
@@ -205,97 +210,54 @@ export function BackupRestoreView({
     }
   }, []);
 
-  const refreshDriveBackups = useCallback(async (tokenOverride?: string | null) => {
-    const token = tokenOverride ?? getGoogleDriveAccessToken();
-    if (!token) {
-      setDriveNeedsAuth(true);
-      setDriveToken(null);
-      return;
-    }
-    setDriveBusy(true);
-    setDriveStatusMsg(null);
+  const fetchDriveStatus = useCallback(async () => {
+    setDriveLoading(true);
     try {
-      const { folderId, files } = await listGoogleDriveBackups(token);
-      setDriveFolderId(folderId);
-      setDriveFiles(files);
-      setDriveNeedsAuth(false);
-    } catch (err) {
-      const msg = (err as Error).message || 'Unable to connect to Google Drive.';
-      setDriveStatusMsg(msg);
-      if (msg.toLowerCase().includes('expired') || msg.toLowerCase().includes('sign in')) {
-        setDriveNeedsAuth(true);
-        setDriveToken(null);
+      const res = await authFetch('/api/backups/gdrive/status');
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        setDriveStatusMsg(body.error || 'Unable to check Google Drive status.');
+        return;
       }
+      const parsed = (await res.json()) as GoogleDriveStatusResponse;
+      setDriveStatus(parsed);
+    } catch (err) {
+      setDriveStatusMsg((err as Error).message || 'Failed to check Google Drive status.');
     } finally {
-      setDriveBusy(false);
+      setDriveLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void fetchBackups();
     void handleScanUsb();
-  }, [fetchBackups, handleScanUsb]);
-
-  useEffect(() => {
-    const unsubscribe = initGoogleDriveAuth(
-      (user, token) => {
-        setDriveUser(user);
-        setDriveToken(token);
-        setDriveNeedsAuth(false);
-        void refreshDriveBackups(token);
-      },
-      () => {
-        setDriveToken(null);
-        setDriveNeedsAuth(true);
-      }
-    );
-    return unsubscribe;
-  }, [refreshDriveBackups]);
+    void fetchDriveStatus();
+  }, [fetchBackups, handleScanUsb, fetchDriveStatus]);
 
   const toggleScope = (scope: BackupScope) => {
     setSelectedScopes((prev) => {
       if (prev.includes(scope)) {
-        if (prev.length === 1) return prev; // Keep at least one scope selected
+        if (prev.length === 1) return prev;
         return prev.filter((s) => s !== scope);
       }
       return [...prev, scope];
     });
   };
 
-  const handleToggleAutoBackup = async (enabled: boolean) => {
+  const updateBackupSettings = async (patch: Record<string, unknown>, notice?: string) => {
     setSavingSettings(true);
     try {
       const res = await authFetch('/api/backups/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ autoBackupOnChange: enabled }),
+        body: JSON.stringify(patch),
       });
       if (res.ok) {
         const updated = await res.json();
         setData((prev) => (prev ? { ...prev, settings: updated } : prev));
-        onNotice(
-          enabled
-            ? 'Automatic backups after configuration changes enabled'
-            : 'Automatic backups after configuration changes paused'
-        );
-      }
-    } finally {
-      setSavingSettings(false);
-    }
-  };
-
-  const handleUpdateMaxAutoBackups = async (count: number) => {
-    setSavingSettings(true);
-    try {
-      const res = await authFetch('/api/backups/settings', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ maxAutoBackups: count }),
-      });
-      if (res.ok) {
-        const updated = await res.json();
-        setData((prev) => (prev ? { ...prev, settings: updated } : prev));
+        if (notice) onNotice(notice);
         await fetchBackups();
+        await fetchDriveStatus();
       }
     } finally {
       setSavingSettings(false);
@@ -373,6 +335,7 @@ export function BackupRestoreView({
     }
     setUsbBusy(true);
     setErrorMsg(null);
+    setUsbStatusMsg(null);
     try {
       const res = await authFetch('/api/backups/usb/copy', {
         method: 'POST',
@@ -392,9 +355,9 @@ export function BackupRestoreView({
         setErrorMsg(body.error || 'Failed to copy backup to FAT32 USB drive.');
         return;
       }
-      onNotice(
-        `Copied ${body.copiedFiles?.length ?? filenames.length} backup(s) to FAT32 USB (${body.destDir ?? '/DVSwitch-Backups'})`
-      );
+      const msg = `Copied ${body.copiedFiles?.length ?? filenames.length} backup(s) to FAT32 USB (${body.destDir ?? '/DVSwitch-Backups'})`;
+      setUsbStatusMsg(msg);
+      onNotice(msg);
       await handleScanUsb();
     } catch (err) {
       setErrorMsg((err as Error).message || 'USB copy failed.');
@@ -426,61 +389,102 @@ export function BackupRestoreView({
     }
   };
 
-  const handleGoogleSignIn = async () => {
-    setDriveSigningIn(true);
-    setDriveStatusMsg(null);
+  const handleEjectUsb = async (device: string) => {
+    setUsbBusy(true);
+    setErrorMsg(null);
+    setUsbStatusMsg(null);
     try {
-      const { user, accessToken } = await googleDriveSignIn();
-      setDriveUser(user);
-      setDriveToken(accessToken);
-      setDriveNeedsAuth(false);
-      await refreshDriveBackups(accessToken);
-      onNotice(`Connected Google Drive as ${user.email || user.displayName || 'Google user'}`);
+      const res = await authFetch('/api/backups/usb/eject', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device }),
+      });
+      const body = (await res.json()) as {
+        ok?: boolean;
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        setErrorMsg(body.error || 'Failed to unmount/eject USB drive.');
+        return;
+      }
+      const msg = body.message || `Safely unmounted ${device} — safe to remove.`;
+      setUsbStatusMsg(msg);
+      onNotice(msg);
+      await handleScanUsb();
     } catch (err) {
-      setDriveStatusMsg((err as Error).message || 'Google Sign-In was cancelled or failed.');
+      setErrorMsg((err as Error).message || 'USB unmount/eject failed.');
     } finally {
-      setDriveSigningIn(false);
+      setUsbBusy(false);
     }
   };
 
-  const handleGoogleSignOut = async () => {
-    await googleDriveSignOut();
-    setDriveUser(null);
-    setDriveToken(null);
-    setDriveFolderId(null);
-    setDriveFiles([]);
-    setDriveNeedsAuth(true);
-    setDriveStatusMsg(null);
-    onNotice('Disconnected Google Drive');
-  };
-
-  const handleImportFromGoogleDrive = async (file: GoogleDriveBackupFile) => {
-    const token = getGoogleDriveAccessToken() ?? driveToken;
-    if (!token) {
-      setDriveNeedsAuth(true);
-      return;
-    }
-    setDriveBusy(true);
+  const handleInstallRclone = async () => {
+    setInstallingRclone(true);
     setDriveStatusMsg(null);
     try {
-      const buf = await downloadGoogleDriveBackup(token, file.id);
-      const contentBase64 = arrayBufferToBase64(buf);
-      const res = await authFetch('/api/backups/upload', {
+      const res = await authFetch('/api/backups/gdrive/install-rclone', {
+        method: 'POST',
+      });
+      const body = (await res.json()) as GoogleDriveStatusResponse & { error?: string };
+      if (!res.ok) {
+        setDriveStatusMsg(body.error || 'Unable to install rclone.');
+        return;
+      }
+      setDriveStatus(body);
+      onNotice('Installed rclone on host — ready to connect your personal Google Drive');
+    } catch (err) {
+      setDriveStatusMsg((err as Error).message || 'Failed to install rclone.');
+    } finally {
+      setInstallingRclone(false);
+    }
+  };
+
+  const handleConnectGoogleDrive = async () => {
+    setConnectingDrive(true);
+    setDriveStatusMsg(null);
+    try {
+      const res = await authFetch('/api/backups/gdrive/connect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          filename: file.name,
-          contentBase64,
-          source: 'gdrive',
+          remoteName: remoteNameInput.trim() || 'gdrive',
+          folderName: folderNameInput.trim() || 'DVSwitch-Backups',
+          tokenJson: tokenJsonInput,
         }),
+      });
+      const body = (await res.json()) as GoogleDriveStatusResponse & { error?: string };
+      if (!res.ok) {
+        setDriveStatusMsg(body.error || 'Could not connect Google Drive.');
+        return;
+      }
+      setTokenJsonInput('');
+      setDriveStatus(body);
+      await fetchBackups();
+      onNotice(`Connected personal Google Drive (${body.activeRemote}:${body.folderName})`);
+    } catch (err) {
+      setDriveStatusMsg((err as Error).message || 'Failed to connect Google Drive.');
+    } finally {
+      setConnectingDrive(false);
+    }
+  };
+
+  const handleImportFromGoogleDrive = async (file: GoogleDriveBackupFile) => {
+    setDriveBusy(true);
+    setDriveStatusMsg(null);
+    try {
+      const res = await authFetch('/api/backups/gdrive/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: file.name }),
       });
       const body = (await res.json()) as BackupRecord & { error?: string };
       if (!res.ok) {
-        setDriveStatusMsg(body.error || 'Failed to import downloaded Drive backup.');
+        setDriveStatusMsg(body.error || 'Failed to pull backup from Google Drive.');
         return;
       }
       await fetchBackups();
-      onNotice(`Imported ${body.filename} from Google Drive into local backup folder`);
+      onNotice(`Pulled ${body.filename} from Google Drive into local backup folder`);
     } catch (err) {
       setDriveStatusMsg((err as Error).message || 'Google Drive download failed.');
     } finally {
@@ -512,9 +516,7 @@ export function BackupRestoreView({
         setConfirmModal(null);
         await fetchBackups();
         await onRefreshSnapshot();
-        onNotice(
-          `Restored ${body.restoredFiles.length} file(s) from ${body.filename}`
-        );
+        onNotice(`Restored ${body.restoredFiles.length} file(s) from ${body.filename}`);
         return;
       }
 
@@ -536,58 +538,72 @@ export function BackupRestoreView({
       }
 
       if (confirmModal.kind === 'gdrive-upload') {
-        const token = getGoogleDriveAccessToken() ?? driveToken;
-        if (!token) {
-          setDriveNeedsAuth(true);
+        setDriveBusy(true);
+        const res = await authFetch('/api/backups/gdrive/copy', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            filenames: confirmModal.backups.map((b) => b.filename),
+          }),
+        });
+        const body = (await res.json()) as {
+          ok?: boolean;
+          copiedFiles?: string[];
+          folder?: string;
+          error?: string;
+        };
+        if (!res.ok) {
+          setDriveStatusMsg(body.error || 'Google Drive upload failed.');
           setConfirmModal(null);
           return;
         }
-        setDriveBusy(true);
-        let folderId = driveFolderId;
-        if (!folderId) {
-          const refreshed = await listGoogleDriveBackups(token);
-          folderId = refreshed.folderId;
-          setDriveFolderId(folderId);
-        }
-        let uploadedCount = 0;
-        for (const rec of confirmModal.backups) {
-          const dlRes = await authFetch(
-            `/api/backups/${encodeURIComponent(rec.filename)}/download`
-          );
-          if (!dlRes.ok) {
-            throw new Error(`Could not read local backup ${rec.filename}.`);
-          }
-          const blob = await dlRes.blob();
-          const desc = `${rec.label} (${rec.stationCallsign}) — Scopes: ${rec.scopes.join(', ')}`;
-          await uploadBackupBlobToGoogleDrive(token, folderId, rec.filename, blob, desc);
-          uploadedCount += 1;
-        }
         setConfirmModal(null);
-        await refreshDriveBackups(token);
+        await fetchDriveStatus();
         onNotice(
-          `Copied ${uploadedCount} backup(s) to Google Drive /${GOOGLE_DRIVE_BACKUP_FOLDER}`
+          `Copied ${body.copiedFiles?.length ?? confirmModal.backups.length} backup(s) to Google Drive /${body.folder ?? driveStatus?.folderName ?? 'DVSwitch-Backups'}`
         );
         return;
       }
 
       if (confirmModal.kind === 'gdrive-delete') {
-        const token = getGoogleDriveAccessToken() ?? driveToken;
-        if (!token) {
-          setDriveNeedsAuth(true);
+        setDriveBusy(true);
+        const res = await authFetch(
+          `/api/backups/gdrive/files/${encodeURIComponent(confirmModal.file.name)}`,
+          { method: 'DELETE' }
+        );
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { error?: string };
+          setDriveStatusMsg(body.error || 'Google Drive delete failed.');
           setConfirmModal(null);
           return;
         }
-        setDriveBusy(true);
-        await deleteGoogleDriveBackup(token, confirmModal.file.id);
         const deletedName = confirmModal.file.name;
         setConfirmModal(null);
-        await refreshDriveBackups(token);
+        await fetchDriveStatus();
         onNotice(`Deleted ${deletedName} from Google Drive`);
+        return;
+      }
+
+      if (confirmModal.kind === 'gdrive-disconnect') {
+        setDriveBusy(true);
+        const res = await authFetch('/api/backups/gdrive/disconnect', {
+          method: 'POST',
+        });
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { error?: string };
+          setDriveStatusMsg(body.error || 'Failed to disconnect Google Drive.');
+          setConfirmModal(null);
+          return;
+        }
+        setConfirmModal(null);
+        await fetchBackups();
+        await fetchDriveStatus();
+        onNotice('Disconnected personal Google Drive remote');
       }
     } catch (err) {
       const msg = (err as Error).message || 'Action failed.';
       setErrorMsg(msg);
-      if (confirmModal.kind === 'gdrive-upload' || confirmModal.kind === 'gdrive-delete') {
+      if (confirmModal.kind.startsWith('gdrive-')) {
         setDriveStatusMsg(msg);
       }
     } finally {
@@ -600,6 +616,8 @@ export function BackupRestoreView({
   const latestBackup = backups[0] ?? null;
   const activeUsbDrive =
     usbScan?.drives.find((d) => d.device === selectedUsbDevice) ?? usbScan?.drives[0] ?? null;
+  const driveConnected = Boolean(driveStatus?.rcloneInstalled && driveStatus?.connected);
+  const driveFolderLabel = driveStatus?.folderName || data?.settings.googleDriveFolder || 'DVSwitch-Backups';
 
   return (
     <div className="space-y-6">
@@ -614,7 +632,7 @@ export function BackupRestoreView({
               </h2>
             </div>
             <p className="text-xs text-[#94A3B8]">
-              Automatically snapshots AllStarLink, DVSwitch, Piper Announcements, and DVSwitch Console settings to local disk after changes, with FAT32 USB thumb drive and Google Drive copy/restore support.
+              Automatically snapshots AllStarLink, DVSwitch, Piper Announcements, and DVSwitch Console settings to local disk after changes, with FAT32 USB thumb drive and personal Google Drive (via rclone) copy/restore support.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -670,7 +688,14 @@ export function BackupRestoreView({
                 type="checkbox"
                 disabled={savingSettings}
                 checked={data?.settings.autoBackupOnChange ?? true}
-                onChange={(e) => void handleToggleAutoBackup(e.target.checked)}
+                onChange={(e) =>
+                  void updateBackupSettings(
+                    { autoBackupOnChange: e.target.checked },
+                    e.target.checked
+                      ? 'Automatic backups after configuration changes enabled'
+                      : 'Automatic backups after configuration changes paused'
+                  )
+                }
                 className="mt-0.5 h-4 w-4 accent-[#0284C7]"
               />
               <div className="text-xs">
@@ -699,7 +724,9 @@ export function BackupRestoreView({
                 id="max-auto-backups"
                 disabled={savingSettings}
                 value={data?.settings.maxAutoBackups ?? 15}
-                onChange={(e) => void handleUpdateMaxAutoBackups(Number(e.target.value))}
+                onChange={(e) =>
+                  void updateBackupSettings({ maxAutoBackups: Number(e.target.value) })
+                }
                 className="rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
               >
                 {[5, 10, 15, 25, 50].map((n) => (
@@ -830,7 +857,7 @@ export function BackupRestoreView({
         )}
       </section>
 
-      {/* External Destinations: FAT32 USB Thumb Drive & Google Drive */}
+      {/* External Destinations: FAT32 USB Thumb Drive & Personal Google Drive (rclone) */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         {/* FAT32 USB Thumb Drive Panel */}
         <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
@@ -856,6 +883,22 @@ export function BackupRestoreView({
             Scans for removable FAT32 (<span className="font-mono text-[#CBD5E1]">vfat</span>) USB flash drives and copies backups into{' '}
             <span className="font-mono text-[#CBD5E1]">/DVSwitch-Backups</span>.
           </p>
+
+          {usbStatusMsg && (
+            <div className="flex items-start justify-between gap-2 rounded-md border border-[#16A34A]/50 bg-[#0D2118] px-3 py-2 text-xs text-[#BBF7D0]">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#22C55E]" />
+                <span>{usbStatusMsg}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setUsbStatusMsg(null)}
+                className="text-[#86EFAC] hover:text-white cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
 
           {usbScan && usbScan.drives.length > 0 ? (
             <div className="space-y-3">
@@ -885,7 +928,7 @@ export function BackupRestoreView({
                         {drive.vendor} {drive.model} ·{' '}
                         {drive.mounted
                           ? `Mounted at ${drive.mountPoint}`
-                          : 'Auto-mounted safely during copy/import'}
+                          : 'Unmounted (auto-mounts safely during copy/import · safe to unplug)'}
                       </div>
                     </button>
                   );
@@ -902,7 +945,7 @@ export function BackupRestoreView({
                   className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
                 >
                   <Usb className="h-3.5 w-3.5" />
-                  <span>{usbBusy ? 'Copying...' : 'Copy Latest to USB'}</span>
+                  <span>{usbBusy ? 'Working...' : 'Copy Latest to USB'}</span>
                 </button>
                 <button
                   type="button"
@@ -913,6 +956,18 @@ export function BackupRestoreView({
                   className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] disabled:opacity-50 cursor-pointer"
                 >
                   <span>Copy All ({backups.length}) to USB</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={usbBusy || !activeUsbDrive}
+                  onClick={() =>
+                    activeUsbDrive && void handleEjectUsb(activeUsbDrive.device)
+                  }
+                  title="Flush pending writes and unmount the selected USB drive so it is safe to unplug"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/50 bg-[#271C0B] px-3 py-1.5 text-xs font-medium text-[#FDE68A] hover:border-[#F59E0B] hover:bg-[#3A290F] disabled:opacity-50 cursor-pointer"
+                >
+                  <Unplug className="h-3.5 w-3.5" />
+                  <span>Unmount / Eject</span>
                 </button>
               </div>
 
@@ -960,95 +1015,241 @@ export function BackupRestoreView({
           )}
         </section>
 
-        {/* Google Drive Backup Sync Panel */}
+        {/* Personal Google Drive Panel (Server-side rclone — Raspberry Pi & Debian 13) */}
         <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Cloud className="h-4 w-4 text-[#38BDF8]" />
               <h3 className="text-sm font-semibold text-[#EEF2F6]">
-                Google Drive Backups
+                Personal Google Drive (via rclone)
               </h3>
             </div>
-            {!driveNeedsAuth && driveToken && (
-              <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={driveLoading || driveBusy}
+                onClick={() => void fetchDriveStatus()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${driveLoading || driveBusy ? 'animate-spin text-[#38BDF8]' : ''}`}
+                />
+                <span>Refresh</span>
+              </button>
+              {driveConnected && driveStatus && (
                 <button
                   type="button"
                   disabled={driveBusy}
-                  onClick={() => void refreshDriveBackups()}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
-                >
-                  <RefreshCw className={`h-3 w-3 ${driveBusy ? 'animate-spin text-[#38BDF8]' : ''}`} />
-                  <span>Refresh</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleGoogleSignOut()}
+                  onClick={() =>
+                    setConfirmModal({
+                      kind: 'gdrive-disconnect',
+                      remoteName: driveStatus.activeRemote,
+                    })
+                  }
                   className="rounded-md border border-[#222B38] bg-[#181F29] px-2.5 py-1 text-[11px] font-medium text-[#94A3B8] hover:border-[#EF4444] hover:text-[#FCA5A5] cursor-pointer"
                 >
-                  Sign Out
+                  Disconnect
                 </button>
-              </div>
-            )}
+              )}
+            </div>
           </div>
 
           <p className="text-xs text-[#94A3B8]">
-            Copy backups into your Google Drive{' '}
-            <span className="font-mono text-[#CBD5E1]">{GOOGLE_DRIVE_BACKUP_FOLDER}</span> folder or pull a previous backup back onto this server.
+            Uses Debian&apos;s native <span className="font-mono text-[#CBD5E1]">rclone</span> directly on your Raspberry Pi or Debian server to copy backups to your personal Google Drive{' '}
+            <span className="font-mono text-[#CBD5E1]">/{driveFolderLabel}</span> folder—no Firebase project, API keys, or public domain needed.
           </p>
 
           {driveStatusMsg && (
-            <div className="rounded-md border border-[#F59E0B]/40 bg-[#271C0B] px-3 py-2 text-xs text-[#FDE68A]">
-              {driveStatusMsg}
+            <div className="flex items-start justify-between gap-2 rounded-md border border-[#F59E0B]/40 bg-[#271C0B] px-3 py-2 text-xs text-[#FDE68A]">
+              <span>{driveStatusMsg}</span>
+              <button
+                type="button"
+                onClick={() => setDriveStatusMsg(null)}
+                className="text-[#FDE68A] hover:text-white cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
           )}
 
-          {driveNeedsAuth || !driveToken ? (
-            <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] p-4 flex flex-col items-start gap-3">
+          {!driveStatus?.rcloneInstalled ? (
+            <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] p-4 space-y-3">
               <div className="text-xs text-[#CBD5E1]">
-                Sign in with your Google account to copy backups to Google Drive and browse backups stored by this app.
+                {driveStatus?.note ||
+                  'Install rclone on your Raspberry Pi or Debian 13 server to connect your personal Google Drive.'}
               </div>
-              <button
-                type="button"
-                disabled={driveSigningIn}
-                onClick={() => void handleGoogleSignIn()}
-                className="inline-flex items-center gap-3 rounded-md border border-[#CBD5E1] bg-white px-4 py-2 text-xs font-medium text-[#1F2937] shadow-sm hover:bg-[#F8FAFC] disabled:opacity-60 cursor-pointer"
-              >
-                <svg
-                  version="1.1"
-                  xmlns="http://www.w3.org/2000/svg"
-                  viewBox="0 0 48 48"
-                  className="h-4 w-4 shrink-0"
+              <div className="flex flex-wrap items-center gap-2">
+                {host.mode === 'live-debian' && (
+                  <button
+                    type="button"
+                    disabled={installingRclone}
+                    onClick={() => void handleInstallRclone()}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>{installingRclone ? 'Installing rclone...' : 'Install rclone'}</span>
+                  </button>
+                )}
+                <code className="rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1 font-mono text-[11px] text-[#94A3B8]">
+                  sudo apt-get update &amp;&amp; sudo apt-get install -y rclone
+                </code>
+              </div>
+            </div>
+          ) : !driveConnected ? (
+            <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] p-4 space-y-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#EEF2F6]">
+                  Connect Personal Google Drive (Works on Any LAN IP / Headless Pi)
+                </span>
+                <span className="font-mono text-[10px] text-[#22C55E]">
+                  {driveStatus.rcloneVersion || 'rclone installed'}
+                </span>
+              </div>
+
+              <div className="space-y-2 text-xs text-[#CBD5E1]">
+                <div>
+                  <span className="font-semibold text-[#38BDF8]">Step 1:</span> On any computer with a web browser (Windows, Mac, or Linux with{' '}
+                  <span className="font-mono">rclone</span>), run this command and sign into your personal Google account:
+                </div>
+                <div className="flex items-center justify-between gap-2 rounded border border-[#222B38] bg-[#11161D] px-3 py-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Terminal className="h-3.5 w-3.5 shrink-0 text-[#38BDF8]" />
+                    <code className="font-mono text-xs text-[#EEF2F6] truncate">
+                      {RCLONE_AUTH_CMD}
+                    </code>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(RCLONE_AUTH_CMD);
+                      setCopiedAuthCmd(true);
+                      window.setTimeout(() => setCopiedAuthCmd(false), 1800);
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#181F29] px-2 py-0.5 text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] shrink-0 cursor-pointer"
+                  >
+                    {copiedAuthCmd ? (
+                      <>
+                        <Check className="h-3 w-3 text-[#22C55E]" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <div className="text-[11px] text-[#94A3B8]">
+                  Already ran <span className="font-mono text-[#CBD5E1]">sudo rclone config</span> on this server? Just click <span className="text-[#EEF2F6]">Refresh</span> above to auto-detect your existing Google Drive remote.
+                </div>
+              </div>
+
+              <div className="space-y-2 text-xs">
+                <div className="text-[#CBD5E1]">
+                  <span className="font-semibold text-[#38BDF8]">Step 2:</span> Paste the{' '}
+                  <span className="font-mono">{`{"access_token": ...}`}</span> output printed by rclone below:
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] text-[#94A3B8] mb-1">
+                      Remote Name
+                    </label>
+                    <input
+                      type="text"
+                      value={remoteNameInput}
+                      onChange={(e) => setRemoteNameInput(e.target.value)}
+                      placeholder="gdrive"
+                      className="w-full rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-[#94A3B8] mb-1">
+                      Google Drive Folder Name
+                    </label>
+                    <input
+                      type="text"
+                      value={folderNameInput}
+                      onChange={(e) => setFolderNameInput(e.target.value)}
+                      placeholder="DVSwitch-Backups"
+                      className="w-full rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                </div>
+                <textarea
+                  rows={3}
+                  value={tokenJsonInput}
+                  onChange={(e) => setTokenJsonInput(e.target.value)}
+                  placeholder='Paste the {"access_token":"...","refresh_token":"..."} block from rclone authorize "drive"'
+                  className="w-full rounded border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-[11px] text-[#EEF2F6] placeholder-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={connectingDrive || !tokenJsonInput.trim()}
+                  onClick={() => void handleConnectGoogleDrive()}
+                  className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
                 >
-                  <path
-                    fill="#EA4335"
-                    d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
-                  />
-                  <path
-                    fill="#4285F4"
-                    d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
-                  />
-                  <path fill="none" d="M0 0h48v48H0z" />
-                </svg>
-                <span>{driveSigningIn ? 'Signing in...' : 'Sign in with Google'}</span>
-              </button>
+                  <Cloud className="h-3.5 w-3.5" />
+                  <span>{connectingDrive ? 'Connecting...' : 'Connect Personal Google Drive'}</span>
+                </button>
+              </div>
             </div>
           ) : (
             <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#1E2734] bg-[#0B0F14] px-3 py-2 text-xs">
-                <div className="text-[#CBD5E1]">
-                  Connected as{' '}
-                  <span className="font-mono text-[#38BDF8]">
-                    {driveUser?.email || driveUser?.displayName || 'Google Drive User'}
-                  </span>
+              <div className="rounded-md border border-[#16A34A]/40 bg-[#0D2118]/70 px-3 py-2.5 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-[#DCFCE7]">
+                    <CheckCircle2 className="h-3.5 w-3.5 text-[#22C55E]" />
+                    <span>
+                      Connected:{' '}
+                      <span className="font-mono text-[#86EFAC]">
+                        {driveStatus.activeRemote}:{driveStatus.folderName}
+                      </span>
+                    </span>
+                  </div>
+                  {driveStatus.configuredRemotes.length > 1 && (
+                    <select
+                      value={driveStatus.activeRemote}
+                      disabled={savingSettings}
+                      onChange={(e) =>
+                        void updateBackupSettings(
+                          { googleDriveRemote: e.target.value },
+                          `Switched Google Drive remote to ${e.target.value}`
+                        )
+                      }
+                      className="rounded border border-[#222B38] bg-[#11161D] px-2 py-0.5 font-mono text-[11px] text-[#EEF2F6]"
+                    >
+                      {driveStatus.configuredRemotes.map((r) => (
+                        <option key={r} value={r}>
+                          {r}:
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
+
+                <label className="flex items-center gap-2 text-[11px] text-[#BBF7D0] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={savingSettings}
+                    checked={Boolean(data?.settings.autoCopyToGoogleDrive)}
+                    onChange={(e) =>
+                      void updateBackupSettings(
+                        { autoCopyToGoogleDrive: e.target.checked },
+                        e.target.checked
+                          ? 'Auto-copy to Google Drive after changes enabled'
+                          : 'Auto-copy to Google Drive disabled'
+                      )
+                    }
+                    className="h-3.5 w-3.5 accent-[#16A34A]"
+                  />
+                  <span>
+                    Automatically copy new auto-backups to Google Drive in the background after changes
+                  </span>
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   disabled={driveBusy || !latestBackup}
@@ -1064,18 +1265,34 @@ export function BackupRestoreView({
                   <CloudUpload className="h-3.5 w-3.5" />
                   <span>Copy Latest to Drive</span>
                 </button>
+                <button
+                  type="button"
+                  disabled={driveBusy || backups.length === 0}
+                  onClick={() =>
+                    setConfirmModal({
+                      kind: 'gdrive-upload',
+                      backups,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] disabled:opacity-50 cursor-pointer"
+                >
+                  <span>Copy All ({backups.length}) to Drive</span>
+                </button>
               </div>
 
-              {driveFiles.length === 0 ? (
+              {driveStatus.files.length === 0 ? (
                 <div className="rounded-md border border-dashed border-[#222B38] bg-[#0B0F14] p-4 text-xs text-[#94A3B8]">
-                  No backups uploaded to <span className="font-mono">{GOOGLE_DRIVE_BACKUP_FOLDER}</span> yet. Use{' '}
-                  <span className="text-[#EEF2F6]">Copy Latest to Drive</span> or the Drive icon next to any local backup below.
+                  No backups uploaded to{' '}
+                  <span className="font-mono">
+                    {driveStatus.activeRemote}:{driveStatus.folderName}
+                  </span>{' '}
+                  yet. Use <span className="text-[#EEF2F6]">Copy Latest to Drive</span> or the cloud upload icon next to any local backup below.
                 </div>
               ) : (
                 <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] divide-y divide-[#1A222E] max-h-60 overflow-y-auto">
-                  {driveFiles.map((file) => (
+                  {driveStatus.files.map((file) => (
                     <div
-                      key={file.id}
+                      key={file.name}
                       className="px-3 py-2.5 flex items-center justify-between gap-2 text-xs"
                     >
                       <div className="min-w-0">
@@ -1220,14 +1437,14 @@ export function BackupRestoreView({
                             <Usb className="h-3.5 w-3.5" />
                           </button>
                         )}
-                        {!driveNeedsAuth && driveToken && (
+                        {driveConnected && (
                           <button
                             type="button"
                             disabled={driveBusy}
                             onClick={() =>
                               setConfirmModal({ kind: 'gdrive-upload', backups: [b] })
                             }
-                            title={`Copy to Google Drive /${GOOGLE_DRIVE_BACKUP_FOLDER}`}
+                            title={`Copy to Google Drive /${driveFolderLabel}`}
                             className="inline-flex items-center rounded border border-[#222B38] bg-[#181F29] p-1.5 text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#38BDF8] cursor-pointer"
                           >
                             <CloudUpload className="h-3.5 w-3.5" />
@@ -1264,7 +1481,7 @@ export function BackupRestoreView({
         )}
       </section>
 
-      {/* Explicit Confirmation Modal (Restore, Local Delete, Google Drive Upload/Delete) */}
+      {/* Explicit Confirmation Modal */}
       {confirmModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
           <div className="w-full max-w-lg rounded-lg border border-[#222B38] bg-[#11161D] p-5 shadow-2xl space-y-4">
@@ -1284,6 +1501,8 @@ export function BackupRestoreView({
                     ? 'Delete Local Backup?'
                     : confirmModal.kind === 'gdrive-upload'
                     ? 'Copy Backup to Google Drive?'
+                    : confirmModal.kind === 'gdrive-disconnect'
+                    ? 'Disconnect Google Drive Remote?'
                     : 'Delete Backup from Google Drive?'}
                 </h4>
               </div>
@@ -1361,10 +1580,10 @@ export function BackupRestoreView({
             {confirmModal.kind === 'gdrive-upload' && (
               <div className="space-y-2 text-xs text-[#CBD5E1]">
                 <p>
-                  Upload {confirmModal.backups.length} backup file(s) to your Google Drive folder{' '}
-                  <span className="font-mono text-[#38BDF8]">{GOOGLE_DRIVE_BACKUP_FOLDER}</span>:
+                  Copy {confirmModal.backups.length} backup file(s) to your personal Google Drive folder{' '}
+                  <span className="font-mono text-[#38BDF8]">/{driveFolderLabel}</span>:
                 </p>
-                <ul className="rounded border border-[#1E2734] bg-[#0B0F14] p-2.5 font-mono text-[11px] text-[#EEF2F6] space-y-1">
+                <ul className="max-h-40 overflow-y-auto rounded border border-[#1E2734] bg-[#0B0F14] p-2.5 font-mono text-[11px] text-[#EEF2F6] space-y-1">
                   {confirmModal.backups.map((b) => (
                     <li key={b.filename}>
                       {b.filename} ({formatBytes(b.sizeBytes)})
@@ -1378,7 +1597,13 @@ export function BackupRestoreView({
               <p className="text-xs text-[#CBD5E1]">
                 Permanently delete{' '}
                 <span className="font-mono text-[#EEF2F6]">{confirmModal.file.name}</span> from your Google Drive{' '}
-                <span className="font-mono text-[#38BDF8]">{GOOGLE_DRIVE_BACKUP_FOLDER}</span> folder? This action cannot be undone.
+                <span className="font-mono text-[#38BDF8]">/{driveFolderLabel}</span> folder? This action cannot be undone.
+              </p>
+            )}
+
+            {confirmModal.kind === 'gdrive-disconnect' && (
+              <p className="text-xs text-[#CBD5E1]">
+                Remove the <span className="font-mono text-[#EEF2F6]">{confirmModal.remoteName}:</span> rclone remote from this server? Your existing backup files already saved in Google Drive will not be deleted.
               </p>
             )}
 
@@ -1396,7 +1621,9 @@ export function BackupRestoreView({
                 disabled={confirmBusy}
                 onClick={() => void handleConfirmModalAction()}
                 className={`rounded-md px-4 py-1.5 text-xs font-medium text-white disabled:opacity-50 cursor-pointer ${
-                  confirmModal.kind === 'delete-local' || confirmModal.kind === 'gdrive-delete'
+                  confirmModal.kind === 'delete-local' ||
+                  confirmModal.kind === 'gdrive-delete' ||
+                  confirmModal.kind === 'gdrive-disconnect'
                     ? 'bg-[#DC2626] hover:bg-[#B91C1C]'
                     : 'bg-[#0284C7] hover:bg-[#0369A1]'
                 }`}
@@ -1406,7 +1633,9 @@ export function BackupRestoreView({
                   : confirmModal.kind === 'restore'
                   ? 'Confirm Restore'
                   : confirmModal.kind === 'gdrive-upload'
-                  ? 'Confirm Upload to Drive'
+                  ? 'Confirm Copy to Drive'
+                  : confirmModal.kind === 'gdrive-disconnect'
+                  ? 'Confirm Disconnect'
                   : 'Confirm Delete'}
               </button>
             </div>
