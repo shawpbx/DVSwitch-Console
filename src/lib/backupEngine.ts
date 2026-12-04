@@ -1222,14 +1222,54 @@ export function registerBackupRoutes(
   const sanitizeRcloneError = (err: unknown): string => {
     const execErr = err as { stderr?: string; message?: string };
     const rawDetail = String(execErr?.stderr || execErr?.message || 'Unknown error');
-    return (
-      rawDetail
-        .replace(/Command failed:[^\n]*/gi, 'rclone command failed')
-        .replace(/"(access_token|refresh_token)"\s*:\s*"[^"]*"/gi, '"$1":"[redacted]"')
-        .replace(/(code|token)=[^&\s]+/gi, '$1=[redacted]')
-        .trim()
-        .slice(0, 240) || 'Check network access and try again.'
+    const redacted = rawDetail
+      .replace(/Command failed:[^\n]*/gi, 'rclone command failed')
+      .replace(/"(access_token|refresh_token)"\s*:\s*"[^"]*"/gi, '"$1":"[redacted]"')
+      .replace(/(code|token)=[^&\s]+/gi, '$1=[redacted]');
+
+    const lines = redacted
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^<\d+>/, '').trim())
+      .filter((l) => l.length > 0);
+
+    // Prefer actual error/failure lines over harmless startup NOTICE lines
+    const errorLines = lines.filter((l) =>
+      /\b(ERROR|CRITICAL|FATAL|Failed|failed|invalid_grant|invalid_client|unauthorized|access_denied|403|401|400|timed out|refused|in use|denied)\b/i.test(
+        l
+      )
     );
+    const nonNoticeLines = lines.filter((l) => !/^NOTICE\s*:/i.test(l));
+    const chosen =
+      errorLines.length > 0
+        ? errorLines.slice(-3).join(' | ')
+        : nonNoticeLines.length > 0
+        ? nonNoticeLines.slice(-3).join(' | ')
+        : lines.slice(-2).join(' | ');
+
+    const trimmed = chosen.trim();
+    if (!trimmed) return 'Check network access and try again.';
+    return trimmed.length > 360 ? trimmed.slice(-360) : trimmed;
+  };
+
+  const buildCleanRcloneEnv = (): NodeJS.ProcessEnv => {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      BROWSER: '/bin/true',
+      DISPLAY: '',
+    };
+    delete env.JOURNAL_STREAM;
+    return env;
+  };
+
+  const ensureRcloneConfigFile = async () => {
+    try {
+      await execFileAsync('rclone', ['config', 'touch'], {
+        timeout: 6000,
+        env: buildCleanRcloneEnv(),
+      });
+    } catch {
+      // Non-fatal: rclone will create its config on first write
+    }
   };
 
   const saveRcloneRemoteWithToken = async (
@@ -1237,13 +1277,29 @@ export function registerBackupRoutes(
     folderName: string,
     cleanToken: string
   ): Promise<GoogleDriveStatusResponse> => {
-    await execFileAsync(
-      'rclone',
-      ['config', 'create', remoteName, 'drive', 'token', cleanToken],
-      { timeout: 15000 }
-    );
+    await ensureRcloneConfigFile();
+    const env = buildCleanRcloneEnv();
+    try {
+      await execFileAsync(
+        'rclone',
+        ['config', 'create', remoteName, 'drive', 'token', cleanToken, 'scope', 'drive', '--non-interactive'],
+        { timeout: 15000, env }
+      );
+    } catch (err) {
+      const msg = String((err as Error).message || '').toLowerCase();
+      if (msg.includes('unknown flag') && msg.includes('non-interactive')) {
+        await execFileAsync(
+          'rclone',
+          ['config', 'create', remoteName, 'drive', 'token', cleanToken, 'scope', 'drive'],
+          { timeout: 15000, env }
+        );
+      } else {
+        throw err;
+      }
+    }
     await execFileAsync('rclone', ['mkdir', `${remoteName}:${folderName}`], {
       timeout: 25000,
+      env,
     });
     settings = {
       ...settings,
@@ -1276,6 +1332,8 @@ export function registerBackupRoutes(
           port,
           path: pathAndQuery,
           method: 'GET',
+          agent: false,
+          headers: { Connection: 'close' },
           timeout: timeoutMs,
         },
         (res) => {
@@ -1341,7 +1399,10 @@ export function registerBackupRoutes(
   const finalizePendingAuth = (session: PendingGdriveAuth): Promise<GoogleDriveStatusResponse> => {
     if (session.finalizingPromise) return session.finalizingPromise;
     session.finalizingPromise = (async () => {
-      const cleanToken = extractValidatedRcloneToken(session.stdoutBuf);
+      const tokenSource = session.stdoutBuf.includes('"access_token"')
+        ? session.stdoutBuf
+        : `${session.stdoutBuf}\n${session.stderrBuf}`;
+      const cleanToken = extractValidatedRcloneToken(tokenSource);
       const status = await saveRcloneRemoteWithToken(
         session.remoteName,
         session.folderName,
@@ -1368,7 +1429,7 @@ export function registerBackupRoutes(
         ? ['authorize', 'drive', '--auth-no-open-browser']
         : ['authorize', 'drive'];
       const child = spawn('rclone', args, {
-        env: { ...process.env, BROWSER: '/bin/true', DISPLAY: '' },
+        env: buildCleanRcloneEnv(),
         stdio: ['ignore', 'pipe', 'pipe'],
       });
 
@@ -1489,13 +1550,20 @@ export function registerBackupRoutes(
           active.exitCode = code;
           active.stdoutBuf = stdoutBuf;
           active.stderrBuf = stderrBuf;
-          if (code === 0 && stdoutBuf.includes('"access_token"')) {
+          const combinedOut = `${stdoutBuf}\n${stderrBuf}`;
+          if (code === 0 && combinedOut.includes('"access_token"')) {
             void finalizePendingAuth(active).catch(() => {
               // Error recorded on active.error
             });
           } else if (code !== 0 && !active.completed) {
-            active.error = sanitizeRcloneError(
-              new Error(stderrBuf.trim() || `rclone authorization exited (code ${code ?? -1}).`)
+            const detail = sanitizeRcloneError(
+              new Error(stderrBuf.trim() || stdoutBuf.trim() || `rclone authorization exited (code ${code ?? -1}).`)
+            );
+            active.error = detail;
+            deps.appendConsoleLog(
+              'dvswitch-webgui.service',
+              'WARN',
+              `rclone Google Drive auth exited (code ${code ?? -1}): ${detail}`
             );
           }
           const notifyList = active.waiters.splice(0, active.waiters.length);
@@ -1508,6 +1576,7 @@ export function registerBackupRoutes(
     remoteName: string,
     folderName: string
   ): Promise<GoogleDriveAuthSession> => {
+    await ensureRcloneConfigFile();
     const hadPrevious = Boolean(pendingGdriveAuth);
     cancelPendingGdriveAuth(false);
     if (hadPrevious) {
@@ -2261,10 +2330,32 @@ export function registerBackupRoutes(
       return;
     }
 
+    const rawScope = parsedUrl.searchParams.get('scope')?.trim() || '';
+    const safeScope = /^[a-zA-Z0-9:\/._\s-]{1,512}$/.test(rawScope) ? rawScope : '';
+
     try {
-      // Forward ONLY validated code & state to our local 127.0.0.1 rclone listener (never user-supplied host)
-      const cbQuery = `/?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`;
-      await localLoopbackGet(active.port, cbQuery, 15000);
+      // If rclone already exited before we forwarded the callback, surface why cleanly
+      if (active.exited) {
+        if (active.exitCode === 0) {
+          const status = await finalizePendingAuth(active);
+          cancelPendingGdriveAuth(false);
+          res.json(status);
+          return;
+        }
+        throw new Error(
+          active.error || `rclone authorization exited early (code ${active.exitCode ?? -1}).`
+        );
+      }
+
+      // Forward ONLY validated code, state & optional scope to our local 127.0.0.1 rclone listener (never user-supplied host)
+      const cbQuery =
+        `/?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}` +
+        (safeScope ? `&scope=${encodeURIComponent(safeScope)}` : '');
+      const cbResp = await localLoopbackGet(active.port, cbQuery, 15000);
+      if (cbResp.statusCode >= 400) {
+        const plainBody = cbResp.body.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+        throw new Error(plainBody || `Local rclone callback returned HTTP ${cbResp.statusCode}.`);
+      }
 
       if (!active.exited) {
         await new Promise<void>((resolve, reject) => {
@@ -2287,6 +2378,11 @@ export function registerBackupRoutes(
       res.json(status);
     } catch (err) {
       const safeErr = sanitizeRcloneError(err);
+      deps.appendConsoleLog(
+        'dvswitch-webgui.service',
+        'WARN',
+        `Google Drive sign-in failed: ${safeErr}`
+      );
       cancelPendingGdriveAuth(false);
       res.status(500).json({
         error: `Google Drive sign-in could not be completed: ${safeErr}`,

@@ -522,6 +522,10 @@ export function BackupRestoreView({
       const body = (await res.json()) as GoogleDriveStatusResponse & { error?: string };
       if (!res.ok) {
         setDriveStatusMsg(body.error || 'Could not finish Google Drive sign-in.');
+        if (res.status >= 500) {
+          setDriveAuthSession(null);
+          setCallbackUrlInput('');
+        }
         return;
       }
       setDriveAuthSession(null);
@@ -1277,8 +1281,8 @@ export function BackupRestoreView({
                       <span>Open Google Sign-In Page</span>
                     </a>
                     <p className="text-[11px] text-[#CBD5E1] leading-relaxed">
-                      Sign into your personal Google account and click{' '}
-                      <span className="font-semibold text-white">Allow</span>. After you click Allow, Chrome will jump to a{' '}
+                      Sign into your personal Google account, make sure the Google Drive permission checkbox is checked, and click{' '}
+                      <span className="font-semibold text-white">Continue / Allow</span>. After clicking Allow, Chrome will jump to a{' '}
                       <span className="font-mono text-[#38BDF8]">http://127.0.0.1:53682/...</span>{' '}
                       page that says <span className="font-semibold text-[#FDE68A]">&ldquo;This site can&apos;t be reached&rdquo;</span> —{' '}
                       <span className="font-semibold text-[#86EFAC]">that is completely normal!</span>
