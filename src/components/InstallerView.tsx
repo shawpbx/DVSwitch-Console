@@ -18,6 +18,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {
+  AnalogReflectorConfig,
   AslNodeLookupMethod,
   BridgeConfig,
   DebianArch,
@@ -46,6 +47,7 @@ interface InstallerViewProps {
   bridges: BridgeConfig[];
   options: InstallerOptions;
   analogReflectorEnableAtBoot: boolean;
+  analogReflector?: AnalogReflectorConfig;
   onUpdateOptions: (patch: Partial<InstallerOptions>) => Promise<void>;
   onDeployConfigs: () => Promise<DeployConfigResult | null>;
   onRefreshSnapshot: () => Promise<void>;
@@ -140,7 +142,7 @@ const DVSWITCH_COMPONENTS: ComponentRowDef[] = [
     componentKey: 'analog-reflector',
     optionKey: 'installAnalogReflector',
     label: 'Analog_Reflector',
-    description: 'Multi-user WebRTC and DVSwitch Mobile audio hub (boot auto-start controlled in Analog_Reflector tab)',
+    description: 'Multi-user WebRTC (hUC) and DVSwitch Mobile audio hub with automatic SSL cert & service setup',
     pkg: 'analog-reflector',
   },
   {
@@ -159,6 +161,7 @@ export function InstallerView({
   bridges,
   options,
   analogReflectorEnableAtBoot,
+  analogReflector,
   onUpdateOptions,
   onDeployConfigs,
   onRefreshSnapshot,
@@ -410,9 +413,10 @@ export function InstallerView({
         station,
         bridges,
         effectiveOptions,
-        analogReflectorEnableAtBoot
+        analogReflectorEnableAtBoot,
+        analogReflector
       ),
-    [station, bridges, effectiveOptions, analogReflectorEnableAtBoot]
+    [station, bridges, effectiveOptions, analogReflectorEnableAtBoot, analogReflector]
   );
 
   const scriptLineCount = useMemo(() => generatedScript.split('\n').length, [generatedScript]);

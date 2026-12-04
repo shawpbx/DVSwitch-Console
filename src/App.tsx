@@ -688,7 +688,12 @@ export default function App() {
     if (!res.ok) return;
     const updated = (await res.json()) as InstallerOptions;
     setSnapshot((prev) => (prev ? { ...prev, installer: updated } : prev));
-    if (patch.installQx18b !== undefined) {
+    if (
+      patch.installQx18b !== undefined ||
+      patch.installAnalogReflector !== undefined ||
+      patch.installP25Reflector !== undefined ||
+      patch.installYsfReflector !== undefined
+    ) {
       await fetchSnapshot();
     }
   };
@@ -1353,6 +1358,7 @@ export default function App() {
               bridges={snapshot.bridges}
               options={snapshot.installer}
               analogReflectorEnableAtBoot={Boolean(snapshot.analogReflector.enableAtBoot)}
+              analogReflector={snapshot.analogReflector}
               onUpdateOptions={handleUpdateInstaller}
               onDeployConfigs={handleDeployConfigs}
               onRefreshSnapshot={fetchSnapshot}
@@ -2377,6 +2383,7 @@ export default function App() {
                         bridges={snapshot.bridges}
                         options={snapshot.installer}
                         analogReflectorEnableAtBoot={Boolean(snapshot.analogReflector.enableAtBoot)}
+                        analogReflector={snapshot.analogReflector}
                         onUpdateOptions={handleUpdateInstaller}
                         onDeployConfigs={handleDeployConfigs}
                         onRefreshSnapshot={fetchSnapshot}

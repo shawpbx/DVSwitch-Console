@@ -934,6 +934,7 @@ function detectHostEnvironment(): HostEnvironment {
           '/opt/Analog_Reflector/Analog_Reflector',
           '/usr/bin/Analog_Reflector',
           '/lib/systemd/system/analog_reflector.service',
+          '/usr/lib/systemd/system/analog_reflector.service',
           '/etc/systemd/system/analog_reflector.service',
         ])
       : false,
@@ -942,6 +943,7 @@ function detectHostEnvironment(): HostEnvironment {
           '/opt/P25Reflector/P25Reflector',
           '/usr/bin/P25Reflector',
           '/lib/systemd/system/p25reflector.service',
+          '/usr/lib/systemd/system/p25reflector.service',
           '/etc/systemd/system/p25reflector.service',
         ])
       : false,
@@ -952,6 +954,7 @@ function detectHostEnvironment(): HostEnvironment {
           '/opt/YSFReflector/YSFReflector',
           '/etc/systemd/system/ysfreflector.service',
           '/lib/systemd/system/ysfreflector.service',
+          '/usr/lib/systemd/system/ysfreflector.service',
         ])
       : false,
     configWritable,
@@ -1865,6 +1868,7 @@ function isAnalogReflectorInstalled(): boolean {
       fs.existsSync('/opt/Analog_Reflector/Analog_Reflector') ||
       fs.existsSync('/usr/bin/Analog_Reflector') ||
       fs.existsSync('/lib/systemd/system/analog_reflector.service') ||
+      fs.existsSync('/usr/lib/systemd/system/analog_reflector.service') ||
       fs.existsSync('/etc/systemd/system/analog_reflector.service')
     );
   }
@@ -1877,6 +1881,7 @@ function isP25ReflectorInstalled(): boolean {
       fs.existsSync('/opt/P25Reflector/P25Reflector') ||
       fs.existsSync('/usr/bin/P25Reflector') ||
       fs.existsSync('/lib/systemd/system/p25reflector.service') ||
+      fs.existsSync('/usr/lib/systemd/system/p25reflector.service') ||
       fs.existsSync('/etc/systemd/system/p25reflector.service')
     );
   }
@@ -1890,7 +1895,8 @@ function isYsfReflectorInstalled(): boolean {
       fs.existsSync('/usr/bin/YSFReflector') ||
       fs.existsSync('/opt/YSFReflector/YSFReflector') ||
       fs.existsSync('/etc/systemd/system/ysfreflector.service') ||
-      fs.existsSync('/lib/systemd/system/ysfreflector.service')
+      fs.existsSync('/lib/systemd/system/ysfreflector.service') ||
+      fs.existsSync('/usr/lib/systemd/system/ysfreflector.service')
     );
   }
   return Boolean(state.installer.installYsfReflector);
@@ -4198,6 +4204,70 @@ async function reloadAsteriskForLocalAsl(options?: {
   }
 }
 
+async function ensureAnalogReflectorSslCerts(warnings: string[]): Promise<void> {
+  const sslDir = '/opt/Analog_Reflector/ssl';
+  const crtPath = path.join(sslDir, 'dvswitch.crt');
+  const keyPath = path.join(sslDir, 'dvswitch.key');
+  const caPath = path.join(sslDir, 'dvswitch-ca.crt');
+
+  try {
+    fs.mkdirSync(sslDir, { recursive: true, mode: 0o755 });
+  } catch (err) {
+    warnings.push(`Unable to create ${sslDir}: ${(err as Error).message}`);
+    return;
+  }
+
+  if (fs.existsSync(crtPath) && fs.existsSync(keyPath)) {
+    return;
+  }
+
+  const mkcertsPath = path.join(sslDir, 'mkcerts.sh');
+  if (fs.existsSync(mkcertsPath)) {
+    try {
+      await execFileAsync('bash', ['-c', 'yes "" | bash ./mkcerts.sh'], {
+        cwd: sslDir,
+        timeout: 20_000,
+      });
+    } catch {
+      // Fall back to direct OpenSSL cert generation below if mkcerts.sh failed
+    }
+  }
+
+  if (!fs.existsSync(crtPath) || !fs.existsSync(keyPath)) {
+    const cn = (os.hostname() || 'dvswitch').replace(/[^a-zA-Z0-9._-]/g, '') || 'dvswitch';
+    try {
+      await execFileAsync(
+        'openssl',
+        [
+          'req',
+          '-x509',
+          '-newkey',
+          'rsa:2048',
+          '-sha256',
+          '-days',
+          '825',
+          '-nodes',
+          '-keyout',
+          keyPath,
+          '-out',
+          crtPath,
+          '-subj',
+          `/CN=${cn}`,
+        ],
+        { timeout: 20_000 }
+      );
+      if (fs.existsSync(crtPath) && !fs.existsSync(caPath)) {
+        fs.copyFileSync(crtPath, caPath);
+      }
+      if (fs.existsSync(keyPath)) fs.chmodSync(keyPath, 0o600);
+      if (fs.existsSync(crtPath)) fs.chmodSync(crtPath, 0o644);
+      if (fs.existsSync(caPath)) fs.chmodSync(caPath, 0o644);
+    } catch (err) {
+      warnings.push(`Failed to generate Analog_Reflector SSL certificates: ${(err as Error).message}`);
+    }
+  }
+}
+
 async function deployAnalogReflectorConfiguration(
   restartService: boolean
 ): Promise<DeployConfigResult> {
@@ -4231,6 +4301,14 @@ async function deployAnalogReflectorConfiguration(
 
   try {
     fs.mkdirSync(targetDir, { recursive: true });
+    if (isLive) {
+      try {
+        fs.mkdirSync('/var/log/dvswitch', { recursive: true, mode: 0o755 });
+      } catch {
+        // Non-fatal
+      }
+      await ensureAnalogReflectorSslCerts(warnings);
+    }
     if (isLive && fs.existsSync(targetFile)) {
       const backupFile = `${targetFile}.dvswitch.bak`;
       if (!fs.existsSync(backupFile)) {
@@ -13420,6 +13498,7 @@ async function startServer() {
             'dns'
           );
 
+    const wasAnalogReflectorSelected = Boolean(state.installer.installAnalogReflector);
     state.installer = {
       ...state.installer,
       ...patch,
@@ -13447,6 +13526,12 @@ async function startServer() {
       aslNodeLookupMethod: nextLookupMethod,
       initialInstallCompleted: state.installer.initialInstallCompleted,
     };
+    if (patch.installAnalogReflector === true && !wasAnalogReflectorSelected) {
+      state.analogReflector = {
+        ...state.analogReflector,
+        enableAtBoot: true,
+      };
+    }
     state.allstar = {
       ...state.allstar,
       nodeLookupMethod: nextLookupMethod,
@@ -13492,7 +13577,8 @@ async function startServer() {
       state.station,
       state.bridges,
       state.installer,
-      Boolean(state.analogReflector.enableAtBoot)
+      Boolean(state.analogReflector.enableAtBoot),
+      state.analogReflector
     );
     res.setHeader('Content-Type', 'text/x-shellscript; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="install-dvswitch-debian13.sh"');
@@ -14212,6 +14298,10 @@ WantedBy=multi-user.target
           ? ['install', '--only-upgrade', '-y', comp.pkg]
           : ['install', '-y', '--no-install-recommends', comp.pkg];
       code = await runLoggedCommand('apt-get', aptArgs, pushLog);
+      if (code !== 0 && action === 'install' && (comp.key === 'analog-reflector' || comp.key === 'p25reflector')) {
+        pushLog(`Retrying apt-get install -y ${comp.pkg} with recommended dependencies...`);
+        code = await runLoggedCommand('apt-get', ['install', '-y', comp.pkg], pushLog);
+      }
       if (code !== 0) return code;
     }
 
@@ -14223,7 +14313,16 @@ WantedBy=multi-user.target
     if (comp.key === 'p25reflector') {
       await deployP25ReflectorConfiguration(true);
     } else if (comp.key === 'analog-reflector') {
-      await deployAnalogReflectorConfiguration(true);
+      if (action === 'install') {
+        state.analogReflector.enableAtBoot = true;
+      }
+      const arResult = await deployAnalogReflectorConfiguration(true);
+      for (const w of arResult.warnings) {
+        pushLog(`[WARN] ${w}`);
+      }
+      if (arResult.restartedServices.includes('analog_reflector.service')) {
+        pushLog('Enabled and started analog_reflector.service.');
+      }
     } else if (comp.key === 'allmon3') {
       await deployAllmon3Configuration(true);
     } else if (comp.key === 'asl3' && action === 'install') {
@@ -14420,7 +14519,8 @@ WantedBy=multi-user.target
       state.station,
       state.bridges,
       state.installer,
-      Boolean(state.analogReflector.enableAtBoot)
+      Boolean(state.analogReflector.enableAtBoot),
+      state.analogReflector
     );
     const executionMode: InstallerRunState['executionMode'] = canRunLive
       ? 'live-debian'
@@ -14483,17 +14583,20 @@ WantedBy=multi-user.target
         installerJob.status = code === 0 ? 'completed' : 'failed';
         installerJob.currentStep =
           code === 0 ? 'Installation complete' : `Failed with exit code ${code ?? 1}`;
+        refreshHostEnv();
         if (code === 0) {
           hostEnv.dvswitchInstalled = true;
-          hostEnv.qx18bInstalled = fs.existsSync('/opt/qx18b-usrp/qx18b_usrp.py');
           hostEnv.mode = 'live-debian';
           hostEnv.configWritable = true;
           state.installer.initialInstallCompleted = true;
           syncQx18bAslNode();
           syncAnalogBridgeServices();
+          void refreshLiveSystemdStatus();
           persistState();
           appendLog('mmdvm_bridge.service', 'INFO', 'Debian 13 DVSwitch installation completed successfully');
         } else {
+          syncAnalogBridgeServices();
+          void refreshLiveSystemdStatus();
           appendLog('mmdvm_bridge.service', 'ERROR', `Debian 13 DVSwitch installer exited with code ${code ?? 1}`);
         }
       });

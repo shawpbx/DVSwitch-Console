@@ -2563,13 +2563,14 @@ export function generateDebian13InstallerScript(
   station: StationIdentity,
   bridges: BridgeConfig[],
   options: InstallerOptions,
-  analogReflectorEnableAtBoot = false
+  analogReflectorEnableAtBoot = false,
+  analogReflectorConfig?: AnalogReflectorConfig
 ): string {
   const enabledBridges = bridges.filter((b) => b.enabled);
   const primaryBridge = enabledBridges[0] ?? bridges[0];
   const analogBridgeIni = primaryBridge
     ? generateAnalogBridgeIni(station, primaryBridge)
-    : '; No bridges configured';
+    : null;
   const analogBridgeTemplateUnit = generateAnalogBridgeTemplateUnit();
   const mmdvmBridgeTemplateUnit = generateMmdvmBridgeTemplateUnit();
   const stfuTemplateUnit = generateStfuTemplateUnit();
@@ -2579,6 +2580,31 @@ export function generateDebian13InstallerScript(
   const dvswitchIni = generateDvswitchIni(bridges, station);
   const localAslRptConf = generateLocalAslRptConf(station, bridges);
   const webGuiUnit = generateWebGuiServiceUnit(options);
+  const effectiveAnalogReflectorConfig: AnalogReflectorConfig = analogReflectorConfig ?? {
+    enableAtBoot: analogReflectorEnableAtBoot,
+    nodeName: station.callsign || 'DVSwitch',
+    dmrID: station.dmrId || '1234567',
+    abAddress: '127.0.0.1',
+    usrpTxPort: '31001',
+    usrpRxPort: '31001',
+    mobilePort: '52000',
+    wsPort: '8082',
+    keyDir: './ssl/',
+    siteroot: './arRoot',
+    logFileName: '/var/log/dvswitch/Analog_Reflector.log',
+    logLevel: '2',
+    disallowUnknownClients: false,
+    brokerURL: 'mqtt://localhost:1883',
+    rightsMask: '4',
+    autoMute: false,
+    clientDebugMode: false,
+    clientModes: ['Intercom', 'DMR', 'STFU', 'DSTAR|D-Star', 'NXDN', 'P25', 'YSF', 'ASL|AllStar'],
+    aslBridges: [],
+    abBridges: [],
+  };
+  const analogReflectorJson = generateAnalogReflectorJson(effectiveAnalogReflectorConfig, station);
+  const arWsPort = Number(String(effectiveAnalogReflectorConfig.wsPort || '8082').replace(/\D/g, '')) || 8082;
+  const arMobilePort = Number(String(effectiveAnalogReflectorConfig.mobilePort || '52000').replace(/\D/g, '')) || 52000;
 
   const installAsl3 = Boolean(options.installLocalAllStarLink);
   const installAsl3UpdateNodelist = Boolean(installAsl3 && options.installAsl3UpdateNodelist);
@@ -2586,6 +2612,7 @@ export function generateDebian13InstallerScript(
   const installAllmon = false;
   const installP25Reflector = Boolean(options.installP25Reflector);
   const installYsfReflector = Boolean(options.installYsfReflector);
+  const installAnalogReflector = Boolean(options.installAnalogReflector);
   const installQx18b = Boolean(options.installQx18b);
   const aslIaxPort = options.aslIaxPort || 4569;
   const webGuiHttpsEnabled = options.webGuiHttpsEnabled !== false;
@@ -2609,15 +2636,14 @@ export function generateDebian13InstallerScript(
     '/etc/dvswitch-webgui/ssl/key.pem'
   );
 
-  const selectedPackages: string[] = [];
-  if (options.installMmdvmBridge) selectedPackages.push('mmdvm-bridge');
-  if (options.installAnalogBridge) selectedPackages.push('analog-bridge');
-  if (options.installMd380Emu) selectedPackages.push('md380-emu');
-  if (options.installYsfGateway) selectedPackages.push('ysfgateway');
-  if (options.installP25Gateway) selectedPackages.push('p25gateway');
-  if (options.installNxdnGateway) selectedPackages.push('nxdngateway');
-  if (installP25Reflector) selectedPackages.push('p25reflector');
-  if (options.installAnalogReflector) selectedPackages.push('analog-reflector');
+  // Core DVSwitch packages (separating optional reflectors so a dvswitch-server fallback never drops them)
+  const corePackages: string[] = [];
+  if (options.installMmdvmBridge) corePackages.push('mmdvm-bridge');
+  if (options.installAnalogBridge) corePackages.push('analog-bridge');
+  if (options.installMd380Emu) corePackages.push('md380-emu');
+  if (options.installYsfGateway) corePackages.push('ysfgateway');
+  if (options.installP25Gateway) corePackages.push('p25gateway');
+  if (options.installNxdnGateway) corePackages.push('nxdngateway');
 
   const enabledStfuBridges = enabledBridges.filter((b) => b.mode === 'STFU');
   const enabledMmdvmBridges = enabledBridges.filter((b) => b.mode !== 'STFU');
@@ -2649,13 +2675,9 @@ export function generateDebian13InstallerScript(
   }
   if (installAsl3) enabledUnits.push('asterisk.service');
   if (installAllmon) enabledUnits.push('allmon3.service');
-  if (options.installAnalogBridge) {
-    if (enabledBridges.length > 0) {
-      for (const b of enabledBridges) {
-        enabledUnits.push(getAnalogBridgeUnitName(b));
-      }
-    } else {
-      enabledUnits.push('analog_bridge.service');
+  if (options.installAnalogBridge && enabledBridges.length > 0) {
+    for (const b of enabledBridges) {
+      enabledUnits.push(getAnalogBridgeUnitName(b));
     }
   }
   if (options.installYsfGateway) {
@@ -2679,7 +2701,7 @@ export function generateDebian13InstallerScript(
   if (options.installNxdnGateway) enabledUnits.push('nxdngateway.service');
   if (installP25Reflector) enabledUnits.push('p25reflector.service');
   if (installYsfReflector) enabledUnits.push('ysfreflector.service');
-  if (options.installAnalogReflector && analogReflectorEnableAtBoot) {
+  if (installAnalogReflector && analogReflectorEnableAtBoot) {
     enabledUnits.push('analog_reflector.service');
   }
 
@@ -2845,15 +2867,51 @@ rm -f "\${ASL_REPO_DEB}"
 apt-get update --allow-releaseinfo-change -qq
 
 echo "==> Step 4/7: Installing selected DVSwitch${installAsl3 ? ' & AllStarLink 3' : ''} packages..."
-PACKAGES=(${selectedPackages.map((p) => `"${p}"`).join(' ')})
-if [[ "\${#PACKAGES[@]}" -gt 0 ]]; then
-  apt-get install -y --no-install-recommends "\${PACKAGES[@]}" || {
+CORE_PACKAGES=(${corePackages.map((p) => `"${p}"`).join(' ')})
+if [[ "\${#CORE_PACKAGES[@]}" -gt 0 ]]; then
+  apt-get install -y --no-install-recommends "\${CORE_PACKAGES[@]}" || {
     echo "[WARN] Direct package install encountered dependency mismatch on Trixie; attempting dvswitch-server metapackage..."
     apt-get install -y dvswitch-server
   }
 fi
 # Install BrandMeister STFU (Open DMR Terminal Protocol) client if available in repository
 apt-get install -y --no-install-recommends stfu 2>/dev/null || echo "[INFO] Optional 'stfu' package not yet installed (can be installed later via: apt-get install -y stfu)"
+${
+  installP25Reflector
+    ? `echo "    Installing optional P25Reflector package (p25reflector)..."
+apt-get install -y --no-install-recommends p25reflector || apt-get install -y p25reflector
+`
+    : ''
+}${
+  installAnalogReflector
+    ? `echo "    Installing optional Analog_Reflector package (analog-reflector)..."
+apt-get install -y --no-install-recommends analog-reflector || apt-get install -y analog-reflector
+if [[ ! -x /opt/Analog_Reflector/Analog_Reflector && ! -x /usr/bin/Analog_Reflector ]] && ! systemctl list-unit-files analog_reflector.service >/dev/null 2>&1; then
+  echo "[ERROR] analog-reflector package did not install /opt/Analog_Reflector/Analog_Reflector or analog_reflector.service." >&2
+  exit 1
+fi
+install -d -m 0755 /opt/Analog_Reflector /opt/Analog_Reflector/ssl /var/log/dvswitch
+if [[ ! -f /opt/Analog_Reflector/ssl/dvswitch.crt || ! -f /opt/Analog_Reflector/ssl/dvswitch.key ]]; then
+  echo "    Generating SSL certificates for Analog_Reflector (/opt/Analog_Reflector/ssl)..."
+  if [[ -x /opt/Analog_Reflector/ssl/mkcerts.sh ]]; then
+    (cd /opt/Analog_Reflector/ssl && yes "" | bash ./mkcerts.sh >/dev/null 2>&1) || true
+  fi
+  if [[ ! -f /opt/Analog_Reflector/ssl/dvswitch.crt || ! -f /opt/Analog_Reflector/ssl/dvswitch.key ]]; then
+    AR_HOST="$(hostname -s 2>/dev/null || hostname || echo dvswitch)"
+    openssl req -x509 -newkey rsa:2048 -sha256 -days 825 -nodes \\
+      -keyout /opt/Analog_Reflector/ssl/dvswitch.key \\
+      -out /opt/Analog_Reflector/ssl/dvswitch.crt \\
+      -subj "/CN=\${AR_HOST}" >/dev/null 2>&1 || true
+    if [[ -f /opt/Analog_Reflector/ssl/dvswitch.crt && ! -f /opt/Analog_Reflector/ssl/dvswitch-ca.crt ]]; then
+      cp -f /opt/Analog_Reflector/ssl/dvswitch.crt /opt/Analog_Reflector/ssl/dvswitch-ca.crt
+    fi
+    chmod 0644 /opt/Analog_Reflector/ssl/dvswitch.crt /opt/Analog_Reflector/ssl/dvswitch-ca.crt 2>/dev/null || true
+    chmod 0600 /opt/Analog_Reflector/ssl/dvswitch.key 2>/dev/null || true
+  fi
+fi
+`
+    : ''
+}
 ${
   installAsl3
     ? `
@@ -2952,10 +3010,24 @@ done
 `
     : ''
 }
-cat > /opt/Analog_Bridge/Analog_Bridge.ini << 'EOF'
+${
+  analogBridgeIni
+    ? `cat > /opt/Analog_Bridge/Analog_Bridge.ini << 'EOF'
 ${analogBridgeIni.trimEnd()}
 EOF
-
+`
+    : `# No Analog_Bridge profiles configured yet — preserving default /opt/Analog_Bridge/Analog_Bridge.ini
+`
+}${
+  installAnalogReflector
+    ? `
+install -d -m 0755 /opt/Analog_Reflector /var/log/dvswitch
+cat > /opt/Analog_Reflector/Analog_Reflector.json << 'EOF'
+${analogReflectorJson.trimEnd()}
+EOF
+`
+    : ''
+}
 # Multi-instance Analog_Bridge profiles (supports both Local ASL3 and Remote AllStarLink targets)
 ${multiAnalogBlocks}
 
@@ -3013,9 +3085,10 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
 
-${multiMd380Blocks ? `# Per-instance md380-emu UDP port files\n${multiMd380Blocks}\n\n` : ''}${multiGatewayBlocks ? `# Per-instance YSFGateway & P25Gateway configs\n${multiGatewayBlocks}\n` : ''}# Disable legacy single-instance services when using multi-instance template units
+${multiMd380Blocks ? `# Per-instance md380-emu UDP port files\n${multiMd380Blocks}\n\n` : ''}${multiGatewayBlocks ? `# Per-instance YSFGateway & P25Gateway configs\n${multiGatewayBlocks}\n` : ''}# Disable legacy single-instance analog_bridge.service (managed per-profile via analog_bridge@<slug>.service)
+systemctl disable --now analog_bridge.service 2>/dev/null || true
+systemctl reset-failed analog_bridge.service 2>/dev/null || true
 if [[ "${enabledBridges.length}" -gt 0 ]]; then
-  systemctl disable --now analog_bridge.service 2>/dev/null || true
   systemctl disable --now mmdvm_bridge.service 2>/dev/null || true
 fi
 if [[ "${enabledMd380Bridges.length}" -gt 0 ]]; then
@@ -3173,7 +3246,7 @@ if command -v ufw >/dev/null 2>&1; then
   for port in ${sortedUdpPorts.join(' ')}; do
     ufw allow "\${port}/udp" comment "DVSwitch bridge UDP" >/dev/null || true
   done
-${installAsl3 ? `  ufw allow "${aslIaxPort}/udp" comment "AllStarLink 3 IAX2" >/dev/null || true` : ''}${installAllmon ? `\n  ufw allow "80/tcp" comment "Allmon3 Web Dashboard" >/dev/null || true` : ''}${options.installWebGuiService ? `\n  ufw allow "${options.webGuiPort}/tcp" comment "DVSwitch WebGUI HTTP" >/dev/null || true` : ''}${options.installWebGuiService && webGuiHttpsEnabled && webGuiHttpsPort !== options.webGuiPort ? `\n  ufw allow "${webGuiHttpsPort}/tcp" comment "DVSwitch WebGUI HTTPS" >/dev/null || true` : ''}
+${installAsl3 ? `  ufw allow "${aslIaxPort}/udp" comment "AllStarLink 3 IAX2" >/dev/null || true` : ''}${installAnalogReflector ? `\n  ufw allow "${arWsPort}/tcp" comment "Analog_Reflector WebSocket/hUC" >/dev/null || true\n  ufw allow "${arMobilePort}/udp" comment "Analog_Reflector DVSwitch Mobile" >/dev/null || true` : ''}${installAllmon ? `\n  ufw allow "80/tcp" comment "Allmon3 Web Dashboard" >/dev/null || true` : ''}${options.installWebGuiService ? `\n  ufw allow "${options.webGuiPort}/tcp" comment "DVSwitch WebGUI HTTP" >/dev/null || true` : ''}${options.installWebGuiService && webGuiHttpsEnabled && webGuiHttpsPort !== options.webGuiPort ? `\n  ufw allow "${webGuiHttpsPort}/tcp" comment "DVSwitch WebGUI HTTPS" >/dev/null || true` : ''}
 fi
 `
     : ''
@@ -3205,9 +3278,21 @@ echo " DVSwitch${installAsl3 ? ' + Local AllStarLink 3' : ''} Debian 13 (Trixie)
 echo "=============================================================================="
 echo " Active Services:"
 for unit in "\${UNITS[@]}"; do
-  printf "   %-28s : %s\\n" "\${unit}" "$(systemctl is-active "\${unit}" 2>/dev/null || echo "inactive")"
+  UNIT_STATE="$(systemctl is-active "\${unit}" 2>/dev/null || true)"
+  printf "   %-28s : %s\\n" "\${unit}" "\${UNIT_STATE:-inactive}"
 done
 ${
+  options.installAnalogBridge && enabledBridges.length === 0
+    ? `printf "   %-28s : %s\\n" "analog_bridge.service" "standby (add a bridge in WebGUI to start analog_bridge@<profile>)"
+`
+    : ''
+}${
+  installAnalogReflector && !analogReflectorEnableAtBoot
+    ? `AR_STATE="$(systemctl is-active analog_reflector.service 2>/dev/null || true)"
+printf "   %-28s : %s\\n" "analog_reflector.service" "\${AR_STATE:-inactive} (disabled at boot — enable in Analog_Reflector tab)"
+`
+    : ''
+}${
   installAsl3
     ? `echo ""
 echo " Local AllStarLink 3 Configuration:"
