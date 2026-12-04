@@ -394,6 +394,7 @@ export interface AllStarNodeConfig {
   simpleusb?: SimpleUsbNodeSettings;
   duplex: AslDuplexMode;
   idRecording: string;
+  disableId?: boolean;
   idTimeSec: number;
   politeIdMs: number;
   hangTimeMs: number;
@@ -543,6 +544,7 @@ export interface AllStarConfig {
   usrpRxPort?: number;
   duplex: AslDuplexMode;
   idRecording: string;
+  disableId?: boolean;
   idTimeSec: number;
   politeIdMs: number;
   hangTimeMs: number;

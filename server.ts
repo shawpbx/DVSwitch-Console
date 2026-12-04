@@ -2008,6 +2008,7 @@ function syncQx18bAslNode(): {
     usrpRxPort: state.qx18b.usrpTxPort,
     duplex: 0,
     idRecording: prevManaged?.idRecording || `|i${(state.station.callsign || 'N0CALL').toUpperCase()}`,
+    disableId: prevManaged?.disableId ?? false,
     idTimeSec: prevManaged?.idTimeSec ?? 540,
     politeIdMs: prevManaged?.politeIdMs ?? 30000,
     hangTimeMs: prevManaged?.hangTimeMs ?? 100,
@@ -7392,6 +7393,10 @@ async function startServer() {
             typeof raw.idRecording === 'string'
               ? raw.idRecording.trim().slice(0, 64)
               : fallback?.idRecording || `|i${state.station.callsign}`,
+          disableId:
+            typeof raw.disableId === 'boolean'
+              ? raw.disableId
+              : fallback?.disableId ?? false,
           idTimeSec: Math.max(60, Math.min(3600, Number(raw.idTimeSec ?? fallback?.idTimeSec ?? 540))),
           politeIdMs: Math.max(0, Math.min(120000, Number(raw.politeIdMs ?? fallback?.politeIdMs ?? 30000))),
           hangTimeMs: Math.max(0, Math.min(10000, Number(raw.hangTimeMs ?? fallback?.hangTimeMs ?? 100))),
@@ -7481,6 +7486,10 @@ async function startServer() {
           typeof patch.idRecording === 'string'
             ? patch.idRecording.trim().slice(0, 64)
             : state.allstar.idRecording,
+        disableId:
+          typeof patch.disableId === 'boolean'
+            ? patch.disableId
+            : existingNodes[0]?.disableId ?? state.allstar.disableId ?? false,
         idTimeSec: Math.max(60, Math.min(3600, Number(patch.idTimeSec ?? state.allstar.idTimeSec))),
         politeIdMs: Math.max(0, Math.min(120000, Number(patch.politeIdMs ?? state.allstar.politeIdMs))),
         hangTimeMs: Math.max(0, Math.min(10000, Number(patch.hangTimeMs ?? state.allstar.hangTimeMs))),
@@ -7556,6 +7565,7 @@ async function startServer() {
       usrpRxPort: primary.usrpRxPort,
       duplex: primary.duplex,
       idRecording: primary.idRecording,
+      disableId: Boolean(primary.disableId),
       idTimeSec: primary.idTimeSec,
       politeIdMs: primary.politeIdMs,
       hangTimeMs: primary.hangTimeMs,
@@ -7948,6 +7958,7 @@ async function startServer() {
       usrpRxPort: primaryNode.usrpRxPort,
       duplex: primaryNode.duplex,
       idRecording: primaryNode.idRecording,
+      disableId: Boolean(primaryNode.disableId),
       idTimeSec: primaryNode.idTimeSec,
       politeIdMs: primaryNode.politeIdMs,
       hangTimeMs: primaryNode.hangTimeMs,
@@ -12534,6 +12545,7 @@ async function startServer() {
                 usrpRxPort: primaryNext.usrpRxPort,
                 duplex: primaryNext.duplex,
                 idRecording: primaryNext.idRecording,
+                disableId: Boolean(primaryNext.disableId),
                 idTimeSec: primaryNext.idTimeSec,
                 politeIdMs: primaryNext.politeIdMs,
                 hangTimeMs: primaryNext.hangTimeMs,

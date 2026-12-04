@@ -621,6 +621,7 @@ export function scanExistingAsl3Configs(opts: {
     }
 
     const idRecording = (kv.idrecording ?? `|i${opts.stationCallsign || 'N0CALL'}/R`).trim().slice(0, 128);
+    const disableId = Boolean(kv.rxchannel) && !kv.idrecording?.trim() && !kv.idtalkover?.trim();
     const statpostUrl = (kv.statpost_url ?? 'http://stats.allstarlink.org/uhandler').trim().slice(0, 256);
     const statpostEnabled = Boolean(kv.statpost_url && kv.statpost_url.trim().length > 0);
     const startupMacro = (kv.startup_macro ?? '').trim().slice(0, 64);
@@ -663,6 +664,7 @@ export function scanExistingAsl3Configs(opts: {
       ...(simpleusb ? { simpleusb } : {}),
       duplex,
       idRecording,
+      disableId,
       idTimeSec,
       politeIdMs,
       hangTimeMs,

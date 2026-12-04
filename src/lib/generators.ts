@@ -1577,6 +1577,7 @@ export function getAllStarNodes(allstar: AllStarConfig): AllStarNodeConfig[] {
       usrpRxPort: allstar.usrpRxPort ?? 32001,
       duplex: allstar.duplex ?? 0,
       idRecording: allstar.idRecording || '',
+      disableId: Boolean(allstar.disableId),
       idTimeSec: allstar.idTimeSec ?? 540,
       politeIdMs: allstar.politeIdMs ?? 30000,
       hangTimeMs: allstar.hangTimeMs ?? 100,
@@ -1905,9 +1906,13 @@ export function generateSingleAslNodeRptConf(
   const labelSuffix = n.label?.trim() ? ` — ${n.label.trim()}` : '';
 
   const isUsrpNode = n.rxChannel === 'usrp';
+  const idDisabled = Boolean(n.disableId);
   const effectiveDuplex = isUsrpNode ? 0 : n.duplex;
-  const effectiveIdTimeMs = isUsrpNode ? 0 : idTimeMs;
+  const effectiveIdTimeMs = isUsrpNode || idDisabled ? 0 : idTimeMs;
   const effectiveHangTimeMs = isUsrpNode ? 0 : n.hangTimeMs;
+  const idLines = idDisabled
+    ? `; idrecording = ${idRec}      ; Commented out to disable periodic CW ID\n; idtalkover = ${idRec}       ; Commented out to disable CW ID during active traffic`
+    : `idrecording = ${idRec}\nidtalkover = ${idRec}`;
   const usrpSilentLines = isUsrpNode
     ? `althangtime = 0\nnounkeyct = 1\nholdofftelem = 1\ntelemdefault = 0\nunlinkedct =`
     : `nounkeyct = 0\nholdofftelem = 0\ntelemdefault = 1`;
@@ -1922,7 +1927,7 @@ export function generateSingleAslNodeRptConf(
 [${node}](node-main)
 ${simpleUsbComment}${rxChannelLine}
 duplex = ${effectiveDuplex}
-idrecording = ${idRec}
+${idLines}
 idtime = ${effectiveIdTimeMs}
 politeid = ${n.politeIdMs}
 hangtime = ${effectiveHangTimeMs}

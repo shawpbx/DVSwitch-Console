@@ -144,6 +144,7 @@ function normalizeDraft(config: AllStarConfig): AllStarConfig {
     usrpRxPort: primary.usrpRxPort,
     duplex: primary.duplex,
     idRecording: primary.idRecording,
+    disableId: Boolean(primary.disableId),
     idTimeSec: primary.idTimeSec,
     politeIdMs: primary.politeIdMs,
     hangTimeMs: primary.hangTimeMs,
@@ -1304,14 +1305,41 @@ export function AslConfigView({
             </div>
 
             <div>
-              <label className="block text-xs text-[#94A3B8]">CW / Voice ID String</label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-xs text-[#94A3B8]">CW / Voice ID String</label>
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#CBD5E1] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(selectedNode.disableId)}
+                    onChange={(e) => updateSelectedNode({ disableId: e.target.checked })}
+                    className="h-3.5 w-3.5 accent-[#0284C7]"
+                  />
+                  <span>Disable IDer</span>
+                </label>
+              </div>
               <input
                 type="text"
                 value={selectedNode.idRecording}
+                disabled={Boolean(selectedNode.disableId)}
                 onChange={(e) => updateSelectedNode({ idRecording: e.target.value })}
                 placeholder={`|i${station.callsign}/R`}
-                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] disabled:opacity-45 disabled:cursor-not-allowed focus:border-[#38BDF8] focus:outline-none"
               />
+              <p className="mt-1 text-[11px] text-[#94A3B8]">
+                {selectedNode.disableId ? (
+                  <>
+                    IDer disabled: comments out <span className="font-mono text-[#CBD5E1]">idrecording</span> and{' '}
+                    <span className="font-mono text-[#CBD5E1]">idtalkover</span> in{' '}
+                    <span className="font-mono text-[#CBD5E1]">rpt.conf</span>.
+                  </>
+                ) : (
+                  <>
+                    Sets both <span className="font-mono text-[#CBD5E1]">idrecording</span> and{' '}
+                    <span className="font-mono text-[#CBD5E1]">idtalkover</span>. Check{' '}
+                    <span className="text-[#CBD5E1]">Disable IDer</span> to comment both out.
+                  </>
+                )}
+              </p>
             </div>
           </div>
 
@@ -1983,9 +2011,10 @@ export function AslConfigView({
                 type="number"
                 min={60}
                 max={3600}
+                disabled={Boolean(selectedNode.disableId)}
                 value={selectedNode.idTimeSec}
                 onChange={(e) => updateSelectedNode({ idTimeSec: Number(e.target.value) })}
-                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums disabled:opacity-45 disabled:cursor-not-allowed focus:border-[#38BDF8] focus:outline-none"
               />
             </div>
             <div>
@@ -1995,9 +2024,10 @@ export function AslConfigView({
                 min={0}
                 max={120000}
                 step={1000}
+                disabled={Boolean(selectedNode.disableId)}
                 value={selectedNode.politeIdMs}
                 onChange={(e) => updateSelectedNode({ politeIdMs: Number(e.target.value) })}
-                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums disabled:opacity-45 disabled:cursor-not-allowed focus:border-[#38BDF8] focus:outline-none"
               />
             </div>
             <div>
