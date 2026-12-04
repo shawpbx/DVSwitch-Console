@@ -65,6 +65,7 @@ import {
 } from './src/lib/aslImporter.ts';
 import {
   buildSa818CliArgs,
+  dbToAnalogGain,
   DEFAULT_ALLMON3_SYSCMDS,
   DEFAULT_QX18B_CONFIG,
   DEFAULT_SA818_CONFIG,
@@ -128,6 +129,7 @@ import {
   getYsfCallsignParts,
   getYsfGatewayFileName,
   getYsfGatewayUnitName,
+  resolveAnalogAudioModes,
   getYsfInstancePorts,
   isLocalAslBridge,
   isSimpleUsbChannel,
@@ -2838,6 +2840,79 @@ async function runDvswitchTuneForBridge(
     }
     return false;
   }
+}
+
+async function runDvswitchAudioGainForBridge(bridge: BridgeConfig): Promise<boolean> {
+  if (hostEnv.mode !== 'live-debian') return false;
+  const unit = getAnalogBridgeUnitName(bridge);
+  const dvswitchBin = findDvswitchScript();
+  if (!dvswitchBin) {
+    appendLog(
+      unit,
+      'WARN',
+      'dvswitch.sh not found — will reload Analog_Bridge service to apply audio gain changes from Analog_Bridge.ini'
+    );
+    return false;
+  }
+
+  const abInfoPath = findAbInfoFileForBridge(bridge);
+  if (!abInfoPath) {
+    appendLog(
+      unit,
+      'INFO',
+      'No active ABInfo JSON found for this bridge — will reload Analog_Bridge service to apply audio gain changes'
+    );
+    return false;
+  }
+
+  const slug = getBridgeInstanceSlug(bridge);
+  const instanceDvsPath = path.join(getBridgeInstanceDir(slug), getDvswitchInstanceFileName(bridge));
+  const env: NodeJS.ProcessEnv = { ...process.env, ABINFO: abInfoPath };
+  if (fs.existsSync(instanceDvsPath)) {
+    env.DVSWITCH = instanceDvsPath;
+  }
+
+  const { usrpAudio, tlvAudio } = resolveAnalogAudioModes(bridge);
+  const usrpGainScalar = dbToAnalogGain(bridge.txAudioGain);
+  const tlvGainScalar = dbToAnalogGain(bridge.rxAudioGain);
+
+  const commands: string[][] = [
+    usrpAudio === 'AUDIO_USE_GAIN' ? ['usrpAudio', usrpAudio, usrpGainScalar] : ['usrpAudio', usrpAudio],
+    tlvAudio === 'AUDIO_USE_GAIN' ? ['tlvAudio', tlvAudio, tlvGainScalar] : ['tlvAudio', tlvAudio],
+  ];
+
+  for (const args of commands) {
+    try {
+      const { stdout, stderr } = await execFileAsync(dvswitchBin, args, {
+        env,
+        timeout: 6000,
+      });
+      const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join(' | ');
+      if (/usage:|unknown command|not found|error:/i.test(combined)) {
+        appendLog(
+          unit,
+          'WARN',
+          `dvswitch.sh ${args.join(' ')} returned unexpected output (${combined.slice(0, 160)}) — falling back to Analog_Bridge restart`
+        );
+        return false;
+      }
+      appendLog(
+        unit,
+        'INFO',
+        `Applied live audio gain via ${path.basename(dvswitchBin)} ${args.join(' ')} (${path.basename(abInfoPath)})`
+      );
+    } catch (err) {
+      const e = err as Error & { stderr?: string; stdout?: string };
+      const detail = (e.stderr || e.stdout || e.message || '').trim().slice(0, 180);
+      appendLog(
+        unit,
+        'WARN',
+        `dvswitch.sh ${args.join(' ')} failed (${path.basename(abInfoPath)}): ${detail} — falling back to Analog_Bridge restart`
+      );
+      return false;
+    }
+  }
+  return true;
 }
 
 let usrpKerchunkSeq = (Math.floor(Date.now() / 1000) & 0xffff) + 100;
@@ -9444,7 +9519,7 @@ async function startServer() {
       usrpHost,
       aslNodeNumber: resolvedAslNodeNumber,
       dvswitchPublicIp: input.dvswitchPublicIp ?? '',
-      usrpAudioMode: input.usrpAudioMode ?? 'AUDIO_USE_AGC',
+      usrpAudioMode: input.usrpAudioMode ?? 'AUDIO_USE_GAIN',
       tlvAudioMode: input.tlvAudioMode ?? 'AUDIO_USE_GAIN',
       usrpAgc: input.usrpAgc ?? '-20,10,100',
       logLevel: Number(input.logLevel ?? 2),
@@ -9456,7 +9531,7 @@ async function startServer() {
       ambeMode: input.ambeMode ?? (mode === 'YSF' ? 'YSFN' : mode),
       txAudioGain: Number(input.txAudioGain ?? 0),
       rxAudioGain: Number(input.rxAudioGain ?? 0),
-      agcEnabled: input.agcEnabled ?? true,
+      agcEnabled: input.agcEnabled ?? ((input.usrpAudioMode ?? 'AUDIO_USE_GAIN') === 'AUDIO_USE_AGC'),
       jitterBufferMs: Number(input.jitterBufferMs ?? 360),
       minTxTimeMs: Number(input.minTxTimeMs ?? 2500),
     };
@@ -9808,7 +9883,7 @@ async function startServer() {
         usrpHost: '127.0.0.1',
         aslNodeNumber,
         dvswitchPublicIp: '',
-        usrpAudioMode: 'AUDIO_USE_AGC',
+        usrpAudioMode: 'AUDIO_USE_GAIN',
         tlvAudioMode: 'AUDIO_USE_GAIN',
         usrpAgc: '-20,10,100',
         logLevel: mode === 'STFU' ? 3 : 2,
@@ -9820,7 +9895,7 @@ async function startServer() {
         ambeMode: mode === 'YSF' ? 'YSFN' : mode,
         txAudioGain: 0,
         rxAudioGain: 0,
-        agcEnabled: true,
+        agcEnabled: false,
         jitterBufferMs: 360,
         minTxTimeMs: 2500,
         crossModeGroupId: groupId,
@@ -10038,6 +10113,22 @@ async function startServer() {
         : {}),
     };
 
+    // Ensure Analog_Bridge audio modes actually apply usrpGain / tlvGain when adjusted
+    if (patch.usrpAudioMode !== undefined) {
+      updated.agcEnabled = patch.usrpAudioMode === 'AUDIO_USE_AGC';
+    } else if (patch.agcEnabled !== undefined) {
+      updated.usrpAudioMode = patch.agcEnabled ? 'AUDIO_USE_AGC' : 'AUDIO_USE_GAIN';
+    } else if (patch.txAudioGain !== undefined) {
+      // usrpGain is ignored unless usrpAudio = AUDIO_USE_GAIN
+      updated.usrpAudioMode = 'AUDIO_USE_GAIN';
+      updated.agcEnabled = false;
+    }
+
+    if (patch.tlvAudioMode === undefined && patch.rxAudioGain !== undefined) {
+      // tlvGain is ignored unless tlvAudio = AUDIO_USE_GAIN
+      updated.tlvAudioMode = 'AUDIO_USE_GAIN';
+    }
+
     const newSlug = getBridgeInstanceSlug(updated);
     if (
       updated.vocoderEngine === 'md380-emu' &&
@@ -10129,29 +10220,9 @@ async function startServer() {
       existing.aslNodeNumber !== updated.aslNodeNumber ||
       existing.aslTargetMode !== updated.aslTargetMode;
 
-    if (aslNodePortsSynced || isLocalAslBridge(updated)) {
-      try {
-        await deployAllStarConfigurations(false);
-        if (provision.isLive) {
-          await reloadAsteriskForLocalAsl({
-            nodeNumber: updated.aslNodeNumber,
-            forceRestart: aslConfigNeedsReload || !existing.enabled,
-          });
-        }
-      } catch (err) {
-        provision.warnings.push(`ASL3 USRP sync warning: ${(err as Error).message}`);
-      }
-    }
-
-    for (const warn of provision.warnings) {
-      appendLog(getAnalogBridgeUnitName(updated), 'WARN', warn);
-    }
-
-    // Stop all services when an instance is disabled; start/reload them when enabled or reconfigured
-    const serviceConfigChanged =
+    const nonAudioServiceConfigChanged =
       !existing.enabled ||
       aslNodePortsSynced ||
-      updated.mode === 'STFU' ||
       oldSlug !== newSlug ||
       existing.mode !== updated.mode ||
       existing.ambeMode !== updated.ambeMode ||
@@ -10176,14 +10247,48 @@ async function startServer() {
       existing.rxFrequency !== updated.rxFrequency ||
       existing.txFrequency !== updated.txFrequency ||
       existing.stfuTalkerAlias !== updated.stfuTalkerAlias ||
-      existing.txAudioGain !== updated.txAudioGain ||
-      existing.rxAudioGain !== updated.rxAudioGain ||
-      existing.usrpAudioMode !== updated.usrpAudioMode ||
-      existing.tlvAudioMode !== updated.tlvAudioMode ||
       existing.usrpAgc !== updated.usrpAgc ||
       existing.minTxTimeMs !== updated.minTxTimeMs ||
       existing.logLevel !== updated.logLevel ||
       existing.exportMetadata !== updated.exportMetadata;
+
+    const audioGainConfigChanged =
+      existing.txAudioGain !== updated.txAudioGain ||
+      existing.rxAudioGain !== updated.rxAudioGain ||
+      existing.usrpAudioMode !== updated.usrpAudioMode ||
+      existing.tlvAudioMode !== updated.tlvAudioMode ||
+      existing.agcEnabled !== updated.agcEnabled;
+
+    const audioGainOnlyChange =
+      updated.enabled &&
+      existing.enabled &&
+      !aslConfigNeedsReload &&
+      !nonAudioServiceConfigChanged &&
+      audioGainConfigChanged;
+
+    if (!audioGainOnlyChange && (aslNodePortsSynced || isLocalAslBridge(updated))) {
+      try {
+        await deployAllStarConfigurations(false);
+        if (provision.isLive) {
+          await reloadAsteriskForLocalAsl({
+            nodeNumber: updated.aslNodeNumber,
+            forceRestart: aslConfigNeedsReload || !existing.enabled,
+          });
+        }
+      } catch (err) {
+        provision.warnings.push(`ASL3 USRP sync warning: ${(err as Error).message}`);
+      }
+    }
+
+    for (const warn of provision.warnings) {
+      appendLog(getAnalogBridgeUnitName(updated), 'WARN', warn);
+    }
+
+    // Stop all services when an instance is disabled; apply live gain via dvswitch.sh or reload services
+    const serviceConfigChanged =
+      nonAudioServiceConfigChanged ||
+      audioGainConfigChanged ||
+      updated.mode === 'STFU';
 
     if (!updated.enabled) {
       if (isLocalAslBridge(updated) && updated.aslNodeNumber?.trim()) {
@@ -10195,6 +10300,32 @@ async function startServer() {
         'WARN',
         `Disabled Analog_Bridge-${newSlug}, disconnected linked ASL nodes on ${updated.aslNodeNumber || 'node'}, and stopped services: ${stoppedUnits.join(', ')}`
       );
+    } else if (audioGainOnlyChange) {
+      const abUnit = getAnalogBridgeUnitName(updated);
+      const { usrpAudio, tlvAudio } = resolveAnalogAudioModes(updated);
+      const usrpGainScalar = dbToAnalogGain(updated.txAudioGain);
+      const tlvGainScalar = dbToAnalogGain(updated.rxAudioGain);
+      if (provision.isLive) {
+        const appliedLive = await runDvswitchAudioGainForBridge(updated);
+        if (!appliedLive) {
+          try {
+            await execFileAsync('systemctl', ['restart', abUnit]);
+            appendLog(
+              abUnit,
+              'INFO',
+              `Restarted ${abUnit} to apply usrpAudio=${usrpAudio} (usrpGain=${usrpGainScalar}) and tlvAudio=${tlvAudio} (tlvGain=${tlvGainScalar})`
+            );
+          } catch (err) {
+            appendLog(abUnit, 'WARN', `Failed to restart ${abUnit}: ${(err as Error).message}`);
+          }
+        }
+      } else {
+        appendLog(
+          abUnit,
+          'INFO',
+          `[Workbench] Updated Analog_Bridge-${newSlug} audio gains: usrpAudio=${usrpAudio} (usrpGain=${usrpGainScalar}), tlvAudio=${tlvAudio} (tlvGain=${tlvGainScalar})`
+        );
+      }
     } else if (serviceConfigChanged) {
       const restartTs = Date.now();
       const startedUnits = await startBridgeInstanceServices(updated);

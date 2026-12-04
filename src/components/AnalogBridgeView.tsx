@@ -924,7 +924,7 @@ export function AnalogBridgeView({
         dvswitchPublicIp: isLocal
           ? ''
           : bridges.find((b) => b.dvswitchPublicIp)?.dvswitchPublicIp || '192.168.1.25',
-        usrpAudioMode: 'AUDIO_USE_AGC',
+        usrpAudioMode: 'AUDIO_USE_GAIN',
         tlvAudioMode: 'AUDIO_USE_GAIN',
         usrpAgc: '-20,10,100',
         logLevel: newInstanceMode === 'STFU' ? 3 : 2,
@@ -2300,9 +2300,10 @@ export function AnalogBridgeView({
     );
   }
 
-  const defaultUsrpAudioMode: AnalogAudioMode = effectiveDraft.agcEnabled
-    ? 'AUDIO_USE_AGC'
-    : 'AUDIO_USE_GAIN';
+  const defaultUsrpAudioMode: AnalogAudioMode =
+    effectiveDraft.agcEnabled && effectiveDraft.txAudioGain === 0
+      ? 'AUDIO_USE_AGC'
+      : 'AUDIO_USE_GAIN';
   const usrpAudioMode =
     effectiveDraft.usrpAudioMode === 'AUDIO_BPF'
       ? 'AUDIO_UNITY'
@@ -3794,15 +3795,19 @@ export function AnalogBridgeView({
             {/* Audio Processing Modes & AGC */}
             <div className="border-t border-[#1E2734] pt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div>
-                <label className="block text-xs text-[#94A3B8]">usrpAudio (Digital → ASL)</label>
+                <label className="block text-xs text-[#94A3B8]">
+                  usrpAudio (Digital RX → Analog/ASL TX)
+                </label>
                 <select
                   value={usrpAudioMode}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const nextMode = e.target.value as AnalogAudioMode;
                     setDraft({
                       ...effectiveDraft,
-                      usrpAudioMode: e.target.value as AnalogAudioMode,
-                    })
-                  }
+                      usrpAudioMode: nextMode,
+                      agcEnabled: nextMode === 'AUDIO_USE_AGC',
+                    });
+                  }}
                   className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                 >
                   {USRP_AUDIO_MODES.map((m) => (
@@ -3813,7 +3818,9 @@ export function AnalogBridgeView({
                 </select>
               </div>
               <div>
-                <label className="block text-xs text-[#94A3B8]">tlvAudio (ASL → Digital)</label>
+                <label className="block text-xs text-[#94A3B8]">
+                  tlvAudio (Analog/ASL RX → Digital TX)
+                </label>
                 <select
                   value={tlvAudioMode}
                   onChange={(e) =>
@@ -3845,7 +3852,7 @@ export function AnalogBridgeView({
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <div className="flex justify-between font-mono text-xs tabular-nums">
-                  <span className="text-[#94A3B8]">usrpGain (TX to ASL)</span>
+                  <span className="text-[#94A3B8]">usrpGain (Digital RX → Analog/ASL TX)</span>
                   <span className="text-[#EEF2F6]">
                     {effectiveDraft.txAudioGain >= 0 ? `+${effectiveDraft.txAudioGain}` : effectiveDraft.txAudioGain} dB · {dbToScalarLabel(effectiveDraft.txAudioGain)}x
                   </span>
@@ -3857,14 +3864,25 @@ export function AnalogBridgeView({
                   step={0.5}
                   value={effectiveDraft.txAudioGain}
                   onChange={(e) =>
-                    setDraft({ ...effectiveDraft, txAudioGain: Number(e.target.value) })
+                    setDraft({
+                      ...effectiveDraft,
+                      txAudioGain: Number(e.target.value),
+                      usrpAudioMode: 'AUDIO_USE_GAIN',
+                      agcEnabled: false,
+                    })
                   }
                   className="console-slider mt-2 w-full"
                 />
+                {usrpAudioMode !== 'AUDIO_USE_GAIN' && (
+                  <p className="mt-1 text-[11px] text-[#F59E0B]">
+                    Currently set to <span className="font-mono">{usrpAudioMode}</span> — move slider or select{' '}
+                    <span className="font-mono">AUDIO_USE_GAIN</span> to apply usrpGain.
+                  </p>
+                )}
               </div>
               <div>
                 <div className="flex justify-between font-mono text-xs tabular-nums">
-                  <span className="text-[#94A3B8]">tlvGain (RX from Digital)</span>
+                  <span className="text-[#94A3B8]">tlvGain (Analog/ASL RX → Digital TX)</span>
                   <span className="text-[#EEF2F6]">
                     {effectiveDraft.rxAudioGain >= 0 ? `+${effectiveDraft.rxAudioGain}` : effectiveDraft.rxAudioGain} dB · {dbToScalarLabel(effectiveDraft.rxAudioGain)}x
                   </span>
@@ -3876,10 +3894,20 @@ export function AnalogBridgeView({
                   step={0.5}
                   value={effectiveDraft.rxAudioGain}
                   onChange={(e) =>
-                    setDraft({ ...effectiveDraft, rxAudioGain: Number(e.target.value) })
+                    setDraft({
+                      ...effectiveDraft,
+                      rxAudioGain: Number(e.target.value),
+                      tlvAudioMode: 'AUDIO_USE_GAIN',
+                    })
                   }
                   className="console-slider mt-2 w-full"
                 />
+                {tlvAudioMode !== 'AUDIO_USE_GAIN' && (
+                  <p className="mt-1 text-[11px] text-[#F59E0B]">
+                    Currently set to <span className="font-mono">{tlvAudioMode}</span> — move slider or select{' '}
+                    <span className="font-mono">AUDIO_USE_GAIN</span> to apply tlvGain.
+                  </p>
+                )}
               </div>
             </div>
           </section>

@@ -749,6 +749,14 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
     setSchedError(null);
   };
 
+  const toLocalDateTimeInput = (iso: string | null | undefined): string => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (!Number.isFinite(d.getTime())) return '';
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+
   const startEditSchedule = (sched: AnnouncementSchedule) => {
     setEditingScheduleId(sched.id);
     setSchedAudioId(sched.audioId);
@@ -760,9 +768,9 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
     setSchedCronHour(sched.cronHour ?? String(sched.hour));
     setSchedCronDom(sched.cronDayOfMonth ?? '*');
     setSchedCronMonth(sched.cronMonth ?? '*');
-    setSchedOneTimeAt(sched.oneTimeAt ? sched.oneTimeAt.slice(0, 16) : '');
+    setSchedOneTimeAt(toLocalDateTimeInput(sched.oneTimeAt));
     setSchedExpirationAction(sched.expirationAction);
-    setSchedExpiresAt(sched.expiresAt ? sched.expiresAt.slice(0, 16) : '');
+    setSchedExpiresAt(toLocalDateTimeInput(sched.expiresAt));
     setSchedError(null);
   };
 

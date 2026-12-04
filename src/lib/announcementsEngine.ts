@@ -750,6 +750,9 @@ function generateRunAnnouncementWrapperScript(announcementsDir: string): string 
 # Checks expiration timestamps and plays Asterisk ASL3 announcements safely.
 set -euo pipefail
 
+# Debian cron runs with a minimal PATH (/usr/bin:/bin) that omits /usr/sbin where asterisk lives.
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 ANN_ID="\${1:-}"
 AUDIO_NAME="\${2:-}"
 PLAY_MODE="\${3:-localplay}"
@@ -757,12 +760,20 @@ EXPIRES_EPOCH="\${4:-0}"
 EXPIRE_ACTION="\${5:-none}"
 NODES_CSV="\${6:-}"
 ANN_DIR="${announcementsDir}"
+LOG_FILE="\${ANN_DIR}/scheduler.log"
+
+log_msg() {
+  local ts
+  ts="\$(date '+%Y-%m-%d %H:%M:%S %Z')"
+  printf '[%s] %s\n' "\$ts" "\$1" >> "\$LOG_FILE" 2>/dev/null || true
+}
 
 if [[ -z "\$ANN_ID" || -z "\$AUDIO_NAME" || -z "\$NODES_CSV" ]]; then
   exit 1
 fi
 
 if [[ ! "\$AUDIO_NAME" =~ ^[a-zA-Z0-9_-]{1,64}$ ]]; then
+  log_msg "ERROR [\${ANN_ID}] Rejected unsafe audio filename: \${AUDIO_NAME}"
   exit 1
 fi
 
@@ -771,17 +782,41 @@ if [[ "\$EXPIRES_EPOCH" =~ ^[0-9]+$ && "\$EXPIRES_EPOCH" -gt 0 && "\$NOW_EPOCH" 
   TAG="# DVSWITCH_ANN_\${ANN_ID}"
   if [[ "\$EXPIRE_ACTION" == "disable" ]]; then
     (crontab -l 2>/dev/null || true) | sed "s|^\\([^#].*\${TAG}\\)|# EXPIRED \\1|" | crontab - || true
+    log_msg "INFO [\${ANN_ID}] Schedule expired and disabled."
     exit 0
   elif [[ "\$EXPIRE_ACTION" == "delete" ]]; then
     (crontab -l 2>/dev/null || true) | grep -vF "\$TAG" | crontab - || true
     rm -f "\${ANN_DIR}/\${AUDIO_NAME}.wav" "\${ANN_DIR}/\${AUDIO_NAME}.ulaw"
+    log_msg "INFO [\${ANN_ID}] Schedule expired and audio deleted."
     exit 0
   fi
 fi
 
+# Atomic per-schedule per-minute lock shared with the DVSwitch Console Node.js fallback scheduler
+MINUTE_KEY="\$(date +%Y%m%d%H%M)"
+LOCK_DIR="/tmp/dvswitch_ann_lock_\${ANN_ID}_\${MINUTE_KEY}"
+if ! mkdir "\$LOCK_DIR" 2>/dev/null; then
+  exit 0
+fi
+find /tmp -maxdepth 1 -type d -name 'dvswitch_ann_lock_*' -mmin +180 -exec rm -rf {} + 2>/dev/null || true
+
 AUDIO_BASE="\${ANN_DIR}/\${AUDIO_NAME}"
 if [[ ! -f "\${AUDIO_BASE}.ulaw" && ! -f "\${AUDIO_BASE}.wav" ]]; then
+  log_msg "ERROR [\${ANN_ID}] Audio file missing: \${AUDIO_BASE}.ulaw/.wav"
   exit 0
+fi
+
+ASTERISK_BIN=""
+for cand in /usr/sbin/asterisk /usr/bin/asterisk "\$(command -v asterisk 2>/dev/null || true)"; do
+  if [[ -n "\$cand" && -x "\$cand" ]]; then
+    ASTERISK_BIN="\$cand"
+    break
+  fi
+done
+
+if [[ -z "\$ASTERISK_BIN" ]]; then
+  log_msg "ERROR [\${ANN_ID}] asterisk binary not found in /usr/sbin or PATH"
+  exit 1
 fi
 
 RPT_CMD="localplay"
@@ -792,9 +827,22 @@ fi
 IFS=',' read -ra NODE_LIST <<< "\$NODES_CSV"
 for NODE in "\${NODE_LIST[@]}"; do
   if [[ "\$NODE" =~ ^[0-9]{1,7}$ ]]; then
-    asterisk -rx "rpt \${RPT_CMD} \${NODE} \${AUDIO_BASE}" >/dev/null 2>&1 || true
+    OUT=""
+    if OUT="\$("\$ASTERISK_BIN" -rx "rpt \${RPT_CMD} \${NODE} \${AUDIO_BASE}" 2>&1)"; then
+      log_msg "INFO [\${ANN_ID}] Played via cron: rpt \${RPT_CMD} \${NODE} \${AUDIO_BASE}\${OUT:+ (\${OUT})}"
+    else
+      log_msg "ERROR [\${ANN_ID}] Failed rpt \${RPT_CMD} \${NODE} \${AUDIO_BASE}: \${OUT}"
+    fi
   fi
 done
+
+# Trim scheduler log so it stays compact
+if [[ -f "\$LOG_FILE" ]]; then
+  LINE_COUNT="\$(wc -l < "\$LOG_FILE" 2>/dev/null || echo 0)"
+  if [[ "\$LINE_COUNT" -gt 400 ]]; then
+    tail -n 250 "\$LOG_FILE" > "\${LOG_FILE}.tmp" 2>/dev/null && mv "\${LOG_FILE}.tmp" "\$LOG_FILE" 2>/dev/null || true
+  fi
+fi
 `;
 }
 
@@ -830,7 +878,16 @@ export function registerAnnouncementAndUserRoutes(
   };
 
   const ensureDir = (dirPath: string) => {
-    fs.mkdirSync(dirPath, { recursive: true });
+    fs.mkdirSync(dirPath, { recursive: true, mode: 0o755 });
+    try {
+      fs.chmodSync(dirPath, 0o755);
+      // Ensure /etc/asterisk/local is traversable by the asterisk service user
+      if (dirPath === '/etc/asterisk/local/announcements') {
+        fs.chmodSync('/etc/asterisk/local', 0o755);
+      }
+    } catch {
+      // Best-effort permissions
+    }
   };
 
   const getDefaultPrimaryPublicUrl = (): string => {
@@ -1938,11 +1995,18 @@ export function registerAnnouncementAndUserRoutes(
       };
     }
 
-    const { stdout, stderr } = await execFileAsync('asterisk', ['-rx', cmdArg], { timeout: 10_000 });
-    deps.appendConsoleLog('asterisk.service', 'INFO', `Executed ${displayCmd}`);
+    if (!fs.existsSync(`${audioBase}.ulaw`) && !fs.existsSync(`${audioBase}.wav`)) {
+      throw new Error(`Announcement audio file not found at ${audioBase}.ulaw/.wav.`);
+    }
+
+    const asteriskBin =
+      (await findBinary(['/usr/sbin/asterisk', '/usr/bin/asterisk', 'asterisk'])) || '/usr/sbin/asterisk';
+    const { stdout, stderr } = await execFileAsync(asteriskBin, ['-rx', cmdArg], { timeout: 10_000 });
+    const output = (stdout || stderr || 'OK').trim();
+    deps.appendConsoleLog('asterisk.service', 'INFO', `Executed ${displayCmd}${output && output !== 'OK' ? ` (${output.slice(0, 160)})` : ''}`);
     return {
       command: displayCmd,
-      output: (stdout || stderr || 'OK').trim(),
+      output,
     };
   };
 
@@ -2027,6 +2091,7 @@ export function registerAnnouncementAndUserRoutes(
         encoding: 'utf8',
         mode: 0o755,
       });
+      fs.chmodSync(wrapperPath, 0o755);
     } catch {
       // Non-fatal in sandbox
     }
@@ -2224,6 +2289,201 @@ export function registerAnnouncementAndUserRoutes(
   setInterval(() => {
     void runExpirationSweep();
   }, 30_000);
+
+  // ==========================================================================
+  // Built-in In-Process Cron Scheduler (Atomic-Locked Fallback for cron.service)
+  // ==========================================================================
+  // Shares /tmp/dvswitch_ann_lock_<safeId>_<YYYYMMDDHHMM> with run_announcement.sh
+  // so announcements STILL play reliably if Debian cron is missing/stopped, while
+  // guaranteeing zero duplicate playback when cron IS running.
+
+  const matchesCronField = (expr: string, value: number, min: number, max: number): boolean => {
+    const clean = expr.trim();
+    if (!clean || clean === '*') return true;
+    const parts = clean.split(',');
+    for (const rawPart of parts) {
+      const part = rawPart.trim();
+      if (!part) continue;
+      const [base, stepStr] = part.split('/');
+      const step = stepStr !== undefined ? Number(stepStr) : 1;
+      if (!Number.isInteger(step) || step < 1) continue;
+
+      if (base === '*') {
+        if ((value - min) % step === 0) return true;
+        continue;
+      }
+      if (base.includes('-')) {
+        const [startStr, endStr] = base.split('-');
+        const start = Number(startStr);
+        const end = Number(endStr);
+        if (
+          Number.isInteger(start) &&
+          Number.isInteger(end) &&
+          value >= start &&
+          value <= Math.min(end, max) &&
+          (value - start) % step === 0
+        ) {
+          return true;
+        }
+      } else {
+        const single = Number(base);
+        if (Number.isInteger(single)) {
+          if (stepStr !== undefined) {
+            if (value >= single && value <= max && (value - single) % step === 0) return true;
+          } else if (value === single) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  const matchesScheduleAtMinute = (sched: AnnouncementSchedule, now: Date): boolean => {
+    if (sched.status !== 'active') return false;
+    if (sched.expiresAt && sched.expirationAction !== 'none') {
+      const expMs = Date.parse(sched.expiresAt);
+      if (Number.isFinite(expMs) && now.getTime() >= expMs) return false;
+    }
+
+    if (sched.scheduleType === 'onetime') {
+      if (!sched.oneTimeAt) return false;
+      const dt = new Date(sched.oneTimeAt);
+      if (!Number.isFinite(dt.getTime())) return false;
+      return (
+        dt.getFullYear() === now.getFullYear() &&
+        dt.getMonth() === now.getMonth() &&
+        dt.getDate() === now.getDate() &&
+        dt.getHours() === now.getHours() &&
+        dt.getMinutes() === now.getMinutes()
+      );
+    }
+
+    const minExpr = sched.cronMinute ?? String(Math.max(0, Math.min(59, Math.floor(sched.minute || 0))));
+    const hrExpr = sched.cronHour ?? String(Math.max(0, Math.min(23, Math.floor(sched.hour || 0))));
+    const domExpr = (sched.cronDayOfMonth ?? '*').trim() || '*';
+    const monExpr = (sched.cronMonth ?? '*').trim() || '*';
+    const dowList = Array.from(
+      new Set((sched.daysOfWeek ?? []).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))
+    );
+    const dowExpr = dowList.length === 0 || dowList.length === 7 ? '*' : dowList.join(',');
+
+    if (!matchesCronField(minExpr, now.getMinutes(), 0, 59)) return false;
+    if (!matchesCronField(hrExpr, now.getHours(), 0, 23)) return false;
+    if (!matchesCronField(monExpr, now.getMonth() + 1, 1, 12)) return false;
+
+    const domMatches = matchesCronField(domExpr, now.getDate(), 1, 31);
+    const dowMatches = matchesCronField(dowExpr, now.getDay(), 0, 6);
+    // Standard Vixie cron semantics: if both DOM and DOW are restricted, either matching triggers
+    if (domExpr !== '*' && dowExpr !== '*') {
+      return domMatches || dowMatches;
+    }
+    return domMatches && dowMatches;
+  };
+
+  const formatLocalMinuteKey = (d: Date): string => {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}${pad(d.getHours())}${pad(d.getMinutes())}`;
+  };
+
+  const seenScheduleMinutes = new Map<string, string>();
+  let localSchedulerBusy = false;
+
+  const runLocalScheduledAnnouncementsTick = async () => {
+    if (!deps.isLiveMode() || localSchedulerBusy) return;
+    const now = new Date();
+    // Give system cron ~5 seconds at the top of the minute to fire first; if cron did not run, fire here.
+    if (now.getSeconds() < 5) return;
+
+    localSchedulerBusy = true;
+    try {
+      const minuteKey = formatLocalMinuteKey(now);
+      const localSiteScope =
+        store.sync.mode === 'satellite' && store.sync.satellite.assignedSiteId
+          ? store.sync.satellite.assignedSiteId
+          : 'local';
+
+      let storeDirty = false;
+      for (const sched of store.schedules) {
+        if (seenScheduleMinutes.get(sched.id) === minuteKey) continue;
+        if (!matchesScheduleAtMinute(sched, now)) continue;
+
+        const localNodes = sched.targetNodes
+          .map((k) => {
+            const m = k.match(COMPOSITE_NODE_RE);
+            if (!m) return null;
+            return m[1] === localSiteScope ? m[2] : null;
+          })
+          .filter((n): n is string => Boolean(n && SAFE_NODE_RE.test(n)));
+        if (localNodes.length === 0) continue;
+
+        const safeId = sched.id.replace(/[^a-zA-Z0-9_-]/g, '');
+        const lockDir = `/tmp/dvswitch_ann_lock_${safeId}_${minuteKey}`;
+        let acquiredLock = false;
+        try {
+          fs.mkdirSync(lockDir);
+          acquiredLock = true;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === 'EEXIST') {
+            // Cron wrapper already acquired this minute's lock and played the announcement
+            seenScheduleMinutes.set(sched.id, minuteKey);
+            sched.lastRunAt = now.toISOString();
+            storeDirty = true;
+            continue;
+          }
+          continue;
+        }
+
+        if (!acquiredLock) continue;
+        seenScheduleMinutes.set(sched.id, minuteKey);
+
+        for (const nodeNum of localNodes) {
+          try {
+            await executeLocalAsteriskPlayback(nodeNum, sched.audioFilename, sched.playbackMode);
+            deps.appendConsoleLog(
+              'asterisk.service',
+              'INFO',
+              `Scheduled announcement "${sched.audioFilename}" played (${sched.playbackMode}) on ASL node ${nodeNum}`
+            );
+          } catch (err) {
+            deps.appendConsoleLog(
+              'asterisk.service',
+              'ERROR',
+              `Scheduled announcement "${sched.audioFilename}" failed on ASL node ${nodeNum}: ${(err as Error).message}`
+            );
+          }
+        }
+        sched.lastRunAt = now.toISOString();
+        storeDirty = true;
+      }
+
+      if (storeDirty) {
+        persistStore();
+      }
+      // Keep seenScheduleMinutes bounded
+      if (seenScheduleMinutes.size > 200) {
+        for (const [k, v] of seenScheduleMinutes.entries()) {
+          if (v !== minuteKey) seenScheduleMinutes.delete(k);
+        }
+      }
+    } finally {
+      localSchedulerBusy = false;
+    }
+  };
+
+  setInterval(() => {
+    void runLocalScheduledAnnouncementsTick();
+  }, 10_000);
+
+  // Sync run_announcement.sh and crontab immediately on startup in live mode so wrapper upgrades apply automatically
+  if (deps.isLiveMode()) {
+    const initialCronScope =
+      store.sync.mode === 'satellite' && store.sync.satellite.assignedSiteId
+        ? store.sync.satellite.assignedSiteId
+        : 'local';
+    void syncLocalCrontabForSchedules(store.schedules, initialCronScope);
+  }
 
   // ==========================================================================
   // Satellite Background Pull Worker

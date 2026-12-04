@@ -24,10 +24,36 @@ import type {
   YsfReflectorConfig,
 } from '../types/dvswitch.ts';
 
-function dbToAnalogGain(db: number): string {
+export function dbToAnalogGain(db: number): string {
   // Analog_Bridge uses a linear scalar (e.g. 0.50 = -6 dB, 1.00 = 0 dB, 2.00 = +6 dB)
-  const scalar = Math.pow(10, db / 20);
-  return Math.max(0.05, Math.min(4.0, scalar)).toFixed(2);
+  const clamped = Number.isFinite(db) ? Math.max(-18, Math.min(14, db)) : 0;
+  const scalar = Math.pow(10, clamped / 20);
+  return Math.max(0.05, Math.min(5.0, scalar)).toFixed(2);
+}
+
+export function resolveAnalogAudioModes(bridge: BridgeConfig): {
+  usrpAudio: 'AUDIO_UNITY' | 'AUDIO_USE_GAIN' | 'AUDIO_USE_AGC';
+  tlvAudio: 'AUDIO_UNITY' | 'AUDIO_USE_GAIN' | 'AUDIO_BPF';
+} {
+  const defaultUsrpAudio: 'AUDIO_USE_AGC' | 'AUDIO_USE_GAIN' =
+    bridge.agcEnabled && (bridge.txAudioGain ?? 0) === 0 ? 'AUDIO_USE_AGC' : 'AUDIO_USE_GAIN';
+  const usrpAudio: 'AUDIO_UNITY' | 'AUDIO_USE_GAIN' | 'AUDIO_USE_AGC' =
+    bridge.usrpAudioMode === 'AUDIO_USE_GAIN' ||
+    bridge.usrpAudioMode === 'AUDIO_USE_AGC' ||
+    bridge.usrpAudioMode === 'AUDIO_UNITY'
+      ? bridge.usrpAudioMode
+      : bridge.usrpAudioMode === 'AUDIO_BPF'
+      ? 'AUDIO_UNITY'
+      : defaultUsrpAudio;
+
+  const tlvAudio: 'AUDIO_UNITY' | 'AUDIO_USE_GAIN' | 'AUDIO_BPF' =
+    bridge.tlvAudioMode === 'AUDIO_USE_GAIN' ||
+    bridge.tlvAudioMode === 'AUDIO_UNITY' ||
+    bridge.tlvAudioMode === 'AUDIO_BPF'
+      ? bridge.tlvAudioMode
+      : 'AUDIO_USE_GAIN';
+
+  return { usrpAudio, tlvAudio };
 }
 
 export function detectPortConflicts(bridges: BridgeConfig[]): PortConflict[] {
@@ -463,13 +489,7 @@ export function generateAnalogBridgeIni(
   const useSerial = bridge.vocoderEngine === 'ambe3000-usb';
   const ambeAudioGain = dbToAnalogGain(bridge.rxAudioGain);
   const usrpAudioGain = dbToAnalogGain(bridge.txAudioGain);
-  const defaultUsrpAudio = bridge.agcEnabled ? 'AUDIO_USE_AGC' : 'AUDIO_USE_GAIN';
-  const usrpAudio =
-    bridge.usrpAudioMode === 'AUDIO_BPF'
-      ? 'AUDIO_UNITY'
-      : bridge.usrpAudioMode ?? defaultUsrpAudio;
-  const rawTlvAudio = bridge.tlvAudioMode ?? 'AUDIO_USE_GAIN';
-  const tlvAudio = rawTlvAudio === 'AUDIO_USE_AGC' ? 'AUDIO_USE_GAIN' : rawTlvAudio;
+  const { usrpAudio, tlvAudio } = resolveAnalogAudioModes(bridge);
   const usrpAgc = bridge.usrpAgc?.trim() || '-20,10,100';
   const logLevel = bridge.logLevel ?? 2;
   const exportMetadata = bridge.exportMetadata ?? true;
