@@ -52,6 +52,7 @@ import {
   suggestNextFreeUsrpPorts,
 } from '../lib/generators';
 import { authFetch } from '../lib/auth';
+import { SimpleUsbTunePanel } from './SimpleUsbTunePanel';
 
 export type AslConfigSection = 'nodes' | 'echolink' | 'remote-lan';
 
@@ -1891,6 +1892,15 @@ export function AslConfigView({
                 </pre>
               </div>
             </div>
+          )}
+
+          {/* Graphical SimpleUSB Tune Menu (Live Asterisk chan_simpleusb.so) */}
+          {isSimpleUsbChannel(selectedNode.rxChannel) && (
+            <SimpleUsbTunePanel
+              nodeNumber={selectedNode.nodeNumber || '1999'}
+              currentSettings={selectedSimpleUsb}
+              onSyncSettings={updateSelectedSimpleUsb}
+            />
           )}
 
           {/* HTTP Registration Block */}

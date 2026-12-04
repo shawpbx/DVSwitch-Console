@@ -381,6 +381,87 @@ export interface AslSoundCard {
   rawLine: string;
 }
 
+export type SimpleUsbTuneParamKey =
+  | 'rxmixerset'
+  | 'txmixaset'
+  | 'txmixbset'
+  | 'rxboost'
+  | 'preemphasis'
+  | 'deemphasis'
+  | 'plfilter'
+  | 'carrierfrom'
+  | 'ctcssfrom'
+  | 'invertptt'
+  | 'duplex'
+  | 'rxaudiodelay'
+  | 'rxondelay'
+  | 'txmixa'
+  | 'txmixb';
+
+export type SimpleUsbSignalState = 'CLEAR' | 'KEYED' | 'UNKNOWN';
+
+export interface SimpleUsbTuneSignals {
+  cosInput: SimpleUsbSignalState;
+  cosComposite: SimpleUsbSignalState;
+  ctcssInput: SimpleUsbSignalState;
+  ptt: SimpleUsbSignalState;
+}
+
+export interface SimpleUsbTuneRxLevel {
+  raw: number;
+  deviationKhz: number;
+  percent: number;
+  zone: 'idle' | 'low' | 'nominal' | 'hot' | 'clip';
+}
+
+export interface SimpleUsbTuneStatusResponse {
+  available: boolean;
+  mode: 'live-debian' | 'workbench';
+  asteriskRunning: boolean;
+  moduleLoaded: boolean;
+  devices: string[];
+  activeDevice: string | null;
+  settings: SimpleUsbNodeSettings | null;
+  signals: SimpleUsbTuneSignals;
+  echoMode: boolean;
+  flashActive: boolean;
+  pttKeyed: boolean;
+  txSafetyRemainingSec: number;
+  rawOutput: string;
+  message: string;
+}
+
+export interface SimpleUsbTuneMeterResponse {
+  available: boolean;
+  polledAt: string;
+  activeDevice: string | null;
+  rxLevel: SimpleUsbTuneRxLevel;
+  signals: SimpleUsbTuneSignals;
+  flashActive: boolean;
+  pttKeyed: boolean;
+  txSafetyRemainingSec: number;
+  rawMeterLine?: string;
+  message?: string;
+}
+
+export interface SimpleUsbTuneActionResponse {
+  ok: boolean;
+  action?: string;
+  param?: SimpleUsbTuneParamKey;
+  appliedVia?: 'susb-cli' | 'simpleusb-reload' | 'console-sync';
+  activeDevice: string | null;
+  settings: SimpleUsbNodeSettings | null;
+  signals?: SimpleUsbTuneSignals;
+  echoMode?: boolean;
+  flashActive?: boolean;
+  pttKeyed?: boolean;
+  txSafetyRemainingSec?: number;
+  syncedToConsole?: boolean;
+  rawOutput: string;
+  message: string;
+  error?: string;
+}
+
 export interface AllStarNodeConfig {
   id: string;
   label?: string;

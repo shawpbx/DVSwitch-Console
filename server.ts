@@ -74,6 +74,7 @@ import {
   sanitizeDaysOfWeek,
   syncAslSchedulesToCrontab,
 } from './src/lib/aslScheduler.ts';
+import { registerSimpleUsbTuneRoutes } from './src/lib/simpleUsbTuneEngine.ts';
 import {
   buildSa818CliArgs,
   dbToAnalogGain,
@@ -8016,6 +8017,49 @@ async function startServer() {
       warnings,
       allstar: state.allstar,
     });
+  });
+
+  registerSimpleUsbTuneRoutes(app, {
+    isLiveMode: () => hostEnv.mode === 'live-debian',
+    getAllStarConfig: () => state.allstar,
+    getSession: (req) => getSessionFromRequest(req),
+    onSyncNodeSimpleUsb: (nodeNumber, patch) => {
+      const cleanNum = nodeNumber.replace(/\D/g, '').trim();
+      const existingNodes = getAllStarNodes(state.allstar);
+      const idx = existingNodes.findIndex((n) => n.nodeNumber.replace(/\D/g, '').trim() === cleanNum);
+      if (idx < 0) return null;
+      const target = existingNodes[idx];
+      const profile =
+        target.rxChannel === 'simpleusb-allscan'
+          ? 'allscan-uci'
+          : target.rxChannel === 'simpleusb-cmedia'
+          ? 'cmedia'
+          : 'shari';
+      const nextSimpleUsb = normalizeSimpleUsbSettings(
+        { ...(target.simpleusb ?? {}), ...patch },
+        profile
+      );
+      const nextNodes = existingNodes.map((n, i) =>
+        i === idx ? { ...n, simpleusb: nextSimpleUsb } : n
+      );
+      state.allstar = { ...state.allstar, nodes: nextNodes };
+      persistState();
+      return nextSimpleUsb;
+    },
+    writeSimpleUsbConf: async () => {
+      try {
+        if (hostEnv.mode !== 'live-debian' || !hostEnv.configWritable) {
+          return { ok: false, warning: 'Host /etc/asterisk/simpleusb.conf is not writable.' };
+        }
+        const simpleUsbContent = generateSimpleUsbConf(state.allstar);
+        fs.mkdirSync('/etc/asterisk', { recursive: true });
+        fs.writeFileSync('/etc/asterisk/simpleusb.conf', simpleUsbContent, 'utf8');
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, warning: (err as Error).message };
+      }
+    },
+    appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
   });
 
   app.get('/api/allstar/sound-cards', async (_req, res) => {
