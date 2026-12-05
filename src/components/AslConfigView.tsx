@@ -137,23 +137,23 @@ function normalizeDraft(config: AllStarConfig): AllStarConfig {
   const primary = nodes[0];
   return {
     ...config,
-    nodeNumber: primary.nodeNumber,
-    nodePassword: primary.nodePassword,
-    registrationServer: primary.registrationServer,
-    enableHttpRegistration: primary.enableHttpRegistration,
-    rxChannel: primary.rxChannel,
-    usrpTxPort: primary.usrpTxPort,
-    usrpRxPort: primary.usrpRxPort,
-    duplex: primary.duplex,
-    idRecording: primary.idRecording,
-    disableId: Boolean(primary.disableId),
-    idTimeSec: primary.idTimeSec,
-    politeIdMs: primary.politeIdMs,
-    hangTimeMs: primary.hangTimeMs,
-    txTimeoutSec: primary.txTimeoutSec,
-    statpostEnabled: primary.statpostEnabled,
-    statpostUrl: primary.statpostUrl,
-    startupMacro: primary.startupMacro ?? '',
+    nodeNumber: primary?.nodeNumber ?? '',
+    nodePassword: primary?.nodePassword ?? '',
+    registrationServer: primary?.registrationServer ?? config.registrationServer ?? 'register.allstarlink.org',
+    enableHttpRegistration: primary?.enableHttpRegistration ?? false,
+    rxChannel: primary?.rxChannel ?? config.rxChannel ?? 'usrp',
+    usrpTxPort: primary?.usrpTxPort ?? config.usrpTxPort ?? 34001,
+    usrpRxPort: primary?.usrpRxPort ?? config.usrpRxPort ?? 32001,
+    duplex: primary?.duplex ?? config.duplex ?? 0,
+    idRecording: primary?.idRecording ?? '',
+    disableId: Boolean(primary?.disableId),
+    idTimeSec: primary?.idTimeSec ?? config.idTimeSec ?? 540,
+    politeIdMs: primary?.politeIdMs ?? config.politeIdMs ?? 30000,
+    hangTimeMs: primary?.hangTimeMs ?? config.hangTimeMs ?? 100,
+    txTimeoutSec: primary?.txTimeoutSec ?? config.txTimeoutSec ?? 180,
+    statpostEnabled: primary?.statpostEnabled ?? false,
+    statpostUrl: primary?.statpostUrl ?? config.statpostUrl ?? 'http://stats.allstarlink.org/uhandler',
+    startupMacro: primary?.startupMacro ?? '',
     managerAdminSecret: config.managerAdminSecret ?? 'llcgi',
     nodes,
     remoteNodes: Array.isArray(config.remoteNodes) ? config.remoteNodes : [],
@@ -274,12 +274,12 @@ export function AslConfigView({
 
   const nodes = useMemo(() => getAllStarNodes(draft), [draft]);
   const selectedNode = useMemo(
-    () => nodes.find((n) => n.id === selectedNodeId) ?? nodes[0],
+    () => nodes.find((n) => n.id === selectedNodeId) ?? nodes[0] ?? null,
     [nodes, selectedNodeId]
   );
   const selectedNodeClass = useMemo(
-    () => classifyAslNodeNumber(selectedNode.nodeNumber),
-    [selectedNode.nodeNumber]
+    () => classifyAslNodeNumber(selectedNode?.nodeNumber ?? ''),
+    [selectedNode?.nodeNumber]
   );
 
   const isDirty = useMemo(
@@ -315,13 +315,13 @@ export function AslConfigView({
   );
 
   const selectedNodeConflicts = useMemo(
-    () => usrpConflicts.filter((c) => c.nodeId === selectedNode.id),
-    [usrpConflicts, selectedNode.id]
+    () => (selectedNode ? usrpConflicts.filter((c) => c.nodeId === selectedNode.id) : []),
+    [usrpConflicts, selectedNode]
   );
 
   const suggestedFreePorts = useMemo(
-    () => suggestNextFreeUsrpPorts(bridges, nodes, selectedNode.id),
-    [bridges, nodes, selectedNode.id]
+    () => suggestNextFreeUsrpPorts(bridges, nodes, selectedNode?.id),
+    [bridges, nodes, selectedNode?.id]
   );
 
   const applyNodesUpdate = (
@@ -342,7 +342,7 @@ export function AslConfigView({
       return normalizeDraft({
         ...prev,
         nodes: nextNodes,
-        nodeNumber: primary.nodeNumber,
+        nodeNumber: primary?.nodeNumber ?? '',
         echolink: {
           ...prev.echolink,
           astNode: nextEchoAst,
@@ -352,6 +352,7 @@ export function AslConfigView({
   };
 
   const updateSelectedNode = (patch: Partial<AllStarNodeConfig>) => {
+    if (!selectedNode) return;
     const prevNum = selectedNode.nodeNumber;
     const echoSync =
       patch.nodeNumber !== undefined && selectedNode.id === nodes[0]?.id
@@ -407,12 +408,14 @@ export function AslConfigView({
     }));
   };
 
-  const selectedVerifyKey = `${selectedNode.id}|${selectedNode.nodeNumber.trim()}|${selectedNode.nodePassword}|${selectedNode.registrationServer.trim()}|${draft.iaxPort}`;
+  const selectedVerifyKey = selectedNode
+    ? `${selectedNode.id}|${selectedNode.nodeNumber.trim()}|${selectedNode.nodePassword}|${selectedNode.registrationServer.trim()}|${draft.iaxPort}`
+    : '';
   const activeVerifyFeedback =
     verifyFeedback && verifyFeedback.key === selectedVerifyKey ? verifyFeedback : null;
 
   const handleVerifySelectedNode = async () => {
-    if (selectedNodeClass.kind !== 'public') return;
+    if (!selectedNode || selectedNodeClass.kind !== 'public') return;
     if (!selectedNode.nodePassword.trim()) {
       setVerifyFeedback({
         key: selectedVerifyKey,
@@ -490,8 +493,8 @@ export function AslConfigView({
     }
   };
 
-  const isSelectedAllScan = selectedNode.rxChannel === 'simpleusb-allscan';
-  const isSelectedCmedia = selectedNode.rxChannel === 'simpleusb-cmedia';
+  const isSelectedAllScan = selectedNode?.rxChannel === 'simpleusb-allscan';
+  const isSelectedCmedia = selectedNode?.rxChannel === 'simpleusb-cmedia';
   const selectedSimpleUsbProfile: 'shari' | 'allscan-uci' | 'cmedia' = isSelectedAllScan
     ? 'allscan-uci'
     : isSelectedCmedia
@@ -542,8 +545,8 @@ export function AslConfigView({
   };
 
   const selectedSimpleUsb = useMemo(
-    () => normalizeSimpleUsbSettings(selectedNode.simpleusb, selectedSimpleUsbProfile),
-    [selectedNode.simpleusb, selectedSimpleUsbProfile]
+    () => normalizeSimpleUsbSettings(selectedNode?.simpleusb, selectedSimpleUsbProfile),
+    [selectedNode?.simpleusb, selectedSimpleUsbProfile]
   );
 
   const updateSelectedSimpleUsb = (patch: Partial<SimpleUsbNodeSettings>) => {
@@ -629,6 +632,7 @@ export function AslConfigView({
   };
 
   const handleRxChannelChange = (nextChannel: AslRxChannelType) => {
+    if (!selectedNode) return;
     if (nextChannel === 'usrp') {
       const currentTx = selectedNode.usrpTxPort;
       const currentRx = selectedNode.usrpRxPort;
@@ -701,13 +705,13 @@ export function AslConfigView({
       label: 'ASL3 Node',
       nodeNumber: '',
       nodePassword: '',
-      registrationServer: selectedNode.registrationServer || 'register.allstarlink.org',
+      registrationServer: selectedNode?.registrationServer || 'register.allstarlink.org',
       enableHttpRegistration: false,
       rxChannel: 'usrp',
       usrpTxPort: freePorts.usrpTxPort,
       usrpRxPort: freePorts.usrpRxPort,
       duplex: 0,
-      idRecording: `|i${station.callsign}/R`,
+      idRecording: station.callsign ? `|i${station.callsign}/R` : '',
       idTimeSec: 540,
       politeIdMs: 30000,
       hangTimeMs: 100,
@@ -724,15 +728,15 @@ export function AslConfigView({
   };
 
   const handleDeleteNode = (nodeId: string) => {
-    if (nodes.length <= 1) return;
     const remaining = nodes.filter((n) => n.id !== nodeId);
     applyNodesUpdate(() => remaining);
     if (selectedNodeId === nodeId) {
-      setSelectedNodeId(remaining[0].id);
+      setSelectedNodeId(remaining[0]?.id ?? '');
     }
   };
 
   const handleSwapSelectedUsrpPorts = () => {
+    if (!selectedNode) return;
     updateSelectedNode({
       usrpTxPort: selectedNode.usrpRxPort ?? 32001,
       usrpRxPort: selectedNode.usrpTxPort ?? 34001,
@@ -867,8 +871,9 @@ export function AslConfigView({
   };
 
   const isUsingSuggested =
-    selectedNode.usrpTxPort === suggestedFreePorts.usrpTxPort &&
-    selectedNode.usrpRxPort === suggestedFreePorts.usrpRxPort;
+    Boolean(selectedNode) &&
+    selectedNode?.usrpTxPort === suggestedFreePorts.usrpTxPort &&
+    selectedNode?.usrpRxPort === suggestedFreePorts.usrpRxPort;
 
   return (
     <div className="space-y-6">
@@ -1200,69 +1205,77 @@ export function AslConfigView({
               </tr>
             </thead>
             <tbody className="divide-y divide-[#1A222E]">
-              {nodes.map((node, index) => {
-                const isSelected = node.id === selectedNode.id;
-                const nodeInfo = classifyAslNodeNumber(node.nodeNumber);
-                const cleanNum = node.nodeNumber.replace(/\D/g, '').trim();
-                const canonicalNum = nodeInfo.numeric > 0 ? String(nodeInfo.numeric) : '';
-                const isDuplicate =
-                  canonicalNum !== '' && duplicateNodeNumbers.has(canonicalNum);
-                const nodeHasConflict = usrpConflicts.some((c) => c.nodeId === node.id);
-                return (
-                  <tr
-                    key={node.id}
-                    onClick={() => setSelectedNodeId(node.id)}
-                    className={`cursor-pointer transition-colors ${
-                      isSelected ? 'bg-[#17202D]' : 'hover:bg-[#141B25]'
-                    }`}
-                  >
-                    <td
-                      className={`px-5 py-2.5 font-mono font-semibold tabular-nums ${
-                        isDuplicate ? 'text-[#FCA5A5]' : 'text-[#38BDF8]'
+              {nodes.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-5 py-6 text-center text-xs text-[#94A3B8]">
+                    No AllStarLink 3 nodes configured yet. Click{' '}
+                    <span className="font-medium text-[#EEF2F6]">Add Node</span> or{' '}
+                    <span className="font-medium text-[#EEF2F6]">Import Existing ASL3 Nodes</span> above to get started.
+                  </td>
+                </tr>
+              ) : (
+                nodes.map((node, index) => {
+                  const isSelected = node.id === selectedNode?.id;
+                  const nodeInfo = classifyAslNodeNumber(node.nodeNumber);
+                  const cleanNum = node.nodeNumber.replace(/\D/g, '').trim();
+                  const canonicalNum = nodeInfo.numeric > 0 ? String(nodeInfo.numeric) : '';
+                  const isDuplicate =
+                    canonicalNum !== '' && duplicateNodeNumbers.has(canonicalNum);
+                  const nodeHasConflict = usrpConflicts.some((c) => c.nodeId === node.id);
+                  return (
+                    <tr
+                      key={node.id}
+                      onClick={() => setSelectedNodeId(node.id)}
+                      className={`cursor-pointer transition-colors ${
+                        isSelected ? 'bg-[#17202D]' : 'hover:bg-[#141B25]'
                       }`}
                     >
-                      {cleanNum || 'New'}
-                    </td>
-                    <td className="px-4 py-2.5 text-[#EEF2F6]">
-                      {node.label?.trim() || (index === 0 ? 'Primary Node' : `Node ${index + 1}`)}
-                    </td>
-                    <td className="px-4 py-2.5 font-mono text-[11px] tabular-nums">
-                      {nodeInfo.kind === 'placeholder' ? (
-                        <span className="text-[#94A3B8]">Enter node #</span>
-                      ) : (
-                        <span className={isDuplicate ? 'text-[#EF4444]' : 'text-[#94A3B8]'}>
-                          {getAslNodeFileName(cleanNum)}
-                          {isDuplicate ? ' (Duplicate)' : ''}
+                      <td
+                        className={`px-5 py-2.5 font-mono font-semibold tabular-nums ${
+                          isDuplicate ? 'text-[#FCA5A5]' : 'text-[#38BDF8]'
+                        }`}
+                      >
+                        {cleanNum || 'New'}
+                      </td>
+                      <td className="px-4 py-2.5 text-[#EEF2F6]">
+                        {node.label?.trim() || (index === 0 ? 'Primary Node' : `Node ${index + 1}`)}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] tabular-nums">
+                        {nodeInfo.kind === 'placeholder' ? (
+                          <span className="text-[#94A3B8]">Enter node #</span>
+                        ) : (
+                          <span className={isDuplicate ? 'text-[#EF4444]' : 'text-[#94A3B8]'}>
+                            {getAslNodeFileName(cleanNum)}
+                            {isDuplicate ? ' (Duplicate)' : ''}
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono tabular-nums">
+                        <span className={nodeHasConflict ? 'text-[#FCA5A5]' : 'text-[#CBD5E1]'}>
+                          {rxChannelShortLabel(node)}
                         </span>
-                      )}
-                    </td>
-                    <td className="px-4 py-2.5 font-mono tabular-nums">
-                      <span className={nodeHasConflict ? 'text-[#FCA5A5]' : 'text-[#CBD5E1]'}>
-                        {rxChannelShortLabel(node)}
-                      </span>
-                      {nodeHasConflict && (
-                        <span className="ml-2 text-[11px] text-[#EF4444]">Conflict</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-2.5 font-mono text-[#94A3B8] tabular-nums">
-                      Mode {node.duplex}
-                    </td>
-                    <td className="px-4 py-2.5 font-mono text-[11px]">
-                      {nodeInfo.kind === 'placeholder' ? (
-                        <span className="text-[#64748B]">Unassigned</span>
-                      ) : nodeInfo.kind === 'private' ? (
-                        <span className="text-[#64748B]">Private (0001–1999)</span>
-                      ) : node.nodePassword.trim() ? (
-                        <span className="text-[#22C55E]">Public · HTTP Registration</span>
-                      ) : (
-                        <span className="text-[#94A3B8]">Public · No password set</span>
-                      )}
-                    </td>
-                    <td
-                      className="px-5 py-2.5 text-right whitespace-nowrap"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {nodes.length > 1 ? (
+                        {nodeHasConflict && (
+                          <span className="ml-2 text-[11px] text-[#EF4444]">Conflict</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[#94A3B8] tabular-nums">
+                        Mode {node.duplex}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px]">
+                        {nodeInfo.kind === 'placeholder' ? (
+                          <span className="text-[#64748B]">Unassigned</span>
+                        ) : nodeInfo.kind === 'private' ? (
+                          <span className="text-[#64748B]">Private (0001–1999)</span>
+                        ) : node.nodePassword.trim() ? (
+                          <span className="text-[#22C55E]">Public · HTTP Registration</span>
+                        ) : (
+                          <span className="text-[#94A3B8]">Public · No password set</span>
+                        )}
+                      </td>
+                      <td
+                        className="px-5 py-2.5 text-right whitespace-nowrap"
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         <button
                           type="button"
                           onClick={() => handleDeleteNode(node.id)}
@@ -1271,13 +1284,11 @@ export function AslConfigView({
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
-                      ) : (
-                        <span className="font-mono text-[11px] text-[#64748B]">Primary</span>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
             </tbody>
           </table>
         </div>
@@ -1287,7 +1298,35 @@ export function AslConfigView({
       {/* Full-Width Selected Node / Remote-LAN / EchoLink Configuration Form */}
       <form onSubmit={handleSave} className="space-y-6">
         {/* Card 1: Selected AllStarLink 3 Node Configuration */}
-        {activeSection === 'nodes' && (
+        {activeSection === 'nodes' && !selectedNode && (
+          <section className="rounded-md border border-[#222B38] bg-[#11161D] p-8 text-center space-y-3">
+            <Radio className="mx-auto h-7 w-7 text-[#64748B]" />
+            <div className="text-sm font-semibold text-[#EEF2F6]">No AllStarLink 3 Nodes Configured</div>
+            <p className="mx-auto max-w-md text-xs text-[#94A3B8]">
+              Add your first public or private AllStarLink 3 node, or import existing nodes from{' '}
+              <span className="font-mono text-[#CBD5E1]">/etc/asterisk/rpt.conf</span>.
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={handleAddNode}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Add First ASL Node</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleOpenImportScan()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3.5 py-2 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Import Existing ASL3 Nodes</span>
+              </button>
+            </div>
+          </section>
+        )}
+        {activeSection === 'nodes' && selectedNode && (
         <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E2734] pb-3.5">
             <div className="flex items-center gap-2">
@@ -2797,7 +2836,7 @@ export function AslConfigView({
         <pre className="overflow-x-auto rounded bg-[#0B0F14] p-3 font-mono text-[11px] text-[#94A3B8] leading-relaxed">
 {`sudo asterisk -rx "module show like echolink"
 sudo asterisk -rx "echolink dbdump" | head -n 10
-sudo asterisk -rx "rpt nodes ${selectedNode.nodeNumber || '1999'}"`}
+sudo asterisk -rx "rpt nodes ${selectedNode?.nodeNumber || '1999'}"`}
         </pre>
       </div>
       )}

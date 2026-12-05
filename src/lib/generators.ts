@@ -1555,7 +1555,8 @@ export function patchYsfGatewayIniCallsign(
 }
 
 export function getAllStarNodes(allstar: AllStarConfig): AllStarNodeConfig[] {
-  if (Array.isArray(allstar.nodes) && allstar.nodes.length > 0) {
+  if (Array.isArray(allstar.nodes)) {
+    if (allstar.nodes.length === 0) return [];
     const seenIds = new Set<string>();
     return allstar.nodes.map((node, idx) => {
       let id = (node.id ?? '').trim() || `asl-node-${idx + 1}`;
@@ -1566,11 +1567,15 @@ export function getAllStarNodes(allstar: AllStarConfig): AllStarNodeConfig[] {
       return id === node.id ? node : { ...node, id };
     });
   }
+  const legacyNodeNum = (allstar.nodeNumber ?? '').replace(/\D/g, '').trim();
+  if (!legacyNodeNum) {
+    return [];
+  }
   return [
     {
       id: 'asl-node-1',
       label: 'Primary Node',
-      nodeNumber: allstar.nodeNumber || '1999',
+      nodeNumber: legacyNodeNum,
       nodePassword: allstar.nodePassword || '',
       registrationServer: allstar.registrationServer || 'register.allstarlink.org',
       enableHttpRegistration: allstar.enableHttpRegistration,

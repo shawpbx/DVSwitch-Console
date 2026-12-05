@@ -714,32 +714,6 @@ function discoverLocalAsteriskRptNodes(
     });
   }
 
-  // 4. Workbench preview fallback so sandbox always has realistic Primary nodes (including public 20801 + private 1999)
-  if (!isLive && byNode.size === 0) {
-    byNode.set('20801', {
-      node: '20801',
-      slug: 'hub_20801',
-      label: 'Primary Club Hub',
-      sourceFile: '/etc/asterisk/rpt.d/hub_20801.conf',
-    });
-    byNode.set('1999', {
-      node: '1999',
-      slug: 'primary_usrp',
-      label: 'Primary USRP Bridge',
-      sourceFile: '/etc/asterisk/rpt.d/primary_usrp.conf',
-    });
-  } else if (!isLive && !byNode.has('20801')) {
-    // Ensure a sample public hub is present in workbench sandbox if only default 1999 exists
-    if (byNode.size === 1 && byNode.has('1999')) {
-      byNode.set('20801', {
-        node: '20801',
-        slug: 'hub_20801',
-        label: 'Primary Club Hub',
-        sourceFile: '/etc/asterisk/rpt.d/hub_20801.conf',
-      });
-    }
-  }
-
   return Array.from(byNode.values()).sort((a, b) => Number(a.node) - Number(b.node));
 }
 
@@ -1025,67 +999,6 @@ export function registerAnnouncementAndUserRoutes(
   };
 
   const createDefaultStore = (): PersistedAnnouncementStore => {
-    const nowIso = new Date().toISOString();
-    const recentIso = new Date(Date.now() - 8000).toISOString();
-    const isLive = deps.isLiveMode();
-
-    const defaultSites: RemoteSiteRegistration[] = isLive
-      ? []
-      : [
-          {
-            siteId: 'site_elsinore',
-            siteName: 'Elsinore Peak',
-            pairingToken: `dvs_pair_${crypto.randomBytes(18).toString('hex')}`,
-            manualNodes: [],
-            discoveredNodes: [
-              {
-                node: '1999',
-                slug: 'dmr_bridge',
-                label: 'Elsinore DMR Bridge',
-                sourceFile: '/etc/asterisk/rpt.d/dmr_bridge.conf',
-              },
-              {
-                node: '1001',
-                slug: 'p25_link',
-                label: 'Elsinore P25 Link',
-                sourceFile: '/etc/asterisk/rpt.d/p25_link.conf',
-              },
-            ],
-            online: true,
-            lastSeen: recentIso,
-            lastSyncAt: recentIso,
-            syncState: 'synced',
-            pendingCommandsCount: 0,
-            createdAt: nowIso,
-          },
-          {
-            siteId: 'site_homelab',
-            siteName: 'Home Lab',
-            pairingToken: `dvs_pair_${crypto.randomBytes(18).toString('hex')}`,
-            manualNodes: [],
-            discoveredNodes: [
-              {
-                node: '1999',
-                slug: 'ysf_bridge',
-                label: 'Home Lab YSF Bridge',
-                sourceFile: '/etc/asterisk/rpt.d/ysf_bridge.conf',
-              },
-              {
-                node: '1002',
-                slug: 'stfu_bm',
-                label: 'Home Lab STFU BM',
-                sourceFile: '/etc/asterisk/rpt.d/stfu_bm.conf',
-              },
-            ],
-            online: true,
-            lastSeen: recentIso,
-            lastSyncAt: recentIso,
-            syncState: 'synced',
-            pendingCommandsCount: 0,
-            createdAt: nowIso,
-          },
-        ];
-
     return {
       version: 1,
       piperVoicesDir: getDefaultPiperVoicesDir(),
@@ -1095,7 +1008,7 @@ export function registerAnnouncementAndUserRoutes(
       sync: {
         mode: 'primary',
         primaryPublicUrl: getDefaultPrimaryPublicUrl(),
-        sites: defaultSites,
+        sites: [],
         satellite: {
           primaryUrl: '',
           pairingToken: '',
@@ -1109,50 +1022,10 @@ export function registerAnnouncementAndUserRoutes(
           assignedSiteId: null,
           assignedSiteName: null,
         },
-        activityLog: isLive
-          ? []
-          : [
-              {
-                id: `log-${Date.now()}-1`,
-                timestamp: recentIso,
-                level: 'INFO',
-                message: 'Heartbeat received from Elsinore Peak (site_elsinore) — 2 nodes discovered (1999/dmr_bridge, 1001/p25_link).',
-              },
-              {
-                id: `log-${Date.now()}-2`,
-                timestamp: recentIso,
-                level: 'INFO',
-                message: 'Heartbeat received from Home Lab (site_homelab) — 2 nodes discovered (1999/ysf_bridge, 1002/stfu_bm).',
-              },
-            ],
+        activityLog: [],
       },
       pendingCommands: [],
-      mockInstalledVoices: isLive
-        ? undefined
-        : [
-            {
-              modelName: 'en_US-lessac-medium',
-              language: 'en',
-              locale: 'en_US',
-              voiceName: 'Lessac',
-              quality: 'medium',
-              sizeBytes: 63201280,
-              onnxPath: path.join(getDefaultPiperVoicesDir(), 'en_US-lessac-medium.onnx'),
-              jsonPath: path.join(getDefaultPiperVoicesDir(), 'en_US-lessac-medium.onnx.json'),
-              installedAt: nowIso,
-            },
-            {
-              modelName: 'en_US-ryan-medium',
-              language: 'en',
-              locale: 'en_US',
-              voiceName: 'Ryan',
-              quality: 'medium',
-              sizeBytes: 63201280,
-              onnxPath: path.join(getDefaultPiperVoicesDir(), 'en_US-ryan-medium.onnx'),
-              jsonPath: path.join(getDefaultPiperVoicesDir(), 'en_US-ryan-medium.onnx.json'),
-              installedAt: nowIso,
-            },
-          ],
+      mockInstalledVoices: undefined,
     };
   };
 
@@ -1214,124 +1087,7 @@ export function registerAnnouncementAndUserRoutes(
     store.sync.activityLog = [entry, ...store.sync.activityLog].slice(0, 80);
   };
 
-  // Seed sample playable announcements in workbench mode on first boot
-  const seedWorkbenchAudioIfEmpty = () => {
-    if (deps.isLiveMode()) return;
-    if (store.announcements.length > 0) return;
-
-    const annDir = getAnnouncementsDir();
-    ensureDir(annDir);
-    const nowIso = new Date().toISOString();
-
-    const samples: Array<{
-      filename: string;
-      title: string;
-      text: string;
-      voiceModel: string;
-      tone: CourtesyToneType;
-      norm: NormalizationTarget;
-    }> = [
-      {
-        filename: 'weekly_club_net_reminder',
-        title: 'Weekly Club Net Reminder',
-        text: 'Attention all stations. The weekly amateur radio ARES net begins tonight at 1900 local time on the linked repeater system.',
-        voiceModel: 'en_US-lessac-medium',
-        tone: 'soft_two_tone',
-        norm: 'broadcast',
-      },
-      {
-        filename: 'weather_skywarn_standby',
-        title: 'SKYWARN Weather Standby',
-        text: 'This is a SKYWARN weather advisory. Severe thunderstorm watch is in effect until 2200 hours. Please keep repeater transmissions brief.',
-        voiceModel: 'en_US-ryan-medium',
-        tone: 'nws_weather',
-        norm: '-3dB',
-      },
-    ];
-
-    for (const s of samples) {
-      const pcm = synthesizeFallbackAnnouncementPcm(s.text, s.tone, true, s.norm);
-      const wavBuf = encodePcm16Mono8kWav(pcm);
-      const ulawBuf = encodeUlawFromPcm16(pcm);
-      const wavPath = path.join(annDir, `${s.filename}.wav`);
-      const ulawPath = path.join(annDir, `${s.filename}.ulaw`);
-      fs.writeFileSync(wavPath, wavBuf);
-      fs.writeFileSync(ulawPath, ulawBuf);
-      const sha256 = crypto.createHash('sha256').update(wavBuf).digest('hex');
-
-      store.announcements.push({
-        id: `ann-${crypto.randomBytes(4).toString('hex')}`,
-        filename: s.filename,
-        title: s.title,
-        sourceType: 'tts',
-        text: s.text,
-        voiceModel: s.voiceModel,
-        durationSec: parseWavDurationSec(wavBuf),
-        sizeBytes: wavBuf.length,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        createdBy: 'admin',
-        normalized: true,
-        normalizationTarget: s.norm,
-        courtesyTone: s.tone,
-        status: 'active',
-        sha256,
-        hasWav: true,
-        hasUlaw: true,
-      });
-    }
-
-    if (store.schedules.length === 0 && store.announcements.length >= 2) {
-      const nextWeek = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-      store.schedules.push(
-        {
-          id: `sched-${crypto.randomBytes(4).toString('hex')}`,
-          audioId: store.announcements[0].id,
-          audioFilename: store.announcements[0].filename,
-          audioTitle: store.announcements[0].title,
-          targetNodes: ['local:20801', 'site_elsinore:1999', 'site_homelab:1999'],
-          playbackMode: 'localplay',
-          scheduleType: 'recurring',
-          daysOfWeek: [2, 4],
-          hour: 18,
-          minute: 45,
-          oneTimeAt: null,
-          expiresAt: null,
-          expirationAction: 'none',
-          status: 'active',
-          lastRunAt: null,
-          createdBy: 'admin',
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        },
-        {
-          id: `sched-${crypto.randomBytes(4).toString('hex')}`,
-          audioId: store.announcements[1].id,
-          audioFilename: store.announcements[1].filename,
-          audioTitle: store.announcements[1].title,
-          targetNodes: ['local:20801', 'site_elsinore:1999'],
-          playbackMode: 'playback',
-          scheduleType: 'recurring',
-          daysOfWeek: [0, 1, 2, 3, 4, 5, 6],
-          hour: 12,
-          minute: 0,
-          oneTimeAt: null,
-          expiresAt: nextWeek,
-          expirationAction: 'disable',
-          status: 'active',
-          lastRunAt: null,
-          createdBy: 'admin',
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        }
-      );
-    }
-
-    persistStore();
-  };
-
   store = loadStore();
-  seedWorkbenchAudioIfEmpty();
 
   // ==========================================================================
   // Composite Multi-Site Node Catalog & Permission Filtering

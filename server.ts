@@ -1192,7 +1192,7 @@ function createInitialState(): {
     },
     bridges: [],
     allstar: {
-      nodeNumber: '1999',
+      nodeNumber: '',
       nodePassword: '',
       registrationServer: 'register.allstarlink.org',
       enableHttpRegistration: true,
@@ -1202,42 +1202,24 @@ function createInitialState(): {
       usrpTxPort: 34001,
       usrpRxPort: 32001,
       duplex: 0,
-      idRecording: '|iW1AW/R',
+      idRecording: '',
       idTimeSec: 540,
       politeIdMs: 30000,
       hangTimeMs: 100,
       txTimeoutSec: 180,
       statpostEnabled: true,
       statpostUrl: 'http://stats.allstarlink.org/uhandler',
-      nodes: [
-        {
-          id: 'asl-node-1',
-          label: 'Primary Node',
-          nodeNumber: '1999',
-          nodePassword: '',
-          registrationServer: 'register.allstarlink.org',
-          enableHttpRegistration: true,
-          rxChannel: 'usrp',
-          usrpTxPort: 34001,
-          usrpRxPort: 32001,
-          duplex: 0,
-          idRecording: '|iW1AW/R',
-          idTimeSec: 540,
-          politeIdMs: 30000,
-          hangTimeMs: 100,
-          txTimeoutSec: 180,
-          statpostEnabled: true,
-          statpostUrl: 'http://stats.allstarlink.org/uhandler',
-        },
-      ],
+      nodes: [],
+      remoteNodes: [],
+      scheduledConnections: [],
       echolink: {
         enabled: false,
-        callsign: 'W1AW-L',
+        callsign: '',
         password: '',
         nodeNumber: '',
-        astNode: '1999',
-        sysopName: 'Station Operator',
-        qth: 'Newington, CT',
+        astNode: '',
+        sysopName: '',
+        qth: '',
         email: '',
         maxStations: 20,
         rtcpTimeout: 10,
@@ -1255,7 +1237,7 @@ function createInitialState(): {
     analogReflector: {
       enableAtBoot: false,
       nodeName: 'DVSwitch',
-      dmrID: '3100001',
+      dmrID: '',
       abAddress: '127.0.0.1',
       usrpTxPort: '31001',
       usrpRxPort: '31001',
@@ -1271,31 +1253,14 @@ function createInitialState(): {
       autoMute: true,
       clientDebugMode: false,
       clientModes: ['Intercom', 'DMR', 'STFU', 'DSTAR|D-Star', 'NXDN', 'P25', 'YSF', 'ASL|AllStar'],
-      aslBridges: [
-        {
-          id: 'ar-asl-1',
-          node: '1999',
-          address: '127.0.0.1',
-          rxPort: '34001',
-          txPort: '32001',
-          rights: 3,
-          amiUserName: 'admin',
-          amiSecret: 'llcgi',
-        },
-      ],
-      abBridges: [
-        { id: 'ar-ab-1', name: 'DMR', address: '127.0.0.1', rxPort: '51100', txPort: '51103', rights: 1 },
-        { id: 'ar-ab-2', name: 'D-Star', address: '127.0.0.1', rxPort: '52100', txPort: '52103', rights: 1 },
-        { id: 'ar-ab-3', name: 'NXDN', address: '127.0.0.1', rxPort: '53100', txPort: '53103', rights: 1 },
-        { id: 'ar-ab-4', name: 'P25', address: '127.0.0.1', rxPort: '54100', txPort: '54103', rights: 1 },
-        { id: 'ar-ab-5', name: 'YSF', address: '127.0.0.1', rxPort: '55100', txPort: '55103', rights: 1 },
-      ],
+      aslBridges: [],
+      abBridges: [],
       activeMode: 'DMR',
-      activeTalkgroup: '91',
-      activeTalkgroupLabel: 'Worldwide',
+      activeTalkgroup: '',
+      activeTalkgroupLabel: '',
     },
     allmon3: {
-      enableAtBoot: true,
+      enableAtBoot: false,
       webProtocol: 'http',
       webHost: '',
       webPort: 80,
@@ -1309,40 +1274,8 @@ function createInitialState(): {
       webUseRaw: false,
       webCustomRaw: '',
       menuEnabled: true,
-      menuSections: [
-        {
-          id: 'menu-single-1999',
-          name: '1999',
-          type: 'single',
-          heading: '',
-          items: [{ id: 'menu-item-1999', label: '1999', target: '1999' }],
-        },
-        {
-          id: 'menu-links',
-          name: 'Links',
-          type: 'menu',
-          heading: 'Useful Links',
-          items: [
-            { id: 'menu-link-asl', label: 'AllStarLink Portal', target: 'https://www.allstarlink.org' },
-            { id: 'menu-link-stats', label: 'AllStarLink Stats', target: 'https://stats.allstarlink.org' },
-          ],
-        },
-      ],
-      nodes: [
-        {
-          id: 'allmon-node-1',
-          nodeNumber: '1999',
-          host: '127.0.0.1',
-          port: 5038,
-          user: 'admin',
-          pass: 'llcgi',
-          pollInterval: 1,
-          retryInterval: 15,
-          multinodes: '',
-          voters: '',
-          overrideLabel: 'Local ASL3 Node',
-        },
-      ],
+      menuSections: [],
+      nodes: [],
     } as Allmon3Config,
     p25Reflector: {
       enableAtBoot: true,
@@ -1371,44 +1304,9 @@ function createInitialState(): {
       blockListFile: '/etc/YSFReflector/deny.db',
       blockListTime: 5,
     } as YsfReflectorConfig,
-    reflectors: [
-      createDefaultReflectorInstance('YSF', {
-        id: 'ysf-primary',
-        slug: 'ysf-primary',
-        label: 'YSFReflector (Primary)',
-        enableAtBoot: false,
-        port: 42000,
-        ysfName: 'US-DVSWITCH',
-        ysfDescription: 'DVSwitch YSF',
-      }),
-      createDefaultReflectorInstance('P25', {
-        id: 'p25-primary',
-        slug: 'p25-primary',
-        label: 'P25Reflector (Primary)',
-        enableAtBoot: false,
-        port: 41000,
-        localHostNumber: '10100',
-      }),
-      createDefaultReflectorInstance('NXDN', {
-        id: 'nxdn-primary',
-        slug: 'nxdn-primary',
-        label: 'NXDNReflector (Primary)',
-        enableAtBoot: false,
-        port: 41400,
-        nxdnTg: '65000',
-      }),
-    ] as ReflectorInstance[],
+    reflectors: [] as ReflectorInstance[],
     sa818: { ...DEFAULT_SA818_CONFIG },
-    sa818Radios: [
-      {
-        ...DEFAULT_SA818_CONFIG,
-        id: 'sa818-1',
-        label: 'SHARI SA818 Radio 1',
-        aslNodeNumber: '',
-        firmwareVersion: null,
-        lastProgrammedAt: null,
-      },
-    ],
+    sa818Radios: [],
     qx18b: { ...DEFAULT_QX18B_CONFIG },
     installer: {
       architecture: 'amd64',
@@ -1447,11 +1345,11 @@ function createInitialState(): {
         unit: 'mmdvm_bridge.service',
         label: 'MMDVM_Bridge',
         description: 'Multi-mode digital voice network bridge (DMR / YSF / P25 / D-STAR / NXDN)',
-        status: 'running',
-        pid: 1428,
-        memoryMb: 18.4,
-        cpuPct: 1.2,
-        uptimeSec: 184320,
+        status: 'stopped',
+        pid: null,
+        memoryMb: 0,
+        cpuPct: 0,
+        uptimeSec: 0,
         ports: ['UDP 62031', 'UDP 31100', 'UDP 31103'],
         configPath: '/opt/MMDVM_Bridge/MMDVM_Bridge.ini',
       },
@@ -1459,11 +1357,11 @@ function createInitialState(): {
         unit: 'analog_bridge.service',
         label: 'Analog_Bridge',
         description: 'AMBE/IMBE TLV to 8kHz 16-bit PCM USRP audio transcoder',
-        status: 'running',
-        pid: 1489,
-        memoryMb: 14.2,
-        cpuPct: 0.9,
-        uptimeSec: 184315,
+        status: 'stopped',
+        pid: null,
+        memoryMb: 0,
+        cpuPct: 0,
+        uptimeSec: 0,
         ports: ['UDP 32001', 'UDP 34001'],
         configPath: '/opt/Analog_Bridge/Analog_Bridge.ini',
       },
@@ -1471,11 +1369,11 @@ function createInitialState(): {
         unit: 'md380-emu.service',
         label: 'md380-emu',
         description: 'Software AMBE+2 vocoder emulator daemon (armhf / qemu-user-static)',
-        status: 'running',
-        pid: 1392,
-        memoryMb: 24.8,
-        cpuPct: 2.4,
-        uptimeSec: 184326,
+        status: 'stopped',
+        pid: null,
+        memoryMb: 0,
+        cpuPct: 0,
+        uptimeSec: 0,
         ports: ['UDP 2470'],
         configPath: '/opt/md380-emu/md380-emu',
       },
@@ -1483,11 +1381,11 @@ function createInitialState(): {
         unit: 'ysfgateway.service',
         label: 'YSFGateway',
         description: 'Yaesu System Fusion reflector directory and room gateway',
-        status: 'running',
-        pid: 1510,
-        memoryMb: 9.6,
-        cpuPct: 0.3,
-        uptimeSec: 184310,
+        status: 'stopped',
+        pid: null,
+        memoryMb: 0,
+        cpuPct: 0,
+        uptimeSec: 0,
         ports: ['UDP 42000', 'UDP 4200'],
         configPath: '/opt/YSFGateway/YSFGateway.ini',
       },
@@ -1495,11 +1393,11 @@ function createInitialState(): {
         unit: 'p25gateway.service',
         label: 'P25Gateway',
         description: 'APCO Project 25 reflector routing gateway',
-        status: 'running',
-        pid: 1544,
-        memoryMb: 8.1,
-        cpuPct: 0.2,
-        uptimeSec: 184304,
+        status: 'stopped',
+        pid: null,
+        memoryMb: 0,
+        cpuPct: 0,
+        uptimeSec: 0,
         ports: ['UDP 42020'],
         configPath: '/opt/P25Gateway/P25Gateway.ini',
       },
@@ -1581,14 +1479,19 @@ function loadState() {
           }
           seenBridgeFreqs.add(b.rxFrequency);
         }
-        const hasSavedNodes =
-          Array.isArray(parsed.allstar?.nodes) && parsed.allstar.nodes.length > 0;
         const mergedAllstar: AllStarConfig = {
           ...defaults.allstar,
           ...(parsed.allstar ?? {}),
-          nodes: hasSavedNodes ? parsed.allstar.nodes : undefined,
+          nodes: Array.isArray(parsed.allstar?.nodes)
+            ? parsed.allstar.nodes
+            : parsed.allstar?.nodeNumber?.trim()
+            ? undefined
+            : [],
           remoteNodes: Array.isArray(parsed.allstar?.remoteNodes)
             ? parsed.allstar.remoteNodes
+            : [],
+          scheduledConnections: Array.isArray(parsed.allstar?.scheduledConnections)
+            ? parsed.allstar.scheduledConnections
             : [],
           echolink: {
             ...defaults.allstar.echolink,
@@ -1665,10 +1568,9 @@ function loadState() {
           menuSections: Array.isArray(parsed.allmon3?.menuSections)
             ? parsed.allmon3.menuSections
             : defaults.allmon3.menuSections,
-          nodes:
-            Array.isArray(parsed.allmon3?.nodes) && parsed.allmon3.nodes.length > 0
-              ? parsed.allmon3.nodes
-              : defaults.allmon3.nodes,
+          nodes: Array.isArray(parsed.allmon3?.nodes)
+            ? parsed.allmon3.nodes
+            : defaults.allmon3.nodes,
         };
         if (!parsed.allmon3 && fs.existsSync('/etc/allmon3/allmon3.ini')) {
           try {
@@ -1759,9 +1661,6 @@ function loadState() {
           ...(parsed.sa818 && typeof parsed.sa818 === 'object' ? parsed.sa818 : {}),
         };
         const rawSa818Radios = (parsed as { sa818Radios?: unknown }).sa818Radios;
-        const allAslNodes = getAllStarNodes(mergedAllstar);
-        const defaultSimpleUsbNode =
-          allAslNodes.find((n) => isSimpleUsbChannel(n.rxChannel))?.nodeNumber ?? '';
         const mergedSa818Radios: Sa818RadioConfig[] =
           Array.isArray(rawSa818Radios)
             ? rawSa818Radios
@@ -1785,16 +1684,7 @@ function loadState() {
                   lastProgrammedAt:
                     typeof r.lastProgrammedAt === 'string' ? r.lastProgrammedAt : null,
                 }))
-            : [
-                {
-                  ...mergedSa818,
-                  id: 'sa818-1',
-                  label: 'SHARI SA818 Radio 1',
-                  aslNodeNumber: defaultSimpleUsbNode,
-                  firmwareVersion: null,
-                  lastProgrammedAt: null,
-                },
-              ];
+            : [];
         return {
           ...defaults,
           ...parsed,
@@ -1809,62 +1699,18 @@ function loadState() {
           analogReflector: mergedAnalogReflector,
           p25Reflector: mergedP25Reflector,
           ysfReflector: mergedYsfReflector,
-          reflectors:
-            Array.isArray((parsed as { reflectors?: unknown }).reflectors) &&
-            ((parsed as { reflectors?: ReflectorInstance[] }).reflectors ?? []).length > 0
-              ? ((parsed as { reflectors: ReflectorInstance[] }).reflectors).map((raw) => {
-                  const t: ReflectorType =
-                    raw.type === 'YSF' || raw.type === 'P25' || raw.type === 'NXDN' ? raw.type : 'YSF';
-                  return createDefaultReflectorInstance(t, {
-                    ...raw,
-                    type: t,
-                    slug: sanitizeReflectorSlug(raw.slug || raw.id || raw.label, t),
-                    id: String(raw.id || sanitizeReflectorSlug(raw.slug || raw.label, t)),
-                  });
-                })
-              : [
-                  createDefaultReflectorInstance('YSF', {
-                    id: 'ysf-primary',
-                    slug: 'ysf-primary',
-                    label: mergedYsfReflector.name || 'YSFReflector (Primary)',
-                    enableAtBoot: mergedYsfReflector.enableAtBoot,
-                    daemon: mergedYsfReflector.daemon,
-                    port: mergedYsfReflector.port,
-                    ysfName: mergedYsfReflector.name,
-                    ysfDescription: mergedYsfReflector.description,
-                    blockListFile: mergedYsfReflector.blockListFile,
-                    blockListTime: mergedYsfReflector.blockListTime,
-                    displayLevel: mergedYsfReflector.displayLevel,
-                    fileLevel: mergedYsfReflector.fileLevel,
-                    filePath: mergedYsfReflector.filePath,
-                    fileRoot: mergedYsfReflector.fileRoot,
-                    debug: mergedYsfReflector.debug,
-                  }),
-                  createDefaultReflectorInstance('P25', {
-                    id: 'p25-primary',
-                    slug: 'p25-primary',
-                    label: `P25Reflector (${mergedP25Reflector.localHostNumber || '10100'})`,
-                    enableAtBoot: mergedP25Reflector.enableAtBoot,
-                    daemon: mergedP25Reflector.daemon,
-                    port: mergedP25Reflector.port,
-                    localHostNumber: mergedP25Reflector.localHostNumber,
-                    idLookupName: mergedP25Reflector.idLookupName,
-                    idLookupTime: mergedP25Reflector.idLookupTime,
-                    displayLevel: mergedP25Reflector.displayLevel,
-                    fileLevel: mergedP25Reflector.fileLevel,
-                    filePath: mergedP25Reflector.filePath,
-                    fileRoot: mergedP25Reflector.fileRoot,
-                    debug: mergedP25Reflector.debug,
-                  }),
-                  createDefaultReflectorInstance('NXDN', {
-                    id: 'nxdn-primary',
-                    slug: 'nxdn-primary',
-                    label: 'NXDNReflector (Primary)',
-                    enableAtBoot: false,
-                    port: 41400,
-                    nxdnTg: '65000',
-                  }),
-                ],
+          reflectors: Array.isArray((parsed as { reflectors?: unknown }).reflectors)
+            ? ((parsed as { reflectors: ReflectorInstance[] }).reflectors).map((raw) => {
+                const t: ReflectorType =
+                  raw.type === 'YSF' || raw.type === 'P25' || raw.type === 'NXDN' ? raw.type : 'YSF';
+                return createDefaultReflectorInstance(t, {
+                  ...raw,
+                  type: t,
+                  slug: sanitizeReflectorSlug(raw.slug || raw.id || raw.label, t),
+                  id: String(raw.id || sanitizeReflectorSlug(raw.slug || raw.label, t)),
+                });
+              })
+            : [],
           installer: {
             ...defaults.installer,
             ...(parsed.installer ?? {}),
@@ -7476,11 +7322,10 @@ async function startServer() {
 
     const existingNodes = getAllStarNodes(state.allstar);
     const existingNodeNumbers = new Set(existingNodes.map((n) => n.nodeNumber.replace(/\D/g, '').trim()));
-    const incomingNodes =
-      Array.isArray(patch.nodes) && patch.nodes.length > 0 ? patch.nodes.slice(0, 32) : null;
+    const incomingNodes = Array.isArray(patch.nodes) ? patch.nodes.slice(0, 32) : null;
 
     let sanitizedNodes: AllStarNodeConfig[];
-    if (incomingNodes) {
+    if (incomingNodes !== null) {
       const seenIds = new Set<string>();
       const seenNodeNumbers = new Set<string>();
       const nextNodes: AllStarNodeConfig[] = [];
@@ -7724,10 +7569,10 @@ async function startServer() {
 
     state.allstar = {
       ...state.allstar,
-      nodeNumber: primary.nodeNumber,
-      nodePassword: primary.nodePassword,
-      registrationServer: primary.registrationServer,
-      enableHttpRegistration: primary.enableHttpRegistration,
+      nodeNumber: primary?.nodeNumber ?? '',
+      nodePassword: primary?.nodePassword ?? '',
+      registrationServer: primary?.registrationServer ?? state.allstar.registrationServer,
+      enableHttpRegistration: primary?.enableHttpRegistration ?? false,
       iaxPort: validIaxPort,
       nodeLookupMethod: sanitizeAslNodeLookupMethod(
         patch.nodeLookupMethod,
@@ -7737,23 +7582,23 @@ async function startServer() {
         )
       ),
       managerAdminSecret: nextManagerSecret,
-      rxChannel: primary.rxChannel,
-      usrpTxPort: primary.usrpTxPort,
-      usrpRxPort: primary.usrpRxPort,
-      duplex: primary.duplex,
-      idRecording: primary.idRecording,
-      disableId: Boolean(primary.disableId),
-      idTimeSec: primary.idTimeSec,
-      politeIdMs: primary.politeIdMs,
-      hangTimeMs: primary.hangTimeMs,
-      txTimeoutSec: primary.txTimeoutSec,
-      statpostEnabled: primary.statpostEnabled,
-      statpostUrl: primary.statpostUrl,
-      startupMacro: primary.startupMacro ?? '',
-      lnkActEnable: primary.lnkActEnable ?? false,
-      lnkActTime: primary.lnkActTime ?? 1800,
-      lnkActMacro: primary.lnkActMacro ?? '',
-      lnkActTimerWarn: primary.lnkActTimerWarn ?? '',
+      rxChannel: primary?.rxChannel ?? state.allstar.rxChannel,
+      usrpTxPort: primary?.usrpTxPort ?? state.allstar.usrpTxPort,
+      usrpRxPort: primary?.usrpRxPort ?? state.allstar.usrpRxPort,
+      duplex: primary?.duplex ?? state.allstar.duplex,
+      idRecording: primary?.idRecording ?? '',
+      disableId: Boolean(primary?.disableId),
+      idTimeSec: primary?.idTimeSec ?? state.allstar.idTimeSec,
+      politeIdMs: primary?.politeIdMs ?? state.allstar.politeIdMs,
+      hangTimeMs: primary?.hangTimeMs ?? state.allstar.hangTimeMs,
+      txTimeoutSec: primary?.txTimeoutSec ?? state.allstar.txTimeoutSec,
+      statpostEnabled: primary?.statpostEnabled ?? false,
+      statpostUrl: primary?.statpostUrl ?? state.allstar.statpostUrl,
+      startupMacro: primary?.startupMacro ?? '',
+      lnkActEnable: primary?.lnkActEnable ?? false,
+      lnkActTime: primary?.lnkActTime ?? 1800,
+      lnkActMacro: primary?.lnkActMacro ?? '',
+      lnkActTimerWarn: primary?.lnkActTimerWarn ?? '',
       nodes: sanitizedNodes,
       remoteNodes: Array.isArray(patch.remoteNodes)
         ? patch.remoteNodes
@@ -7824,7 +7669,7 @@ async function startServer() {
             : state.allstar.echolink.nodeNumber,
         astNode:
           typeof elPatch.astNode === 'string'
-            ? elPatch.astNode.replace(/\D/g, '').slice(0, 7) || primary.nodeNumber
+            ? elPatch.astNode.replace(/\D/g, '').slice(0, 7) || primary?.nodeNumber || ''
             : state.allstar.echolink.astNode,
         sysopName:
           typeof elPatch.sysopName === 'string'

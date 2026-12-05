@@ -11,4 +11,5 @@ dvswitch-users.json
 deployed-configs/
 host-cache/
 backups/
+data/
 
