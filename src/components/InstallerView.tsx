@@ -125,18 +125,12 @@ const DVSWITCH_COMPONENTS: ComponentRowDef[] = [
     pkg: 'nxdngateway',
   },
   {
-    componentKey: 'p25reflector',
-    optionKey: 'installP25Reflector',
-    label: 'P25Reflector (DVSwitch)',
-    description: 'Host your own APCO P25 reflector server (/opt/P25Reflector, UDP 41000)',
-    pkg: 'p25reflector',
-  },
-  {
-    componentKey: 'ysfreflector',
-    optionKey: 'installYsfReflector',
-    label: 'YSFReflector (nostar/DVReflectors)',
-    description: 'Compile & install C4FM YSFReflector from github.com/nostar/DVReflectors (/etc/YSFReflector, UDP 42000)',
-    pkg: 'DVReflectors',
+    componentKey: 'dvreflectors',
+    optionKey: 'installDvReflectors',
+    label: 'DVReflectors Suite (YSF / P25 / NXDN)',
+    description:
+      'Compile, install & update YSFReflector, P25Reflector, and NXDNReflector together from github.com/nostar/DVReflectors (/usr/local/bin)',
+    pkg: 'nostar/DVReflectors',
   },
   {
     componentKey: 'analog-reflector',

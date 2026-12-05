@@ -150,6 +150,7 @@ const ALLOWED_SYSTEMD_PREFIXES = [
   'analog_reflector',
   'p25reflector',
   'ysfreflector',
+  'nxdnreflector',
   'qx18b-usrp',
   'dvswitch-webgui',
 ];
@@ -2550,8 +2551,7 @@ export function registerBackupRoutes(
     { key: 'ysfgateway', label: 'YSFGateway', category: 'dvswitch', order: 6 },
     { key: 'p25gateway', label: 'P25Gateway', category: 'dvswitch', order: 7 },
     { key: 'nxdngateway', label: 'NXDNGateway', category: 'dvswitch', order: 8 },
-    { key: 'p25reflector', label: 'P25Reflector (DVSwitch)', category: 'dvswitch', order: 9 },
-    { key: 'ysfreflector', label: 'YSFReflector (nostar/DVReflectors)', category: 'dvswitch', order: 10 },
+    { key: 'dvreflectors', label: 'DVReflectors Suite (YSF / P25 / NXDN)', category: 'dvswitch', order: 9 },
     { key: 'analog-reflector', label: 'Analog_Reflector', category: 'dvswitch', order: 11 },
     { key: 'qx18b-usrp', label: 'QX-18B USB Speaker-Mic (Python USRP)', category: 'dvswitch', order: 12 },
     { key: 'piper-tts', label: 'Piper TTS Engine + Audio Tools (sox/ffmpeg)', category: 'piper-announcements', order: 13 },
@@ -2713,18 +2713,16 @@ export function registerBackupRoutes(
         addReq('nxdngateway', 'NXDN bridge or gateway config in backup');
       }
       if (
+        installerCfg.installDvReflectors ||
         installerCfg.installP25Reflector ||
-        p25ReflectorCfg.enableAtBoot ||
-        hasRoot('dvswitch-p25-reflector')
-      ) {
-        addReq('p25reflector', 'P25Reflector enabled or configured in backup');
-      }
-      if (
         installerCfg.installYsfReflector ||
+        installerCfg.installNxdnReflector ||
+        p25ReflectorCfg.enableAtBoot ||
         ysfReflectorCfg.enableAtBoot ||
+        hasRoot('dvswitch-p25-reflector') ||
         hasRoot('dvswitch-ysf-reflector')
       ) {
-        addReq('ysfreflector', 'YSFReflector enabled or configured in backup');
+        addReq('dvreflectors', 'DVReflectors (YSF / P25 / NXDN) enabled or configured in backup');
       }
       if (
         installerCfg.installAnalogReflector ||

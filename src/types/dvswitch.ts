@@ -177,8 +177,10 @@ export interface InstallerOptions {
   installYsfGateway: boolean;
   installP25Gateway: boolean;
   installNxdnGateway: boolean;
+  installDvReflectors?: boolean;
   installP25Reflector?: boolean;
   installYsfReflector?: boolean;
+  installNxdnReflector?: boolean;
   installAnalogReflector: boolean;
   installQx18b?: boolean;
   installLocalAllStarLink: boolean;
@@ -302,8 +304,10 @@ export interface HostEnvironment {
   dvswitchInstalled: boolean;
   qx18bInstalled?: boolean;
   analogReflectorInstalled?: boolean;
+  dvReflectorsInstalled?: boolean;
   p25ReflectorInstalled?: boolean;
   ysfReflectorInstalled?: boolean;
+  nxdnReflectorInstalled?: boolean;
   configWritable: boolean;
   tls?: TlsStatusInfo;
 }
@@ -771,6 +775,59 @@ export interface YsfReflectorConfig {
   blockListTime: number;
 }
 
+export type ReflectorType = 'YSF' | 'P25' | 'NXDN';
+
+export interface ReflectorInstance {
+  id: string;
+  slug: string;
+  type: ReflectorType;
+  label: string;
+  enableAtBoot: boolean;
+  daemon: boolean;
+  port: number;
+  // YSF-specific
+  ysfName?: string;
+  ysfDescription?: string;
+  blockListFile?: string;
+  blockListTime?: number;
+  // P25-specific
+  localHostNumber?: string;
+  // NXDN-specific
+  nxdnTg?: string;
+  // P25 & NXDN ID lookup
+  idLookupName?: string;
+  idLookupTime?: number;
+  // Common logging & debug
+  displayLevel: number;
+  fileLevel: number;
+  filePath: string;
+  fileRoot: string;
+  debug: boolean;
+}
+
+export interface ReflectorPortConflict {
+  port: number;
+  protocol: 'udp' | 'tcp';
+  source: 'reflector' | 'dvswitch' | 'system';
+  owner: string;
+  detail: string;
+  reflectorId?: string;
+}
+
+export interface ReflectorPortCheckResponse {
+  port: number;
+  available: boolean;
+  conflicts: ReflectorPortConflict[];
+  suggestedPort: number;
+}
+
+export interface ReflectorPortsOverviewResponse {
+  checkedAt: string;
+  mode: 'live-debian' | 'workbench';
+  usedPorts: ReflectorPortConflict[];
+  suggestedPorts: Record<ReflectorType, number>;
+}
+
 export interface Allmon3NodeEntry {
   id: string;
   nodeNumber: string;
@@ -895,6 +952,7 @@ export interface ConsoleSnapshot {
   analogReflector: AnalogReflectorConfig;
   p25Reflector: P25ReflectorConfig;
   ysfReflector: YsfReflectorConfig;
+  reflectors: ReflectorInstance[];
   installer: InstallerOptions;
   services: ServiceUnit[];
   heard: HeardEntry[];

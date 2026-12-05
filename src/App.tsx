@@ -13,6 +13,7 @@ import {
   Mic,
   Network,
   PhoneCall,
+  Plus,
   Radio,
   RefreshCw,
   Server,
@@ -35,12 +36,12 @@ import type {
   HeardEntry,
   InstallerOptions,
   LogEntry,
-  P25ReflectorConfig,
   Qx18bConfig,
+  ReflectorInstance,
+  ReflectorPortCheckResponse,
   Sa818RadioConfig,
   ServiceUnit,
   StationIdentity,
-  YsfReflectorConfig,
 } from './types/dvswitch';
 import { AudioMonitorView } from './components/AudioMonitorView';
 import { AnalogBridgeView, type AddBridgePayload } from './components/AnalogBridgeView';
@@ -50,8 +51,7 @@ import { Sa818View } from './components/Sa818View';
 import { Qx18bView } from './components/Qx18bView';
 import { AnalogReflectorView } from './components/AnalogReflectorView';
 import { AnalogReflectorMonitorView } from './components/AnalogReflectorMonitorView';
-import { P25ReflectorView } from './components/P25ReflectorView';
-import { YsfReflectorView } from './components/YsfReflectorView';
+import { ReflectorsView, type CreateReflectorPayload } from './components/ReflectorsView';
 import { InstallerView } from './components/InstallerView';
 import { ServicesLogsView } from './components/ServicesLogsView';
 import { StationIdView } from './components/StationIdView';
@@ -66,6 +66,7 @@ import {
   DEFAULT_QX18B_CONFIG,
   getBridgeDisplayName,
   getBridgeInstanceSlug,
+  getReflectorServiceUnit,
 } from './lib/generators';
 import {
   authFetch,
@@ -78,6 +79,7 @@ type PrimaryTab =
   | 'monitor'
   | 'analog-reflector'
   | 'analog-bridge'
+  | 'reflectors'
   | 'asl-config'
   | 'asl-connections'
   | 'announcements';
@@ -89,8 +91,6 @@ type AdvancedSubTab =
   | 'users'
   | 'backup-restore'
   | 'analog-reflector'
-  | 'p25-reflector'
-  | 'ysf-reflector'
   | 'services'
   | 'config-files'
   | 'installer';
@@ -120,6 +120,12 @@ const PRIMARY_NAV_ITEMS: {
     label: 'Analog_Bridge',
     breadcrumb: 'Analog_Bridge & AllStarLink (Local / Remote)',
     icon: SlidersHorizontal,
+  },
+  {
+    id: 'reflectors',
+    label: 'Reflectors',
+    breadcrumb: 'DVReflectors (YSF / P25 / NXDN)',
+    icon: Server,
   },
   {
     id: 'asl-config',
@@ -218,18 +224,6 @@ const ADVANCED_SUB_TABS: {
     icon: Radio,
   },
   {
-    id: 'p25-reflector',
-    label: 'P25Reflector',
-    breadcrumb: 'P25Reflector Configuration',
-    icon: Radio,
-  },
-  {
-    id: 'ysf-reflector',
-    label: 'YSFReflector',
-    breadcrumb: 'YSFReflector Configuration',
-    icon: Radio,
-  },
-  {
     id: 'services',
     label: 'Services & Logs',
     breadcrumb: 'Systemd Daemons & Journal',
@@ -261,6 +255,8 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<ConsoleSnapshot | null>(null);
   const [streams, setStreams] = useState<AudioStreamTelemetry[]>([]);
   const [selectedBridgeId, setSelectedBridgeId] = useState<string>('');
+  const [selectedReflectorId, setSelectedReflectorId] = useState<string>('');
+  const [createReflectorTrigger, setCreateReflectorTrigger] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [onboardingInstallerStep, setOnboardingInstallerStep] = useState(false);
@@ -376,6 +372,10 @@ export default function App() {
       setSnapshot(data);
       setSelectedBridgeId((prev) =>
         prev && data.bridges.some((b) => b.id === prev) ? prev : data.bridges[0]?.id ?? ''
+      );
+      const nextReflectors = Array.isArray(data.reflectors) ? data.reflectors : [];
+      setSelectedReflectorId((prev) =>
+        prev && nextReflectors.some((r) => r.id === prev) ? prev : nextReflectors[0]?.id ?? ''
       );
       setError(null);
     } catch (err) {
@@ -848,136 +848,127 @@ export default function App() {
     return { ok: true };
   };
 
-  const handleSaveP25Reflector = async (
-    config: P25ReflectorConfig
-  ): Promise<{ ok: boolean; error?: string }> => {
-    const res = await authFetch('/api/p25-reflector', {
-      method: 'PUT',
+  const handleCreateReflector = async (
+    payload: CreateReflectorPayload
+  ): Promise<{
+    ok: boolean;
+    reflector?: ReflectorInstance;
+    error?: string;
+    portCheck?: ReflectorPortCheckResponse;
+  }> => {
+    const res = await authFetch('/api/reflectors', {
+      method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(config),
+      body: JSON.stringify(payload),
     });
     if (!res.ok) {
-      let errMsg = 'Unable to save P25Reflector settings';
+      let errMsg = 'Unable to create reflector';
+      let portCheck: ReflectorPortCheckResponse | undefined;
+      try {
+        const body = (await res.json()) as { error?: string; portCheck?: ReflectorPortCheckResponse };
+        if (body?.error) errMsg = body.error;
+        if (body?.portCheck) portCheck = body.portCheck;
+      } catch {
+        // Fallback
+      }
+      showNotice(errMsg);
+      return { ok: false, error: errMsg, portCheck };
+    }
+    const created = (await res.json()) as ReflectorInstance;
+    await fetchSnapshot();
+    setSelectedReflectorId(created.id);
+    showNotice(`Created ${created.type} reflector "${created.label}" (UDP ${created.port})`);
+    return { ok: true, reflector: created };
+  };
+
+  const handleUpdateReflector = async (
+    id: string,
+    payload: Partial<ReflectorInstance>
+  ): Promise<{
+    ok: boolean;
+    reflector?: ReflectorInstance;
+    error?: string;
+    portCheck?: ReflectorPortCheckResponse;
+  }> => {
+    const res = await authFetch(`/api/reflectors/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let errMsg = 'Unable to save reflector configuration';
+      let portCheck: ReflectorPortCheckResponse | undefined;
+      try {
+        const body = (await res.json()) as { error?: string; portCheck?: ReflectorPortCheckResponse };
+        if (body?.error) errMsg = body.error;
+        if (body?.portCheck) portCheck = body.portCheck;
+      } catch {
+        // Fallback
+      }
+      showNotice(errMsg);
+      return { ok: false, error: errMsg, portCheck };
+    }
+    const updated = (await res.json()) as ReflectorInstance;
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            reflectors: prev.reflectors.map((r) => (r.id === updated.id ? updated : r)),
+          }
+        : prev
+    );
+    showNotice(`Saved ${updated.type} reflector "${updated.label}" (UDP ${updated.port})`);
+    return { ok: true, reflector: updated };
+  };
+
+  const handleDeleteReflector = async (id: string): Promise<{ ok: boolean; error?: string }> => {
+    const res = await authFetch(`/api/reflectors/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) {
+      let errMsg = 'Unable to delete reflector';
       try {
         const body = (await res.json()) as { error?: string };
         if (body?.error) errMsg = body.error;
       } catch {
-        // Fallback error message
+        // Fallback
       }
       showNotice(errMsg);
       return { ok: false, error: errMsg };
     }
-    const updated = (await res.json()) as P25ReflectorConfig;
-    setSnapshot((prev) => (prev ? { ...prev, p25Reflector: updated } : prev));
-    showNotice(`Saved P25Reflector.ini (UDP ${updated.port})`);
+    await fetchSnapshot();
+    showNotice('Reflector removed');
     return { ok: true };
   };
 
-  const handleDeployP25Reflector = async (
+  const handleDeployReflector = async (
+    id: string,
     restartService = true
-  ): Promise<DeployConfigResult | null> => {
-    const res = await authFetch('/api/p25-reflector/deploy', {
+  ): Promise<{ ok: boolean; result?: DeployConfigResult; error?: string }> => {
+    const res = await authFetch(`/api/reflectors/${encodeURIComponent(id)}/deploy`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ restartService }),
     });
     if (!res.ok) {
-      showNotice('Failed to write P25Reflector.ini');
-      return null;
+      let errMsg = 'Failed to deploy reflector configuration';
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body?.error) errMsg = body.error;
+      } catch {
+        // Fallback
+      }
+      showNotice(errMsg);
+      return { ok: false, error: errMsg };
     }
     const result = (await res.json()) as DeployConfigResult;
     await fetchSnapshot();
     showNotice(
       result.warnings.length > 0
-        ? 'P25Reflector applied with warnings'
-        : 'Wrote P25Reflector.ini & applied service state'
+        ? 'Reflector applied with warnings'
+        : 'Wrote reflector INI & applied service state'
     );
-    return result;
-  };
-
-  const handleImportP25Reflector = async (): Promise<{ ok: boolean; error?: string }> => {
-    const res = await authFetch('/api/p25-reflector/import', { method: 'POST' });
-    if (!res.ok) {
-      let errMsg = 'Unable to import P25Reflector.ini from host';
-      try {
-        const body = (await res.json()) as { error?: string };
-        if (body?.error) errMsg = body.error;
-      } catch {
-        // Fallback
-      }
-      showNotice(errMsg);
-      return { ok: false, error: errMsg };
-    }
-    const imported = (await res.json()) as P25ReflectorConfig;
-    setSnapshot((prev) => (prev ? { ...prev, p25Reflector: imported } : prev));
-    showNotice('Imported /opt/P25Reflector/P25Reflector.ini from host');
-    return { ok: true };
-  };
-
-  const handleSaveYsfReflector = async (
-    config: YsfReflectorConfig
-  ): Promise<{ ok: boolean; error?: string }> => {
-    const res = await authFetch('/api/ysf-reflector', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(config),
-    });
-    if (!res.ok) {
-      let errMsg = 'Unable to save YSFReflector settings';
-      try {
-        const body = (await res.json()) as { error?: string };
-        if (body?.error) errMsg = body.error;
-      } catch {
-        // Fallback
-      }
-      showNotice(errMsg);
-      return { ok: false, error: errMsg };
-    }
-    const updated = (await res.json()) as YsfReflectorConfig;
-    setSnapshot((prev) => (prev ? { ...prev, ysfReflector: updated } : prev));
-    showNotice(`Saved YSFReflector.ini (${updated.name}, UDP ${updated.port})`);
-    return { ok: true };
-  };
-
-  const handleDeployYsfReflector = async (
-    restartService = true
-  ): Promise<DeployConfigResult | null> => {
-    const res = await authFetch('/api/ysf-reflector/deploy', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ restartService }),
-    });
-    if (!res.ok) {
-      showNotice('Failed to write YSFReflector.ini');
-      return null;
-    }
-    const result = (await res.json()) as DeployConfigResult;
-    await fetchSnapshot();
-    showNotice(
-      result.warnings.length > 0
-        ? 'YSFReflector applied with warnings'
-        : 'Wrote YSFReflector.ini & applied service state'
-    );
-    return result;
-  };
-
-  const handleImportYsfReflector = async (): Promise<{ ok: boolean; error?: string }> => {
-    const res = await authFetch('/api/ysf-reflector/import', { method: 'POST' });
-    if (!res.ok) {
-      let errMsg = 'Unable to import YSFReflector.ini from host';
-      try {
-        const body = (await res.json()) as { error?: string };
-        if (body?.error) errMsg = body.error;
-      } catch {
-        // Fallback
-      }
-      showNotice(errMsg);
-      return { ok: false, error: errMsg };
-    }
-    const imported = (await res.json()) as YsfReflectorConfig;
-    setSnapshot((prev) => (prev ? { ...prev, ysfReflector: imported } : prev));
-    showNotice('Imported /etc/YSFReflector/YSFReflector.ini from host');
-    return { ok: true };
+    return { ok: true, result };
   };
 
   const handleAddSa818Radio = async (
@@ -1188,8 +1179,12 @@ export default function App() {
 
   const isQx18bInstalled = Boolean(snapshot?.host.qx18bInstalled);
   const isAnalogReflectorInstalled = Boolean(snapshot?.host.analogReflectorInstalled);
-  const isP25ReflectorInstalled = Boolean(snapshot?.host.p25ReflectorInstalled);
-  const isYsfReflectorInstalled = Boolean(snapshot?.host.ysfReflectorInstalled);
+  const isDvReflectorsInstalled = Boolean(
+    snapshot?.host.dvReflectorsInstalled ||
+      snapshot?.host.ysfReflectorInstalled ||
+      snapshot?.host.p25ReflectorInstalled ||
+      snapshot?.host.nxdnReflectorInstalled
+  );
 
   const visibleAslConfigSubTabs = ASL_CONFIG_SUB_TABS.filter(
     (item) => item.id !== 'qx18b' || isQx18bInstalled
@@ -1200,8 +1195,6 @@ export default function App() {
 
   const isAdvancedSubTabDisabled = (subId: AdvancedSubTab): boolean => {
     if (subId === 'analog-reflector') return !isAnalogReflectorInstalled;
-    if (subId === 'p25-reflector') return !isP25ReflectorInstalled;
-    if (subId === 'ysf-reflector') return !isYsfReflectorInstalled;
     return false;
   };
 
@@ -1212,6 +1205,11 @@ export default function App() {
     visibleAslConfigSubTabs[0];
   const currentAdvancedSub =
     ADVANCED_SUB_TABS.find((item) => item.id === advancedSubTab) ?? ADVANCED_SUB_TABS[0];
+  const configuredReflectors = snapshot?.reflectors ?? [];
+  const activeReflector =
+    configuredReflectors.find((r) => r.id === selectedReflectorId) ??
+    configuredReflectors[0] ??
+    null;
   const activeStreamCount = streams.filter((s) => s.state !== 'idle').length;
   const runningServices =
     snapshot?.services.filter((s) => s.status === 'running').length ?? 0;
@@ -1236,20 +1234,12 @@ export default function App() {
     }
     if (
       activeTab === 'advanced' &&
-      ((advancedSubTab === 'analog-reflector' && !isAnalogReflectorInstalled) ||
-        (advancedSubTab === 'p25-reflector' && !isP25ReflectorInstalled) ||
-        (advancedSubTab === 'ysf-reflector' && !isYsfReflectorInstalled))
+      advancedSubTab === 'analog-reflector' &&
+      !isAnalogReflectorInstalled
     ) {
       setAdvancedSubTab('station-id');
     }
-  }, [
-    snapshot,
-    activeTab,
-    advancedSubTab,
-    isAnalogReflectorInstalled,
-    isP25ReflectorInstalled,
-    isYsfReflectorInstalled,
-  ]);
+  }, [snapshot, activeTab, advancedSubTab, isAnalogReflectorInstalled]);
 
   if (authLoading) {
     return (
@@ -1532,6 +1522,58 @@ export default function App() {
                         </button>
                       );
                     })}
+                  </div>
+                )}
+
+                {item.id === 'reflectors' && snapshot && (
+                  <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
+                    {configuredReflectors.map((ref) => {
+                      const unitName = getReflectorServiceUnit(ref);
+                      const svc = snapshot.services.find((s) => s.unit === unitName);
+                      const isRefActive =
+                        activeTab === 'reflectors' && activeReflector?.id === ref.id;
+                      const dotClass =
+                        svc?.status === 'running'
+                          ? 'bg-[#22C55E]'
+                          : svc?.status === 'error'
+                          ? 'bg-[#EF4444]'
+                          : 'bg-[#475569]';
+                      return (
+                        <button
+                          key={ref.id}
+                          type="button"
+                          title={`${ref.label} (${ref.type} · UDP ${ref.port})`}
+                          onClick={() => {
+                            setSelectedReflectorId(ref.id);
+                            setActiveTab('reflectors');
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                            isRefActive
+                              ? 'bg-[#17202D] text-[#38BDF8] font-medium'
+                              : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate">{ref.label}</div>
+                            <div className="font-mono text-[10px] text-[#64748B] tabular-nums">
+                              {ref.type} · {ref.port}
+                            </div>
+                          </div>
+                          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab('reflectors');
+                        setCreateReflectorTrigger((n) => n + 1);
+                      }}
+                      className="flex w-full items-center gap-1.5 rounded px-2.5 py-1.5 text-left text-[11px] font-medium text-[#38BDF8]/90 hover:bg-[#131922] hover:text-[#38BDF8] transition-colors cursor-pointer"
+                    >
+                      <Plus className="h-3 w-3 shrink-0" />
+                      <span className="truncate">Add Reflector</span>
+                    </button>
                   </div>
                 )}
 
@@ -1892,6 +1934,60 @@ export default function App() {
                       </div>
                     )}
 
+                    {item.id === 'reflectors' && snapshot && (
+                      <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
+                        {configuredReflectors.map((ref) => {
+                          const unitName = getReflectorServiceUnit(ref);
+                          const svc = snapshot.services.find((s) => s.unit === unitName);
+                          const isRefActive =
+                            activeTab === 'reflectors' && activeReflector?.id === ref.id;
+                          const dotClass =
+                            svc?.status === 'running'
+                              ? 'bg-[#22C55E]'
+                              : svc?.status === 'error'
+                              ? 'bg-[#EF4444]'
+                              : 'bg-[#475569]';
+                          return (
+                            <button
+                              key={ref.id}
+                              type="button"
+                              title={`${ref.label} (${ref.type} · UDP ${ref.port})`}
+                              onClick={() => {
+                                setSelectedReflectorId(ref.id);
+                                setActiveTab('reflectors');
+                                setMobileNavOpen(false);
+                              }}
+                              className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs cursor-pointer ${
+                                isRefActive
+                                  ? 'bg-[#17202D] text-[#38BDF8] font-medium'
+                                  : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate">{ref.label}</div>
+                                <div className="font-mono text-[10px] text-[#64748B] tabular-nums">
+                                  {ref.type} · {ref.port}
+                                </div>
+                              </div>
+                              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
+                            </button>
+                          );
+                        })}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveTab('reflectors');
+                            setCreateReflectorTrigger((n) => n + 1);
+                            setMobileNavOpen(false);
+                          }}
+                          className="flex w-full items-center gap-1.5 rounded px-2.5 py-1.5 text-left text-[11px] font-medium text-[#38BDF8]/90 hover:text-[#38BDF8] cursor-pointer"
+                        >
+                          <Plus className="h-3 w-3 shrink-0" />
+                          <span className="truncate">Add Reflector</span>
+                        </button>
+                      </div>
+                    )}
+
                     {item.id === 'asl-config' && (
                       <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
                         {visibleAslConfigSubTabs
@@ -2081,6 +2177,18 @@ export default function App() {
                       {currentAslSub.breadcrumb}
                     </h1>
                   </>
+                ) : isAdmin && activeTab === 'reflectors' ? (
+                  <>
+                    <span className="text-[#94A3B8] whitespace-nowrap">Reflectors</span>
+                    {activeReflector && (
+                      <>
+                        <span className="text-[#475569]">/</span>
+                        <h1 className="font-semibold text-[#EEF2F6] truncate">
+                          {activeReflector.label} ({activeReflector.type} · UDP {activeReflector.port})
+                        </h1>
+                      </>
+                    )}
+                  </>
                 ) : (
                   <h1 className="font-semibold text-[#EEF2F6] truncate">
                     {isAnnouncementManager
@@ -2230,6 +2338,27 @@ export default function App() {
                       setActiveTab('asl-config');
                       setAslConfigSubTab('nodes');
                       setAddAslNodeTrigger((n) => n + 1);
+                    }}
+                  />
+                )}
+
+                {activeTab === 'reflectors' && (
+                  <ReflectorsView
+                    host={snapshot.host}
+                    reflectors={configuredReflectors}
+                    services={snapshot.services}
+                    selectedReflectorId={selectedReflectorId}
+                    dvReflectorsInstalled={isDvReflectorsInstalled}
+                    openCreateTrigger={createReflectorTrigger}
+                    onSelectReflector={setSelectedReflectorId}
+                    onCreateReflector={handleCreateReflector}
+                    onUpdateReflector={handleUpdateReflector}
+                    onDeleteReflector={handleDeleteReflector}
+                    onDeployReflector={handleDeployReflector}
+                    onServiceAction={handleServiceAction}
+                    onOpenInstaller={() => {
+                      setActiveTab('advanced');
+                      setAdvancedSubTab('installer');
                     }}
                   />
                 )}
@@ -2466,26 +2595,6 @@ export default function App() {
                         onSaveConfig={handleSaveAnalogReflector}
                         onDeployConfig={handleDeployAnalogReflector}
                         onImportFromHost={handleImportAnalogReflector}
-                      />
-                    )}
-
-                    {advancedSubTab === 'p25-reflector' && (
-                      <P25ReflectorView
-                        host={snapshot.host}
-                        config={snapshot.p25Reflector}
-                        onSaveConfig={handleSaveP25Reflector}
-                        onDeployConfig={handleDeployP25Reflector}
-                        onImportFromHost={handleImportP25Reflector}
-                      />
-                    )}
-
-                    {advancedSubTab === 'ysf-reflector' && (
-                      <YsfReflectorView
-                        host={snapshot.host}
-                        config={snapshot.ysfReflector}
-                        onSaveConfig={handleSaveYsfReflector}
-                        onDeployConfig={handleDeployYsfReflector}
-                        onImportFromHost={handleImportYsfReflector}
                       />
                     )}
 

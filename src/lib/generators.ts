@@ -17,6 +17,8 @@ import type {
   P25ReflectorConfig,
   PortConflict,
   Qx18bConfig,
+  ReflectorInstance,
+  ReflectorType,
   RemoteAslNodeEntry,
   Sa818Config,
   SimpleUsbChipModel,
@@ -2615,8 +2617,12 @@ export function generateDebian13InstallerScript(
   const installAsl3UpdateNodelist = Boolean(installAsl3 && options.installAsl3UpdateNodelist);
   const aslNodeLookupMethod = sanitizeAslNodeLookupMethod(options.aslNodeLookupMethod, 'dns');
   const installAllmon = false;
-  const installP25Reflector = Boolean(options.installP25Reflector);
-  const installYsfReflector = Boolean(options.installYsfReflector);
+  const installDvReflectors = Boolean(
+    options.installDvReflectors ||
+      options.installP25Reflector ||
+      options.installYsfReflector ||
+      options.installNxdnReflector
+  );
   const installAnalogReflector = Boolean(options.installAnalogReflector);
   const installQx18b = Boolean(options.installQx18b);
   const aslIaxPort = options.aslIaxPort || 4569;
@@ -2704,8 +2710,9 @@ export function generateDebian13InstallerScript(
     }
   }
   if (options.installNxdnGateway) enabledUnits.push('nxdngateway.service');
-  if (installP25Reflector) enabledUnits.push('p25reflector.service');
-  if (installYsfReflector) enabledUnits.push('ysfreflector.service');
+  if (installDvReflectors) {
+    enabledUnits.push('ysfreflector.service', 'p25reflector.service', 'nxdnreflector.service');
+  }
   if (installAnalogReflector && analogReflectorEnableAtBoot) {
     enabledUnits.push('analog_reflector.service');
   }
@@ -2771,8 +2778,11 @@ export function generateDebian13InstallerScript(
     if (b.mode === 'NXDN') udpPorts.add(42021);
   }
   if (options.installMd380Emu) udpPorts.add(2470);
-  if (installP25Reflector) udpPorts.add(41000);
-  if (installYsfReflector) udpPorts.add(42000);
+  if (installDvReflectors) {
+    udpPorts.add(41000);
+    udpPorts.add(41400);
+    udpPorts.add(42000);
+  }
   const sortedUdpPorts = Array.from(udpPorts).sort((a, b) => a - b);
 
   const needsArmhfCompat =
@@ -2811,7 +2821,7 @@ echo "==> Step 1/7: Installing Debian 13 prerequisites..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y --no-install-recommends \\
-  ca-certificates curl gnupg lsb-release jq procps iproute2 ufw openssl python3${installYsfReflector ? ' git build-essential' : ''}
+  ca-certificates curl gnupg lsb-release jq procps iproute2 ufw openssl python3${installDvReflectors ? ' git build-essential' : ''}
 
 ${
   needsArmhfCompat
@@ -2882,12 +2892,6 @@ fi
 # Install BrandMeister STFU (Open DMR Terminal Protocol) client if available in repository
 apt-get install -y --no-install-recommends stfu 2>/dev/null || echo "[INFO] Optional 'stfu' package not yet installed (can be installed later via: apt-get install -y stfu)"
 ${
-  installP25Reflector
-    ? `echo "    Installing optional P25Reflector package (p25reflector)..."
-apt-get install -y --no-install-recommends p25reflector || apt-get install -y p25reflector
-`
-    : ''
-}${
   installAnalogReflector
     ? `echo "    Installing optional Analog_Reflector package (analog-reflector)..."
 apt-get install -y --no-install-recommends analog-reflector || apt-get install -y analog-reflector
@@ -2934,30 +2938,38 @@ ${
 }`
     : ''
 }${
-  installYsfReflector
+  installDvReflectors
     ? `
-echo "    Building & installing YSFReflector from https://github.com/nostar/DVReflectors..."
+echo "    Building & installing DVReflectors Suite (YSFReflector, P25Reflector, NXDNReflector) from https://github.com/nostar/DVReflectors..."
 getent group mmdvm >/dev/null || groupadd --system mmdvm
 id -u mmdvm >/dev/null 2>&1 || useradd --system -g mmdvm -s /sbin/nologin -M mmdvm
 
-install -d -m 0755 /usr/local/src /usr/local/bin /etc/YSFReflector /var/log/YSFReflector
+install -d -m 0755 /usr/local/src /usr/local/bin /etc/YSFReflector /etc/P25Reflector /etc/NXDNReflector /var/log/YSFReflector /var/log/P25Reflector /var/log/NXDNReflector /var/log/mmdvm
 if [[ -d /usr/local/src/DVReflectors/.git ]]; then
   git -C /usr/local/src/DVReflectors pull --ff-only
 else
   rm -rf /usr/local/src/DVReflectors
   git clone --depth 1 https://github.com/nostar/DVReflectors.git /usr/local/src/DVReflectors
 fi
-make -C /usr/local/src/DVReflectors/YSFReflector clean
-make -C /usr/local/src/DVReflectors/YSFReflector -j"$(nproc)"
-install -m 0755 /usr/local/src/DVReflectors/YSFReflector/YSFReflector /usr/local/bin/YSFReflector
-if [[ ! -f /etc/YSFReflector/YSFReflector.ini ]]; then
-  install -m 0644 /usr/local/src/DVReflectors/YSFReflector/YSFReflector.ini /etc/YSFReflector/YSFReflector.ini
-  sed -i 's/^Daemon=.*/Daemon=0/' /etc/YSFReflector/YSFReflector.ini
-  sed -i 's|^FilePath=.*|FilePath=/var/log/YSFReflector|' /etc/YSFReflector/YSFReflector.ini
-  sed -i 's/^FileRoot=.*/FileRoot=YSFReflector/' /etc/YSFReflector/YSFReflector.ini
+for REFL_NAME in YSFReflector P25Reflector NXDNReflector; do
+  if [[ -f "/usr/local/src/DVReflectors/\${REFL_NAME}/Makefile" ]]; then
+    echo "    Compiling \${REFL_NAME}..."
+    make -C "/usr/local/src/DVReflectors/\${REFL_NAME}" clean
+    make -C "/usr/local/src/DVReflectors/\${REFL_NAME}" -j"$(nproc)"
+    install -m 0755 "/usr/local/src/DVReflectors/\${REFL_NAME}/\${REFL_NAME}" "/usr/local/bin/\${REFL_NAME}"
+    if [[ ! -f "/etc/\${REFL_NAME}/\${REFL_NAME}.ini" && -f "/usr/local/src/DVReflectors/\${REFL_NAME}/\${REFL_NAME}.ini" ]]; then
+      install -m 0644 "/usr/local/src/DVReflectors/\${REFL_NAME}/\${REFL_NAME}.ini" "/etc/\${REFL_NAME}/\${REFL_NAME}.ini"
+      sed -i 's/^Daemon=.*/Daemon=0/' "/etc/\${REFL_NAME}/\${REFL_NAME}.ini"
+      sed -i "s|^FilePath=.*|FilePath=/var/log/\${REFL_NAME}|" "/etc/\${REFL_NAME}/\${REFL_NAME}.ini"
+      sed -i "s/^FileRoot=.*/FileRoot=\${REFL_NAME}/" "/etc/\${REFL_NAME}/\${REFL_NAME}.ini"
+    fi
+  fi
+done
+if [[ -f /etc/YSFReflector/YSFReflector.ini ]]; then
   sed -i "s/^Name=.*/Name=${station.callsign.replace(/[^A-Z0-9_-]/gi, '').slice(0, 16) || 'YSFReflector'}/" /etc/YSFReflector/YSFReflector.ini
 fi
-chown -R mmdvm:mmdvm /var/log/YSFReflector
+touch /etc/YSFReflector/deny.db
+chown -R mmdvm:mmdvm /var/log/YSFReflector /var/log/P25Reflector /var/log/NXDNReflector
 
 cat > /etc/systemd/system/ysfreflector.service << 'EOF'
 [Unit]
@@ -2971,6 +2983,46 @@ User=mmdvm
 Group=mmdvm
 WorkingDirectory=/usr/local/bin
 ExecStart=/usr/local/bin/YSFReflector /etc/YSFReflector/YSFReflector.ini
+ExecStop=/bin/kill -s QUIT $MAINPID
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > /etc/systemd/system/p25reflector.service << 'EOF'
+[Unit]
+Description=P25Reflector APCO P25 Reflector Service (nostar/DVReflectors)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mmdvm
+Group=mmdvm
+WorkingDirectory=/usr/local/bin
+ExecStart=/usr/local/bin/P25Reflector /etc/P25Reflector/P25Reflector.ini
+ExecStop=/bin/kill -s QUIT $MAINPID
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > /etc/systemd/system/nxdnreflector.service << 'EOF'
+[Unit]
+Description=NXDNReflector NXDN Reflector Service (nostar/DVReflectors)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mmdvm
+Group=mmdvm
+WorkingDirectory=/usr/local/bin
+ExecStart=/usr/local/bin/NXDNReflector /etc/NXDNReflector/NXDNReflector.ini
 ExecStop=/bin/kill -s QUIT $MAINPID
 Restart=on-failure
 RestartSec=5
@@ -3658,6 +3710,243 @@ export function parseYsfReflectorIni(
   } catch {
     return null;
   }
+}
+
+// ============================================================================
+// Unified Multi-Reflector (nostar/DVReflectors: YSF, P25, NXDN) Generators
+// ============================================================================
+
+export const REFLECTOR_DEFAULT_PORTS: Record<ReflectorType, number> = {
+  YSF: 42000,
+  P25: 41000,
+  NXDN: 41400,
+};
+
+export function getReflectorBinaryName(
+  type: ReflectorType
+): 'YSFReflector' | 'P25Reflector' | 'NXDNReflector' {
+  if (type === 'YSF') return 'YSFReflector';
+  if (type === 'P25') return 'P25Reflector';
+  return 'NXDNReflector';
+}
+
+export function sanitizeReflectorSlug(raw: string, type: ReflectorType): string {
+  const cleaned = String(raw || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .replace(/-{2,}/g, '-')
+    .slice(0, 28);
+  return cleaned || `${type.toLowerCase()}-reflector`;
+}
+
+export function getReflectorServiceUnit(
+  ref: Pick<ReflectorInstance, 'slug' | 'type'>
+): string {
+  const safeSlug = sanitizeReflectorSlug(ref.slug, ref.type);
+  if (ref.type === 'YSF' && safeSlug === 'ysf-primary') return 'ysfreflector.service';
+  if (ref.type === 'P25' && safeSlug === 'p25-primary') return 'p25reflector.service';
+  if (ref.type === 'NXDN' && safeSlug === 'nxdn-primary') return 'nxdnreflector.service';
+  const prefix = `${ref.type.toLowerCase()}reflector`;
+  const suffix = safeSlug.startsWith(`${ref.type.toLowerCase()}-`)
+    ? safeSlug.slice(ref.type.length + 1)
+    : safeSlug;
+  return `${prefix}-${suffix || 'main'}.service`;
+}
+
+export function getReflectorConfigDir(type: ReflectorType): string {
+  return `/etc/${getReflectorBinaryName(type)}`;
+}
+
+export function getReflectorConfigPath(
+  ref: Pick<ReflectorInstance, 'slug' | 'type'>
+): string {
+  const bin = getReflectorBinaryName(ref.type);
+  const safeSlug = sanitizeReflectorSlug(ref.slug, ref.type);
+  if (
+    (ref.type === 'YSF' && safeSlug === 'ysf-primary') ||
+    (ref.type === 'P25' && safeSlug === 'p25-primary') ||
+    (ref.type === 'NXDN' && safeSlug === 'nxdn-primary')
+  ) {
+    return `/etc/${bin}/${bin}.ini`;
+  }
+  return `/etc/${bin}/${safeSlug}.ini`;
+}
+
+export function getReflectorLogDir(type: ReflectorType): string {
+  return `/var/log/${getReflectorBinaryName(type)}`;
+}
+
+export function generateNxdnReflectorIni(ref: ReflectorInstance): string {
+  const port = Math.max(1, Math.min(65535, Math.round(Number(ref.port) || 41400)));
+  const tg = String(ref.nxdnTg || '65000').replace(/[^0-9]/g, '').slice(0, 5) || '65000';
+  const idLookupTime = Math.max(1, Math.min(168, Math.round(Number(ref.idLookupTime) || 24)));
+  const displayLevel = Math.max(0, Math.min(6, Math.round(Number(ref.displayLevel) || 0)));
+  const fileLevel = Math.max(0, Math.min(6, Math.round(Number(ref.fileLevel) || 1)));
+  const idLookupName = sanitizeIniLine(ref.idLookupName || '/var/lib/mmdvm/NXDN.csv', '/var/lib/mmdvm/NXDN.csv');
+  const filePath = sanitizeIniLine(ref.filePath || '/var/log/NXDNReflector', '/var/log/NXDNReflector');
+  const fileRoot = sanitizeIniLine(ref.fileRoot || 'NXDNReflector', 'NXDNReflector');
+  const cfgPath = getReflectorConfigPath(ref);
+
+  return `# ${cfgPath}
+# Generated by DVSwitch WebGUI (nostar/DVReflectors)
+
+[General]
+Daemon=${ref.daemon ? 1 : 0}
+TG=${tg}
+
+[Id Lookup]
+Name=${idLookupName}
+Time=${idLookupTime}
+
+[Log]
+# Logging levels, 0=No logging, 1=Debug, 2=Message, 3=Info, 4=Warning, 5=Error, 6=Fatal
+DisplayLevel=${displayLevel}
+FileLevel=${fileLevel}
+FilePath=${filePath}
+FileRoot=${fileRoot}
+
+[Network]
+Port=${port}
+Debug=${ref.debug ? 1 : 0}
+`;
+}
+
+export function generateReflectorIni(ref: ReflectorInstance): string {
+  if (ref.type === 'YSF') {
+    const ini = generateYsfReflectorIni({
+      enableAtBoot: ref.enableAtBoot,
+      daemon: ref.daemon,
+      name: ref.ysfName || ref.label || 'YSF-REFLECTOR',
+      description: ref.ysfDescription || 'DVSwitch YSF',
+      port: ref.port,
+      displayLevel: ref.displayLevel,
+      fileLevel: ref.fileLevel,
+      filePath: ref.filePath || '/var/log/YSFReflector',
+      fileRoot: ref.fileRoot || 'YSFReflector',
+      debug: ref.debug,
+      blockListFile: ref.blockListFile || `/etc/YSFReflector/${sanitizeReflectorSlug(ref.slug, 'YSF')}-deny.db`,
+      blockListTime: ref.blockListTime ?? 5,
+    });
+    return ini.replace('# /etc/YSFReflector/YSFReflector.ini', `# ${getReflectorConfigPath(ref)}`);
+  }
+  if (ref.type === 'P25') {
+    const ini = generateP25ReflectorIni({
+      enableAtBoot: ref.enableAtBoot,
+      daemon: ref.daemon,
+      localHostNumber: ref.localHostNumber || '10100',
+      port: ref.port,
+      idLookupName: ref.idLookupName || '/var/lib/mmdvm/DMRIds.dat',
+      idLookupTime: ref.idLookupTime ?? 24,
+      displayLevel: ref.displayLevel,
+      fileLevel: ref.fileLevel,
+      filePath: ref.filePath || '/var/log/P25Reflector',
+      fileRoot: ref.fileRoot || 'P25Reflector',
+      debug: ref.debug,
+    });
+    return ini.replace('# /opt/P25Reflector/P25Reflector.ini', `# ${getReflectorConfigPath(ref)}`);
+  }
+  return generateNxdnReflectorIni(ref);
+}
+
+export function generatePrivateNxdnHostsLine(ref: ReflectorInstance): string {
+  const tg = String(ref.nxdnTg || '65000').replace(/[^0-9]/g, '').slice(0, 5) || '65000';
+  const port = Math.max(1, Math.min(65535, Math.round(Number(ref.port) || 41400)));
+  return `${tg}\t127.0.0.1\t${port}`;
+}
+
+export function generateReflectorSystemdUnit(
+  ref: ReflectorInstance,
+  binaryPathOverride?: string
+): string {
+  const binName = getReflectorBinaryName(ref.type);
+  const binPath = binaryPathOverride || `/usr/local/bin/${binName}`;
+  const cfgPath = getReflectorConfigPath(ref);
+  const safeDesc = sanitizeIniLine(`${binName} — ${ref.label} (nostar/DVReflectors)`, `${binName} (nostar/DVReflectors)`);
+  return `[Unit]
+Description=${safeDesc}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${binPath} ${cfgPath}
+ExecStop=/bin/kill -s QUIT $MAINPID
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+`;
+}
+
+export function createDefaultReflectorInstance(
+  type: ReflectorType,
+  overrides: Partial<ReflectorInstance> = {}
+): ReflectorInstance {
+  const bin = getReflectorBinaryName(type);
+  const baseSlug = overrides.slug
+    ? sanitizeReflectorSlug(overrides.slug, type)
+    : `${type.toLowerCase()}-primary`;
+  const isPrimary = baseSlug === `${type.toLowerCase()}-primary`;
+  if (type === 'YSF') {
+    return {
+      id: overrides.id || baseSlug,
+      slug: baseSlug,
+      type: 'YSF',
+      label: overrides.label || (isPrimary ? 'YSFReflector (Primary)' : `YSF ${baseSlug}`),
+      enableAtBoot: overrides.enableAtBoot ?? false,
+      daemon: overrides.daemon ?? false,
+      port: overrides.port ?? REFLECTOR_DEFAULT_PORTS.YSF,
+      ysfName: overrides.ysfName ?? 'US-DVSWITCH',
+      ysfDescription: overrides.ysfDescription ?? 'DVSwitch YSF',
+      blockListFile:
+        overrides.blockListFile ??
+        (isPrimary ? '/etc/YSFReflector/deny.db' : `/etc/YSFReflector/${baseSlug}-deny.db`),
+      blockListTime: overrides.blockListTime ?? 5,
+      displayLevel: overrides.displayLevel ?? 1,
+      fileLevel: overrides.fileLevel ?? 1,
+      filePath: overrides.filePath ?? `/var/log/${bin}`,
+      fileRoot: overrides.fileRoot ?? (isPrimary ? bin : `${bin}-${baseSlug}`),
+      debug: overrides.debug ?? false,
+    };
+  }
+  if (type === 'P25') {
+    return {
+      id: overrides.id || baseSlug,
+      slug: baseSlug,
+      type: 'P25',
+      label: overrides.label || (isPrimary ? 'P25Reflector (Primary)' : `P25 ${baseSlug}`),
+      enableAtBoot: overrides.enableAtBoot ?? false,
+      daemon: overrides.daemon ?? false,
+      port: overrides.port ?? REFLECTOR_DEFAULT_PORTS.P25,
+      localHostNumber: overrides.localHostNumber ?? '10100',
+      idLookupName: overrides.idLookupName ?? '/var/lib/mmdvm/DMRIds.dat',
+      idLookupTime: overrides.idLookupTime ?? 24,
+      displayLevel: overrides.displayLevel ?? 0,
+      fileLevel: overrides.fileLevel ?? 1,
+      filePath: overrides.filePath ?? `/var/log/${bin}`,
+      fileRoot: overrides.fileRoot ?? (isPrimary ? bin : `${bin}-${baseSlug}`),
+      debug: overrides.debug ?? false,
+    };
+  }
+  return {
+    id: overrides.id || baseSlug,
+    slug: baseSlug,
+    type: 'NXDN',
+    label: overrides.label || (isPrimary ? 'NXDNReflector (Primary)' : `NXDN ${baseSlug}`),
+    enableAtBoot: overrides.enableAtBoot ?? false,
+    daemon: overrides.daemon ?? false,
+    port: overrides.port ?? REFLECTOR_DEFAULT_PORTS.NXDN,
+    nxdnTg: overrides.nxdnTg ?? '65000',
+    idLookupName: overrides.idLookupName ?? '/var/lib/mmdvm/NXDN.csv',
+    idLookupTime: overrides.idLookupTime ?? 24,
+    displayLevel: overrides.displayLevel ?? 0,
+    fileLevel: overrides.fileLevel ?? 1,
+    filePath: overrides.filePath ?? `/var/log/${bin}`,
+    fileRoot: overrides.fileRoot ?? (isPrimary ? bin : `${bin}-${baseSlug}`),
+    debug: overrides.debug ?? false,
+  };
 }
 
 export function buildAllmon3Url(
