@@ -2032,7 +2032,7 @@ export function registerSimpleUsbTuneRoutes(
     if (param === 'rxmixerset') {
       const v = parseIntClamped(body.value, 500, 0, 999);
       patch.rxmixerset = v;
-      directCliCandidates = [`susb tune rx ${v}`, `susb tune rxvoice ${v}`];
+      directCliCandidates = [`susb tune rxvoice ${v}`, `susb tune rx ${v}`];
     } else if (param === 'txmixaset') {
       const v = parseIntClamped(body.value, 500, 0, 999);
       patch.txmixaset = v;
@@ -2136,31 +2136,33 @@ export function registerSimpleUsbTuneRoutes(
 
     if (param === 'rxmixerset' && typeof patch.rxmixerset === 'number') {
       const v = patch.rxmixerset;
-      // If live RX meter PTY is currently open in Option 2, write new RX level directly into its prompt!
-      if (rxStreamMode === 'menu-pty' && rxStreamProc && rxStreamInOption2) {
-        try {
-          rxStreamProc.stdin?.write(`${v}\n`);
-          await new Promise((resolve) => setTimeout(resolve, 200));
-          const checkRx = await runAsteriskRx('susb tune rx', 2500);
-          if (parseRxTuneLevelValue(checkRx.output) === v) {
-            cliAttempt = { applied: true, output: `simpleusb-tune-menu(2): set rxmixerset=${v}` };
-          }
-        } catch {
-          // Fall through
-        }
-      }
-      if (!cliAttempt.applied) {
-        const direct = await tryAsteriskCommands(directCliCandidates);
-        const directHwErr = extractSimpleUsbHardwareError(direct.output);
-        if (directHwErr) {
-          cliAttempt = { applied: false, output: direct.output, hardwareError: directHwErr };
+      // 1) Execute `asterisk -rx "susb tune rxvoice <new_value>"` first (falling back to `susb tune rx <v>` if unsupported)
+      const direct = await tryAsteriskCommands(directCliCandidates);
+      const directHwErr = extractSimpleUsbHardwareError(direct.output);
+      if (directHwErr) {
+        cliAttempt = { applied: false, output: direct.output, hardwareError: directHwErr };
+      } else {
+        const checkRx = await runAsteriskRx('susb tune rx', 2500);
+        const directParsed = parseRxTuneLevelValue(direct.output);
+        const verifyParsed = parseRxTuneLevelValue(checkRx.output);
+        if (direct.applied && (verifyParsed === null || verifyParsed === v || directParsed === v)) {
+          cliAttempt = direct;
         } else {
-          const checkRx = await runAsteriskRx('susb tune rx', 2500);
-          const directParsed = parseRxTuneLevelValue(direct.output);
-          const verifyParsed = parseRxTuneLevelValue(checkRx.output);
-          if (direct.applied && (verifyParsed === v || directParsed === v)) {
-            cliAttempt = direct;
-          } else {
+          // 2) Fallback: if live RX meter PTY is currently open in Option 2, write value into its prompt
+          if (rxStreamMode === 'menu-pty' && rxStreamProc && rxStreamInOption2) {
+            try {
+              rxStreamProc.stdin?.write(`${v}\n`);
+              await new Promise((resolve) => setTimeout(resolve, 200));
+              const ptyCheck = await runAsteriskRx('susb tune rx', 2500);
+              if (parseRxTuneLevelValue(ptyCheck.output) === v) {
+                cliAttempt = { applied: true, output: `simpleusb-tune-menu(2): set rxmixerset=${v}` };
+              }
+            } catch {
+              // Fall through to menu steps
+            }
+          }
+          // 3) Final fallback: atomic simpleusb-tune-menu Option 2
+          if (!cliAttempt.applied) {
             const menuRes = await runSimpleUsbMenuSteps(device, [
               { expect: /selection now/i, send: '2\n', timeoutMs: 4000 },
               { expect: /enter new value|0-999/i, send: `${v}\n`, timeoutMs: 4000 },

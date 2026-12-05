@@ -330,9 +330,9 @@ export function SimpleUsbTunePanel({
       }
       if (data.settings) {
         setLiveSettings(data.settings);
-        setRxSlider(data.settings.rxmixerset);
-        setTxASlider(data.settings.txmixaset);
-        setTxBSlider(data.settings.txmixbset);
+        if (param === 'rxmixerset') setRxSlider(data.settings.rxmixerset);
+        if (param === 'txmixaset') setTxASlider(data.settings.txmixaset);
+        if (param === 'txmixbset') setTxBSlider(data.settings.txmixbset);
         onSyncSettings({ [param]: data.settings[param] } as Partial<SimpleUsbNodeSettings>);
       }
       setFeedback({ ok: true, text: data.message });
@@ -406,7 +406,10 @@ export function SimpleUsbTunePanel({
     delta: number
   ) => {
     const nextVal = Math.max(0, Math.min(999, currentVal + delta));
-    if (param === 'rxmixerset') setRxSlider(nextVal);
+    if (param === 'rxmixerset') {
+      setRxSlider(nextVal);
+      return;
+    }
     if (param === 'txmixaset') setTxASlider(nextVal);
     if (param === 'txmixbset') setTxBSlider(nextVal);
     void applyParam(param, nextVal);
@@ -674,78 +677,98 @@ export function SimpleUsbTunePanel({
                       setVal: setTxBSlider,
                     },
                   ] as const
-                ).map((slider) => (
-                  <div key={slider.key} className="space-y-1.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <span className="text-xs font-medium text-[#EEF2F6]">{slider.label}</span>
-                        <span className="ml-2 text-[11px] text-[#64748B]">{slider.hint}</span>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          disabled={busyParam === slider.key}
-                          onClick={() => nudgeLevel(slider.key, slider.val, -10)}
-                          className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
-                        >
-                          -10
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busyParam === slider.key}
-                          onClick={() => nudgeLevel(slider.key, slider.val, -1)}
-                          className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
-                        >
-                          -1
-                        </button>
-                        <input
-                          type="number"
-                          min={0}
-                          max={999}
-                          value={slider.val}
-                          onChange={(e) =>
-                            slider.setVal(Math.max(0, Math.min(999, Number(e.target.value) || 0)))
-                          }
-                          onBlur={() => void applyParam(slider.key, slider.val)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              void applyParam(slider.key, slider.val);
+                ).map((slider) => {
+                  const isRx = slider.key === 'rxmixerset';
+                  const rxDirty = isRx && rxSlider !== liveSettings.rxmixerset;
+                  return (
+                    <div key={slider.key} className="space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="text-xs font-medium text-[#EEF2F6]">{slider.label}</span>
+                          <span className="ml-2 text-[11px] text-[#64748B]">{slider.hint}</span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busyParam === slider.key}
+                            onClick={() => nudgeLevel(slider.key, slider.val, -10)}
+                            className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                          >
+                            -10
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyParam === slider.key}
+                            onClick={() => nudgeLevel(slider.key, slider.val, -1)}
+                            className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                          >
+                            -1
+                          </button>
+                          <input
+                            type="number"
+                            min={0}
+                            max={999}
+                            value={slider.val}
+                            onChange={(e) =>
+                              slider.setVal(Math.max(0, Math.min(999, Number(e.target.value) || 0)))
                             }
-                          }}
-                          className="w-16 rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 text-right font-mono text-xs text-[#38BDF8] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          disabled={busyParam === slider.key}
-                          onClick={() => nudgeLevel(slider.key, slider.val, 1)}
-                          className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
-                        >
-                          +1
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busyParam === slider.key}
-                          onClick={() => nudgeLevel(slider.key, slider.val, 10)}
-                          className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
-                        >
-                          +10
-                        </button>
+                            onBlur={isRx ? undefined : () => void applyParam(slider.key, slider.val)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void applyParam(slider.key, slider.val);
+                              }
+                            }}
+                            className="w-16 rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 text-right font-mono text-xs text-[#38BDF8] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={busyParam === slider.key}
+                            onClick={() => nudgeLevel(slider.key, slider.val, 1)}
+                            className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                          >
+                            +1
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyParam === slider.key}
+                            onClick={() => nudgeLevel(slider.key, slider.val, 10)}
+                            className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                          >
+                            +10
+                          </button>
+                          {isRx && (rxDirty || busyParam === 'rxmixerset') && (
+                            <button
+                              type="button"
+                              disabled={busyParam === 'rxmixerset'}
+                              onClick={() => void applyParam('rxmixerset', rxSlider)}
+                              title={`Run: asterisk -rx "susb tune rxvoice ${rxSlider}"`}
+                              className="inline-flex items-center gap-1 rounded border border-[#38BDF8]/60 bg-[#0C2538] px-2 py-0.5 text-[11px] font-medium text-[#7DD3FC] hover:bg-[#10324B] cursor-pointer disabled:opacity-60"
+                            >
+                              {busyParam === 'rxmixerset' ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Save className="h-3 w-3" />
+                              )}
+                              <span>{busyParam === 'rxmixerset' ? 'Saving...' : 'Save'}</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={999}
+                        value={slider.val}
+                        onChange={(e) => slider.setVal(Number(e.target.value))}
+                        onMouseUp={isRx ? undefined : () => void applyParam(slider.key, slider.val)}
+                        onTouchEnd={isRx ? undefined : () => void applyParam(slider.key, slider.val)}
+                        onKeyUp={isRx ? undefined : () => void applyParam(slider.key, slider.val)}
+                        className="w-full accent-[#38BDF8] cursor-pointer"
+                      />
                     </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={999}
-                      value={slider.val}
-                      onChange={(e) => slider.setVal(Number(e.target.value))}
-                      onMouseUp={() => void applyParam(slider.key, slider.val)}
-                      onTouchEnd={() => void applyParam(slider.key, slider.val)}
-                      onKeyUp={() => void applyParam(slider.key, slider.val)}
-                      className="w-full accent-[#38BDF8] cursor-pointer"
-                    />
-                  </div>
-                ))}
+                  );
+                })}
               </div>
 
               {/* 4. Live TX & Loopback Tests (Options E, F, T) */}
