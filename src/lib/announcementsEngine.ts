@@ -1849,6 +1849,7 @@ export function registerAnnouncementAndUserRoutes(
     normalizationTarget: NormalizationTarget;
     courtesyTone: CourtesyToneType;
     customToneFilename?: string;
+    lengthScale?: number;
   }): Promise<{
     wavPath: string;
     ulawPath: string;
@@ -1857,6 +1858,11 @@ export function registerAnnouncementAndUserRoutes(
     sha256: string;
     engineUsed: string;
   }> => {
+    const rawScale =
+      typeof opts.lengthScale === 'number' && Number.isFinite(opts.lengthScale)
+        ? opts.lengthScale
+        : 1.0;
+    const safeLengthScale = Math.round(Math.max(0.5, Math.min(2.0, rawScale)) * 100) / 100;
     const isLive = deps.isLiveMode();
     const piper = await detectPiperRuntime();
     const installed = scanInstalledPiperVoices();
@@ -1885,6 +1891,7 @@ export function registerAnnouncementAndUserRoutes(
       if (fs.existsSync(espeakDataDir)) {
         piperArgs.push('--espeak_data', espeakDataDir);
       }
+      piperArgs.push('--length_scale', safeLengthScale.toFixed(2));
       piperArgs.push('--output_file', rawSpeechWav);
 
       const ldPath = [piperDir, '/opt/piper', process.env.LD_LIBRARY_PATH]
@@ -1924,7 +1931,8 @@ export function registerAnnouncementAndUserRoutes(
         const annDir = getAnnouncementsDir();
         ensureDir(annDir);
         rawSpeechWav = path.join(annDir, `.tmp_espeak_${opts.outputBaseName}_${Date.now()}.wav`);
-        await execFileAsync(espeakBin, ['-s', '155', '-w', rawSpeechWav, opts.text], {
+        const espeakWpm = Math.max(80, Math.min(320, Math.round(155 / safeLengthScale)));
+        await execFileAsync(espeakBin, ['-s', String(espeakWpm), '-w', rawSpeechWav, opts.text], {
           timeout: 30_000,
         });
         if (!fs.existsSync(rawSpeechWav) || fs.statSync(rawSpeechWav).size <= 44) {
@@ -3554,6 +3562,8 @@ export function registerAnnouncementAndUserRoutes(
       filename?: unknown;
       title?: unknown;
       voiceModel?: unknown;
+      lengthScale?: unknown;
+      length_scale?: unknown;
       normalized?: unknown;
       normalizationTarget?: unknown;
       courtesyTone?: unknown;
@@ -3578,6 +3588,17 @@ export function registerAnnouncementAndUserRoutes(
       typeof body?.voiceModel === 'string' && SAFE_MODEL_NAME_RE.test(body.voiceModel.trim())
         ? body.voiceModel.trim()
         : installedVoices[0]?.modelName || 'en_US-lessac-medium';
+
+    const rawLengthScaleInput = body?.lengthScale ?? body?.length_scale;
+    const parsedLengthScale =
+      rawLengthScaleInput === undefined || rawLengthScaleInput === null || rawLengthScaleInput === ''
+        ? 1.0
+        : Number(rawLengthScaleInput);
+    if (!Number.isFinite(parsedLengthScale) || parsedLengthScale < 0.5 || parsedLengthScale > 2.0) {
+      res.status(400).json({ error: 'length_scale must be a number between 0.50 and 2.00.' });
+      return;
+    }
+    const lengthScale = Math.round(parsedLengthScale * 100) / 100;
 
     const normalized = body?.normalized !== false;
     const normalizationTarget: NormalizationTarget =
@@ -3605,6 +3626,7 @@ export function registerAnnouncementAndUserRoutes(
         normalizationTarget,
         courtesyTone,
         customToneFilename,
+        lengthScale,
       });
 
       const nowIso = new Date().toISOString();
@@ -3616,6 +3638,7 @@ export function registerAnnouncementAndUserRoutes(
         sourceType: 'tts',
         text,
         voiceModel,
+        lengthScale,
         durationSec: processed.durationSec,
         sizeBytes: processed.sizeBytes,
         createdAt: existingIdx !== -1 ? store.announcements[existingIdx].createdAt : nowIso,

@@ -284,6 +284,7 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
   const [outputFilename, setOutputFilename] = useState('');
   const [outputTitle, setOutputTitle] = useState('');
   const [selectedVoice, setSelectedVoice] = useState('');
+  const [lengthScale, setLengthScale] = useState<number>(1.0);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [normalizeEnabled, setNormalizeEnabled] = useState(true);
@@ -592,6 +593,7 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
             filename: outputFilename.trim() || undefined,
             title: outputTitle.trim() || undefined,
             voiceModel: selectedVoice || undefined,
+            lengthScale,
             normalized: normalizeEnabled,
             normalizationTarget: normTarget,
             courtesyTone,
@@ -1640,6 +1642,78 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                       )}
                     </select>
                   </div>
+
+                  {/* Piper TTS length_scale (Speech Pace) */}
+                  <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] p-3.5 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <label
+                          htmlFor="piper-length-scale-input"
+                          className="block text-xs font-medium text-[#CBD5E1]"
+                        >
+                          Speaking Pace (<code className="font-mono text-[#38BDF8]">length_scale</code>)
+                        </label>
+                        <p className="text-[11px] text-[#64748B] mt-0.5">
+                          Lower values speak faster (&lt; 1.00); higher values speak slower (&gt; 1.00).
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          id="piper-length-scale-input"
+                          type="number"
+                          min={0.5}
+                          max={2.0}
+                          step={0.05}
+                          value={lengthScale}
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
+                            if (Number.isFinite(v)) {
+                              setLengthScale(Math.round(Math.max(0.5, Math.min(2.0, v)) * 100) / 100);
+                            }
+                          }}
+                          className="w-20 rounded-md border border-[#222B38] bg-[#11161D] px-2 py-1 text-right font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                        />
+                        <span className="font-mono text-[11px] text-[#94A3B8]">×</span>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={2.0}
+                      step={0.05}
+                      value={lengthScale}
+                      onChange={(e) =>
+                        setLengthScale(Math.round(Number(e.target.value) * 100) / 100)
+                      }
+                      aria-label="Piper TTS length_scale"
+                      className="w-full accent-[#38BDF8] cursor-pointer"
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px] font-mono text-[#64748B]">
+                      <span>0.50 (Fast)</span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {[
+                          { val: 0.8, label: '0.80 Faster' },
+                          { val: 1.0, label: '1.00 Default' },
+                          { val: 1.15, label: '1.15 Slower' },
+                          { val: 1.3, label: '1.30 Deliberate' },
+                        ].map((preset) => (
+                          <button
+                            key={preset.val}
+                            type="button"
+                            onClick={() => setLengthScale(preset.val)}
+                            className={`rounded border px-2 py-0.5 text-[10px] font-mono transition-colors cursor-pointer ${
+                              Math.abs(lengthScale - preset.val) < 0.001
+                                ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                                : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:border-[#334155] hover:text-[#CBD5E1]'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
+                      <span>2.00 (Slow)</span>
+                    </div>
+                  </div>
                 </>
               ) : (
                 <div>
@@ -2028,6 +2102,9 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                             <div className="font-mono text-[11px] text-[#64748B]">
                               {item.filename}.&#123;wav,ulaw&#125; · {formatBytes(item.sizeBytes)}
                               {item.voiceModel ? ` · ${item.voiceModel}` : ' · upload'}
+                              {typeof item.lengthScale === 'number' && item.lengthScale !== 1
+                                ? ` · length_scale=${item.lengthScale.toFixed(2)}`
+                                : ''}
                             </div>
                           </td>
                           <td className="px-4 py-3 font-mono text-[#CBD5E1] tabular-nums">

@@ -1110,6 +1110,8 @@ export interface AnnouncementAudioItem {
   sourceType: 'tts' | 'upload';
   text?: string;
   voiceModel?: string;
+  /** Piper TTS --length_scale phoneme duration multiplier (0.50 = faster, 1.00 = default, 2.00 = slower) */
+  lengthScale?: number;
   durationSec: number;
   sizeBytes: number;
   createdAt: string;
