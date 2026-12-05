@@ -496,11 +496,26 @@ export interface AllStarNodeConfig {
 
 export type AslScheduleConnectMode = 'connect' | 'permanent-connect' | 'monitor' | 'permanent-monitor';
 export type AslScheduleAfterAction = 'enable_lat' | 'disconnect' | 'none';
+export type AslConnectionActionType =
+  | 'connect'
+  | 'permanent-connect'
+  | 'monitor'
+  | 'permanent-monitor'
+  | 'disconnect'
+  | 'permanent-disconnect'
+  | 'disconnect-all'
+  | 'lat-enable'
+  | 'lat-disable';
 
 export interface AslScheduledConnection {
   id: string;
   label?: string;
   enabled: boolean;
+  /** 'local' (or omitted) = local server crontab; otherwise paired remote siteId synced via Satellite manifest */
+  siteId?: string;
+  siteName?: string;
+  /** True on a Satellite server for schedules mirrored from the Primary Console */
+  pushedFromPrimary?: boolean;
   localNode: string;
   targetNode: string;
   connectMode: AslScheduleConnectMode;
@@ -526,11 +541,46 @@ export interface AslConnectedPeer {
   rawLine?: string;
 }
 
+export interface SatelliteAslNodeStatusReport {
+  nodeNumber: string;
+  label?: string;
+  connectedNodes: AslConnectedPeer[];
+  queryError?: string;
+  polledAt: string;
+}
+
+export interface PendingRemoteAslCommand {
+  id: string;
+  siteId: string;
+  localNode: string;
+  targetNode?: string;
+  action: AslConnectionActionType;
+  createdAt: string;
+  requestedBy: string;
+}
+
+export interface AslSyncSiteSummary {
+  siteId: string;
+  siteName: string;
+  online: boolean;
+  lastSeen: string | null;
+  pollIntervalSec?: number;
+  nodeCount: number;
+  pendingAslCommandsCount: number;
+}
+
 export interface AslNodeConnectionStatus {
   nodeNumber: string;
   label: string;
   isPrivate: boolean;
   rxChannel: AslRxChannelType;
+  siteId?: string;
+  siteName?: string;
+  isRemoteSite?: boolean;
+  siteOnline?: boolean;
+  siteLastSeen?: string | null;
+  reportedAt?: string | null;
+  pendingCommandsCount?: number;
   bridgeId?: string;
   bridgeName?: string;
   bridgeSlug?: string;
@@ -545,6 +595,10 @@ export interface AslConnectionsResponse {
   available: boolean;
   polledAt: string;
   nodes: AslNodeConnectionStatus[];
+  syncMode?: 'primary' | 'satellite';
+  remoteSites?: AslSyncSiteSummary[];
+  satellitePrimaryName?: string | null;
+  satelliteConnectionStatus?: 'connected' | 'disconnected' | 'error';
   message?: string;
   error?: string;
 }

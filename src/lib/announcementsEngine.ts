@@ -20,13 +20,18 @@ import type {
   AnnouncementSchedule,
   AnnouncementStateResponse,
   AnnouncementSyncConfig,
+  AslConnectedPeer,
+  AslConnectionActionType,
+  AslScheduledConnection,
   CompositeNodeTarget,
   CourtesyToneType,
   DiscoveredAslNode,
   NormalizationTarget,
+  PendingRemoteAslCommand,
   PiperCatalogVoice,
   PiperInstalledVoice,
   RemoteSiteRegistration,
+  SatelliteAslNodeStatusReport,
   SatelliteSyncConfig,
   SyncActivityLogEntry,
 } from '../types/dvswitch.ts';
@@ -70,6 +75,7 @@ interface PersistedAnnouncementStore {
   customTones: string[];
   sync: AnnouncementSyncConfig;
   pendingCommands: PendingRemoteCommand[];
+  pendingAslCommands: PendingRemoteAslCommand[];
   mockInstalledVoices?: PiperInstalledVoice[];
 }
 
@@ -78,6 +84,7 @@ export interface AnnouncementEngineDeps {
   usersFile: string;
   isLiveMode: () => boolean;
   getLocalAllStarConfig: () => AllStarConfig;
+  getLocalBridgeAslNodes?: () => Array<{ nodeNumber: string; label?: string }>;
   getHostLocalIp: () => string;
   getWebGuiPort: () => number;
   getTlsInfo?: () => { enabled: boolean; active: boolean; httpsPort: number };
@@ -85,7 +92,40 @@ export interface AnnouncementEngineDeps {
   revokeUserSessions: (username: string) => void;
   appendConsoleLog: (unit: string, level: 'INFO' | 'WARN' | 'ERROR', message: string) => void;
   onStoreChanged?: (reason: string) => void;
+  collectLocalAslStatus?: (nodeNumbers: string[]) => Promise<SatelliteAslNodeStatusReport[]>;
+  executeLocalAslAction?: (
+    localNode: string,
+    action: AslConnectionActionType,
+    targetNode?: string
+  ) => Promise<{ ok: boolean; command?: string; output?: string; error?: string }>;
+  getAslSchedulesForSite?: (siteId: string) => AslScheduledConnection[];
+  applySyncedAslSchedules?: (
+    siteId: string,
+    siteName: string,
+    schedules: AslScheduledConnection[]
+  ) => Promise<{ changed: boolean; count: number }>;
 }
+
+const ALLOWED_ASL_ACTIONS = new Set<AslConnectionActionType>([
+  'connect',
+  'permanent-connect',
+  'monitor',
+  'permanent-monitor',
+  'disconnect',
+  'permanent-disconnect',
+  'disconnect-all',
+  'lat-enable',
+  'lat-disable',
+]);
+
+const ASL_ACTIONS_REQUIRING_TARGET = new Set<AslConnectionActionType>([
+  'connect',
+  'permanent-connect',
+  'monitor',
+  'permanent-monitor',
+  'disconnect',
+  'permanent-disconnect',
+]);
 
 const SAFE_FILENAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const SAFE_MODEL_NAME_RE = /^[a-zA-Z0-9._-]{3,96}$/;
@@ -646,7 +686,8 @@ export function parseRptConfDiscoveredNodes(
 
 function discoverLocalAsteriskRptNodes(
   allstar: AllStarConfig,
-  isLive: boolean
+  isLive: boolean,
+  bridgeNodes?: Array<{ nodeNumber: string; label?: string }>
 ): DiscoveredAslNode[] {
   const byNode = new Map<string, DiscoveredAslNode>();
 
@@ -691,10 +732,10 @@ function discoverLocalAsteriskRptNodes(
     }
   }
 
-  // 3. Merge configured local ASL nodes from DVSwitch Console state
+  // 3. Merge configured local ASL nodes from DVSwitch Console state (including legacy single nodeNumber)
   const configuredNodes = Array.isArray(allstar.nodes) ? allstar.nodes : [];
   for (const cfg of configuredNodes) {
-    const clean = (cfg.nodeNumber ?? '').replace(/\D/g, '').trim();
+    const clean = String(cfg.nodeNumber ?? '').replace(/\D/g, '').trim();
     if (!SAFE_NODE_RE.test(clean)) continue;
     const existing = byNode.get(clean);
     const derivedSlug =
@@ -714,6 +755,41 @@ function discoverLocalAsteriskRptNodes(
     });
   }
 
+  if (configuredNodes.length === 0 && allstar.nodeNumber) {
+    const legacyClean = String(allstar.nodeNumber).replace(/\D/g, '').trim();
+    if (SAFE_NODE_RE.test(legacyClean) && !byNode.has(legacyClean)) {
+      byNode.set(legacyClean, {
+        node: legacyClean,
+        slug: `node_${legacyClean}`,
+        label: `Node ${legacyClean}`,
+        sourceFile: `/etc/asterisk/rpt.d/dvswitch-asl-${legacyClean}.conf`,
+      });
+    }
+  }
+
+  // 4. Include local Analog_Bridge USRP ASL nodes if present
+  if (Array.isArray(bridgeNodes)) {
+    for (const bn of bridgeNodes) {
+      const clean = String(bn?.nodeNumber ?? '').replace(/\D/g, '').trim();
+      if (!SAFE_NODE_RE.test(clean)) continue;
+      if (!byNode.has(clean)) {
+        const derivedSlug = bn.label
+          ? bn.label
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '_')
+              .replace(/^_|_$/g, '')
+              .slice(0, 28)
+          : `node_${clean}`;
+        byNode.set(clean, {
+          node: clean,
+          slug: derivedSlug || `node_${clean}`,
+          label: bn.label?.trim() || `Node ${clean}`,
+        });
+      }
+    }
+  }
+
+  void isLive;
   return Array.from(byNode.values()).sort((a, b) => Number(a.node) - Number(b.node));
 }
 
@@ -915,9 +991,46 @@ export function registerAnnouncementAndUserRoutes(
   isVoiceInOfficialCatalog: (modelName: string) => boolean;
   installPiperEngine: (pushLog?: (line: string) => void) => Promise<{ ok: boolean; steps: string[]; error?: string }>;
   installOfficialVoice: (modelName: string, pushLog?: (line: string) => void) => Promise<{ ok: boolean; error?: string }>;
+  getSyncOverviewForAsl: () => {
+    mode: 'primary' | 'satellite';
+    satelliteConnectionStatus: 'connected' | 'disconnected' | 'error';
+    satelliteAssignedSiteName: string | null;
+    sites: Array<{
+      siteId: string;
+      siteName: string;
+      online: boolean;
+      lastSeen: string | null;
+      pollIntervalSec?: number;
+      discoveredNodes: DiscoveredAslNode[];
+      manualNodes: DiscoveredAslNode[];
+      aslStatus: SatelliteAslNodeStatusReport[];
+      reportedAt: string | null;
+      pendingAslCommandsCount: number;
+    }>;
+  };
+  queueRemoteAslCommand: (opts: {
+    siteId: string;
+    localNode: string;
+    targetNode?: string;
+    action: AslConnectionActionType;
+    requestedBy: string;
+  }) =>
+    | {
+        ok: true;
+        command: PendingRemoteAslCommand;
+        siteName: string;
+        siteOnline: boolean;
+        pollIntervalSec?: number;
+      }
+    | { ok: false; status: number; error: string };
+  markSitePendingAslSync: (siteId: string) => void;
 } {
   const dataDir = path.join(deps.rootDir, 'data');
   const storePath = path.join(dataDir, 'announcements-state.json');
+  const remoteAslStatusBySite = new Map<
+    string,
+    { reportedAt: string; nodes: SatelliteAslNodeStatusReport[] }
+  >();
 
   const getAnnouncementsDir = (): string => {
     if (deps.isLiveMode()) {
@@ -1025,6 +1138,7 @@ export function registerAnnouncementAndUserRoutes(
         activityLog: [],
       },
       pendingCommands: [],
+      pendingAslCommands: [],
       mockInstalledVoices: undefined,
     };
   };
@@ -1055,6 +1169,7 @@ export function registerAnnouncementAndUserRoutes(
           schedules: Array.isArray(parsed.schedules) ? parsed.schedules : [],
           customTones: Array.isArray(parsed.customTones) ? parsed.customTones : [],
           pendingCommands: Array.isArray(parsed.pendingCommands) ? parsed.pendingCommands : [],
+          pendingAslCommands: Array.isArray(parsed.pendingAslCommands) ? parsed.pendingAslCommands : [],
         };
         maybeUpgradeLegacyPrimaryPublicUrl(loaded.sync);
         return loaded;
@@ -1093,12 +1208,93 @@ export function registerAnnouncementAndUserRoutes(
   // Composite Multi-Site Node Catalog & Permission Filtering
   // ==========================================================================
 
+  const normalizeNodeEntry = (
+    raw: unknown,
+    isManual: boolean
+  ): DiscoveredAslNode | null => {
+    if (typeof raw === 'string' || typeof raw === 'number') {
+      const clean = String(raw).replace(/\D/g, '').trim();
+      if (!SAFE_NODE_RE.test(clean)) return null;
+      return { node: clean, slug: `node_${clean}`, label: `Node ${clean}`, manual: isManual || undefined };
+    }
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, unknown>;
+    const rawNum = obj.node ?? obj.nodeNumber;
+    const clean = String(rawNum ?? '').replace(/\D/g, '').trim();
+    if (!SAFE_NODE_RE.test(clean)) return null;
+    const slug =
+      typeof obj.slug === 'string' && obj.slug.trim()
+        ? obj.slug.trim()
+        : `node_${clean}`;
+    const label =
+      typeof obj.label === 'string' && obj.label.trim()
+        ? obj.label.trim()
+        : undefined;
+    const sourceFile =
+      typeof obj.sourceFile === 'string' && obj.sourceFile.trim()
+        ? obj.sourceFile.trim()
+        : undefined;
+    return {
+      node: clean,
+      slug,
+      label,
+      sourceFile,
+      manual: isManual || Boolean(obj.manual) || undefined,
+    };
+  };
+
+  const refreshSiteOnlineStatus = (
+    site: RemoteSiteRegistration,
+    isLive: boolean,
+    nowMs: number
+  ): boolean => {
+    // Refresh online status using Satellite's reported pollIntervalSec (at least 2.5x interval + 15s, min 90s)
+    const lastSeenMs = site.lastSeen ? Date.parse(site.lastSeen) : 0;
+    const reportedPollSec =
+      typeof site.pollIntervalSec === 'number' && Number.isFinite(site.pollIntervalSec)
+        ? Math.max(5, Math.min(300, site.pollIntervalSec))
+        : 120;
+    const onlineGraceMs = Math.max(90_000, Math.round((reportedPollSec * 2.5 + 15) * 1000));
+    const isOnline = isLive
+      ? Boolean(lastSeenMs && nowMs - lastSeenMs < onlineGraceMs)
+      : Boolean(site.online);
+    site.online = isOnline;
+    if (!isOnline) site.syncState = 'offline';
+    return isOnline;
+  };
+
+  const mergeNormalizedSiteNodes = (site: RemoteSiteRegistration): DiscoveredAslNode[] => {
+    const mergedByNode = new Map<string, DiscoveredAslNode>();
+    for (const raw of Array.isArray(site.discoveredNodes) ? site.discoveredNodes : []) {
+      const normalized = normalizeNodeEntry(raw, false);
+      if (normalized) mergedByNode.set(normalized.node, normalized);
+    }
+    for (const raw of Array.isArray(site.manualNodes) ? site.manualNodes : []) {
+      const normalized = normalizeNodeEntry(raw, true);
+      if (normalized) {
+        const prev = mergedByNode.get(normalized.node);
+        mergedByNode.set(normalized.node, {
+          ...prev,
+          ...normalized,
+          slug: normalized.slug || prev?.slug || `node_${normalized.node}`,
+          label: normalized.label || prev?.label,
+          manual: true,
+        });
+      }
+    }
+    return Array.from(mergedByNode.values()).sort((a, b) => Number(a.node) - Number(b.node));
+  };
+
   const buildAllCompositeNodes = (): {
     nodes: CompositeNodeTarget[];
     localDiscovered: DiscoveredAslNode[];
   } => {
     const isLive = deps.isLiveMode();
-    const localDiscovered = discoverLocalAsteriskRptNodes(deps.getLocalAllStarConfig(), isLive);
+    const localDiscovered = discoverLocalAsteriskRptNodes(
+      deps.getLocalAllStarConfig(),
+      isLive,
+      deps.getLocalBridgeAslNodes?.()
+    );
     const nodes: CompositeNodeTarget[] = [];
 
     for (const loc of localDiscovered) {
@@ -1118,38 +1314,8 @@ export function registerAnnouncementAndUserRoutes(
 
     const nowMs = Date.now();
     for (const site of store.sync.sites) {
-      // Refresh online status using Satellite's reported pollIntervalSec (at least 2.5x interval + 15s, min 90s)
-      const lastSeenMs = site.lastSeen ? Date.parse(site.lastSeen) : 0;
-      const reportedPollSec =
-        typeof site.pollIntervalSec === 'number' && Number.isFinite(site.pollIntervalSec)
-          ? Math.max(5, Math.min(300, site.pollIntervalSec))
-          : 120;
-      const onlineGraceMs = Math.max(90_000, Math.round((reportedPollSec * 2.5 + 15) * 1000));
-      const isOnline = isLive
-        ? Boolean(lastSeenMs && nowMs - lastSeenMs < onlineGraceMs)
-        : site.online;
-      site.online = isOnline;
-      if (!isOnline) site.syncState = 'offline';
-
-      const mergedByNode = new Map<string, DiscoveredAslNode>();
-      for (const n of site.discoveredNodes ?? []) {
-        if (SAFE_NODE_RE.test(n.node)) mergedByNode.set(n.node, n);
-      }
-      for (const n of site.manualNodes ?? []) {
-        if (SAFE_NODE_RE.test(n.node)) {
-          const prev = mergedByNode.get(n.node);
-          mergedByNode.set(n.node, {
-            ...prev,
-            ...n,
-            slug: n.slug || prev?.slug || `node_${n.node}`,
-            manual: true,
-          });
-        }
-      }
-
-      const sortedSiteNodes = Array.from(mergedByNode.values()).sort(
-        (a, b) => Number(a.node) - Number(b.node)
-      );
+      const isOnline = refreshSiteOnlineStatus(site, isLive, nowMs);
+      const sortedSiteNodes = mergeNormalizedSiteNodes(site);
       for (const sn of sortedSiteNodes) {
         nodes.push({
           key: `${site.siteId}:${sn.node}`,
@@ -2608,13 +2774,40 @@ export function registerAnnouncementAndUserRoutes(
     try {
       const baseUrl = urlCheck.url.toString().replace(/\/+$/, '');
       const allowSelfSignedTls = sat.allowSelfSignedTls !== false;
-      const localNodes = discoverLocalAsteriskRptNodes(deps.getLocalAllStarConfig(), deps.isLiveMode());
-      const nodesToReport =
-        sat.selectedLocalNodes.length > 0
-          ? localNodes.filter((n) => sat.selectedLocalNodes.includes(n.node))
-          : localNodes;
+      const localNodes = discoverLocalAsteriskRptNodes(
+        deps.getLocalAllStarConfig(),
+        deps.isLiveMode(),
+        deps.getLocalBridgeAslNodes?.()
+      );
+      let nodesToReport: DiscoveredAslNode[];
+      if (sat.selectedLocalNodes.length > 0) {
+        const localByNum = new Map(localNodes.map((n) => [n.node, n]));
+        nodesToReport = [];
+        for (const rawSel of sat.selectedLocalNodes) {
+          const cleanSel = String(rawSel).replace(/\D/g, '').trim();
+          if (!SAFE_NODE_RE.test(cleanSel)) continue;
+          nodesToReport.push(
+            localByNum.get(cleanSel) ?? {
+              node: cleanSel,
+              slug: `node_${cleanSel}`,
+              label: `Node ${cleanSel}`,
+            }
+          );
+        }
+      } else {
+        nodesToReport = localNodes;
+      }
 
-      // 1. Send Heartbeat with discovered /etc/asterisk/rpt.d/*.conf nodes + configured pollIntervalSec
+      // 1. Collect live local ASL link status (rpt lstats) and send Heartbeat
+      let aslStatus: SatelliteAslNodeStatusReport[] | undefined;
+      if (deps.collectLocalAslStatus) {
+        try {
+          aslStatus = await deps.collectLocalAslStatus(nodesToReport.map((n) => n.node));
+        } catch {
+          aslStatus = undefined;
+        }
+      }
+
       const hbRes = await satelliteHttpRequest(`${baseUrl}/api/announcements/sync/heartbeat`, {
         method: 'POST',
         headers: {
@@ -2625,6 +2818,7 @@ export function registerAnnouncementAndUserRoutes(
           nodes: nodesToReport,
           hostname: deps.getHostLocalIp(),
           pollIntervalSec: Math.max(5, Math.min(300, sat.pollIntervalSec || 10)),
+          ...(aslStatus ? { aslStatus } : {}),
         }),
         timeoutMs: 8000,
         allowSelfSignedTls,
@@ -2651,6 +2845,7 @@ export function registerAnnouncementAndUserRoutes(
         siteId: string;
         siteName: string;
         pendingCommands?: PendingRemoteCommand[];
+        pendingAslCommands?: PendingRemoteAslCommand[];
       }>();
 
       const wasDisconnected = sat.connectionStatus !== 'connected';
@@ -2677,6 +2872,42 @@ export function registerAnnouncementAndUserRoutes(
         }
       }
 
+      // 2b. Execute any pending instant ASL Connection commands pushed from Primary
+      const pendingAsl = Array.isArray(hbData.pendingAslCommands) ? hbData.pendingAslCommands : [];
+      if (pendingAsl.length > 0 && deps.executeLocalAslAction) {
+        for (const cmd of pendingAsl) {
+          const cleanLocal = String(cmd?.localNode ?? '').replace(/\D/g, '').slice(0, 7);
+          const cleanTarget = cmd?.targetNode ? String(cmd.targetNode).replace(/\D/g, '').slice(0, 7) : undefined;
+          if (!SAFE_NODE_RE.test(cleanLocal) || !ALLOWED_ASL_ACTIONS.has(cmd?.action)) {
+            appendSyncLog('WARN', `Ignored invalid remote ASL command from Primary (node=${cleanLocal}, action=${String(cmd?.action)}).`);
+            continue;
+          }
+          if (ASL_ACTIONS_REQUIRING_TARGET.has(cmd.action) && (!cleanTarget || !SAFE_NODE_RE.test(cleanTarget))) {
+            appendSyncLog('WARN', `Ignored remote ASL command missing target node (node=${cleanLocal}, action=${cmd.action}).`);
+            continue;
+          }
+          try {
+            const result = await deps.executeLocalAslAction(cleanLocal, cmd.action, cleanTarget);
+            if (result.ok) {
+              appendSyncLog(
+                'INFO',
+                `Executed Primary ASL command "${cmd.action}" on local node ${cleanLocal}${cleanTarget ? ` → ${cleanTarget}` : ''}`
+              );
+            } else {
+              appendSyncLog(
+                'ERROR',
+                `Failed Primary ASL command "${cmd.action}" on node ${cleanLocal}: ${result.error || 'Unknown error'}`
+              );
+            }
+          } catch (err) {
+            appendSyncLog(
+              'ERROR',
+              `Failed Primary ASL command "${cmd.action}" on node ${cleanLocal}: ${(err as Error).message}`
+            );
+          }
+        }
+      }
+
       // 3. Pull Manifest (scoped strictly to this Satellite siteId)
       const manifestRes = await satelliteHttpRequest(`${baseUrl}/api/announcements/sync/manifest`, {
         method: 'GET',
@@ -2688,8 +2919,10 @@ export function registerAnnouncementAndUserRoutes(
       if (manifestRes.ok) {
         const manifest = manifestRes.json<{
           siteId: string;
+          siteName?: string;
           audioFiles: AnnouncementAudioItem[];
           schedules: AnnouncementSchedule[];
+          aslSchedules?: AslScheduledConnection[];
         }>();
 
         const prevSchedulesSig = JSON.stringify(store.schedules);
@@ -2726,7 +2959,7 @@ export function registerAnnouncementAndUserRoutes(
                 {
                   method: 'GET',
                   headers: { Authorization: `Bearer ${sat.pairingToken}` },
-                  timeoutMs: 20_000,
+                  timeoutMs: 15_000,
                   allowSelfSignedTls,
                 }
               );
@@ -2761,6 +2994,26 @@ export function registerAnnouncementAndUserRoutes(
           await syncLocalCrontabForSchedules(manifest.schedules, manifest.siteId);
         }
 
+        // Mirror synced ASL scheduled connections into local crontab
+        let aslSchedulesChanged = false;
+        let aslSchedulesCount = 0;
+        if (Array.isArray(manifest.aslSchedules) && deps.applySyncedAslSchedules) {
+          try {
+            const aslSyncRes = await deps.applySyncedAslSchedules(
+              manifest.siteId,
+              manifest.siteName || hbData.siteName,
+              manifest.aslSchedules
+            );
+            aslSchedulesChanged = aslSyncRes.changed;
+            aslSchedulesCount = aslSyncRes.count;
+          } catch (err) {
+            appendSyncLog(
+              'ERROR',
+              `Failed to apply synced ASL connection schedules from Primary: ${(err as Error).message}`
+            );
+          }
+        }
+
         const nextSchedulesSig = JSON.stringify(store.schedules);
         const nextAudioSig = JSON.stringify(
           store.announcements.map((a) => `${a.id}:${a.sha256 || ''}:${a.status}`)
@@ -2769,10 +3022,10 @@ export function registerAnnouncementAndUserRoutes(
         const audioListChanged = nextAudioSig !== prevAudioSig;
 
         sat.lastManifestSyncAt = new Date().toISOString();
-        if (downloadedCount > 0 || schedulesChanged || audioListChanged || wasDisconnected) {
+        if (downloadedCount > 0 || schedulesChanged || audioListChanged || aslSchedulesChanged || wasDisconnected) {
           appendSyncLog(
             'INFO',
-            `Synced ${downloadedCount} new/updated audio file(s) & ${manifest.schedules?.length ?? 0} schedule(s) from Primary (${hbData.siteName}) — local crontab updated.`
+            `Synced ${downloadedCount} new/updated audio file(s), ${manifest.schedules?.length ?? 0} announcement schedule(s), & ${aslSchedulesCount} ASL connection schedule(s) from Primary (${hbData.siteName}) — local crontab updated.`
           );
         }
       } else {
@@ -2870,11 +3123,16 @@ export function registerAnnouncementAndUserRoutes(
       return;
     }
 
-    const body = req.body as { nodes?: unknown[]; hostname?: string; pollIntervalSec?: unknown };
+    const body = req.body as {
+      nodes?: unknown[];
+      hostname?: string;
+      pollIntervalSec?: unknown;
+      aslStatus?: unknown[];
+    };
     const reportedNodes: DiscoveredAslNode[] = [];
     const seen = new Set<string>();
     if (Array.isArray(body?.nodes)) {
-      for (const raw of body.nodes) {
+      for (const raw of body.nodes.slice(0, 64)) {
         if (!raw || typeof raw !== 'object') continue;
         const obj = raw as Record<string, unknown>;
         const node = String(obj.node ?? '').replace(/\D/g, '').trim();
@@ -2897,7 +3155,82 @@ export function registerAnnouncementAndUserRoutes(
     }
 
     const nowIso = new Date().toISOString();
-    site.discoveredNodes = reportedNodes;
+
+    // Sanitize & store live ASL link status snapshot reported by this Satellite
+    if (Array.isArray(body?.aslStatus)) {
+      const sanitizedReports: SatelliteAslNodeStatusReport[] = [];
+      const seenReportNodes = new Set<string>();
+      for (const raw of body.aslStatus.slice(0, 64)) {
+        if (!raw || typeof raw !== 'object') continue;
+        const obj = raw as Record<string, unknown>;
+        const nodeNum = String(obj.nodeNumber ?? '').replace(/\D/g, '').trim();
+        if (!SAFE_NODE_RE.test(nodeNum) || seenReportNodes.has(nodeNum)) continue;
+        seenReportNodes.add(nodeNum);
+
+        const peers: AslConnectedPeer[] = [];
+        const seenPeers = new Set<string>();
+        if (Array.isArray(obj.connectedNodes)) {
+          for (const rawPeer of obj.connectedNodes.slice(0, 256)) {
+            if (!rawPeer || typeof rawPeer !== 'object') continue;
+            const pObj = rawPeer as Record<string, unknown>;
+            const pNode = String(pObj.nodeNumber ?? '').replace(/\D/g, '').trim();
+            if (!SAFE_NODE_RE.test(pNode) || seenPeers.has(pNode)) continue;
+            seenPeers.add(pNode);
+            const rawDir = String(pObj.direction ?? 'UNKNOWN').toUpperCase();
+            const direction: AslConnectedPeer['direction'] =
+              rawDir === 'IN' || rawDir === 'OUT' || rawDir === 'LOCAL' ? rawDir : 'UNKNOWN';
+            const rawLinkType = String(pObj.linkType ?? 'AllStar');
+            const linkType: AslConnectedPeer['linkType'] =
+              rawLinkType === 'EchoLink' || rawLinkType === 'USRP' || rawLinkType === 'Private'
+                ? rawLinkType
+                : 'AllStar';
+            peers.push({
+              nodeNumber: pNode,
+              ipAddress:
+                typeof pObj.ipAddress === 'string'
+                  ? pObj.ipAddress.replace(/[^\d.:a-fA-F-]/g, '').slice(0, 48)
+                  : '',
+              direction,
+              mode:
+                typeof pObj.mode === 'string'
+                  ? pObj.mode.replace(/[\r\n\x00-\x1f\x7f]/g, '').slice(0, 32)
+                  : 'Unknown',
+              elapsed:
+                typeof pObj.elapsed === 'string'
+                  ? pObj.elapsed.replace(/[^0-9:dhms ]/gi, '').slice(0, 24)
+                  : '',
+              isKeyed: Boolean(pObj.isKeyed),
+              linkType,
+            });
+          }
+        }
+
+        sanitizedReports.push({
+          nodeNumber: nodeNum,
+          label:
+            typeof obj.label === 'string'
+              ? obj.label.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 64)
+              : undefined,
+          connectedNodes: peers,
+          queryError:
+            typeof obj.queryError === 'string'
+              ? obj.queryError.replace(/[\r\n\x00-\x1f\x7f]/g, ' ').trim().slice(0, 180)
+              : undefined,
+          polledAt:
+            typeof obj.polledAt === 'string' && !Number.isNaN(Date.parse(obj.polledAt))
+              ? obj.polledAt
+              : nowIso,
+        });
+      }
+      remoteAslStatusBySite.set(site.siteId, {
+        reportedAt: nowIso,
+        nodes: sanitizedReports,
+      });
+    }
+
+    if (Array.isArray(body?.nodes)) {
+      site.discoveredNodes = reportedNodes;
+    }
     site.online = true;
     site.lastSeen = nowIso;
     site.syncState = 'synced';
@@ -2910,12 +3243,24 @@ export function registerAnnouncementAndUserRoutes(
       else remainingCommands.push(cmd);
     }
     store.pendingCommands = remainingCommands;
+
+    // Drain pending instant ASL Connection commands scoped exclusively to this siteId
+    const matchedAslCommands: PendingRemoteAslCommand[] = [];
+    const remainingAslCommands: PendingRemoteAslCommand[] = [];
+    for (const cmd of store.pendingAslCommands) {
+      if (cmd.siteId === site.siteId) matchedAslCommands.push(cmd);
+      else remainingAslCommands.push(cmd);
+    }
+    store.pendingAslCommands = remainingAslCommands;
+
     site.pendingCommandsCount = 0;
 
     appendSyncLog(
       'INFO',
       `Heartbeat from ${site.siteName} (${site.siteId}) — ${reportedNodes.length} node(s)${
         matchedCommands.length > 0 ? `, dispatched ${matchedCommands.length} instant playback command(s)` : ''
+      }${
+        matchedAslCommands.length > 0 ? `, dispatched ${matchedAslCommands.length} ASL link command(s)` : ''
       }.`
     );
     persistStore();
@@ -2926,6 +3271,7 @@ export function registerAnnouncementAndUserRoutes(
       siteName: site.siteName,
       serverTime: nowIso,
       pendingCommands: matchedCommands,
+      pendingAslCommands: matchedAslCommands,
     });
   });
 
@@ -2945,6 +3291,9 @@ export function registerAnnouncementAndUserRoutes(
     const siteAudio = store.announcements.filter(
       (a) => a.status === 'active' || neededAudioIds.has(a.id)
     );
+    const siteAslSchedules = deps.getAslSchedulesForSite
+      ? deps.getAslSchedulesForSite(site.siteId)
+      : [];
 
     site.lastSyncAt = new Date().toISOString();
     site.syncState = 'synced';
@@ -2957,6 +3306,7 @@ export function registerAnnouncementAndUserRoutes(
       generatedAt: new Date().toISOString(),
       audioFiles: siteAudio,
       schedules: siteSchedules,
+      aslSchedules: siteAslSchedules,
     });
   });
 
@@ -4811,6 +5161,8 @@ export function registerAnnouncementAndUserRoutes(
     }
     const [removed] = store.sync.sites.splice(idx, 1);
     store.pendingCommands = store.pendingCommands.filter((c) => c.siteId !== siteId);
+    store.pendingAslCommands = store.pendingAslCommands.filter((c) => c.siteId !== siteId);
+    remoteAslStatusBySite.delete(siteId);
     appendSyncLog('WARN', `Removed remote site "${removed.siteName}" (${removed.siteId}).`);
     persistStore();
     res.json({ ok: true, deletedSiteId: siteId });
@@ -4840,5 +5192,102 @@ export function registerAnnouncementAndUserRoutes(
     installPiperEngine: (pushLog?: (line: string) => void) => installPiperEngineCore(pushLog),
     installOfficialVoice: (modelName: string, pushLog?: (line: string) => void) =>
       installOfficialVoiceCore(modelName, pushLog),
+    getSyncOverviewForAsl: () => {
+      const nowMs = Date.now();
+      const isLive = deps.isLiveMode();
+      const sites = store.sync.sites.map((site) => {
+        const isOnline = refreshSiteOnlineStatus(site, isLive, nowMs);
+        const normalizedDiscovered = (Array.isArray(site.discoveredNodes) ? site.discoveredNodes : [])
+          .map((raw) => normalizeNodeEntry(raw, false))
+          .filter((n): n is DiscoveredAslNode => n !== null);
+        const normalizedManual = (Array.isArray(site.manualNodes) ? site.manualNodes : [])
+          .map((raw) => normalizeNodeEntry(raw, true))
+          .filter((n): n is DiscoveredAslNode => n !== null);
+        const report = remoteAslStatusBySite.get(site.siteId);
+        const pendingAslCommandsCount = store.pendingAslCommands.filter(
+          (c) => c.siteId === site.siteId
+        ).length;
+        return {
+          siteId: site.siteId,
+          siteName: site.siteName,
+          online: isOnline,
+          lastSeen: site.lastSeen,
+          pollIntervalSec: site.pollIntervalSec,
+          discoveredNodes: normalizedDiscovered,
+          manualNodes: normalizedManual,
+          aslStatus: report?.nodes ?? [],
+          reportedAt: report?.reportedAt ?? null,
+          pendingAslCommandsCount,
+        };
+      });
+      return {
+        mode: store.sync.mode === 'satellite' ? 'satellite' : 'primary',
+        satelliteConnectionStatus: store.sync.satellite.connectionStatus,
+        satelliteAssignedSiteName: store.sync.satellite.assignedSiteName ?? null,
+        sites,
+      };
+    },
+    queueRemoteAslCommand: (opts) => {
+      const cleanSiteId = String(opts.siteId ?? '').trim();
+      if (!SAFE_SITE_ID_RE.test(cleanSiteId)) {
+        return { ok: false, status: 400, error: 'Invalid remote site ID.' };
+      }
+      const site = store.sync.sites.find((s) => s.siteId === cleanSiteId);
+      if (!site) {
+        return { ok: false, status: 404, error: `Remote site "${cleanSiteId}" is not registered.` };
+      }
+      const cleanLocal = String(opts.localNode ?? '').replace(/\D/g, '').slice(0, 7);
+      const cleanTarget = opts.targetNode ? String(opts.targetNode).replace(/\D/g, '').slice(0, 7) : undefined;
+      if (!SAFE_NODE_RE.test(cleanLocal)) {
+        return { ok: false, status: 400, error: 'Valid numeric remote ASL node number is required.' };
+      }
+      if (!ALLOWED_ASL_ACTIONS.has(opts.action)) {
+        return { ok: false, status: 400, error: 'Invalid ASL connection action.' };
+      }
+      if (ASL_ACTIONS_REQUIRING_TARGET.has(opts.action) && (!cleanTarget || !SAFE_NODE_RE.test(cleanTarget))) {
+        return { ok: false, status: 400, error: 'Valid numeric target ASL node number is required.' };
+      }
+
+      const cmd: PendingRemoteAslCommand = {
+        id: `aslcmd_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+        siteId: site.siteId,
+        localNode: cleanLocal,
+        targetNode: ASL_ACTIONS_REQUIRING_TARGET.has(opts.action) ? cleanTarget : undefined,
+        action: opts.action,
+        createdAt: new Date().toISOString(),
+        requestedBy: opts.requestedBy,
+      };
+      store.pendingAslCommands.push(cmd);
+      // Cap per-site queue length to prevent runaway growth if a site is offline for a long time
+      const maxPerSite = 50;
+      const forSite = store.pendingAslCommands.filter((c) => c.siteId === site.siteId);
+      if (forSite.length > maxPerSite) {
+        const dropIds = new Set(forSite.slice(0, forSite.length - maxPerSite).map((c) => c.id));
+        store.pendingAslCommands = store.pendingAslCommands.filter((c) => !dropIds.has(c.id));
+      }
+      site.pendingCommandsCount =
+        store.pendingCommands.filter((c) => c.siteId === site.siteId).length +
+        store.pendingAslCommands.filter((c) => c.siteId === site.siteId).length;
+      site.syncState = 'pending';
+      appendSyncLog(
+        'INFO',
+        `Queued ASL "${cmd.action}" for ${site.siteName} Node ${cmd.localNode}${cmd.targetNode ? ` → ${cmd.targetNode}` : ''} (by ${opts.requestedBy}).`
+      );
+      persistStore();
+      return {
+        ok: true,
+        command: cmd,
+        siteName: site.siteName,
+        siteOnline: site.online,
+        pollIntervalSec: site.pollIntervalSec,
+      };
+    },
+    markSitePendingAslSync: (siteId: string) => {
+      const site = store.sync.sites.find((s) => s.siteId === siteId);
+      if (site) {
+        site.syncState = 'pending';
+        persistStore();
+      }
+    },
   };
 }

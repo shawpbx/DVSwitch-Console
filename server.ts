@@ -25,12 +25,14 @@ import type {
   AnalogReflectorConfig,
   AnalogReflectorMode,
   AslConnectedPeer,
+  AslConnectionActionType,
   AslConnectionsResponse,
   AslNodeConnectionStatus,
   AslScheduleAfterAction,
   AslScheduleConnectMode,
   AslScheduledConnection,
   AslSoundCard,
+  AslSyncSiteSummary,
   AudioStreamTelemetry,
   AuthStatusResponse,
   BridgeConfig,
@@ -63,6 +65,7 @@ import type {
   Sa818Config,
   Sa818RadioConfig,
   Sa818SerialPort,
+  SatelliteAslNodeStatusReport,
   ServiceUnit,
   StationIdentity,
   TlsStatusInfo,
@@ -6732,6 +6735,10 @@ async function startServer() {
     usersFile: USERS_FILE,
     isLiveMode: () => hostEnv.mode === 'live-debian',
     getLocalAllStarConfig: () => state.allstar,
+    getLocalBridgeAslNodes: () =>
+      state.bridges
+        .filter((b) => isLocalAslBridge(b) && b.aslNodeNumber?.trim())
+        .map((b) => ({ nodeNumber: b.aslNodeNumber!.trim(), label: b.name })),
     getHostLocalIp: () => hostEnv.localIp,
     getWebGuiPort: () => state.installer.webGuiPort || PORT,
     getTlsInfo: () => ({
@@ -6743,6 +6750,13 @@ async function startServer() {
     revokeUserSessions: (username) => revokeSessionsForUser(username),
     appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
     onStoreChanged: (reason) => backupEngineHandle?.scheduleAutoBackup(reason),
+    collectLocalAslStatus: (nodeNumbers) => collectLocalAslStatusForNodes(nodeNumbers),
+    executeLocalAslAction: (localNode, action, targetNode) =>
+      executeLocalAslConnectionAction(localNode, action, targetNode),
+    getAslSchedulesForSite: (siteId) =>
+      getScheduledConnections().filter((s) => s.siteId === siteId),
+    applySyncedAslSchedules: (siteId, siteName, incoming) =>
+      applyPrimarySyncedAslSchedules(siteId, siteName, incoming),
   });
 
   // Register Backup & Restore (/api/backups/*) routes (Local Disk + Auto-Backup + FAT32 USB)
@@ -8234,133 +8248,101 @@ async function startServer() {
     return peers;
   }
 
-  app.get('/api/allstar/connections', async (_req, res) => {
+  async function querySingleLocalAslNode(
+    nodeNumber: string
+  ): Promise<{ connectedNodes: AslConnectedPeer[]; queryError?: string; responded: boolean }> {
+    if (!/^\d{1,7}$/.test(nodeNumber)) {
+      return { connectedNodes: [], queryError: 'Invalid node number', responded: false };
+    }
+    try {
+      const { stdout } = await execFileAsync('asterisk', ['-rx', `rpt lstats ${nodeNumber}`], {
+        timeout: 5000,
+        maxBuffer: 256 * 1024,
+      });
+      const parsed = parseRptLstatsOutput(stdout || '');
+      if (parsed.length > 0) {
+        return { connectedNodes: parsed, responded: true };
+      }
+      // Also check `rpt stats <node>` in case `rpt lstats` is empty or uses alternate format
+      const statsRes = await execFileAsync('asterisk', ['-rx', `rpt stats ${nodeNumber}`], {
+        timeout: 5000,
+        maxBuffer: 256 * 1024,
+      });
+      return { connectedNodes: parseRptLstatsOutput(statsRes.stdout || ''), responded: true };
+    } catch (err) {
+      return {
+        connectedNodes: [],
+        queryError: (err as Error).message.slice(0, 140),
+        responded: false,
+      };
+    }
+  }
+
+  async function collectLocalAslStatusForNodes(
+    nodeNumbers: string[]
+  ): Promise<SatelliteAslNodeStatusReport[]> {
     refreshHostEnv();
     const isLive = hostEnv.mode === 'live-debian';
     const configuredNodes = getAllStarNodes(state.allstar);
-    const bridgeByNode = new Map<string, BridgeConfig>();
-    for (const b of state.bridges) {
-      if (isLocalAslBridge(b) && b.aslNodeNumber?.trim()) {
-        bridgeByNode.set(b.aslNodeNumber.trim(), b);
-      }
+    const labelByNode = new Map<string, string>();
+    for (const n of configuredNodes) {
+      const clean = n.nodeNumber.replace(/\D/g, '').trim();
+      if (clean && n.label) labelByNode.set(clean, n.label);
     }
 
-    const nodeMap = new Map<string, AslNodeConnectionStatus>();
-    for (const node of configuredNodes) {
-      const cleanNum = node.nodeNumber.replace(/\D/g, '').trim();
-      if (!cleanNum) continue;
-      const numVal = Number(cleanNum);
-      const linkedBridge = bridgeByNode.get(cleanNum);
-      const isQxNode = isQx18bManagedNode(node);
-      nodeMap.set(cleanNum, {
-        nodeNumber: cleanNum,
-        label:
-          node.label ||
-          (isQxNode
-            ? 'QX-18B USB Speaker-Mic'
-            : linkedBridge
-            ? linkedBridge.name
-            : `Node ${cleanNum}`),
-        isPrivate: Number.isInteger(numVal) && numVal > 0 && numVal < 2000,
-        rxChannel: node.rxChannel,
-        bridgeId: linkedBridge?.id ?? node.managedByBridgeId,
-        bridgeName: linkedBridge?.name ?? (isQxNode ? 'QX-18B USB Speaker-Mic' : undefined),
-        bridgeSlug: linkedBridge ? getBridgeInstanceSlug(linkedBridge) : undefined,
-        bridgeEnabled: linkedBridge?.enabled ?? (isQxNode ? state.qx18b.enabled : undefined),
-        startupMacro: node.startupMacro,
-        connectedNodes: [],
-      });
-    }
-    // Also include any local bridge ASL nodes that might not be in state.allstar.nodes yet
-    for (const [nodeNum, bridge] of bridgeByNode.entries()) {
-      if (!nodeMap.has(nodeNum)) {
-        const numVal = Number(nodeNum);
-        nodeMap.set(nodeNum, {
-          nodeNumber: nodeNum,
-          label: bridge.name,
-          isPrivate: Number.isInteger(numVal) && numVal > 0 && numVal < 2000,
-          rxChannel: 'usrp',
-          bridgeId: bridge.id,
-          bridgeName: bridge.name,
-          bridgeSlug: getBridgeInstanceSlug(bridge),
-          bridgeEnabled: bridge.enabled,
-          connectedNodes: [],
-        });
-      }
+    const uniqueNodes: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of nodeNumbers.slice(0, 64)) {
+      const clean = String(raw ?? '').replace(/\D/g, '').trim();
+      if (!/^\d{1,7}$/.test(clean) || seen.has(clean)) continue;
+      seen.add(clean);
+      uniqueNodes.push(clean);
     }
 
-    const nodes = Array.from(nodeMap.values());
-    let asteriskAvailable = false;
+    const polledAt = new Date().toISOString();
+    return Promise.all(
+      uniqueNodes.map(async (nodeNumber) => {
+        if (!isLive) {
+          return {
+            nodeNumber,
+            label: labelByNode.get(nodeNumber),
+            connectedNodes: [],
+            polledAt,
+          };
+        }
+        const q = await querySingleLocalAslNode(nodeNumber);
+        return {
+          nodeNumber,
+          label: labelByNode.get(nodeNumber),
+          connectedNodes: q.connectedNodes,
+          queryError: q.queryError,
+          polledAt,
+        };
+      })
+    );
+  }
 
-    if (isLive && nodes.length > 0) {
-      await Promise.all(
-        nodes.map(async (entry) => {
-          if (!/^\d{1,7}$/.test(entry.nodeNumber)) return;
-          try {
-            const { stdout } = await execFileAsync(
-              'asterisk',
-              ['-rx', `rpt lstats ${entry.nodeNumber}`],
-              { timeout: 5000, maxBuffer: 256 * 1024 }
-            );
-            asteriskAvailable = true;
-            const parsed = parseRptLstatsOutput(stdout || '');
-            if (parsed.length > 0) {
-              entry.connectedNodes = parsed;
-              return;
-            }
-            // Also check `rpt stats <node>` in case `rpt lstats` is empty or uses alternate format
-            const statsRes = await execFileAsync(
-              'asterisk',
-              ['-rx', `rpt stats ${entry.nodeNumber}`],
-              { timeout: 5000, maxBuffer: 256 * 1024 }
-            );
-            entry.connectedNodes = parseRptLstatsOutput(statsRes.stdout || '');
-          } catch (err) {
-            entry.queryError = (err as Error).message.slice(0, 140);
-          }
-        })
-      );
-    }
-
-    const payload: AslConnectionsResponse = {
-      available: isLive && asteriskAvailable,
-      polledAt: new Date().toISOString(),
-      nodes,
-      message: isLive
-        ? asteriskAvailable
-          ? `Queried ${nodes.length} ASL node(s) from Asterisk app_rpt.`
-          : 'Asterisk did not respond to rpt lstats. Verify asterisk.service is running.'
-        : 'Workbench preview: live ASL connections populate from Asterisk app_rpt on your Debian 13 host.',
-    };
-    res.json(payload);
-  });
-
-  app.post('/api/allstar/connections/action', async (req, res) => {
-    const body = req.body as {
-      localNode?: string;
-      targetNode?: string;
-      action?:
-        | 'connect'
-        | 'permanent-connect'
-        | 'monitor'
-        | 'permanent-monitor'
-        | 'disconnect'
-        | 'permanent-disconnect'
-        | 'disconnect-all'
-        | 'lat-enable'
-        | 'lat-disable';
-    };
-    const localNode = String(body?.localNode ?? '').replace(/\D/g, '').slice(0, 7);
-    const targetNode = String(body?.targetNode ?? '').replace(/\D/g, '').slice(0, 7);
-    const action = body?.action;
+  async function executeLocalAslConnectionAction(
+    rawLocalNode: string,
+    action: AslConnectionActionType,
+    rawTargetNode?: string
+  ): Promise<{
+    ok: boolean;
+    status?: number;
+    command?: string;
+    output?: string;
+    message?: string;
+    error?: string;
+  }> {
+    const localNode = String(rawLocalNode ?? '').replace(/\D/g, '').slice(0, 7);
+    const targetNode = String(rawTargetNode ?? '').replace(/\D/g, '').slice(0, 7);
 
     if (!/^\d{1,7}$/.test(localNode)) {
-      res.status(400).json({ error: 'Valid numeric local ASL node number is required.' });
-      return;
+      return { ok: false, status: 400, error: 'Valid numeric local ASL node number is required.' };
     }
 
     const actionSpecMap: Record<
-      string,
+      AslConnectionActionType,
       { needsTarget: boolean; label: string; buildCmd: () => string }
     > = {
       connect: {
@@ -8412,12 +8394,10 @@ async function startServer() {
 
     const spec = action ? actionSpecMap[action] : undefined;
     if (!spec) {
-      res.status(400).json({ error: 'Invalid ASL connection action.' });
-      return;
+      return { ok: false, status: 400, error: 'Invalid ASL connection action.' };
     }
     if (spec.needsTarget && !/^\d{1,7}$/.test(targetNode)) {
-      res.status(400).json({ error: 'Valid numeric target ASL node number is required.' });
-      return;
+      return { ok: false, status: 400, error: 'Valid numeric target ASL node number is required.' };
     }
 
     const rptArg = spec.buildCmd();
@@ -8425,12 +8405,11 @@ async function startServer() {
     refreshHostEnv();
     if (hostEnv.mode !== 'live-debian') {
       appendLog('asterisk.service', 'INFO', `[Workbench] Would run: asterisk -rx "${rptArg}"`);
-      res.json({
+      return {
         ok: true,
         command: rptArg,
         message: `Workbench preview: would execute "${rptArg}" on live Debian 13 host.`,
-      });
-      return;
+      };
     }
 
     try {
@@ -8465,18 +8444,239 @@ async function startServer() {
         'INFO',
         `ASL ${spec.label} on node ${localNode}${spec.needsTarget ? ` → ${targetNode}` : ''} (${executedCommands.join(' ; ')})`
       );
-      res.json({
+      return {
         ok: true,
         command: executedCommands.join(' && '),
         output: combinedOut,
         message: `${spec.label} sent to ASL node ${localNode}${spec.needsTarget ? ` (target ${targetNode})` : ''}.`,
-      });
+      };
     } catch (err) {
-      res.status(500).json({
+      return {
         ok: false,
+        status: 500,
         error: `Asterisk command failed: ${(err as Error).message}`,
+      };
+    }
+  }
+
+  app.get('/api/allstar/connections', async (_req, res) => {
+    refreshHostEnv();
+    const isLive = hostEnv.mode === 'live-debian';
+    const configuredNodes = getAllStarNodes(state.allstar);
+    const bridgeByNode = new Map<string, BridgeConfig>();
+    for (const b of state.bridges) {
+      if (isLocalAslBridge(b) && b.aslNodeNumber?.trim()) {
+        bridgeByNode.set(b.aslNodeNumber.trim(), b);
+      }
+    }
+
+    const syncOverview = announcementEngine.getSyncOverviewForAsl();
+    const localSiteLabel = syncOverview.mode === 'satellite' ? 'Local Satellite' : 'Primary (Local)';
+
+    const nodeMap = new Map<string, AslNodeConnectionStatus>();
+    for (const node of configuredNodes) {
+      const cleanNum = node.nodeNumber.replace(/\D/g, '').trim();
+      if (!cleanNum) continue;
+      const numVal = Number(cleanNum);
+      const linkedBridge = bridgeByNode.get(cleanNum);
+      const isQxNode = isQx18bManagedNode(node);
+      nodeMap.set(cleanNum, {
+        nodeNumber: cleanNum,
+        label:
+          node.label ||
+          (isQxNode
+            ? 'QX-18B USB Speaker-Mic'
+            : linkedBridge
+            ? linkedBridge.name
+            : `Node ${cleanNum}`),
+        isPrivate: Number.isInteger(numVal) && numVal > 0 && numVal < 2000,
+        rxChannel: node.rxChannel,
+        siteId: 'local',
+        siteName: localSiteLabel,
+        isRemoteSite: false,
+        siteOnline: true,
+        bridgeId: linkedBridge?.id ?? node.managedByBridgeId,
+        bridgeName: linkedBridge?.name ?? (isQxNode ? 'QX-18B USB Speaker-Mic' : undefined),
+        bridgeSlug: linkedBridge ? getBridgeInstanceSlug(linkedBridge) : undefined,
+        bridgeEnabled: linkedBridge?.enabled ?? (isQxNode ? state.qx18b.enabled : undefined),
+        startupMacro: node.startupMacro,
+        connectedNodes: [],
       });
     }
+    // Also include any local bridge ASL nodes that might not be in state.allstar.nodes yet
+    for (const [nodeNum, bridge] of bridgeByNode.entries()) {
+      if (!nodeMap.has(nodeNum)) {
+        const numVal = Number(nodeNum);
+        nodeMap.set(nodeNum, {
+          nodeNumber: nodeNum,
+          label: bridge.name,
+          isPrivate: Number.isInteger(numVal) && numVal > 0 && numVal < 2000,
+          rxChannel: 'usrp',
+          siteId: 'local',
+          siteName: localSiteLabel,
+          isRemoteSite: false,
+          siteOnline: true,
+          bridgeId: bridge.id,
+          bridgeName: bridge.name,
+          bridgeSlug: getBridgeInstanceSlug(bridge),
+          bridgeEnabled: bridge.enabled,
+          connectedNodes: [],
+        });
+      }
+    }
+
+    const localNodes = Array.from(nodeMap.values());
+    let asteriskAvailable = false;
+
+    if (isLive && localNodes.length > 0) {
+      await Promise.all(
+        localNodes.map(async (entry) => {
+          const q = await querySingleLocalAslNode(entry.nodeNumber);
+          if (q.responded) asteriskAvailable = true;
+          entry.connectedNodes = q.connectedNodes;
+          if (q.queryError) entry.queryError = q.queryError;
+        })
+      );
+    }
+
+    // Include all registered remote Satellite sites & their latest reported ASL link status
+    // (mirrors Announcements Multi-Site Sync so every registered remote site/node is always visible)
+    const remoteNodes: AslNodeConnectionStatus[] = [];
+    const remoteSites: AslSyncSiteSummary[] = [];
+
+    for (const site of syncOverview.sites) {
+      const statusByNode = new Map<string, SatelliteAslNodeStatusReport>();
+      for (const rep of Array.isArray(site.aslStatus) ? site.aslStatus : []) {
+        const cleanRepNum = String(rep?.nodeNumber ?? '').replace(/\D/g, '').trim();
+        if (cleanRepNum) statusByNode.set(cleanRepNum, { ...rep, nodeNumber: cleanRepNum });
+      }
+
+      const mergedSiteNodes = new Map<string, { label: string }>();
+      // Merge discoveredNodes first, then manualNodes (manual labels/overrides take precedence, matching Announcements)
+      for (const n of [...(site.discoveredNodes ?? []), ...(site.manualNodes ?? [])]) {
+        const clean = String(n?.node ?? '').replace(/\D/g, '').trim();
+        if (!clean) continue;
+        const prev = mergedSiteNodes.get(clean);
+        mergedSiteNodes.set(clean, {
+          label: n.label || n.slug || prev?.label || `Node ${clean}`,
+        });
+      }
+      for (const [repNum, rep] of statusByNode.entries()) {
+        if (!mergedSiteNodes.has(repNum)) {
+          mergedSiteNodes.set(repNum, {
+            label: rep.label || `Node ${repNum}`,
+          });
+        } else if (rep.label) {
+          mergedSiteNodes.set(repNum, { label: rep.label });
+        }
+      }
+
+      const sortedNums = Array.from(mergedSiteNodes.keys()).sort((a, b) => Number(a) - Number(b));
+      for (const nodeNum of sortedNums) {
+        const meta = mergedSiteNodes.get(nodeNum)!;
+        const rep = statusByNode.get(nodeNum);
+        const numVal = Number(nodeNum);
+        remoteNodes.push({
+          nodeNumber: nodeNum,
+          label: meta.label,
+          isPrivate: Number.isInteger(numVal) && numVal > 0 && numVal < 2000,
+          rxChannel: 'usrp',
+          siteId: site.siteId,
+          siteName: site.siteName,
+          isRemoteSite: true,
+          siteOnline: site.online,
+          siteLastSeen: site.lastSeen,
+          reportedAt: rep?.polledAt ?? site.reportedAt,
+          pendingCommandsCount: site.pendingAslCommandsCount,
+          connectedNodes: rep?.connectedNodes ?? [],
+          queryError: rep?.queryError,
+        });
+      }
+
+      remoteSites.push({
+        siteId: site.siteId,
+        siteName: site.siteName,
+        online: site.online,
+        lastSeen: site.lastSeen,
+        pollIntervalSec: site.pollIntervalSec,
+        nodeCount: sortedNums.length,
+        pendingAslCommandsCount: site.pendingAslCommandsCount,
+      });
+    }
+
+    const allNodes = [...localNodes, ...remoteNodes];
+    const payload: AslConnectionsResponse = {
+      available: (isLive && asteriskAvailable) || remoteSites.some((s) => s.online),
+      polledAt: new Date().toISOString(),
+      nodes: allNodes,
+      syncMode: syncOverview.mode,
+      remoteSites,
+      satellitePrimaryName: syncOverview.satelliteAssignedSiteName,
+      satelliteConnectionStatus: syncOverview.satelliteConnectionStatus,
+      message: isLive
+        ? asteriskAvailable
+          ? `Queried ${localNodes.length} local ASL node(s)${remoteNodes.length > 0 ? ` + ${remoteNodes.length} remote site node(s)` : ''}.`
+          : localNodes.length === 0 && remoteSites.length > 0
+          ? `Showing ${remoteSites.length} remote Satellite site(s) (${remoteNodes.length} node(s)).`
+          : 'Asterisk did not respond to rpt lstats. Verify asterisk.service is running.'
+        : 'Workbench preview: live ASL connections populate from Asterisk app_rpt on your Debian 13 host.',
+    };
+    res.json(payload);
+  });
+
+  app.post('/api/allstar/connections/action', async (req, res) => {
+    const body = req.body as {
+      siteId?: string;
+      localNode?: string;
+      targetNode?: string;
+      action?: AslConnectionActionType;
+    };
+    const siteId = typeof body?.siteId === 'string' ? body.siteId.trim() : '';
+    const localNode = String(body?.localNode ?? '').replace(/\D/g, '').slice(0, 7);
+    const targetNode = String(body?.targetNode ?? '').replace(/\D/g, '').slice(0, 7);
+    const action = body?.action;
+
+    if (!action) {
+      res.status(400).json({ error: 'Invalid ASL connection action.' });
+      return;
+    }
+
+    // Remote Satellite site command: queue for next Satellite heartbeat poll
+    if (siteId && siteId !== 'local') {
+      const session = getSessionFromRequest(req);
+      const queued = announcementEngine.queueRemoteAslCommand({
+        siteId,
+        localNode,
+        targetNode: targetNode || undefined,
+        action,
+        requestedBy: session?.username || 'admin',
+      });
+      if (!queued.ok) {
+        res.status(queued.status).json({ ok: false, error: queued.error });
+        return;
+      }
+      const pollHint = queued.siteOnline
+        ? `will execute on next poll (~${queued.pollIntervalSec || 10}s)`
+        : 'site is currently offline — command will run when it reconnects';
+      res.json({
+        ok: true,
+        queued: true,
+        siteId,
+        siteName: queued.siteName,
+        commandId: queued.command.id,
+        message: `Queued "${action}" for ${queued.siteName} Node ${localNode}${
+          queued.command.targetNode ? ` → ${queued.command.targetNode}` : ''
+        } (${pollHint}).`,
+      });
+      return;
+    }
+
+    const result = await executeLocalAslConnectionAction(localNode, action, targetNode);
+    if (!result.ok) {
+      res.status(result.status ?? 500).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json(result);
   });
 
   // Update & deploy per-node Link Activity Timer (lnkactenable, lnkacttime, lnkactmacro, lnkacttimerwarn) in rpt.conf
@@ -8585,29 +8785,127 @@ async function startServer() {
   // --------------------------------------------------------------------------
   // Scheduled ASL Node Connections (Crontab + Link Activity Timer Handoff)
   // --------------------------------------------------------------------------
-  const getScheduledConnections = (): AslScheduledConnection[] =>
-    Array.isArray(state.allstar.scheduledConnections) ? state.allstar.scheduledConnections : [];
+  function getScheduledConnections(): AslScheduledConnection[] {
+    return Array.isArray(state.allstar.scheduledConnections) ? state.allstar.scheduledConnections : [];
+  }
 
-  const getAslScheduleWorkbenchDir = (): string => path.join(DEPLOYED_CONFIG_DIR, 'asl-schedules');
+  function isLocalAslSchedule(sched: AslScheduledConnection): boolean {
+    return !sched.siteId || sched.siteId === 'local';
+  }
 
-  const syncSchedulesNow = async () => {
+  function getAslScheduleWorkbenchDir(): string {
+    return path.join(DEPLOYED_CONFIG_DIR, 'asl-schedules');
+  }
+
+  async function syncSchedulesNow() {
     refreshHostEnv();
+    // Only install schedules targeting THIS host into local crontab; remote site schedules sync via Satellite manifest
+    const localOnlySchedules = getScheduledConnections().filter(isLocalAslSchedule);
     return syncAslSchedulesToCrontab({
-      schedules: getScheduledConnections(),
+      schedules: localOnlySchedules,
       isLiveMode: hostEnv.mode === 'live-debian',
       workbenchDir: getAslScheduleWorkbenchDir(),
       onLog: (level, msg) => appendLog('asterisk.service', level, msg),
     });
-  };
+  }
+
+  async function applyPrimarySyncedAslSchedules(
+    _siteId: string,
+    siteName: string,
+    incoming: AslScheduledConnection[]
+  ): Promise<{ changed: boolean; count: number }> {
+    const sanitizedIncoming: AslScheduledConnection[] = [];
+    const seenIds = new Set<string>();
+    const nowIso = new Date().toISOString();
+
+    for (const raw of (Array.isArray(incoming) ? incoming : []).slice(0, 200)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const localNode = String(raw.localNode ?? '').replace(/\D/g, '').slice(0, 7);
+      const targetNode = String(raw.targetNode ?? '').replace(/\D/g, '').slice(0, 7);
+      if (!/^\d{1,7}$/.test(localNode) || !/^\d{1,7}$/.test(targetNode) || localNode === targetNode) {
+        continue;
+      }
+      const id = sanitizeAslScheduleId(String(raw.id ?? ''));
+      if (!id || seenIds.has(id)) continue;
+      seenIds.add(id);
+
+      const connectMode: AslScheduleConnectMode =
+        raw.connectMode === 'permanent-connect' ||
+        raw.connectMode === 'monitor' ||
+        raw.connectMode === 'permanent-monitor'
+          ? raw.connectMode
+          : 'connect';
+      const afterDurationAction: AslScheduleAfterAction =
+        raw.afterDurationAction === 'disconnect' || raw.afterDurationAction === 'none'
+          ? raw.afterDurationAction
+          : 'enable_lat';
+
+      sanitizedIncoming.push({
+        id,
+        label:
+          typeof raw.label === 'string'
+            ? raw.label.replace(/[\r\n\x00-\x1f\x7f]/g, ' ').trim().slice(0, 80) || undefined
+            : undefined,
+        enabled: raw.enabled !== false,
+        siteId: 'local',
+        siteName: siteName ? String(siteName).slice(0, 64) : undefined,
+        pushedFromPrimary: true,
+        localNode,
+        targetNode,
+        connectMode,
+        daysOfWeek: sanitizeDaysOfWeek(raw.daysOfWeek),
+        hour: Math.max(0, Math.min(23, Math.floor(Number(raw.hour ?? 20)))),
+        minute: Math.max(0, Math.min(59, Math.floor(Number(raw.minute ?? 0)))),
+        durationMinutes: Math.max(0, Math.min(1440, Math.floor(Number(raw.durationMinutes ?? 60)))),
+        afterDurationAction,
+        createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : nowIso,
+        updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : nowIso,
+      });
+    }
+
+    const current = getScheduledConnections();
+    const prevPrimary = current.filter((s) => s.pushedFromPrimary);
+    const localOwned = current.filter((s) => !s.pushedFromPrimary);
+
+    const sigOf = (list: AslScheduledConnection[]) =>
+      JSON.stringify(
+        list.map((s) => ({
+          id: s.id,
+          label: s.label ?? '',
+          enabled: s.enabled,
+          localNode: s.localNode,
+          targetNode: s.targetNode,
+          connectMode: s.connectMode,
+          daysOfWeek: s.daysOfWeek,
+          hour: s.hour,
+          minute: s.minute,
+          durationMinutes: s.durationMinutes,
+          afterDurationAction: s.afterDurationAction,
+        }))
+      );
+
+    if (sigOf(prevPrimary) === sigOf(sanitizedIncoming)) {
+      return { changed: false, count: sanitizedIncoming.length };
+    }
+
+    state.allstar = {
+      ...state.allstar,
+      scheduledConnections: [...localOwned, ...sanitizedIncoming],
+    };
+    persistState();
+    await syncSchedulesNow();
+    return { changed: true, count: sanitizedIncoming.length };
+  }
 
   app.get('/api/allstar/schedules', (_req, res) => {
     refreshHostEnv();
     const isLive = hostEnv.mode === 'live-debian';
     const schedules = getScheduledConnections();
+    const localOnly = schedules.filter(isLocalAslSchedule);
     const scriptPath = isLive
       ? LIVE_ASL_SCHED_SCRIPT_PATH
       : path.join(getAslScheduleWorkbenchDir(), 'asl_scheduled_link.sh');
-    const crontabPreview = schedules.flatMap((s) => buildAslScheduleCronLines(s, scriptPath));
+    const crontabPreview = localOnly.flatMap((s) => buildAslScheduleCronLines(s, scriptPath));
     res.json({
       mode: hostEnv.mode,
       scriptPath,
@@ -8618,6 +8916,19 @@ async function startServer() {
 
   app.post('/api/allstar/schedules', async (req, res) => {
     const body = req.body as Partial<AslScheduledConnection>;
+    const rawSiteId = typeof body?.siteId === 'string' ? body.siteId.trim() : '';
+    const isRemote = Boolean(rawSiteId && rawSiteId !== 'local');
+    let resolvedSiteName: string | undefined;
+    if (isRemote) {
+      const overview = announcementEngine.getSyncOverviewForAsl();
+      const matchedSite = overview.sites.find((s) => s.siteId === rawSiteId);
+      if (!matchedSite) {
+        res.status(404).json({ error: `Remote site "${rawSiteId}" is not registered.` });
+        return;
+      }
+      resolvedSiteName = matchedSite.siteName;
+    }
+
     const localNode = String(body?.localNode ?? '').replace(/\D/g, '').slice(0, 7);
     const targetNode = String(body?.targetNode ?? '').replace(/\D/g, '').slice(0, 7);
     if (!/^\d{1,7}$/.test(localNode) || !/^\d{1,7}$/.test(targetNode)) {
@@ -8653,6 +8964,8 @@ async function startServer() {
       id: sanitizeAslScheduleId(`asl_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`),
       label: label || undefined,
       enabled: body?.enabled !== false,
+      siteId: isRemote ? rawSiteId : 'local',
+      siteName: isRemote ? resolvedSiteName : undefined,
       localNode,
       targetNode,
       connectMode,
@@ -8668,6 +8981,25 @@ async function startServer() {
     const nextList = [...getScheduledConnections(), entry];
     state.allstar = { ...state.allstar, scheduledConnections: nextList };
     persistState();
+
+    if (isRemote) {
+      announcementEngine.markSitePendingAslSync(rawSiteId);
+      const localOnly = nextList.filter(isLocalAslSchedule);
+      const scriptPath =
+        hostEnv.mode === 'live-debian'
+          ? LIVE_ASL_SCHED_SCRIPT_PATH
+          : path.join(getAslScheduleWorkbenchDir(), 'asl_scheduled_link.sh');
+      res.status(201).json({
+        ok: true,
+        schedule: entry,
+        schedules: nextList,
+        scriptPath,
+        crontabPreview: localOnly.flatMap((s) => buildAslScheduleCronLines(s, scriptPath)),
+        syncedToHostCrontab: false,
+        message: `Scheduled connection saved for remote site "${resolvedSiteName}" — will install into its crontab on next poll.`,
+      });
+      return;
+    }
 
     const syncResult = await syncSchedulesNow();
     res.status(201).json({
@@ -8751,6 +9083,25 @@ async function startServer() {
     state.allstar = { ...state.allstar, scheduledConnections: nextList };
     persistState();
 
+    if (!isLocalAslSchedule(updated) && updated.siteId) {
+      announcementEngine.markSitePendingAslSync(updated.siteId);
+      const localOnly = nextList.filter(isLocalAslSchedule);
+      const scriptPath =
+        hostEnv.mode === 'live-debian'
+          ? LIVE_ASL_SCHED_SCRIPT_PATH
+          : path.join(getAslScheduleWorkbenchDir(), 'asl_scheduled_link.sh');
+      res.json({
+        ok: true,
+        schedule: updated,
+        schedules: nextList,
+        scriptPath,
+        crontabPreview: localOnly.flatMap((s) => buildAslScheduleCronLines(s, scriptPath)),
+        syncedToHostCrontab: false,
+        message: `Scheduled connection updated for "${updated.siteName || updated.siteId}" — will sync on next poll.`,
+      });
+      return;
+    }
+
     const syncResult = await syncSchedulesNow();
     res.json({
       ok: true,
@@ -8769,14 +9120,33 @@ async function startServer() {
   app.delete('/api/allstar/schedules/:id', async (req, res) => {
     const id = sanitizeAslScheduleId(req.params.id);
     const current = getScheduledConnections();
-    const nextList = current.filter((item) => item.id !== id);
-    if (nextList.length === current.length) {
+    const removed = current.find((item) => item.id === id);
+    if (!removed) {
       res.status(404).json({ error: 'Scheduled connection not found.' });
       return;
     }
+    const nextList = current.filter((item) => item.id !== id);
 
     state.allstar = { ...state.allstar, scheduledConnections: nextList };
     persistState();
+
+    if (!isLocalAslSchedule(removed) && removed.siteId) {
+      announcementEngine.markSitePendingAslSync(removed.siteId);
+      const localOnly = nextList.filter(isLocalAslSchedule);
+      const scriptPath =
+        hostEnv.mode === 'live-debian'
+          ? LIVE_ASL_SCHED_SCRIPT_PATH
+          : path.join(getAslScheduleWorkbenchDir(), 'asl_scheduled_link.sh');
+      res.json({
+        ok: true,
+        schedules: nextList,
+        scriptPath,
+        crontabPreview: localOnly.flatMap((s) => buildAslScheduleCronLines(s, scriptPath)),
+        syncedToHostCrontab: false,
+        message: `Scheduled connection deleted for "${removed.siteName || removed.siteId}" — will be removed from its crontab on next poll.`,
+      });
+      return;
+    }
 
     const syncResult = await syncSchedulesNow();
     res.json({
@@ -8801,6 +9171,67 @@ async function startServer() {
     }
 
     const phase = req.body?.phase === 'finish' ? 'finish' : 'connect';
+
+    // Remote site schedule: queue the equivalent ASL command(s) for that Satellite
+    if (!isLocalAslSchedule(sched) && sched.siteId) {
+      const session = getSessionFromRequest(req);
+      const requestedBy = session?.username || 'admin';
+      const actionsToQueue: Array<{ action: AslConnectionActionType; targetNode?: string }> = [];
+
+      if (phase === 'connect') {
+        if (sched.durationMinutes > 0 && sched.afterDurationAction === 'enable_lat') {
+          actionsToQueue.push({ action: 'lat-disable' });
+        }
+        actionsToQueue.push({ action: sched.connectMode, targetNode: sched.targetNode });
+        if (sched.durationMinutes === 0 && sched.afterDurationAction === 'enable_lat') {
+          actionsToQueue.push({ action: 'lat-enable' });
+        }
+      } else {
+        if (sched.afterDurationAction === 'enable_lat') {
+          actionsToQueue.push({ action: 'lat-enable' });
+        } else if (sched.afterDurationAction === 'disconnect') {
+          actionsToQueue.push({ action: 'disconnect', targetNode: sched.targetNode });
+        }
+      }
+
+      if (actionsToQueue.length === 0) {
+        res.json({
+          ok: true,
+          message: `No post-duration action configured for "${sched.siteName || sched.siteId}" Node ${sched.localNode}.`,
+        });
+        return;
+      }
+
+      let lastSiteName = sched.siteName || sched.siteId;
+      let siteOnline = false;
+      let pollIntervalSec = 10;
+      for (const item of actionsToQueue) {
+        const queued = announcementEngine.queueRemoteAslCommand({
+          siteId: sched.siteId,
+          localNode: sched.localNode,
+          targetNode: item.targetNode,
+          action: item.action,
+          requestedBy,
+        });
+        if (!queued.ok) {
+          res.status(queued.status).json({ ok: false, error: queued.error });
+          return;
+        }
+        lastSiteName = queued.siteName;
+        siteOnline = queued.siteOnline;
+        pollIntervalSec = queued.pollIntervalSec || 10;
+      }
+
+      res.json({
+        ok: true,
+        queued: true,
+        message: `Queued scheduled "${phase}" action for ${lastSiteName} Node ${sched.localNode} → ${sched.targetNode} (${
+          siteOnline ? `runs on next poll ~${pollIntervalSec}s` : 'site offline — queued until reconnect'
+        }).`,
+      });
+      return;
+    }
+
     const syncResult = await syncSchedulesNow();
 
     refreshHostEnv();

@@ -3,6 +3,7 @@ import {
   Activity,
   CalendarClock,
   Clock,
+  Globe,
   Link2,
   Link2Off,
   Play,
@@ -18,11 +19,13 @@ import {
 import type {
   AllStarConfig,
   AllStarNodeConfig,
+  AslConnectionActionType,
   AslConnectionsResponse,
   AslNodeConnectionStatus,
   AslScheduleAfterAction,
   AslScheduleConnectMode,
   AslScheduledConnection,
+  AslSyncSiteSummary,
   BridgeConfig,
 } from '../types/dvswitch';
 import { authFetch } from '../lib/auth';
@@ -125,6 +128,18 @@ function buildPreviewCronLines(
   return lines;
 }
 
+function formatRelativeTime(iso?: string | null): string {
+  if (!iso) return 'Never';
+  const diffSec = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+  if (diffSec < 5) return 'just now';
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  return `${Math.floor(hrs / 24)}d ago`;
+}
+
 export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
   allstar,
   bridges,
@@ -135,11 +150,12 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
   const [data, setData] = useState<AslConnectionsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [siteFilter, setSiteFilter] = useState<string>('all');
   const [targetInputs, setTargetInputs] = useState<Record<string, string>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Scheduled Node Connections (Crontab) state
+  // Scheduled Node Connections (Crontab & Remote Satellite Sync) state
   const [schedules, setSchedules] = useState<AslScheduledConnection[]>(
     allstar.scheduledConnections ?? []
   );
@@ -152,8 +168,12 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
   const configuredNodes = useMemo(() => getAllStarNodes(allstar), [allstar]);
   const defaultLocalNode = configuredNodes[0]?.nodeNumber ?? allstar.nodeNumber ?? '';
 
+  const remoteSites: AslSyncSiteSummary[] = data?.remoteSites ?? [];
+  const allNodes: AslNodeConnectionStatus[] = data?.nodes ?? [];
+
   // New schedule form state (defaults to Friday 20:00, 1h duration -> Start Link Activity Timer)
   const [newLabel, setNewLabel] = useState('');
+  const [newSiteId, setNewSiteId] = useState<string>('local');
   const [newLocalNode, setNewLocalNode] = useState(defaultLocalNode);
   const [newTargetNode, setNewTargetNode] = useState('');
   const [newConnectMode, setNewConnectMode] = useState<AslScheduleConnectMode>('connect');
@@ -174,16 +194,39 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
   const [latTimerWarn, setLatTimerWarn] = useState('');
   const [savingLat, setSavingLat] = useState(false);
 
-  // Keep default local node synced when configured nodes change
+  // Available nodes for the currently selected schedule site
+  const scheduleSiteNodes = useMemo(() => {
+    if (newSiteId === 'local') {
+      return configuredNodes.map((n) => ({
+        nodeNumber: n.nodeNumber.replace(/\D/g, '').trim(),
+        label: n.label || `Node ${n.nodeNumber}`,
+      }));
+    }
+    return allNodes
+      .filter((n) => n.siteId === newSiteId)
+      .map((n) => ({
+        nodeNumber: n.nodeNumber,
+        label: n.label || `Node ${n.nodeNumber}`,
+      }));
+  }, [newSiteId, configuredNodes, allNodes]);
+
+  // Keep default schedule node & LAT node synced when site or configured nodes change
+  useEffect(() => {
+    if (scheduleSiteNodes.length > 0) {
+      if (!scheduleSiteNodes.some((n) => n.nodeNumber === newLocalNode)) {
+        setNewLocalNode(scheduleSiteNodes[0].nodeNumber);
+      }
+    } else if (newSiteId === 'local' && configuredNodes.length === 0) {
+      setNewLocalNode('');
+    }
+  }, [scheduleSiteNodes, newLocalNode, newSiteId, configuredNodes.length]);
+
   useEffect(() => {
     if (configuredNodes.length === 0) return;
-    if (!configuredNodes.some((n) => n.nodeNumber === newLocalNode)) {
-      setNewLocalNode(configuredNodes[0].nodeNumber);
-    }
     if (!configuredNodes.some((n) => n.nodeNumber === selectedLatNode)) {
       setSelectedLatNode(configuredNodes[0].nodeNumber);
     }
-  }, [configuredNodes, newLocalNode, selectedLatNode]);
+  }, [configuredNodes, selectedLatNode]);
 
   // Populate Link Activity Timer form when selected node or allstar config changes
   const activeLatNodeConfig: AllStarNodeConfig | undefined = useMemo(
@@ -254,18 +297,12 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
 
   const handleLinkAction = async (
     localNode: string,
-    action:
-      | 'connect'
-      | 'permanent-connect'
-      | 'monitor'
-      | 'permanent-monitor'
-      | 'disconnect'
-      | 'permanent-disconnect'
-      | 'disconnect-all'
-      | 'lat-enable'
-      | 'lat-disable',
-    targetNode?: string
+    action: AslConnectionActionType,
+    targetNode?: string,
+    siteId = 'local'
   ) => {
+    const resolvedSiteId = siteId || 'local';
+    const nodeKey = `${resolvedSiteId}:${localNode}`;
     const needsTarget =
       action === 'connect' ||
       action === 'permanent-connect' ||
@@ -273,40 +310,49 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
       action === 'permanent-monitor' ||
       action === 'disconnect' ||
       action === 'permanent-disconnect';
-    const cleanTarget = (targetNode ?? targetInputs[localNode] ?? '').replace(/\D/g, '').trim();
+    const cleanTarget = (targetNode ?? targetInputs[nodeKey] ?? '').replace(/\D/g, '').trim();
     if (needsTarget && !cleanTarget) {
       onNotify?.('Enter a target ASL node number first.', 'error');
       return;
     }
 
-    const opKey = `${localNode}:${action}:${cleanTarget}`;
+    const opKey = `${nodeKey}:${action}:${cleanTarget}`;
     setBusyKey(opKey);
     try {
       const res = await authFetch('/api/allstar/connections/action', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          siteId: resolvedSiteId,
           localNode,
           targetNode: needsTarget ? cleanTarget : undefined,
           action,
         }),
       });
-      const payload = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      const payload = (await res.json()) as {
+        ok?: boolean;
+        queued?: boolean;
+        message?: string;
+        error?: string;
+      };
       if (!res.ok) {
         throw new Error(payload.error || 'ASL link action failed');
       }
-      onNotify?.(payload.message || 'Command sent to Asterisk.', 'success');
+      onNotify?.(
+        payload.message || (payload.queued ? 'Command queued for remote site.' : 'Command sent to Asterisk.'),
+        payload.queued ? 'info' : 'success'
+      );
       if (
         action === 'connect' ||
         action === 'permanent-connect' ||
         action === 'monitor' ||
         action === 'permanent-monitor'
       ) {
-        setTargetInputs((prev) => ({ ...prev, [localNode]: '' }));
+        setTargetInputs((prev) => ({ ...prev, [nodeKey]: '' }));
       }
       window.setTimeout(() => {
         void fetchConnections(true);
-      }, 900);
+      }, payload.queued ? 1200 : 900);
     } catch (err) {
       onNotify?.((err as Error).message, 'error');
     } finally {
@@ -329,11 +375,11 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
     const cleanLocal = newLocalNode.replace(/\D/g, '').slice(0, 7);
     const cleanTarget = newTargetNode.replace(/\D/g, '').slice(0, 7);
     if (!cleanLocal || !cleanTarget) {
-      onNotify?.('Select a local ASL node and enter a numeric target ASL node.', 'error');
+      onNotify?.('Select or enter a source ASL node and a numeric target ASL node.', 'error');
       return;
     }
     if (cleanLocal === cleanTarget) {
-      onNotify?.('Local node and target node cannot be the same.', 'error');
+      onNotify?.('Source node and target node cannot be the same.', 'error');
       return;
     }
     const [hStr, mStr] = newTime.split(':');
@@ -346,6 +392,7 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          siteId: newSiteId || 'local',
           label: newLabel.trim(),
           localNode: cleanLocal,
           targetNode: cleanTarget,
@@ -374,7 +421,7 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
       if (payload.scriptPath) setCronScriptPath(payload.scriptPath);
       setNewLabel('');
       setNewTargetNode('');
-      onNotify?.(payload.message || 'Scheduled connection added to crontab.', 'success');
+      onNotify?.(payload.message || 'Scheduled connection added.', 'success');
     } catch (err) {
       onNotify?.((err as Error).message, 'error');
     } finally {
@@ -531,10 +578,34 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
     ]
   );
 
-  const nodes: AslNodeConnectionStatus[] = data?.nodes ?? [];
-  const totalConnectedPeers = nodes.reduce((sum, n) => sum + n.connectedNodes.length, 0);
-  const privateCount = nodes.filter((n) => n.isPrivate).length;
-  const publicCount = nodes.length - privateCount;
+  const visibleLocalNodes = useMemo(() => {
+    if (siteFilter !== 'all' && siteFilter !== 'local') return [];
+    return allNodes.filter((n) => !n.isRemoteSite);
+  }, [allNodes, siteFilter]);
+
+  const visibleRemoteNodes = useMemo(() => {
+    if (siteFilter === 'local') return [];
+    if (siteFilter === 'all') return allNodes.filter((n) => n.isRemoteSite);
+    return allNodes.filter((n) => n.isRemoteSite && n.siteId === siteFilter);
+  }, [allNodes, siteFilter]);
+
+  const visibleEmptyRemoteSites = useMemo(() => {
+    if (siteFilter === 'local') return [];
+    const matchingSites =
+      siteFilter === 'all'
+        ? remoteSites
+        : remoteSites.filter((s) => s.siteId === siteFilter);
+    return matchingSites.filter(
+      (s) => !visibleRemoteNodes.some((n) => n.siteId === s.siteId)
+    );
+  }, [remoteSites, siteFilter, visibleRemoteNodes]);
+
+  const localNodeCount = allNodes.filter((n) => !n.isRemoteSite).length;
+  const remoteNodeCount = allNodes.length - localNodeCount;
+  const totalConnectedPeers = allNodes.reduce((sum, n) => sum + n.connectedNodes.length, 0);
+  const privateCount = allNodes.filter((n) => n.isPrivate).length;
+  const publicCount = allNodes.length - privateCount;
+  const onlineRemoteSitesCount = remoteSites.filter((s) => s.online).length;
 
   return (
     <div className="space-y-6">
@@ -547,7 +618,7 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
               <h2 className="text-base font-semibold text-[#E6EDF3]">ASL Connections</h2>
             </div>
             <p className="text-xs text-[#8B98A5] mt-1">
-              Live AllStarLink 3 node links, recurring crontab schedules with Link Activity Timer handoff, and per-node{' '}
+              Live AllStarLink 3 node links across local &amp; paired remote Satellite servers, recurring crontab schedules with Link Activity Timer handoff, and per-node{' '}
               <code className="font-mono text-[#CBD5E1]">rpt.conf</code> Link Activity Timer settings.
             </p>
           </div>
@@ -577,12 +648,30 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mt-4 pt-4 border-t border-[#222B38]">
           <div className="bg-[#0B0F14] border border-[#1E2631] rounded-lg px-3.5 py-2.5">
             <div className="text-[11px] text-[#8B98A5] uppercase tracking-wide">Total ASL Nodes</div>
-            <div className="text-xl font-semibold text-[#E6EDF3] tabular-nums mt-0.5">{nodes.length}</div>
+            <div className="text-xl font-semibold text-[#E6EDF3] tabular-nums mt-0.5">
+              {allNodes.length}
+              {remoteNodeCount > 0 && (
+                <span className="text-xs font-normal text-[#8B98A5] ml-1.5">
+                  ({localNodeCount} local · {remoteNodeCount} remote)
+                </span>
+              )}
+            </div>
           </div>
           <div className="bg-[#0B0F14] border border-[#1E2631] rounded-lg px-3.5 py-2.5">
-            <div className="text-[11px] text-[#8B98A5] uppercase tracking-wide">Public / Private</div>
+            <div className="text-[11px] text-[#8B98A5] uppercase tracking-wide">
+              {remoteSites.length > 0 ? 'Paired Remote Sites' : 'Public / Private'}
+            </div>
             <div className="text-xl font-semibold text-[#E6EDF3] tabular-nums mt-0.5">
-              {publicCount} <span className="text-xs font-normal text-[#8B98A5]">/</span> {privateCount}
+              {remoteSites.length > 0 ? (
+                <>
+                  <span className="text-[#22C55E]">{onlineRemoteSitesCount}</span>{' '}
+                  <span className="text-xs font-normal text-[#8B98A5]">/ {remoteSites.length} online</span>
+                </>
+              ) : (
+                <>
+                  {publicCount} <span className="text-xs font-normal text-[#8B98A5]">/</span> {privateCount}
+                </>
+              )}
             </div>
           </div>
           <div className="bg-[#0B0F14] border border-[#1E2631] rounded-lg px-3.5 py-2.5">
@@ -590,13 +679,105 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
             <div className="text-xl font-semibold text-[#38BDF8] tabular-nums mt-0.5">{totalConnectedPeers}</div>
           </div>
           <div className="bg-[#0B0F14] border border-[#1E2631] rounded-lg px-3.5 py-2.5">
-            <div className="text-[11px] text-[#8B98A5] uppercase tracking-wide">Cron Schedules</div>
+            <div className="text-[11px] text-[#8B98A5] uppercase tracking-wide">Scheduled Links</div>
             <div className="text-xl font-semibold text-[#E6EDF3] tabular-nums mt-0.5">
               {schedules.filter((s) => s.enabled).length}{' '}
               <span className="text-xs font-normal text-[#8B98A5]">/ {schedules.length}</span>
             </div>
           </div>
         </div>
+
+        {/* Paired Remote Sites Filter Bar */}
+        {remoteSites.length > 0 && (
+          <div className="mt-4 pt-3.5 border-t border-[#222B38] flex flex-wrap items-center gap-2">
+            <span className="text-[11px] text-[#8B98A5] mr-1 inline-flex items-center gap-1.5">
+              <Globe className="w-3.5 h-3.5 text-[#38BDF8]" />
+              Sites:
+            </span>
+            <button
+              type="button"
+              onClick={() => setSiteFilter('all')}
+              className={`px-2.5 py-1 rounded-md border text-xs font-medium cursor-pointer transition-colors ${
+                siteFilter === 'all'
+                  ? 'bg-[#0284C7]/20 border-[#38BDF8] text-[#E6EDF3]'
+                  : 'bg-[#0B0F14] border-[#222B38] text-[#8B98A5] hover:text-[#E6EDF3]'
+              }`}
+            >
+              All ({allNodes.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSiteFilter('local')}
+              className={`px-2.5 py-1 rounded-md border text-xs font-medium cursor-pointer transition-colors ${
+                siteFilter === 'local'
+                  ? 'bg-[#0284C7]/20 border-[#38BDF8] text-[#E6EDF3]'
+                  : 'bg-[#0B0F14] border-[#222B38] text-[#8B98A5] hover:text-[#E6EDF3]'
+              }`}
+            >
+              Primary Local ({localNodeCount})
+            </button>
+            {remoteSites.map((site) => (
+              <button
+                key={site.siteId}
+                type="button"
+                onClick={() => setSiteFilter(site.siteId)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium cursor-pointer transition-colors ${
+                  siteFilter === site.siteId
+                    ? 'bg-[#0284C7]/20 border-[#38BDF8] text-[#E6EDF3]'
+                    : 'bg-[#0B0F14] border-[#222B38] text-[#8B98A5] hover:text-[#E6EDF3]'
+                }`}
+                title={`Last seen: ${formatRelativeTime(site.lastSeen)}${site.pollIntervalSec ? ` · Poll every ${site.pollIntervalSec}s` : ''}`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    site.online ? 'bg-[#22C55E]' : 'bg-[#64748B]'
+                  }`}
+                />
+                <span>{site.siteName}</span>
+                <span className="font-mono text-[10px] text-[#64748B]">({site.nodeCount})</span>
+                {site.pendingAslCommandsCount > 0 && (
+                  <span className="font-mono text-[10px] text-[#F59E0B]">
+                    · {site.pendingAslCommandsCount} queued
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Satellite Mode Banner */}
+        {data?.syncMode === 'satellite' && (
+          <div className="mt-3 text-xs text-[#CBD5E1] bg-[#0B0F14] border border-[#1E3A5F] rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-2">
+              <Globe className="w-3.5 h-3.5 text-[#38BDF8]" />
+              <span>
+                Satellite Sync active
+                {data.satellitePrimaryName ? (
+                  <>
+                    {' '}
+                    — registered as <strong className="text-[#E6EDF3]">{data.satellitePrimaryName}</strong>
+                  </>
+                ) : null}
+                . Live ASL links are reported to the Primary Console, and pushed commands &amp; schedules apply automatically.
+              </span>
+            </span>
+            <span
+              className={`font-mono text-[11px] ${
+                data.satelliteConnectionStatus === 'connected'
+                  ? 'text-[#22C55E]'
+                  : data.satelliteConnectionStatus === 'error'
+                  ? 'text-[#F87171]'
+                  : 'text-[#8B98A5]'
+              }`}
+            >
+              {data.satelliteConnectionStatus === 'connected'
+                ? 'Connected to Primary'
+                : data.satelliteConnectionStatus === 'error'
+                ? 'Sync Error'
+                : 'Disconnected'}
+            </span>
+          </div>
+        )}
 
         {!isLiveHost && (
           <div className="mt-3 text-xs text-[#8B98A5] bg-[#0B0F14] border border-[#222B38] rounded-lg px-3 py-2">
@@ -612,52 +793,96 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
         )}
       </div>
 
-      {/* Live Nodes List */}
-      {nodes.length === 0 ? (
-        <div className="bg-[#11161D] border border-[#222B38] rounded-xl p-8 text-center">
-          <Server className="w-8 h-8 text-[#8B98A5] mx-auto mb-2.5 opacity-60" />
-          <p className="text-sm font-medium text-[#E6EDF3]">No AllStarLink nodes configured yet</p>
-          <p className="text-xs text-[#8B98A5] mt-1">
-            Add a public ASL3 node under ASL Configuration or create an Analog_Bridge instance to provision a private USRP node (1001–1899).
-          </p>
-        </div>
-      ) : (
-        <div className="space-y-4">
-          {nodes.map((node) => {
-            const targetVal = targetInputs[node.nodeNumber] ?? '';
-            const isDisconnectingAll = busyKey === `${node.nodeNumber}:disconnect-all:`;
+      {/* Live Nodes List (Local & Remote Satellite Sites) */}
+      {(() => {
+        const renderNodeCard = (node: AslNodeConnectionStatus) => {
+          const nodeSiteId = node.siteId || 'local';
+          const nodeKey = `${nodeSiteId}:${node.nodeNumber}`;
+          const targetVal = targetInputs[nodeKey] ?? '';
+          const isDisconnectingAll = busyKey === `${nodeKey}:disconnect-all:`;
+          const quickPickCandidates = node.isRemoteSite
+            ? allNodes
+                .filter(
+                  (n) =>
+                    (n.siteId || 'local') === nodeSiteId && n.nodeNumber !== node.nodeNumber
+                )
+                .map((n) => ({ nodeNumber: n.nodeNumber, label: n.label, isQx: false }))
+            : configuredNodes
+                .filter((cn) => cn.nodeNumber.replace(/\D/g, '').trim() !== node.nodeNumber)
+                .sort((a, b) => Number(isQx18bManagedNode(b)) - Number(isQx18bManagedNode(a)))
+                .map((cn) => {
+                  const num = cn.nodeNumber.replace(/\D/g, '').trim();
+                  return {
+                    nodeNumber: num,
+                    label:
+                      cn.label ||
+                      (isQx18bManagedNode(cn) ? 'QX-18B USB Speaker-Mic' : `Node ${num}`),
+                    isQx: isQx18bManagedNode(cn),
+                  };
+                });
 
-            return (
-              <div
-                key={node.nodeNumber}
-                className="bg-[#11161D] border border-[#222B38] rounded-xl overflow-hidden"
-              >
+          return (
+            <div
+              key={nodeKey}
+              className={`bg-[#11161D] border rounded-xl overflow-hidden ${
+                node.isRemoteSite ? 'border-[#1E3A5F]' : 'border-[#222B38]'
+              }`}
+            >
                 {/* Node Row Header */}
                 <div className="px-5 py-3.5 border-b border-[#222B38] flex flex-wrap items-center justify-between gap-3 bg-[#151C25]">
                   <div className="flex flex-wrap items-center gap-3">
                     <div className="flex items-center gap-2">
-                      <Radio className="w-4 h-4 text-[#38BDF8]" />
+                      {node.isRemoteSite ? (
+                        <Globe className="w-4 h-4 text-[#38BDF8]" />
+                      ) : (
+                        <Radio className="w-4 h-4 text-[#38BDF8]" />
+                      )}
                       <span className="font-mono text-base font-semibold text-[#E6EDF3] tabular-nums">
                         Node {node.nodeNumber}
                       </span>
                     </div>
                     <span className="text-xs text-[#8B98A5]">{node.label}</span>
-                    <span className="text-[11px] font-mono text-[#8B98A5] border-l border-[#222B38] pl-3">
-                      {node.isPrivate ? 'Private (Local/USRP)' : 'Public (Registered)'}
-                    </span>
-                    <span className="text-[11px] font-mono text-[#8B98A5] border-l border-[#222B38] pl-3">
-                      {node.rxChannel}
-                    </span>
-                    {node.bridgeName && (
-                      <span className="text-[11px] text-[#38BDF8] border-l border-[#222B38] pl-3">
-                        Bridge: {node.bridgeName}
-                        {node.bridgeEnabled === false ? ' (Disabled)' : ''}
-                      </span>
-                    )}
-                    {node.startupMacro && (
-                      <span className="text-[11px] font-mono text-[#8B98A5] border-l border-[#222B38] pl-3">
-                        startup_macro={node.startupMacro}
-                      </span>
+                    {node.isRemoteSite ? (
+                      <>
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#E6EDF3] border-l border-[#222B38] pl-3">
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              node.siteOnline ? 'bg-[#22C55E]' : 'bg-[#64748B]'
+                            }`}
+                          />
+                          Remote: {node.siteName}
+                        </span>
+                        <span className="text-[11px] font-mono text-[#8B98A5] border-l border-[#222B38] pl-3">
+                          {node.siteOnline
+                            ? `Updated ${formatRelativeTime(node.reportedAt || node.siteLastSeen)}`
+                            : `Offline · Last seen ${formatRelativeTime(node.siteLastSeen)}`}
+                        </span>
+                        {(node.pendingCommandsCount ?? 0) > 0 && (
+                          <span className="text-[11px] font-mono text-[#F59E0B] border-l border-[#222B38] pl-3">
+                            {node.pendingCommandsCount} cmd queued
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <span className="text-[11px] font-mono text-[#8B98A5] border-l border-[#222B38] pl-3">
+                          {node.isPrivate ? 'Private (Local/USRP)' : 'Public (Registered)'}
+                        </span>
+                        <span className="text-[11px] font-mono text-[#8B98A5] border-l border-[#222B38] pl-3">
+                          {node.rxChannel}
+                        </span>
+                        {node.bridgeName && (
+                          <span className="text-[11px] text-[#38BDF8] border-l border-[#222B38] pl-3">
+                            Bridge: {node.bridgeName}
+                            {node.bridgeEnabled === false ? ' (Disabled)' : ''}
+                          </span>
+                        )}
+                        {node.startupMacro && (
+                          <span className="text-[11px] font-mono text-[#8B98A5] border-l border-[#222B38] pl-3">
+                            startup_macro={node.startupMacro}
+                          </span>
+                        )}
+                      </>
                     )}
                   </div>
 
@@ -667,7 +892,9 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                     </span>
                     <button
                       type="button"
-                      onClick={() => void handleLinkAction(node.nodeNumber, 'lat-enable')}
+                      onClick={() =>
+                        void handleLinkAction(node.nodeNumber, 'lat-enable', undefined, nodeSiteId)
+                      }
                       disabled={busyKey !== null}
                       className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] font-medium text-[#CBD5E1] disabled:opacity-50 cursor-pointer"
                       title={`Enable Link Activity Timer now (rpt cmd ${node.nodeNumber} cop 45 0)`}
@@ -677,7 +904,9 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleLinkAction(node.nodeNumber, 'lat-disable')}
+                      onClick={() =>
+                        void handleLinkAction(node.nodeNumber, 'lat-disable', undefined, nodeSiteId)
+                      }
                       disabled={busyKey !== null}
                       className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] font-medium text-[#94A3B8] disabled:opacity-50 cursor-pointer"
                       title={`Disable Link Activity Timer now (rpt cmd ${node.nodeNumber} cop 46 0)`}
@@ -686,7 +915,14 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleLinkAction(node.nodeNumber, 'disconnect-all')}
+                      onClick={() =>
+                        void handleLinkAction(
+                          node.nodeNumber,
+                          'disconnect-all',
+                          undefined,
+                          nodeSiteId
+                        )
+                      }
                       disabled={isDisconnectingAll}
                       className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#2A1519] hover:bg-[#3A1C22] border border-[#5B212A] text-[11px] font-medium text-[#FCA5A5] disabled:opacity-50 cursor-pointer"
                       title="Disconnect all connected nodes on this ASL node (*76)"
@@ -704,11 +940,21 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                       Query warning: {node.queryError}
                     </div>
                   ) : null}
+                  {node.isRemoteSite && node.siteOnline && !node.reportedAt ? (
+                    <div className="text-xs text-[#93C5FD] bg-[#0F1C2E] border border-[#1E3A5F] rounded-lg px-3 py-2 mb-3">
+                      Satellite is online via Announcements heartbeat, but has not reported live ASL peer links yet. Update and restart the Satellite console so it streams live <code className="font-mono text-[#E6EDF3]">rpt lstats</code> status and executes pushed ASL commands.
+                    </div>
+                  ) : null}
 
                   {node.connectedNodes.length === 0 ? (
                     <div className="text-xs text-[#8B98A5] py-3 px-3 bg-[#0B0F14] border border-[#1E2631] rounded-lg flex items-center justify-between">
-                      <span>No remote or local nodes currently linked to Node {node.nodeNumber}.</span>
-                      <span className="font-mono text-[11px] text-[#64748B]">Idle</span>
+                      <span>
+                        No remote or local nodes currently linked to Node {node.nodeNumber}
+                        {node.isRemoteSite ? ` on ${node.siteName}` : ''}.
+                      </span>
+                      <span className="font-mono text-[11px] text-[#64748B]">
+                        {node.isRemoteSite && !node.siteOnline ? 'Site Offline' : 'Idle'}
+                      </span>
                     </div>
                   ) : (
                     <div className="overflow-x-auto border border-[#1E2631] rounded-lg">
@@ -728,12 +974,12 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                         <tbody className="divide-y divide-[#1E2631]">
                           {node.connectedNodes.map((peer) => {
                             const isDisconnecting =
-                              busyKey === `${node.nodeNumber}:disconnect:${peer.nodeNumber}`;
+                              busyKey === `${nodeKey}:disconnect:${peer.nodeNumber}`;
                             const isPermDisconnecting =
-                              busyKey === `${node.nodeNumber}:permanent-disconnect:${peer.nodeNumber}`;
+                              busyKey === `${nodeKey}:permanent-disconnect:${peer.nodeNumber}`;
                             return (
                               <tr
-                                key={`${node.nodeNumber}-${peer.nodeNumber}`}
+                                key={`${nodeKey}-${peer.nodeNumber}`}
                                 className="hover:bg-[#151C25]/70"
                               >
                                 <td className="py-2 px-3 font-mono font-semibold text-[#E6EDF3] tabular-nums">
@@ -768,7 +1014,8 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                                         void handleLinkAction(
                                           node.nodeNumber,
                                           'disconnect',
-                                          peer.nodeNumber
+                                          peer.nodeNumber,
+                                          nodeSiteId
                                         )
                                       }
                                       disabled={isDisconnecting || isPermDisconnecting}
@@ -784,7 +1031,8 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                                         void handleLinkAction(
                                           node.nodeNumber,
                                           'permanent-disconnect',
-                                          peer.nodeNumber
+                                          peer.nodeNumber,
+                                          nodeSiteId
                                         )
                                       }
                                       disabled={isDisconnecting || isPermDisconnecting}
@@ -806,35 +1054,33 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
 
                   {/* Quick Connect Bar */}
                   <div className="mt-3 pt-3 border-t border-[#1E2631] flex flex-wrap items-center gap-2">
-                    <span className="text-[11px] text-[#8B98A5]">Link Node {node.nodeNumber} to:</span>
-                    {configuredNodes.filter(
-                      (cn) => cn.nodeNumber.replace(/\D/g, '').trim() !== node.nodeNumber
-                    ).length > 0 && (
+                    <span className="text-[11px] text-[#8B98A5]">
+                      {node.isRemoteSite
+                        ? `Push to ${node.siteName} Node ${node.nodeNumber}:`
+                        : `Link Node ${node.nodeNumber} to:`}
+                    </span>
+                    {quickPickCandidates.length > 0 && (
                       <select
                         value=""
                         onChange={(e) => {
                           if (!e.target.value) return;
                           setTargetInputs((prev) => ({
                             ...prev,
-                            [node.nodeNumber]: e.target.value,
+                            [nodeKey]: e.target.value,
                           }));
                         }}
-                        aria-label={`Quick-pick local node for Node ${node.nodeNumber}`}
+                        aria-label={`Quick-pick node for Node ${node.nodeNumber}`}
                         className="px-2.5 py-1.5 rounded-md bg-[#0B0F14] border border-[#222B38] text-xs font-mono text-[#CBD5E1] focus:outline-none focus:border-[#38BDF8]"
                       >
-                        <option value="">Quick-pick local node…</option>
-                        {configuredNodes
-                          .filter((cn) => cn.nodeNumber.replace(/\D/g, '').trim() !== node.nodeNumber)
-                          .sort((a, b) => Number(isQx18bManagedNode(b)) - Number(isQx18bManagedNode(a)))
-                          .map((cn) => {
-                            const num = cn.nodeNumber.replace(/\D/g, '').trim();
-                            return (
-                              <option key={`qp-${node.nodeNumber}-${cn.id}`} value={num}>
-                                {isQx18bManagedNode(cn) ? '★ ' : ''}
-                                {num} — {cn.label || (isQx18bManagedNode(cn) ? 'QX-18B USB Speaker-Mic' : `Node ${num}`)}
-                              </option>
-                            );
-                          })}
+                        <option value="">
+                          {node.isRemoteSite ? 'Quick-pick site node…' : 'Quick-pick local node…'}
+                        </option>
+                        {quickPickCandidates.map((cn) => (
+                          <option key={`qp-${nodeKey}-${cn.nodeNumber}`} value={cn.nodeNumber}>
+                            {cn.isQx ? '★ ' : ''}
+                            {cn.nodeNumber} — {cn.label}
+                          </option>
+                        ))}
                       </select>
                     )}
                     <input
@@ -843,7 +1089,7 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                       onChange={(e) =>
                         setTargetInputs((prev) => ({
                           ...prev,
-                          [node.nodeNumber]: e.target.value.replace(/\D/g, '').slice(0, 7),
+                          [nodeKey]: e.target.value.replace(/\D/g, '').slice(0, 7),
                         }))
                       }
                       placeholder="Target node (e.g. 1801 or 2060)"
@@ -851,7 +1097,9 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                     />
                     <button
                       type="button"
-                      onClick={() => void handleLinkAction(node.nodeNumber, 'connect')}
+                      onClick={() =>
+                        void handleLinkAction(node.nodeNumber, 'connect', undefined, nodeSiteId)
+                      }
                       disabled={!targetVal || busyKey !== null}
                       title="Transceive connect (*3<node>)"
                       className="px-2.5 py-1.5 rounded-md bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#0B0F14] text-xs font-semibold disabled:opacity-40 cursor-pointer"
@@ -860,7 +1108,14 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleLinkAction(node.nodeNumber, 'permanent-connect')}
+                      onClick={() =>
+                        void handleLinkAction(
+                          node.nodeNumber,
+                          'permanent-connect',
+                          undefined,
+                          nodeSiteId
+                        )
+                      }
                       disabled={!targetVal || busyKey !== null}
                       title="ASL3 Permanent Transceive (*813<node>)"
                       className="px-2.5 py-1.5 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#38BDF8]/40 text-[#E6EDF3] text-xs font-medium disabled:opacity-40 cursor-pointer"
@@ -869,7 +1124,9 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleLinkAction(node.nodeNumber, 'monitor')}
+                      onClick={() =>
+                        void handleLinkAction(node.nodeNumber, 'monitor', undefined, nodeSiteId)
+                      }
                       disabled={!targetVal || busyKey !== null}
                       title="Monitor only (*2<node>)"
                       className="px-2.5 py-1.5 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[#E6EDF3] text-xs font-medium disabled:opacity-40 cursor-pointer"
@@ -878,7 +1135,14 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleLinkAction(node.nodeNumber, 'permanent-monitor')}
+                      onClick={() =>
+                        void handleLinkAction(
+                          node.nodeNumber,
+                          'permanent-monitor',
+                          undefined,
+                          nodeSiteId
+                        )
+                      }
                       disabled={!targetVal || busyKey !== null}
                       title="ASL3 Permanent Monitor Only (*812<node>)"
                       className="px-2.5 py-1.5 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[#E6EDF3] text-xs font-medium disabled:opacity-40 cursor-pointer"
@@ -887,7 +1151,9 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleLinkAction(node.nodeNumber, 'disconnect')}
+                      onClick={() =>
+                        void handleLinkAction(node.nodeNumber, 'disconnect', undefined, nodeSiteId)
+                      }
                       disabled={!targetVal || busyKey !== null}
                       className="px-2.5 py-1.5 rounded-md bg-[#1A222D] hover:bg-[#2A1519] border border-[#5B212A]/80 text-[#FCA5A5] text-xs font-medium disabled:opacity-40 cursor-pointer"
                       title="Disconnect a specific target node (*1<node>)"
@@ -896,7 +1162,14 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleLinkAction(node.nodeNumber, 'permanent-disconnect')}
+                      onClick={() =>
+                        void handleLinkAction(
+                          node.nodeNumber,
+                          'permanent-disconnect',
+                          undefined,
+                          nodeSiteId
+                        )
+                      }
                       disabled={!targetVal || busyKey !== null}
                       className="px-2.5 py-1.5 rounded-md bg-[#2A1519] hover:bg-[#3A1C22] border border-[#5B212A] text-[#FCA5A5] text-xs font-medium disabled:opacity-40 cursor-pointer"
                       title="ASL3 Permanent Disconnect (*811<node>)"
@@ -907,12 +1180,116 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                 </div>
               </div>
             );
-          })}
-        </div>
-      )}
+          };
+
+        const hasNothingVisible =
+          visibleLocalNodes.length === 0 &&
+          visibleRemoteNodes.length === 0 &&
+          visibleEmptyRemoteSites.length === 0;
+
+        if (hasNothingVisible) {
+          return (
+            <div className="bg-[#11161D] border border-[#222B38] rounded-xl p-8 text-center">
+              <Server className="w-8 h-8 text-[#8B98A5] mx-auto mb-2.5 opacity-60" />
+              <p className="text-sm font-medium text-[#E6EDF3]">
+                {siteFilter === 'all'
+                  ? 'No AllStarLink nodes configured yet'
+                  : 'No ASL nodes found for this site'}
+              </p>
+              <p className="text-xs text-[#8B98A5] mt-1">
+                {siteFilter === 'all'
+                  ? 'Add a public ASL3 node under ASL Configuration, create an Analog_Bridge instance, or pair a remote Satellite server under Announcements → Multi-Site Sync.'
+                  : 'Once the selected Satellite reports its local Asterisk nodes via heartbeat (or nodes are added manually under Announcements → Multi-Site Sync), they will appear here.'}
+              </p>
+            </div>
+          );
+        }
+
+        const showRemoteSection =
+          siteFilter !== 'local' &&
+          (visibleRemoteNodes.length > 0 || visibleEmptyRemoteSites.length > 0);
+
+        return (
+          <div className="space-y-6">
+            {/* Local Server Nodes */}
+            {visibleLocalNodes.length > 0 && (
+              <div className="space-y-4">
+                {remoteSites.length > 0 && (
+                  <div className="flex items-center justify-between px-1">
+                    <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#8B98A5]">
+                      <Server className="w-3.5 h-3.5 text-[#38BDF8]" />
+                      <span>Local Server Nodes ({visibleLocalNodes.length})</span>
+                    </div>
+                  </div>
+                )}
+                {visibleLocalNodes.map(renderNodeCard)}
+              </div>
+            )}
+
+            {/* Remote / Satellite Sites */}
+            {showRemoteSection && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                  <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#38BDF8]">
+                    <Globe className="w-3.5 h-3.5" />
+                    <span>
+                      Remote / Satellite Sites ({visibleRemoteNodes.length} node
+                      {visibleRemoteNodes.length === 1 ? '' : 's'})
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-mono text-[#8B98A5]">
+                    {onlineRemoteSitesCount} / {remoteSites.length} site
+                    {remoteSites.length === 1 ? '' : 's'} online
+                  </span>
+                </div>
+
+                {visibleRemoteNodes.map(renderNodeCard)}
+
+                {visibleEmptyRemoteSites.map((site) => (
+                  <div
+                    key={`empty-site-${site.siteId}`}
+                    className="bg-[#11161D] border border-[#1E3A5F] rounded-xl overflow-hidden"
+                  >
+                    <div className="px-5 py-3.5 border-b border-[#222B38] flex flex-wrap items-center justify-between gap-3 bg-[#151C25]">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div className="flex items-center gap-2">
+                          <Globe className="w-4 h-4 text-[#38BDF8]" />
+                          <span className="text-sm font-semibold text-[#E6EDF3]">
+                            {site.siteName}
+                          </span>
+                        </div>
+                        <span className="text-[11px] font-mono text-[#64748B] border-l border-[#222B38] pl-3">
+                          {site.siteId}
+                        </span>
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#E6EDF3] border-l border-[#222B38] pl-3">
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              site.online ? 'bg-[#22C55E]' : 'bg-[#64748B]'
+                            }`}
+                          />
+                          {site.online ? 'Online' : 'Offline'}
+                        </span>
+                        <span className="text-[11px] font-mono text-[#8B98A5] border-l border-[#222B38] pl-3">
+                          Last seen: {formatRelativeTime(site.lastSeen)}
+                        </span>
+                      </div>
+                      <span className="text-xs font-mono text-[#8B98A5]">0 nodes reported</span>
+                    </div>
+                    <div className="p-4 text-xs text-[#8B98A5]">
+                      No ASL nodes have been reported by <strong className="text-[#E6EDF3]">{site.siteName}</strong> yet.
+                      Nodes auto-populate on the Satellite&apos;s next heartbeat (or you can add Manual Nodes under{' '}
+                      <strong className="text-[#CBD5E1]">Announcements → Multi-Site Sync</strong>).
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* ===================================================================== */}
-      {/* Scheduled Node Connections (Crontab)                                  */}
+      {/* Scheduled Node Connections (Crontab & Satellite Sync)                 */}
       {/* ===================================================================== */}
       <section className="bg-[#11161D] border border-[#222B38] rounded-xl overflow-hidden">
         <div className="px-5 py-4 border-b border-[#222B38] bg-[#151C25] flex flex-wrap items-center justify-between gap-3">
@@ -925,8 +1302,9 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
             </div>
             <p className="text-xs text-[#8B98A5] mt-1">
               Schedule recurring Asterisk connections via system <code className="font-mono text-[#CBD5E1]">crontab</code>{' '}
-              — e.g., connect to ASL node <span className="font-mono text-[#E6EDF3]">2060</span> every Friday at{' '}
-              <span className="font-mono text-[#E6EDF3]">20:00</span> for 1 hour, then automatically start the Link Activity Timer (<code className="font-mono text-[#CBD5E1]">cop 45</code>).
+              on this server or push them automatically to paired remote Satellite servers — e.g., connect to ASL node{' '}
+              <span className="font-mono text-[#E6EDF3]">2060</span> every Friday at{' '}
+              <span className="font-mono text-[#E6EDF3]">20:00</span> for 1 hour, then start the Link Activity Timer (<code className="font-mono text-[#CBD5E1]">cop 45</code>).
             </p>
           </div>
           <span className="font-mono text-[11px] text-[#8B98A5]">{cronScriptPath}</span>
@@ -938,26 +1316,63 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
             onSubmit={handleAddSchedule}
             className="bg-[#0B0F14] border border-[#1E2631] rounded-lg p-4 space-y-4"
           >
+            {remoteSites.length > 0 && (
+              <div className="flex flex-wrap items-center gap-3 pb-3 border-b border-[#1E2631]">
+                <label className="text-[11px] font-medium text-[#94A3B8] inline-flex items-center gap-1.5">
+                  <Globe className="w-3.5 h-3.5 text-[#38BDF8]" />
+                  Target Server / Site
+                </label>
+                <select
+                  value={newSiteId}
+                  onChange={(e) => {
+                    const nextSite = e.target.value;
+                    setNewSiteId(nextSite);
+                    setNewLocalNode('');
+                  }}
+                  className="rounded-md border border-[#222B38] bg-[#11161D] px-3 py-1.5 text-xs text-[#E6EDF3] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  <option value="local">Primary (Local Server)</option>
+                  {remoteSites.map((s) => (
+                    <option key={s.siteId} value={s.siteId}>
+                      Remote Satellite: {s.siteName} ({s.online ? 'Online' : 'Offline'})
+                    </option>
+                  ))}
+                </select>
+                {newSiteId !== 'local' && (
+                  <span className="text-[11px] text-[#8B98A5]">
+                    Schedule will sync into this Satellite&apos;s local crontab automatically on its next poll.
+                  </span>
+                )}
+              </div>
+            )}
+
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3.5">
               <div>
                 <label className="block text-[11px] font-medium text-[#94A3B8] mb-1">
-                  Local ASL Node
+                  {newSiteId === 'local' ? 'Local ASL Node' : 'Remote Site ASL Node'}
                 </label>
-                <select
-                  value={newLocalNode}
-                  onChange={(e) => setNewLocalNode(e.target.value)}
-                  className="w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#E6EDF3] focus:border-[#38BDF8] focus:outline-none"
-                >
-                  {configuredNodes.length === 0 ? (
-                    <option value="">No local nodes configured</option>
-                  ) : (
-                    configuredNodes.map((n) => (
-                      <option key={n.id} value={n.nodeNumber}>
+                {scheduleSiteNodes.length > 0 ? (
+                  <select
+                    value={newLocalNode}
+                    onChange={(e) => setNewLocalNode(e.target.value)}
+                    className="w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#E6EDF3] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    {scheduleSiteNodes.map((n) => (
+                      <option key={`${newSiteId}-${n.nodeNumber}`} value={n.nodeNumber}>
                         Node {n.nodeNumber} {n.label ? `(${n.label})` : ''}
                       </option>
-                    ))
-                  )}
-                </select>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    required
+                    value={newLocalNode}
+                    onChange={(e) => setNewLocalNode(e.target.value.replace(/\D/g, '').slice(0, 7))}
+                    placeholder={newSiteId === 'local' ? 'No local nodes configured' : 'Enter remote node #'}
+                    className="w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#E6EDF3] placeholder:text-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                )}
               </div>
 
               <div>
@@ -965,20 +1380,21 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                   <label className="block text-[11px] font-medium text-[#94A3B8]">
                     Target ASL Node
                   </label>
-                  {configuredNodes.some(
-                    (cn) => isQx18bManagedNode(cn) && cn.nodeNumber.trim() !== newLocalNode
-                  ) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const qx = configuredNodes.find((cn) => isQx18bManagedNode(cn));
-                        if (qx) setNewTargetNode(qx.nodeNumber.replace(/\D/g, '').slice(0, 7));
-                      }}
-                      className="text-[10px] font-mono text-[#38BDF8] hover:underline cursor-pointer"
-                    >
-                      Use QX-18B ({configuredNodes.find((cn) => isQx18bManagedNode(cn))?.nodeNumber})
-                    </button>
-                  )}
+                  {newSiteId === 'local' &&
+                    configuredNodes.some(
+                      (cn) => isQx18bManagedNode(cn) && cn.nodeNumber.trim() !== newLocalNode
+                    ) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const qx = configuredNodes.find((cn) => isQx18bManagedNode(cn));
+                          if (qx) setNewTargetNode(qx.nodeNumber.replace(/\D/g, '').slice(0, 7));
+                        }}
+                        className="text-[10px] font-mono text-[#38BDF8] hover:underline cursor-pointer"
+                      >
+                        Use QX-18B ({configuredNodes.find((cn) => isQx18bManagedNode(cn))?.nodeNumber})
+                      </button>
+                    )}
                 </div>
                 <input
                   type="text"
@@ -1158,14 +1574,24 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#0284C7] hover:bg-[#0369A1] text-white text-xs font-medium disabled:opacity-40 cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
-                {schedBusy === 'create' ? 'Installing Crontab...' : 'Add Crontab Entry'}
+                {schedBusy === 'create'
+                  ? newSiteId !== 'local'
+                    ? 'Saving Remote Schedule...'
+                    : 'Installing Crontab...'
+                  : newSiteId !== 'local'
+                  ? 'Push Remote Schedule'
+                  : 'Add Crontab Entry'}
               </button>
             </div>
 
             {/* Draft Crontab Line Preview */}
             <div className="rounded-md bg-[#070A0E] border border-[#1A222E] px-3 py-2 space-y-1">
               <div className="text-[10px] uppercase tracking-wider text-[#64748B] font-semibold">
-                Crontab Entry Preview (
+                {newSiteId !== 'local'
+                  ? `Remote Satellite Crontab Preview (${
+                      remoteSites.find((s) => s.siteId === newSiteId)?.siteName || newSiteId
+                    } · `
+                  : 'Crontab Entry Preview ('}
                 {formatDaysSummary(newDays)} {pad2(parsedHour)}:{pad2(parsedMinute)}
                 {newDurationMin > 0 && newAfterAction !== 'none'
                   ? ` → ${formatEndClock(newDays, parsedHour, parsedMinute, newDurationMin)}`
@@ -1193,6 +1619,7 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
             <div className="space-y-2.5">
               {schedules.map((sched) => {
                 const isBusy = schedBusy?.includes(sched.id) ?? false;
+                const isRemoteSched = Boolean(sched.siteId && sched.siteId !== 'local');
                 const endLabel =
                   sched.durationMinutes > 0 && sched.afterDurationAction !== 'none'
                     ? formatEndClock(sched.daysOfWeek, sched.hour, sched.minute, sched.durationMinutes)
@@ -1210,6 +1637,17 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
+                          {isRemoteSched && (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#38BDF8] border-r border-[#222B38] pr-2">
+                              <Globe className="w-3 h-3" />
+                              {sched.siteName || sched.siteId}
+                            </span>
+                          )}
+                          {sched.pushedFromPrimary && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-mono uppercase text-[#38BDF8] border-r border-[#222B38] pr-2">
+                              Synced from Primary
+                            </span>
+                          )}
                           <span className="font-mono text-xs font-semibold text-[#E6EDF3] tabular-nums">
                             Node {sched.localNode} → {sched.targetNode}
                           </span>
@@ -1262,11 +1700,15 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                           type="button"
                           disabled={isBusy}
                           onClick={() => void handleRunScheduleNow(sched, 'connect')}
-                          title="Run the connect phase right now"
+                          title={
+                            isRemoteSched
+                              ? `Queue connect phase for ${sched.siteName || sched.siteId} right now`
+                              : 'Run the connect phase right now'
+                          }
                           className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] text-[#E6EDF3] disabled:opacity-50 cursor-pointer"
                         >
                           <Play className="w-3 h-3 text-[#22C55E]" />
-                          Test Connect
+                          {isRemoteSched ? 'Push Connect' : 'Test Connect'}
                         </button>
                         {sched.afterDurationAction !== 'none' && (
                           <button
@@ -1284,24 +1726,28 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                             {sched.afterDurationAction === 'enable_lat' ? 'Test LAT' : 'Test Disc'}
                           </button>
                         )}
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void handleToggleSchedule(sched)}
-                          className="px-2 py-1 rounded bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] text-[#CBD5E1] disabled:opacity-50 cursor-pointer"
-                        >
-                          {sched.enabled ? 'Pause' : 'Enable'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void handleDeleteSchedule(sched)}
-                          title="Delete this scheduled connection and remove from crontab"
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#2A1519] hover:bg-[#3A1C22] border border-[#5B212A] text-[11px] text-[#FCA5A5] disabled:opacity-50 cursor-pointer"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                          Delete
-                        </button>
+                        {!sched.pushedFromPrimary && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleToggleSchedule(sched)}
+                              className="px-2 py-1 rounded bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] text-[#CBD5E1] disabled:opacity-50 cursor-pointer"
+                            >
+                              {sched.enabled ? 'Pause' : 'Enable'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleDeleteSchedule(sched)}
+                              title="Delete this scheduled connection"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#2A1519] hover:bg-[#3A1C22] border border-[#5B212A] text-[11px] text-[#FCA5A5] disabled:opacity-50 cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Delete
+                            </button>
+                          </>
+                        )}
                       </div>
                     </div>
                   </div>
