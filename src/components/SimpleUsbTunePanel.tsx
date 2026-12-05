@@ -129,10 +129,12 @@ export function SimpleUsbTunePanel({
   const [rawCliOutput, setRawCliOutput] = useState('');
   const [showRawCli, setShowRawCli] = useState(false);
 
-  // Local slider draft values for smooth dragging without spamming Asterisk on every pixel
+  // Local draft values so RX, TX A, and rxboost can be adjusted and applied live to memory
   const [rxSlider, setRxSlider] = useState(currentSettings.rxmixerset);
   const [txASlider, setTxASlider] = useState(currentSettings.txmixaset);
   const [txBSlider, setTxBSlider] = useState(currentSettings.txmixbset);
+  const [rxBoostDraft, setRxBoostDraft] = useState(Boolean(currentSettings.rxboost));
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
 
   const pollInFlightRef = useRef(false);
   const txActiveRef = useRef(false);
@@ -152,6 +154,7 @@ export function SimpleUsbTunePanel({
     setRxSlider(currentSettings.rxmixerset);
     setTxASlider(currentSettings.txmixaset);
     setTxBSlider(currentSettings.txmixbset);
+    setRxBoostDraft(Boolean(currentSettings.rxboost));
   }, [
     cleanNode,
     currentSettings.rxmixerset,
@@ -197,6 +200,7 @@ export function SimpleUsbTunePanel({
           setRxSlider(data.settings.rxmixerset);
           setTxASlider(data.settings.txmixaset);
           setTxBSlider(data.settings.txmixbset);
+          setRxBoostDraft(Boolean(data.settings.rxboost));
         }
       } catch (err) {
         setFeedback({ ok: false, text: (err as Error).message });
@@ -311,7 +315,7 @@ export function SimpleUsbTunePanel({
   const applyParam = async (
     param: SimpleUsbTuneParamKey,
     value: number | boolean | string
-  ) => {
+  ): Promise<boolean> => {
     setBusyParam(param);
     try {
       const res = await authFetch('/api/allstar/simpleusb-tune/set', {
@@ -326,18 +330,21 @@ export function SimpleUsbTunePanel({
           ok: false,
           text: data.error || data.message || `Failed to update ${param}.`,
         });
-        return;
+        return false;
       }
       if (data.settings) {
         setLiveSettings(data.settings);
         if (param === 'rxmixerset') setRxSlider(data.settings.rxmixerset);
         if (param === 'txmixaset') setTxASlider(data.settings.txmixaset);
         if (param === 'txmixbset') setTxBSlider(data.settings.txmixbset);
-        onSyncSettings({ [param]: data.settings[param] } as Partial<SimpleUsbNodeSettings>);
+        if (param === 'rxboost') setRxBoostDraft(Boolean(data.settings.rxboost));
       }
+      setHasUnsavedChanges(true);
       setFeedback({ ok: true, text: data.message });
+      return true;
     } catch (err) {
       setFeedback({ ok: false, text: (err as Error).message });
+      return false;
     } finally {
       setBusyParam(null);
     }
@@ -367,7 +374,9 @@ export function SimpleUsbTunePanel({
         setRxSlider(data.settings.rxmixerset);
         setTxASlider(data.settings.txmixaset);
         setTxBSlider(data.settings.txmixbset);
+        setRxBoostDraft(Boolean(data.settings.rxboost));
         if (action === 'save' || action === 'reload') {
+          setHasUnsavedChanges(false);
           onSyncSettings({
             rxmixerset: data.settings.rxmixerset,
             txmixaset: data.settings.txmixaset,
@@ -400,6 +409,22 @@ export function SimpleUsbTunePanel({
     }
   };
 
+  const handleWriteAndSync = async () => {
+    if (rxSlider !== liveSettings.rxmixerset) {
+      const ok = await applyParam('rxmixerset', rxSlider);
+      if (!ok) return;
+    }
+    if (txASlider !== liveSettings.txmixaset) {
+      const ok = await applyParam('txmixaset', txASlider);
+      if (!ok) return;
+    }
+    if (rxBoostDraft !== Boolean(liveSettings.rxboost)) {
+      const ok = await applyParam('rxboost', rxBoostDraft);
+      if (!ok) return;
+    }
+    await runAction('save');
+  };
+
   const nudgeLevel = (
     param: 'rxmixerset' | 'txmixaset' | 'txmixbset',
     currentVal: number,
@@ -410,12 +435,20 @@ export function SimpleUsbTunePanel({
       setRxSlider(nextVal);
       return;
     }
-    if (param === 'txmixaset') setTxASlider(nextVal);
+    if (param === 'txmixaset') {
+      setTxASlider(nextVal);
+      return;
+    }
     if (param === 'txmixbset') setTxBSlider(nextVal);
     void applyParam(param, nextVal);
   };
 
   const isLiveReady = Boolean(status?.available);
+  const hasPendingDrafts =
+    rxSlider !== liveSettings.rxmixerset ||
+    txASlider !== liveSettings.txmixaset ||
+    rxBoostDraft !== Boolean(liveSettings.rxboost);
+  const needsWriteSync = hasUnsavedChanges || hasPendingDrafts;
   const filledSegments = Math.round((rxLevel.percent / 100) * METER_SEGMENTS);
   const peakSegment = Math.min(
     METER_SEGMENTS - 1,
@@ -502,16 +535,23 @@ export function SimpleUsbTunePanel({
 
               <button
                 type="button"
-                disabled={busyAction !== null}
-                onClick={() => void runAction('save')}
-                className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
+                disabled={busyAction !== null || busyParam !== null}
+                onClick={() => void handleWriteAndSync()}
+                title="Write all live in-memory tuning changes to /etc/asterisk/simpleusb.conf"
+                className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium text-white disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  needsWriteSync
+                    ? 'bg-[#D97706] hover:bg-[#B45309]'
+                    : 'bg-[#0284C7] hover:bg-[#0369A1]'
+                }`}
               >
                 {busyAction === 'save' ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <Save className="h-3.5 w-3.5" />
                 )}
-                <span>Write &amp; Sync Tuning</span>
+                <span>
+                  {needsWriteSync ? 'Write & Sync Tuning (Unsaved)' : 'Write & Sync Tuning'}
+                </span>
               </button>
             </>
           )}
@@ -678,8 +718,14 @@ export function SimpleUsbTunePanel({
                     },
                   ] as const
                 ).map((slider) => {
-                  const isRx = slider.key === 'rxmixerset';
-                  const rxDirty = isRx && rxSlider !== liveSettings.rxmixerset;
+                  const hasSaveButton = slider.key === 'rxmixerset' || slider.key === 'txmixaset';
+                  const isDirty =
+                    (slider.key === 'rxmixerset' && rxSlider !== liveSettings.rxmixerset) ||
+                    (slider.key === 'txmixaset' && txASlider !== liveSettings.txmixaset);
+                  const cliPreview =
+                    slider.key === 'rxmixerset'
+                      ? `asterisk -rx "susb tune rxvoice ${slider.val}"`
+                      : `asterisk -rx "susb tune txvoicea ${slider.val}"`;
                   return (
                     <div key={slider.key} className="space-y-1.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -712,7 +758,7 @@ export function SimpleUsbTunePanel({
                             onChange={(e) =>
                               slider.setVal(Math.max(0, Math.min(999, Number(e.target.value) || 0)))
                             }
-                            onBlur={isRx ? undefined : () => void applyParam(slider.key, slider.val)}
+                            onBlur={hasSaveButton ? undefined : () => void applyParam(slider.key, slider.val)}
                             onKeyDown={(e) => {
                               if (e.key === 'Enter') {
                                 e.preventDefault();
@@ -737,20 +783,20 @@ export function SimpleUsbTunePanel({
                           >
                             +10
                           </button>
-                          {isRx && (rxDirty || busyParam === 'rxmixerset') && (
+                          {hasSaveButton && (isDirty || busyParam === slider.key) && (
                             <button
                               type="button"
-                              disabled={busyParam === 'rxmixerset'}
-                              onClick={() => void applyParam('rxmixerset', rxSlider)}
-                              title={`Run: asterisk -rx "susb tune rxvoice ${rxSlider}"`}
+                              disabled={busyParam === slider.key}
+                              onClick={() => void applyParam(slider.key, slider.val)}
+                              title={`Run: ${cliPreview} (live in memory)`}
                               className="inline-flex items-center gap-1 rounded border border-[#38BDF8]/60 bg-[#0C2538] px-2 py-0.5 text-[11px] font-medium text-[#7DD3FC] hover:bg-[#10324B] cursor-pointer disabled:opacity-60"
                             >
-                              {busyParam === 'rxmixerset' ? (
+                              {busyParam === slider.key ? (
                                 <Loader2 className="h-3 w-3 animate-spin" />
                               ) : (
                                 <Save className="h-3 w-3" />
                               )}
-                              <span>{busyParam === 'rxmixerset' ? 'Saving...' : 'Save'}</span>
+                              <span>{busyParam === slider.key ? 'Applying...' : 'Apply'}</span>
                             </button>
                           )}
                         </div>
@@ -761,9 +807,9 @@ export function SimpleUsbTunePanel({
                         max={999}
                         value={slider.val}
                         onChange={(e) => slider.setVal(Number(e.target.value))}
-                        onMouseUp={isRx ? undefined : () => void applyParam(slider.key, slider.val)}
-                        onTouchEnd={isRx ? undefined : () => void applyParam(slider.key, slider.val)}
-                        onKeyUp={isRx ? undefined : () => void applyParam(slider.key, slider.val)}
+                        onMouseUp={hasSaveButton ? undefined : () => void applyParam(slider.key, slider.val)}
+                        onTouchEnd={hasSaveButton ? undefined : () => void applyParam(slider.key, slider.val)}
+                        onKeyUp={hasSaveButton ? undefined : () => void applyParam(slider.key, slider.val)}
                         className="w-full accent-[#38BDF8] cursor-pointer"
                       />
                     </div>
@@ -951,21 +997,47 @@ export function SimpleUsbTunePanel({
                       { key: 'invertptt' as const, label: 'invertptt' },
                       { key: 'duplex' as const, label: 'duplex' },
                     ] as const
-                  ).map((flag) => (
-                    <label
-                      key={flag.key}
-                      className="inline-flex items-center gap-2 cursor-pointer select-none"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={Boolean(liveSettings[flag.key])}
-                        disabled={busyParam === flag.key}
-                        onChange={(e) => void applyParam(flag.key, e.target.checked)}
-                        className="h-3.5 w-3.5 accent-[#0284C7]"
-                      />
-                      <span className="font-mono text-[11px]">{flag.label}</span>
-                    </label>
-                  ))}
+                  ).map((flag) => {
+                    const isRxBoost = flag.key === 'rxboost';
+                    const checked = isRxBoost ? rxBoostDraft : Boolean(liveSettings[flag.key]);
+                    const rxBoostDirty = isRxBoost && rxBoostDraft !== Boolean(liveSettings.rxboost);
+                    return (
+                      <div key={flag.key} className="inline-flex items-center gap-2">
+                        <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={busyParam === flag.key}
+                            onChange={(e) => {
+                              if (isRxBoost) {
+                                setRxBoostDraft(e.target.checked);
+                              } else {
+                                void applyParam(flag.key, e.target.checked);
+                              }
+                            }}
+                            className="h-3.5 w-3.5 accent-[#0284C7]"
+                          />
+                          <span className="font-mono text-[11px]">{flag.label}</span>
+                        </label>
+                        {isRxBoost && (rxBoostDirty || busyParam === 'rxboost') && (
+                          <button
+                            type="button"
+                            disabled={busyParam === 'rxboost'}
+                            onClick={() => void applyParam('rxboost', rxBoostDraft)}
+                            title={`Run: asterisk -rx "susb tune rxboost ${rxBoostDraft ? 1 : 0}" (live in memory)`}
+                            className="inline-flex items-center gap-1 rounded border border-[#38BDF8]/60 bg-[#0C2538] px-2 py-0.5 text-[11px] font-medium text-[#7DD3FC] hover:bg-[#10324B] cursor-pointer disabled:opacity-60"
+                          >
+                            {busyParam === 'rxboost' ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Save className="h-3 w-3" />
+                            )}
+                            <span>{busyParam === 'rxboost' ? 'Applying...' : 'Apply'}</span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             </>

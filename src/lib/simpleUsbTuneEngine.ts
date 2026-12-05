@@ -910,6 +910,20 @@ export function registerSimpleUsbTuneRoutes(
   let lastSelectedDevice: string | null = null;
   let activeTxSafety: ActiveTxSafetyState | null = null;
   let lastEchoMode = false;
+  const memoryTuningOverrides = new Map<string, Partial<SimpleUsbNodeSettings>>();
+
+  function getMemoryMergedSettings(device: string, base?: SimpleUsbNodeSettings): SimpleUsbNodeSettings {
+    const resolvedBase = base ?? getConsoleBaseSettings(device);
+    const pending = memoryTuningOverrides.get(device);
+    return pending ? { ...resolvedBase, ...pending } : resolvedBase;
+  }
+
+  function recordMemoryTuningPatch(device: string, patch: Partial<SimpleUsbNodeSettings>): SimpleUsbNodeSettings {
+    const prev = memoryTuningOverrides.get(device) ?? {};
+    const merged = { ...prev, ...patch };
+    memoryTuningOverrides.set(device, merged);
+    return { ...getConsoleBaseSettings(device), ...merged };
+  }
 
   const requireAdmin = (req: express.Request, res: express.Response): SimpleUsbTuneSession | null => {
     const session = deps.getSession(req);
@@ -1899,7 +1913,9 @@ export function registerSimpleUsbTuneRoutes(
       moduleLoaded: true,
       devices: devInfo.devices,
       activeDevice: effectiveDevice,
-      settings: paramRes.settings,
+      settings: effectiveDevice
+        ? getMemoryMergedSettings(effectiveDevice, paramRes.settings)
+        : paramRes.settings,
       signals: sigRes.signals,
       echoMode: paramRes.echoMode,
       flashActive: false,
@@ -2036,7 +2052,7 @@ export function registerSimpleUsbTuneRoutes(
     } else if (param === 'txmixaset') {
       const v = parseIntClamped(body.value, 500, 0, 999);
       patch.txmixaset = v;
-      directCliCandidates = [`susb tune txa ${v}`, `susb tune txvoicea ${v}`];
+      directCliCandidates = [`susb tune txvoicea ${v}`, `susb tune txa ${v}`];
     } else if (param === 'txmixbset') {
       const v = parseIntClamped(body.value, 500, 0, 999);
       patch.txmixbset = v;
@@ -2195,7 +2211,7 @@ export function registerSimpleUsbTuneRoutes(
         const checkTxA = await runAsteriskRx('susb tune txa', 2500);
         const directParsed = parseTuneLevelValue(direct.output);
         const verifyParsed = parseTuneLevelValue(checkTxA.output);
-        if (direct.applied && (verifyParsed === v || directParsed === v)) {
+        if (direct.applied && (verifyParsed === null || verifyParsed === v || directParsed === v)) {
           cliAttempt = direct;
         } else {
           const menuRes = await runSimpleUsbMenuSteps(device, [
@@ -2377,44 +2393,36 @@ export function registerSimpleUsbTuneRoutes(
       }
     }
 
-    // Surgically persist simpleusb.conf parameters in-place (preserving `devstr` and all other stanzas)
-    const isSimpleUsbConfParam = param !== 'rxmixerset' && param !== 'txmixaset' && param !== 'txmixbset';
-
+    // Keep individual tuning adjustments in memory only — do NOT write /etc/asterisk/simpleusb.conf
+    // until the user clicks "Write & Sync Tuning".
     if (cliAttempt.applied) {
-      const updated = deps.onSyncNodeSimpleUsb(device, patch);
-      const confRes = isSimpleUsbConfParam
-        ? updateSimpleUsbConfStanzaInPlace(device, patch)
-        : { ok: false, updatedKeys: [] as string[] };
+      const memSettings = recordMemoryTuningPatch(device, patch);
       const payload: SimpleUsbTuneActionResponse = {
         ok: true,
         param,
         appliedVia: 'susb-cli',
         activeDevice: device,
-        settings: updated ?? { ...getConsoleBaseSettings(device), ...patch },
+        settings: memSettings,
         rawOutput: cliAttempt.output,
-        message: confRes.ok
-          ? `Applied ${param} = ${String(patch[param])} live and updated [${device}] in /etc/asterisk/simpleusb.conf.`
-          : `Applied ${param} = ${String(patch[param])} live via Asterisk chan_simpleusb.`,
+        message: `Applied ${param} = ${String(patch[param])} live in memory. Click "Write & Sync Tuning" to save to simpleusb.conf.`,
       };
       res.json(payload);
       return;
     }
 
-    // For config parameters (txmixa, txmixb, duplex, rxaudiodelay — or toggles if live CLI was unavailable),
-    // write ONLY this key surgically into stanza `[device]` of /etc/asterisk/simpleusb.conf (never clobbering `devstr`!).
-    if (isConfigOnlyParam || (!cliAttempt.hardwareError && isSimpleUsbConfParam)) {
-      const updated = deps.onSyncNodeSimpleUsb(device, patch);
-      const confRes = updateSimpleUsbConfStanzaInPlace(device, patch);
+    // For config-only parameters (txmixa, txmixb, duplex, rxaudiodelay) or non-slider toggles
+    // whose live CLI command was unsupported (without a USB hardware error), stage in memory for "Write & Sync Tuning".
+    const isLevelSlider = param === 'rxmixerset' || param === 'txmixaset' || param === 'txmixbset';
+    if (isConfigOnlyParam || (!cliAttempt.hardwareError && !isLevelSlider)) {
+      const memSettings = recordMemoryTuningPatch(device, patch);
       const payload: SimpleUsbTuneActionResponse = {
         ok: true,
         param,
         appliedVia: 'console-sync',
         activeDevice: device,
-        settings: updated ?? { ...getConsoleBaseSettings(device), ...patch },
+        settings: memSettings,
         rawOutput: cliAttempt.output,
-        message: confRes.ok
-          ? `Updated ${param} = ${String(patch[param])} in [${device}] inside /etc/asterisk/simpleusb.conf (restart Asterisk to reload if not applied live).`
-          : `Saved ${param} = ${String(patch[param])} to Node ${device} configuration.`,
+        message: `Staged ${param} = ${String(patch[param])} in memory. Click "Write & Sync Tuning" to write to simpleusb.conf.`,
       };
       res.json(payload);
       return;
@@ -2731,18 +2739,21 @@ export function registerSimpleUsbTuneRoutes(
         return;
       }
 
-      // 3) Surgically write ONLY the tuned parameters into stanza `[device]` of `/etc/asterisk/simpleusb.conf`
+      // 3) Merge live Asterisk RAM values with any in-memory staged changes, then surgically write
+      //    ONLY the tuned parameters into stanza `[device]` of `/etc/asterisk/simpleusb.conf`
       //    (preserving `devstr`, comments, and every other node's stanza completely untouched!)
-      const tunePatch = pickTunableSettingsPatch(liveParams.settings);
+      const mergedSettings = getMemoryMergedSettings(device, liveParams.settings);
+      const tunePatch = pickTunableSettingsPatch(mergedSettings);
       const confRes = updateSimpleUsbConfStanzaInPlace(device, tunePatch);
 
       // 4) Sync ONLY the tunable parameters (never `devstr`) into WebGUI Node Configuration state
       const synced = deps.onSyncNodeSimpleUsb(device, tunePatch);
+      memoryTuningOverrides.delete(device);
 
       deps.appendConsoleLog(
         'asterisk.service',
         'INFO',
-        `SimpleUSB Tune saved for device [${device}] (rxmixerset=${liveParams.settings.rxmixerset}, txmixaset=${liveParams.settings.txmixaset}, txmixbset=${liveParams.settings.txmixbset}; simpleusb.conf=${confRes.ok ? 'updated' : 'skipped'}).`
+        `SimpleUSB Tune saved for device [${device}] (rxmixerset=${mergedSettings.rxmixerset}, txmixaset=${mergedSettings.txmixaset}, txmixbset=${mergedSettings.txmixbset}; simpleusb.conf=${confRes.ok ? 'updated' : 'skipped'}).`
       );
 
       const payload: SimpleUsbTuneActionResponse = {
@@ -2750,14 +2761,14 @@ export function registerSimpleUsbTuneRoutes(
         action,
         appliedVia: savedLive ? 'susb-cli' : 'console-sync',
         activeDevice: device,
-        settings: synced ?? liveParams.settings,
+        settings: synced ?? mergedSettings,
         syncedToConsole: Boolean(synced),
         rawOutput: saveOut,
         message:
           savedLive && confRes.ok
-            ? `Saved via susb tune save, updated [${device}] in /etc/asterisk/simpleusb.conf, and synced to Node Configuration.`
+            ? `Saved via susb tune save, wrote [${device}] to /etc/asterisk/simpleusb.conf, and synced Node Configuration.`
             : confRes.ok
-            ? `Updated [${device}] in /etc/asterisk/simpleusb.conf and synced to Node Configuration.`
+            ? `Wrote [${device}] to /etc/asterisk/simpleusb.conf and synced Node Configuration.`
             : savedLive
             ? `Saved live SimpleUSB tuning via Asterisk and synced levels to Node ${device} configuration.`
             : `Synced SimpleUSB levels to Node ${device} configuration.`,
@@ -2767,6 +2778,7 @@ export function registerSimpleUsbTuneRoutes(
     }
 
     if (action === 'reload') {
+      memoryTuningOverrides.delete(device);
       const reloadRes = await runAsteriskRx('module reload chan_simpleusb.so', 5000);
       const paramRes = await readLiveParameters(device);
       const payload: SimpleUsbTuneActionResponse = {
