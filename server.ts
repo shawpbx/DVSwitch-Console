@@ -51,6 +51,9 @@ import type {
   Qx18bConfig,
   Qx18bDevicesResponse,
   Qx18bInputDevice,
+  ReflectorDashboardItem,
+  ReflectorDashboardResponse,
+  ReflectorHeardEntry,
   ReflectorInstance,
   ReflectorPortCheckResponse,
   ReflectorPortsOverviewResponse,
@@ -206,6 +209,7 @@ import {
   type LiveLogActiveStream,
 } from './src/lib/mmdvmLogParser.ts';
 import { parseP25ReflectorConnectedNodes } from './src/lib/p25ReflectorParser.ts';
+import { parseReflectorActivityLogs } from './src/lib/reflectorLogParser.ts';
 import {
   addUser,
   findUserByUsername,
@@ -10449,6 +10453,56 @@ async function startServer() {
       reflectors: state.reflectors,
       dvReflectorsInstalled: isDvReflectorsInstalled(),
     });
+  });
+
+  app.get('/api/reflectors/dashboard', async (_req, res) => {
+    try {
+      if (hostEnv.mode === 'live-debian') {
+        await refreshLiveSystemdStatus();
+      }
+      const items: ReflectorDashboardItem[] = state.reflectors.map((ref) => {
+        const serviceUnit = getReflectorServiceUnit(ref);
+        const svc = state.services.find((s) => s.unit === serviceUnit);
+        const activity = parseReflectorActivityLogs(ref);
+        return {
+          reflector: ref,
+          serviceUnit,
+          serviceStatus: svc?.status ?? 'stopped',
+          uptimeSec: svc?.uptimeSec ?? 0,
+          logFile: activity.logFile,
+          connectedClients: activity.clients,
+          activeTransmission: activity.activeTransmission,
+          lastHeard: activity.lastHeard,
+        };
+      });
+
+      const recentHeard: ReflectorHeardEntry[] = items
+        .flatMap((item) => item.lastHeard)
+        .sort((a, b) => {
+          if (a.active !== b.active) return a.active ? -1 : 1;
+          return Date.parse(b.startedAt) - Date.parse(a.startedAt);
+        })
+        .slice(0, 50);
+
+      const payload: ReflectorDashboardResponse = {
+        checkedAt: new Date().toISOString(),
+        mode: hostEnv.mode,
+        dvReflectorsInstalled: isDvReflectorsInstalled(),
+        summary: {
+          totalReflectors: items.length,
+          runningReflectors: items.filter((i) => i.serviceStatus === 'running').length,
+          totalConnectedClients: items.reduce((sum, i) => sum + i.connectedClients.length, 0),
+          activeTransmissions: items.filter((i) => Boolean(i.activeTransmission)).length,
+        },
+        items,
+        recentHeard,
+      };
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({
+        error: `Failed to build reflectors dashboard: ${(err as Error).message}`,
+      });
+    }
   });
 
   app.get('/api/reflectors/ports', async (_req, res) => {

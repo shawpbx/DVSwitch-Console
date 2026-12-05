@@ -6,6 +6,7 @@ import {
   FileCode2,
   GitBranch,
   Globe,
+  LayoutDashboard,
   Link2,
   LogOut,
   Megaphone,
@@ -52,6 +53,7 @@ import { Qx18bView } from './components/Qx18bView';
 import { AnalogReflectorView } from './components/AnalogReflectorView';
 import { AnalogReflectorMonitorView } from './components/AnalogReflectorMonitorView';
 import { ReflectorsView, type CreateReflectorPayload } from './components/ReflectorsView';
+import { ReflectorsDashboardView } from './components/ReflectorsDashboardView';
 import { InstallerView } from './components/InstallerView';
 import { ServicesLogsView } from './components/ServicesLogsView';
 import { StationIdView } from './components/StationIdView';
@@ -256,6 +258,7 @@ export default function App() {
   const [streams, setStreams] = useState<AudioStreamTelemetry[]>([]);
   const [selectedBridgeId, setSelectedBridgeId] = useState<string>('');
   const [selectedReflectorId, setSelectedReflectorId] = useState<string>('');
+  const [reflectorsSubView, setReflectorsSubView] = useState<'dashboard' | 'detail'>('dashboard');
   const [createReflectorTrigger, setCreateReflectorTrigger] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -1419,6 +1422,9 @@ export default function App() {
                     if (item.id === 'monitor') {
                       setMonitorViewMode('all');
                     }
+                    if (item.id === 'reflectors') {
+                      setReflectorsSubView('dashboard');
+                    }
                   }}
                   className={`flex w-full items-center justify-between gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
                     disabled
@@ -1527,11 +1533,29 @@ export default function App() {
 
                 {item.id === 'reflectors' && snapshot && (
                   <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
+                    <button
+                      type="button"
+                      title="Reflectors Dashboard — Live status, linked nodes & last heard"
+                      onClick={() => {
+                        setReflectorsSubView('dashboard');
+                        setActiveTab('reflectors');
+                      }}
+                      className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                        activeTab === 'reflectors' && reflectorsSubView === 'dashboard'
+                          ? 'bg-[#17202D] text-[#38BDF8] font-medium'
+                          : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+                      }`}
+                    >
+                      <LayoutDashboard className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">Dashboard</span>
+                    </button>
                     {configuredReflectors.map((ref) => {
                       const unitName = getReflectorServiceUnit(ref);
                       const svc = snapshot.services.find((s) => s.unit === unitName);
                       const isRefActive =
-                        activeTab === 'reflectors' && activeReflector?.id === ref.id;
+                        activeTab === 'reflectors' &&
+                        reflectorsSubView === 'detail' &&
+                        activeReflector?.id === ref.id;
                       const dotClass =
                         svc?.status === 'running'
                           ? 'bg-[#22C55E]'
@@ -1545,6 +1569,7 @@ export default function App() {
                           title={`${ref.label} (${ref.type} · UDP ${ref.port})`}
                           onClick={() => {
                             setSelectedReflectorId(ref.id);
+                            setReflectorsSubView('detail');
                             setActiveTab('reflectors');
                           }}
                           className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
@@ -1566,6 +1591,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => {
+                        setReflectorsSubView('detail');
                         setActiveTab('reflectors');
                         setCreateReflectorTrigger((n) => n + 1);
                       }}
@@ -1825,6 +1851,9 @@ export default function App() {
                         if (item.id === 'monitor') {
                           setMonitorViewMode('all');
                         }
+                        if (item.id === 'reflectors') {
+                          setReflectorsSubView('dashboard');
+                        }
                         setMobileNavOpen(false);
                       }}
                       className={`flex w-full items-center justify-between gap-2 rounded-md px-3 py-2.5 text-sm font-medium ${
@@ -1936,11 +1965,30 @@ export default function App() {
 
                     {item.id === 'reflectors' && snapshot && (
                       <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
+                        <button
+                          type="button"
+                          title="Reflectors Dashboard — Live status, linked nodes & last heard"
+                          onClick={() => {
+                            setReflectorsSubView('dashboard');
+                            setActiveTab('reflectors');
+                            setMobileNavOpen(false);
+                          }}
+                          className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs cursor-pointer ${
+                            activeTab === 'reflectors' && reflectorsSubView === 'dashboard'
+                              ? 'bg-[#17202D] text-[#38BDF8] font-medium'
+                              : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                          }`}
+                        >
+                          <LayoutDashboard className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">Dashboard</span>
+                        </button>
                         {configuredReflectors.map((ref) => {
                           const unitName = getReflectorServiceUnit(ref);
                           const svc = snapshot.services.find((s) => s.unit === unitName);
                           const isRefActive =
-                            activeTab === 'reflectors' && activeReflector?.id === ref.id;
+                            activeTab === 'reflectors' &&
+                            reflectorsSubView === 'detail' &&
+                            activeReflector?.id === ref.id;
                           const dotClass =
                             svc?.status === 'running'
                               ? 'bg-[#22C55E]'
@@ -1954,6 +2002,7 @@ export default function App() {
                               title={`${ref.label} (${ref.type} · UDP ${ref.port})`}
                               onClick={() => {
                                 setSelectedReflectorId(ref.id);
+                                setReflectorsSubView('detail');
                                 setActiveTab('reflectors');
                                 setMobileNavOpen(false);
                               }}
@@ -1976,6 +2025,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => {
+                            setReflectorsSubView('detail');
                             setActiveTab('reflectors');
                             setCreateReflectorTrigger((n) => n + 1);
                             setMobileNavOpen(false);
@@ -2180,13 +2230,20 @@ export default function App() {
                 ) : isAdmin && activeTab === 'reflectors' ? (
                   <>
                     <span className="text-[#94A3B8] whitespace-nowrap">Reflectors</span>
-                    {activeReflector && (
+                    {reflectorsSubView === 'dashboard' ? (
                       <>
                         <span className="text-[#475569]">/</span>
-                        <h1 className="font-semibold text-[#EEF2F6] truncate">
-                          {activeReflector.label} ({activeReflector.type} · UDP {activeReflector.port})
-                        </h1>
+                        <h1 className="font-semibold text-[#EEF2F6] truncate">Dashboard</h1>
                       </>
+                    ) : (
+                      activeReflector && (
+                        <>
+                          <span className="text-[#475569]">/</span>
+                          <h1 className="font-semibold text-[#EEF2F6] truncate">
+                            {activeReflector.label} ({activeReflector.type} · UDP {activeReflector.port})
+                          </h1>
+                        </>
+                      )
                     )}
                   </>
                 ) : (
@@ -2342,26 +2399,47 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'reflectors' && (
-                  <ReflectorsView
-                    host={snapshot.host}
-                    reflectors={configuredReflectors}
-                    services={snapshot.services}
-                    selectedReflectorId={selectedReflectorId}
-                    dvReflectorsInstalled={isDvReflectorsInstalled}
-                    openCreateTrigger={createReflectorTrigger}
-                    onSelectReflector={setSelectedReflectorId}
-                    onCreateReflector={handleCreateReflector}
-                    onUpdateReflector={handleUpdateReflector}
-                    onDeleteReflector={handleDeleteReflector}
-                    onDeployReflector={handleDeployReflector}
-                    onServiceAction={handleServiceAction}
-                    onOpenInstaller={() => {
-                      setActiveTab('advanced');
-                      setAdvancedSubTab('installer');
-                    }}
-                  />
-                )}
+                {activeTab === 'reflectors' &&
+                  (reflectorsSubView === 'dashboard' ? (
+                    <ReflectorsDashboardView
+                      host={snapshot.host}
+                      reflectors={configuredReflectors}
+                      services={snapshot.services}
+                      dvReflectorsInstalled={isDvReflectorsInstalled}
+                      onSelectReflector={(id) => {
+                        setSelectedReflectorId(id);
+                        setReflectorsSubView('detail');
+                      }}
+                      onCreateNewReflector={() => {
+                        setReflectorsSubView('detail');
+                        setCreateReflectorTrigger((n) => n + 1);
+                      }}
+                      onServiceAction={handleServiceAction}
+                      onOpenInstaller={() => {
+                        setActiveTab('advanced');
+                        setAdvancedSubTab('installer');
+                      }}
+                    />
+                  ) : (
+                    <ReflectorsView
+                      host={snapshot.host}
+                      reflectors={configuredReflectors}
+                      services={snapshot.services}
+                      selectedReflectorId={selectedReflectorId}
+                      dvReflectorsInstalled={isDvReflectorsInstalled}
+                      openCreateTrigger={createReflectorTrigger}
+                      onSelectReflector={setSelectedReflectorId}
+                      onCreateReflector={handleCreateReflector}
+                      onUpdateReflector={handleUpdateReflector}
+                      onDeleteReflector={handleDeleteReflector}
+                      onDeployReflector={handleDeployReflector}
+                      onServiceAction={handleServiceAction}
+                      onOpenInstaller={() => {
+                        setActiveTab('advanced');
+                        setAdvancedSubTab('installer');
+                      }}
+                    />
+                  ))}
 
                 {activeTab === 'asl-config' && (
                   <div className="space-y-6">

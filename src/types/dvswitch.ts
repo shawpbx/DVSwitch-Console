@@ -828,6 +828,46 @@ export interface ReflectorPortsOverviewResponse {
   suggestedPorts: Record<ReflectorType, number>;
 }
 
+export interface ReflectorHeardEntry {
+  id: string;
+  reflectorId: string;
+  reflectorLabel: string;
+  reflectorType: ReflectorType;
+  port: number;
+  callsign: string;
+  gateway: string | null;
+  target: string | null;
+  startedAt: string;
+  endedAt: string | null;
+  durationSec: number | null;
+  active: boolean;
+}
+
+export interface ReflectorDashboardItem {
+  reflector: ReflectorInstance;
+  serviceUnit: string;
+  serviceStatus: ServiceStatus;
+  uptimeSec: number;
+  logFile: string | null;
+  connectedClients: P25ReflectorClient[];
+  activeTransmission: ReflectorHeardEntry | null;
+  lastHeard: ReflectorHeardEntry[];
+}
+
+export interface ReflectorDashboardResponse {
+  checkedAt: string;
+  mode: 'live-debian' | 'workbench';
+  dvReflectorsInstalled: boolean;
+  summary: {
+    totalReflectors: number;
+    runningReflectors: number;
+    totalConnectedClients: number;
+    activeTransmissions: number;
+  };
+  items: ReflectorDashboardItem[];
+  recentHeard: ReflectorHeardEntry[];
+}
+
 export interface Allmon3NodeEntry {
   id: string;
   nodeNumber: string;
