@@ -52,40 +52,53 @@ export function parseReflectorActivityLogs(ref: ReflectorInstance): ParsedReflec
   const safeRoot =
     (ref.fileRoot || defaultRoot).replace(/[^a-zA-Z0-9._-]/g, '') || defaultRoot;
   const rawDir = ref.filePath || `/var/log/${defaultRoot}`;
-  const normalizedDir = path.posix.normalize(rawDir);
+  const candidateDirs = Array.from(
+    new Set([rawDir, `/var/log/${defaultRoot}`, '/var/log/mmdvm'])
+  )
+    .map((dir) => path.posix.normalize(dir))
+    .filter(
+      (dir) =>
+        (dir === '/var/log' || dir.startsWith('/var/log/')) &&
+        !dir.includes('..') &&
+        fs.existsSync(dir)
+    );
 
-  // Strict directory confinement under /var/log
-  if (
-    (normalizedDir !== '/var/log' && !normalizedDir.startsWith('/var/log/')) ||
-    normalizedDir.includes('..') ||
-    !fs.existsSync(normalizedDir)
-  ) {
+  if (candidateDirs.length === 0) {
     return { logFile: null, clients: [], activeTransmission: null, lastHeard: [] };
   }
 
+  let matchedDir = '';
   let candidateFiles: string[] = [];
-  try {
-    const entries = fs.readdirSync(normalizedDir);
-    candidateFiles = entries
-      .filter(
-        (name) =>
-          (name === `${safeRoot}.log` ||
-            (name.startsWith(`${safeRoot}-`) && name.endsWith('.log'))) &&
-          !name.includes('..') &&
-          !name.includes('/') &&
-          !name.includes('\\')
-      )
-      .sort()
-      .reverse()
-      .slice(0, 2);
-  } catch {
+  for (const dir of candidateDirs) {
+    try {
+      const entries = fs.readdirSync(dir);
+      const found = entries
+        .filter(
+          (name) =>
+            (name === `${safeRoot}.log` ||
+              (name.startsWith(`${safeRoot}-`) && name.endsWith('.log'))) &&
+            !name.includes('..') &&
+            !name.includes('/') &&
+            !name.includes('\\')
+        )
+        .sort()
+        .reverse()
+        .slice(0, 2);
+      if (found.length > 0) {
+        matchedDir = dir;
+        candidateFiles = found;
+        break;
+      }
+    } catch {
+      // Ignore unreadable directory and try next fallback
+    }
+  }
+
+  if (!matchedDir || candidateFiles.length === 0) {
     return { logFile: null, clients: [], activeTransmission: null, lastHeard: [] };
   }
 
-  if (candidateFiles.length === 0) {
-    return { logFile: null, clients: [], activeTransmission: null, lastHeard: [] };
-  }
-
+  const normalizedDir = matchedDir;
   const orderedFiles = [...candidateFiles].reverse();
   const latestLogPath = path.join(normalizedDir, candidateFiles[0]);
 

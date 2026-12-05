@@ -150,7 +150,7 @@ export function ReflectorsView({
   const [newYsfName, setNewYsfName] = useState('');
   const [newYsfDesc, setNewYsfDesc] = useState('Local YSF Room');
   const [newP25HostNum, setNewP25HostNum] = useState('10101');
-  const [newNxdnTg, setNewNxdnTg] = useState('10101');
+  const [newNxdnTg, setNewNxdnTg] = useState('65000');
   const [createPortCheck, setCreatePortCheck] = useState<ReflectorPortCheckResponse | null>(null);
   const [checkingCreatePort, setCheckingCreatePort] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -372,12 +372,27 @@ export function ReflectorsView({
       return false;
     }
 
+    if (draft.type === 'NXDN') {
+      const cleanedTg = (draft.nxdnTg ?? '').replace(/\D/g, '');
+      const parsedTg = Number(cleanedTg);
+      if (cleanedTg === '' || !Number.isInteger(parsedTg) || parsedTg < 0 || parsedTg > 65535) {
+        setBanner({
+          kind: 'err',
+          text: 'NXDN Talk Group (TG) must be an integer between 0 and 65535.',
+        });
+        return false;
+      }
+    }
+
     setSaving(true);
     setBanner(null);
     try {
       const res = await onUpdateReflector(draft.id, {
         ...draft,
         port: parsedPort,
+        ...(draft.type === 'NXDN'
+          ? { nxdnTg: String(Math.min(65535, Number((draft.nxdnTg ?? '65000').replace(/\D/g, '') || '65000'))) }
+          : {}),
       });
       if (!res.ok) {
         if (res.portCheck) setEditPortCheck(res.portCheck);
@@ -386,7 +401,9 @@ export function ReflectorsView({
       }
       setBanner({
         kind: 'ok',
-        text: `Saved ${draft.type} reflector "${res.reflector?.label ?? draft.label}" (UDP ${parsedPort}).`,
+        text: `Saved ${draft.type} reflector "${res.reflector?.label ?? draft.label}" (UDP ${parsedPort}${
+          draft.type === 'NXDN' ? `, TG=${res.reflector?.nxdnTg ?? draft.nxdnTg}` : ''
+        }) to ${getReflectorConfigPath(draft)}.`,
       });
       void fetchPortsOverview();
       return true;
@@ -452,7 +469,9 @@ export function ReflectorsView({
           : {}),
         ...(newType === 'NXDN'
           ? {
-              nxdnTg: newNxdnTg.replace(/\D/g, '') || '10100',
+              nxdnTg: String(
+                Math.min(65535, Number(newNxdnTg.replace(/\D/g, '').slice(0, 5) || '65000'))
+              ),
             }
           : {}),
       });
@@ -809,14 +828,15 @@ export function ReflectorsView({
               {newType === 'NXDN' && (
                 <div>
                   <label className="block text-xs font-medium text-[#94A3B8]">
-                    NXDN Talkgroup (TG)
+                    Talk Group (TG · 0–65535)
                   </label>
                   <input
                     type="text"
                     inputMode="numeric"
-                    maxLength={8}
+                    maxLength={5}
+                    placeholder="65000"
                     value={newNxdnTg}
-                    onChange={(e) => setNewNxdnTg(e.target.value.replace(/\D/g, ''))}
+                    onChange={(e) => setNewNxdnTg(e.target.value.replace(/\D/g, '').slice(0, 5))}
                     className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
                   />
                 </div>
@@ -948,7 +968,11 @@ export function ReflectorsView({
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div
+                className={`grid grid-cols-1 gap-4 ${
+                  draft.type === 'NXDN' ? 'sm:grid-cols-3' : 'sm:grid-cols-2'
+                }`}
+              >
                 <div>
                   <label className="block text-xs font-medium text-[#94A3B8]">
                     Reflector Label (Sidebar Name)
@@ -978,6 +1002,31 @@ export function ReflectorsView({
                     }`}
                   />
                 </div>
+
+                {draft.type === 'NXDN' && (
+                  <div>
+                    <label className="block text-xs font-medium text-[#94A3B8]">
+                      Talk Group (TG)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={5}
+                      placeholder="65000"
+                      value={draft.nxdnTg ?? '65000'}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          nxdnTg: e.target.value.replace(/\D/g, '').slice(0, 5),
+                        })
+                      }
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                    />
+                    <p className="mt-1 font-mono text-[10.5px] text-[#64748B]">
+                      Writes TG={draft.nxdnTg || '65000'} to NXDNReflector.ini (0–65535)
+                    </p>
+                  </div>
+                )}
               </div>
 
               {/* Real-time Port Conflict Guard Banner */}
@@ -1178,17 +1227,13 @@ export function ReflectorsView({
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <div>
                     <label className="block text-xs font-medium text-[#94A3B8]">
-                      NXDN Talkgroup ([General] TG · private_NXDNHosts.txt)
+                      NXDN ID Lookup File ([Id Lookup] Name)
                     </label>
                     <input
                       type="text"
-                      inputMode="numeric"
-                      maxLength={8}
-                      value={draft.nxdnTg ?? '10100'}
-                      onChange={(e) =>
-                        setDraft({ ...draft, nxdnTg: e.target.value.replace(/\D/g, '') })
-                      }
-                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                      value={draft.idLookupName ?? '/var/lib/mmdvm/NXDN.csv'}
+                      onChange={(e) => setDraft({ ...draft, idLookupName: e.target.value })}
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                     />
                   </div>
                   <div>
@@ -1204,17 +1249,6 @@ export function ReflectorsView({
                         setDraft({ ...draft, idLookupTime: Number(e.target.value) || 24 })
                       }
                       className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium text-[#94A3B8]">
-                      NXDN ID Lookup File ([Id Lookup] Name)
-                    </label>
-                    <input
-                      type="text"
-                      value={draft.idLookupName ?? '/var/lib/mmdvm/NXDN.csv'}
-                      onChange={(e) => setDraft({ ...draft, idLookupName: e.target.value })}
-                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                     />
                   </div>
                 </div>

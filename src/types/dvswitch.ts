@@ -847,6 +847,10 @@ export interface ReflectorDashboardItem {
   reflector: ReflectorInstance;
   serviceUnit: string;
   serviceStatus: ServiceStatus;
+  subState?: string;
+  pid?: number | null;
+  binaryInstalled?: boolean;
+  diagnostic?: string | null;
   uptimeSec: number;
   logFile: string | null;
   connectedClients: P25ReflectorClient[];

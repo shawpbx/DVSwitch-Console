@@ -2019,46 +2019,46 @@ function isAnalogReflectorInstalled(): boolean {
   return Boolean(state.installer.installAnalogReflector);
 }
 
+function resolveReflectorBinaryPath(type: ReflectorType): string | null {
+  const binName = getReflectorBinaryName(type);
+  const candidates = [
+    `/usr/local/bin/${binName}`,
+    `/opt/${binName}/${binName}`,
+    `/usr/bin/${binName}`,
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 function isP25ReflectorInstalled(): boolean {
   if (hostEnv.mode === 'live-debian') {
-    return (
-      fs.existsSync('/usr/local/bin/P25Reflector') ||
-      fs.existsSync('/opt/P25Reflector/P25Reflector') ||
-      fs.existsSync('/usr/bin/P25Reflector') ||
-      fs.existsSync('/lib/systemd/system/p25reflector.service') ||
-      fs.existsSync('/usr/lib/systemd/system/p25reflector.service') ||
-      fs.existsSync('/etc/systemd/system/p25reflector.service')
-    );
+    return Boolean(resolveReflectorBinaryPath('P25'));
   }
   return Boolean(state.installer.installDvReflectors || state.installer.installP25Reflector);
 }
 
 function isYsfReflectorInstalled(): boolean {
   if (hostEnv.mode === 'live-debian') {
-    return (
-      fs.existsSync('/usr/local/bin/YSFReflector') ||
-      fs.existsSync('/usr/bin/YSFReflector') ||
-      fs.existsSync('/opt/YSFReflector/YSFReflector') ||
-      fs.existsSync('/etc/systemd/system/ysfreflector.service') ||
-      fs.existsSync('/lib/systemd/system/ysfreflector.service') ||
-      fs.existsSync('/usr/lib/systemd/system/ysfreflector.service')
-    );
+    return Boolean(resolveReflectorBinaryPath('YSF'));
   }
   return Boolean(state.installer.installDvReflectors || state.installer.installYsfReflector);
 }
 
 function isNxdnReflectorInstalled(): boolean {
   if (hostEnv.mode === 'live-debian') {
-    return (
-      fs.existsSync('/usr/local/bin/NXDNReflector') ||
-      fs.existsSync('/usr/bin/NXDNReflector') ||
-      fs.existsSync('/opt/NXDNReflector/NXDNReflector') ||
-      fs.existsSync('/etc/systemd/system/nxdnreflector.service') ||
-      fs.existsSync('/lib/systemd/system/nxdnreflector.service') ||
-      fs.existsSync('/usr/lib/systemd/system/nxdnreflector.service')
-    );
+    return Boolean(resolveReflectorBinaryPath('NXDN'));
   }
   return Boolean(state.installer.installDvReflectors || state.installer.installNxdnReflector);
+}
+
+function isReflectorTypeInstalled(type: ReflectorType): boolean {
+  if (type === 'YSF') return isYsfReflectorInstalled();
+  if (type === 'P25') return isP25ReflectorInstalled();
+  return isNxdnReflectorInstalled();
 }
 
 function isDvReflectorsInstalled(): boolean {
@@ -6366,10 +6366,15 @@ async function refreshLiveSystemdStatus(): Promise<void> {
       svc.loadState = loadState || undefined;
       svc.subState = subState || undefined;
 
-      if (activeState === 'active' || activeState === 'reloading' || activeState === 'activating') {
+      const pid = Number(props.get('MainPID') ?? 0);
+      const validPid = Number.isFinite(pid) && pid > 0 ? pid : null;
+
+      if (
+        (activeState === 'active' && subState !== 'exited' && subState !== 'dead') ||
+        activeState === 'reloading'
+      ) {
         svc.status = 'running';
-        const pid = Number(props.get('MainPID') ?? 0);
-        svc.pid = Number.isFinite(pid) && pid > 0 ? pid : null;
+        svc.pid = validPid;
         const memBytes = Number(props.get('MemoryCurrent') ?? 0);
         svc.memoryMb =
           Number.isFinite(memBytes) && memBytes > 0 && memBytes < 1e14
@@ -6380,9 +6385,18 @@ async function refreshLiveSystemdStatus(): Promise<void> {
           Number.isFinite(enterUsec) && enterUsec > 0
             ? Math.max(1, Math.floor(monoNowSec - enterUsec / 1_000_000))
             : 0;
-      } else if (activeState === 'failed') {
+      } else if (
+        activeState === 'failed' ||
+        (activeState === 'activating' && subState === 'auto-restart')
+      ) {
         svc.status = 'error';
         svc.pid = null;
+        svc.memoryMb = 0;
+        svc.cpuPct = 0;
+        svc.uptimeSec = 0;
+      } else if (activeState === 'activating') {
+        svc.status = 'restarting';
+        svc.pid = validPid;
         svc.memoryMb = 0;
         svc.cpuPct = 0;
         svc.uptimeSec = 0;
@@ -6396,6 +6410,27 @@ async function refreshLiveSystemdStatus(): Promise<void> {
     }
   } catch {
     // Ignore transient systemctl polling errors
+  }
+}
+
+async function readUnitJournalDiagnostics(unit: string, maxLines = 6): Promise<string[]> {
+  if (hostEnv.mode !== 'live-debian' || !isAllowedSystemdUnit(unit)) return [];
+  try {
+    const { stdout } = await execFileAsync('journalctl', [
+      '-u',
+      unit,
+      '-n',
+      String(Math.max(1, Math.min(20, maxLines))),
+      '--no-pager',
+      '-o',
+      'cat',
+    ]);
+    return stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+  } catch {
+    return [];
   }
 }
 
@@ -10377,12 +10412,23 @@ async function startServer() {
           }
         }
 
+        const resolvedBin = resolveReflectorBinaryPath(ref.type);
+        if (!resolvedBin) {
+          warnings.push(
+            `${binaryName} binary was not found in /usr/local/bin, /opt/${binaryName}, or /usr/bin. Install DVReflectors Suite from Systems Installer.`
+          );
+        }
+
         const systemdDir = path.resolve('/etc/systemd/system');
         const unitFilePath = path.resolve(systemdDir, serviceUnit);
         if (!unitFilePath.startsWith(`${systemdDir}${path.sep}`)) {
           throw new Error(`Refused to write systemd unit outside ${systemdDir}`);
         }
-        fs.writeFileSync(unitFilePath, generateReflectorSystemdUnit(ref), 'utf8');
+        fs.writeFileSync(
+          unitFilePath,
+          generateReflectorSystemdUnit(ref, resolvedBin || undefined),
+          'utf8'
+        );
         writtenFiles.push(unitFilePath);
 
         try {
@@ -10400,13 +10446,31 @@ async function startServer() {
     if (applyService) {
       if (isLive) {
         if (ref.enableAtBoot) {
-          try {
-            await execFileAsync('systemctl', ['enable', '--now', serviceUnit]);
-            await execFileAsync('systemctl', ['restart', serviceUnit]);
-            restartedServices.push(serviceUnit);
-            await refreshLiveSystemdStatus();
-          } catch (err) {
-            warnings.push(`Failed to start ${serviceUnit}: ${(err as Error).message}`);
+          const resolvedBin = resolveReflectorBinaryPath(ref.type);
+          if (!resolvedBin) {
+            warnings.push(
+              `Skipped starting ${serviceUnit}: ${binaryName} binary is not installed yet.`
+            );
+          } else {
+            try {
+              await execFileAsync('systemctl', ['enable', '--now', serviceUnit]);
+              await execFileAsync('systemctl', ['restart', serviceUnit]);
+              await new Promise((r) => setTimeout(r, 900));
+              await refreshLiveSystemdStatus();
+              const updatedSvc = state.services.find((s) => s.unit === serviceUnit);
+              if (updatedSvc && updatedSvc.status !== 'running') {
+                const diag = await readUnitJournalDiagnostics(serviceUnit, 5);
+                const reason =
+                  diag.find((l) => /error|fail|cannot|unable|status=|denied|missing/i.test(l)) ??
+                  diag[diag.length - 1] ??
+                  `unit is ${updatedSvc.subState || updatedSvc.status}`;
+                warnings.push(`${serviceUnit} did not stay running: ${reason}`);
+              } else {
+                restartedServices.push(serviceUnit);
+              }
+            } catch (err) {
+              warnings.push(`Failed to start ${serviceUnit}: ${(err as Error).message}`);
+            }
           }
         } else {
           try {
@@ -10460,21 +10524,41 @@ async function startServer() {
       if (hostEnv.mode === 'live-debian') {
         await refreshLiveSystemdStatus();
       }
-      const items: ReflectorDashboardItem[] = state.reflectors.map((ref) => {
-        const serviceUnit = getReflectorServiceUnit(ref);
-        const svc = state.services.find((s) => s.unit === serviceUnit);
-        const activity = parseReflectorActivityLogs(ref);
-        return {
-          reflector: ref,
-          serviceUnit,
-          serviceStatus: svc?.status ?? 'stopped',
-          uptimeSec: svc?.uptimeSec ?? 0,
-          logFile: activity.logFile,
-          connectedClients: activity.clients,
-          activeTransmission: activity.activeTransmission,
-          lastHeard: activity.lastHeard,
-        };
-      });
+      const items: ReflectorDashboardItem[] = await Promise.all(
+        state.reflectors.map(async (ref) => {
+          const serviceUnit = getReflectorServiceUnit(ref);
+          const svc = state.services.find((s) => s.unit === serviceUnit);
+          const binaryInstalled = isReflectorTypeInstalled(ref.type);
+          const activity = parseReflectorActivityLogs(ref);
+          const serviceStatus = svc?.status ?? 'stopped';
+          let diagnostic: string | null = null;
+          if (hostEnv.mode === 'live-debian') {
+            if (!binaryInstalled) {
+              diagnostic = `${getReflectorBinaryName(ref.type)} binary not installed — install DVReflectors Suite from Systems Installer.`;
+            } else if (serviceStatus === 'error') {
+              const diagLines = await readUnitJournalDiagnostics(serviceUnit, 5);
+              diagnostic =
+                diagLines.find((l) => /error|fail|cannot|unable|status=|denied|missing|exited/i.test(l)) ??
+                diagLines[diagLines.length - 1] ??
+                (svc?.subState ? `systemd state: ${svc.subState}` : 'Service failed to start');
+            }
+          }
+          return {
+            reflector: ref,
+            serviceUnit,
+            serviceStatus,
+            subState: svc?.subState,
+            pid: svc?.pid ?? null,
+            binaryInstalled,
+            diagnostic,
+            uptimeSec: svc?.uptimeSec ?? 0,
+            logFile: activity.logFile,
+            connectedClients: activity.clients,
+            activeTransmission: activity.activeTransmission,
+            lastHeard: activity.lastHeard,
+          };
+        })
+      );
 
       const recentHeard: ReflectorHeardEntry[] = items
         .flatMap((item) => item.lastHeard)
@@ -10674,9 +10758,11 @@ async function startServer() {
         : {}),
       ...(type === 'NXDN'
         ? {
-            nxdnTg:
-              cleanSingleLine(body.nxdnTg, defaults.nxdnTg ?? '10100', 8).replace(/\D/g, '') ||
-              '10100',
+            nxdnTg: (() => {
+              const raw = cleanSingleLine(body.nxdnTg, defaults.nxdnTg ?? '65000', 5).replace(/\D/g, '');
+              if (raw === '') return defaults.nxdnTg ?? '65000';
+              return String(Math.min(65535, Number(raw)));
+            })(),
             idLookupName: resolveConfinedPath(
               body.idLookupName,
               ['/var/lib/mmdvm', '/etc/NXDNReflector'],
@@ -10690,11 +10776,11 @@ async function startServer() {
     state.reflectors.push(created);
     syncLegacyReflectorMirrors();
     syncAnalogBridgeServices();
-    await openReflectorUfwPort(created);
+    await deployReflectorInstance(created, false);
     appendLog(
       getReflectorServiceUnit(created),
       'INFO',
-      `Created ${created.type} reflector "${created.label}" on UDP ${created.port}`
+      `Created ${created.type} reflector "${created.label}" on UDP ${created.port}${created.type === 'NXDN' ? ` (TG=${created.nxdnTg})` : ''}`
     );
     persistState();
     res.status(201).json(created);
@@ -10786,10 +10872,13 @@ async function startServer() {
         : {}),
       ...(cur.type === 'NXDN'
         ? {
-            nxdnTg:
-              cleanSingleLine(body.nxdnTg, cur.nxdnTg ?? '10100', 8).replace(/\D/g, '') ||
-              cur.nxdnTg ||
-              '10100',
+            nxdnTg: (() => {
+              const fallback = cur.nxdnTg ?? '65000';
+              if (body.nxdnTg === undefined) return fallback;
+              const raw = String(body.nxdnTg).replace(/\D/g, '').slice(0, 5);
+              if (raw === '') return fallback;
+              return String(Math.min(65535, Number(raw)));
+            })(),
             idLookupName: resolveConfinedPath(
               body.idLookupName,
               ['/var/lib/mmdvm', '/etc/NXDNReflector'],
@@ -10803,13 +10892,11 @@ async function startServer() {
     state.reflectors[idx] = updated;
     syncLegacyReflectorMirrors();
     syncAnalogBridgeServices();
-    if (updated.port !== cur.port || updated.label !== cur.label) {
-      await openReflectorUfwPort(updated);
-    }
+    await deployReflectorInstance(updated, false);
     appendLog(
       getReflectorServiceUnit(updated),
       'INFO',
-      `Saved ${updated.type} reflector "${updated.label}" (UDP ${updated.port})`
+      `Saved ${updated.type} reflector "${updated.label}" (UDP ${updated.port}${updated.type === 'NXDN' ? `, TG=${updated.nxdnTg}` : ''}) and updated ${getReflectorConfigPath(updated)}`
     );
     persistState();
     res.json(updated);
@@ -14655,6 +14742,9 @@ async function startServer() {
     }
 
     if (hostEnv.mode === 'live-debian') {
+      const matchedReflector = state.reflectors.find(
+        (r) => getReflectorServiceUnit(r) === unit
+      );
       // Auto-provision missing template units and instance configs before starting/restarting
       if (action === 'start' || action === 'restart') {
         const tmplMatch = unit.match(
@@ -14673,6 +14763,16 @@ async function startServer() {
           }
         } else if (unit === 'analog_reflector.service' && fs.existsSync('/opt/Analog_Reflector')) {
           await deployAnalogReflectorConfiguration(false);
+        } else if (matchedReflector) {
+          const resolvedBin = resolveReflectorBinaryPath(matchedReflector.type);
+          if (!resolvedBin) {
+            const binName = getReflectorBinaryName(matchedReflector.type);
+            const msg = `${binName} binary is not installed on this server. Run the DVReflectors Suite installer from Systems Installer first.`;
+            appendLog(unit, 'ERROR', msg);
+            res.status(400).json({ error: msg, service });
+            return;
+          }
+          await deployReflectorInstance(matchedReflector, false);
         }
       }
       try {
@@ -14682,8 +14782,11 @@ async function startServer() {
         res.status(500).json({ error: `Failed to ${action} ${unit}: ${(err as Error).message}` });
         return;
       }
-      if (unit === 'analog_reflector.service' && (action === 'start' || action === 'restart')) {
-        await new Promise((r) => setTimeout(r, 1800));
+      if (
+        (unit === 'analog_reflector.service' || matchedReflector) &&
+        (action === 'start' || action === 'restart')
+      ) {
+        await new Promise((r) => setTimeout(r, unit === 'analog_reflector.service' ? 1800 : 1200));
       }
       await refreshLiveSystemdStatus();
       if (
@@ -14702,6 +14805,26 @@ async function startServer() {
         persistState();
         res.status(500).json({
           error: `analog_reflector.service failed after ${action}: ${summary}`,
+          service,
+        });
+        return;
+      }
+      if (
+        matchedReflector &&
+        (action === 'start' || action === 'restart') &&
+        service.status !== 'running'
+      ) {
+        const diagLines = await readUnitJournalDiagnostics(unit, 8);
+        for (const line of diagLines.slice(-5)) {
+          appendLog(unit, 'ERROR', line);
+        }
+        const summary =
+          diagLines.find((l) => /error|fail|cannot|unable|status=|denied|missing|exited/i.test(l)) ??
+          diagLines[diagLines.length - 1] ??
+          `exited shortly after launch (state: ${service.subState || service.status})`;
+        persistState();
+        res.status(500).json({
+          error: `${unit} failed after ${action}: ${summary}`,
           service,
         });
         return;

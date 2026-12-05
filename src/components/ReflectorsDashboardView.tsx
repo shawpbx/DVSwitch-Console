@@ -131,6 +131,10 @@ export function ReflectorsDashboardView({
         reflector: ref,
         serviceUnit: unit,
         serviceStatus: svc?.status ?? 'stopped',
+        subState: svc?.subState,
+        pid: svc?.pid ?? null,
+        binaryInstalled: dvReflectorsInstalled,
+        diagnostic: null,
         uptimeSec: svc?.uptimeSec ?? 0,
         logFile: null,
         connectedClients: [],
@@ -138,7 +142,7 @@ export function ReflectorsDashboardView({
         lastHeard: [],
       };
     });
-  }, [dashboard, reflectors, services]);
+  }, [dashboard, reflectors, services, dvReflectorsInstalled]);
 
   const filteredItems = useMemo(
     () =>
@@ -398,25 +402,48 @@ export function ReflectorsDashboardView({
         ) : (
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
             {filteredItems.map((item) => {
-              const { reflector: ref, serviceStatus, serviceUnit, uptimeSec, connectedClients, activeTransmission } = item;
+              const {
+                reflector: ref,
+                serviceStatus,
+                subState,
+                pid,
+                binaryInstalled,
+                diagnostic,
+                serviceUnit,
+                uptimeSec,
+                logFile,
+                connectedClients,
+                activeTransmission,
+              } = item;
+              const isBinInstalled = binaryInstalled !== false && dvReflectorsInstalled;
               const dotClass =
                 serviceStatus === 'running'
                   ? 'bg-[#22C55E]'
+                  : serviceStatus === 'restarting'
+                  ? 'bg-[#F59E0B]'
                   : serviceStatus === 'error'
                   ? 'bg-[#EF4444]'
                   : 'bg-[#475569]';
               const statusLabel =
                 serviceStatus === 'running'
                   ? 'Running'
+                  : serviceStatus === 'restarting'
+                  ? 'Restarting'
                   : serviceStatus === 'error'
-                  ? 'Error'
+                  ? subState === 'auto-restart'
+                    ? 'Crash Loop'
+                    : 'Error'
                   : 'Stopped';
 
               return (
                 <div
                   key={ref.id}
                   className={`rounded-md border bg-[#11161D] p-4 flex flex-col justify-between gap-3 ${
-                    activeTransmission ? 'border-[#22C55E]/60' : 'border-[#222B38]'
+                    activeTransmission
+                      ? 'border-[#22C55E]/60'
+                      : serviceStatus === 'error'
+                      ? 'border-[#EF4444]/40'
+                      : 'border-[#222B38]'
                   }`}
                 >
                   <div className="space-y-2.5">
@@ -463,19 +490,40 @@ export function ReflectorsDashboardView({
                             {connectedClients.length}{' '}
                             {connectedClients.length === 1 ? 'station' : 'stations'}
                           </span>
-                          <span>Uptime {formatUptime(uptimeSec)}</span>
+                          <span>
+                            {serviceStatus === 'running' && pid
+                              ? `PID ${pid} · ${formatUptime(uptimeSec)}`
+                              : `Uptime ${formatUptime(uptimeSec)}`}
+                          </span>
                         </div>
                       )}
                     </div>
 
-                    <div className="font-mono text-[10.5px] text-[#64748B] truncate">
-                      {serviceUnit} · Boot {ref.enableAtBoot ? 'enabled' : 'disabled'}
+                    {diagnostic && (
+                      <div
+                        title={diagnostic}
+                        className="rounded border border-[#EF4444]/35 bg-[#261114] px-2.5 py-1.5 font-mono text-[10.5px] text-[#FCA5A5] break-words"
+                      >
+                        {diagnostic}
+                      </div>
+                    )}
+
+                    <div className="space-y-0.5 font-mono text-[10.5px] text-[#64748B]">
+                      <div className="truncate">
+                        {serviceUnit} · Boot {ref.enableAtBoot ? 'enabled' : 'disabled'}
+                      </div>
+                      <div
+                        className="truncate"
+                        title={logFile || `No log file found in ${ref.filePath}`}
+                      >
+                        {logFile ? `Log: ${logFile}` : `No log file yet (${ref.filePath})`}
+                      </div>
                     </div>
                   </div>
 
                   {/* Card Footer Controls */}
                   <div className="flex items-center justify-between gap-2 border-t border-[#1E2734] pt-3">
-                    {dvReflectorsInstalled ? (
+                    {isBinInstalled ? (
                       <div className="inline-flex items-center rounded border border-[#222B38] bg-[#0B0F14] divide-x divide-[#222B38]">
                         <button
                           type="button"
@@ -510,7 +558,13 @@ export function ReflectorsDashboardView({
                         </button>
                       </div>
                     ) : (
-                      <span className="font-mono text-[10.5px] text-[#64748B]">Not installed</span>
+                      <button
+                        type="button"
+                        onClick={onOpenInstaller}
+                        className="font-mono text-[10.5px] text-[#F59E0B] hover:text-[#FDE68A] cursor-pointer"
+                      >
+                        Binary not installed · Install
+                      </button>
                     )}
 
                     <button

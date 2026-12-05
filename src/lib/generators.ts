@@ -3779,7 +3779,9 @@ export function getReflectorLogDir(type: ReflectorType): string {
 
 export function generateNxdnReflectorIni(ref: ReflectorInstance): string {
   const port = Math.max(1, Math.min(65535, Math.round(Number(ref.port) || 41400)));
-  const tg = String(ref.nxdnTg || '65000').replace(/[^0-9]/g, '').slice(0, 5) || '65000';
+  const rawTg = String(ref.nxdnTg ?? '65000').replace(/[^0-9]/g, '').slice(0, 5);
+  const parsedTg = rawTg === '' ? 65000 : Math.min(65535, Number(rawTg));
+  const tg = String(Number.isFinite(parsedTg) ? parsedTg : 65000);
   const idLookupTime = Math.max(1, Math.min(168, Math.round(Number(ref.idLookupTime) || 24)));
   const displayLevel = Math.max(0, Math.min(6, Math.round(Number(ref.displayLevel) || 0)));
   const fileLevel = Math.max(0, Math.min(6, Math.round(Number(ref.fileLevel) || 1)));
@@ -3850,7 +3852,9 @@ export function generateReflectorIni(ref: ReflectorInstance): string {
 }
 
 export function generatePrivateNxdnHostsLine(ref: ReflectorInstance): string {
-  const tg = String(ref.nxdnTg || '65000').replace(/[^0-9]/g, '').slice(0, 5) || '65000';
+  const rawTg = String(ref.nxdnTg ?? '65000').replace(/[^0-9]/g, '').slice(0, 5);
+  const parsedTg = rawTg === '' ? 65000 : Math.min(65535, Number(rawTg));
+  const tg = String(Number.isFinite(parsedTg) ? parsedTg : 65000);
   const port = Math.max(1, Math.min(65535, Math.round(Number(ref.port) || 41400)));
   return `${tg}\t127.0.0.1\t${port}`;
 }
@@ -3863,13 +3867,16 @@ export function generateReflectorSystemdUnit(
   const binPath = binaryPathOverride || `/usr/local/bin/${binName}`;
   const cfgPath = getReflectorConfigPath(ref);
   const safeDesc = sanitizeIniLine(`${binName} — ${ref.label} (nostar/DVReflectors)`, `${binName} (nostar/DVReflectors)`);
+  const serviceTypeLine = ref.daemon
+    ? 'Type=forking\nGuessMainPID=yes'
+    : 'Type=simple';
   return `[Unit]
 Description=${safeDesc}
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+${serviceTypeLine}
 ExecStart=${binPath} ${cfgPath}
 ExecStop=/bin/kill -s QUIT $MAINPID
 Restart=on-failure
