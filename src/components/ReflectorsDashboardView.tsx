@@ -238,6 +238,7 @@ export function ReflectorsDashboardView({
               {host.mode === 'live-debian' ? 'Live Host Telemetry' : 'Workbench Mode'} ·{' '}
               Updated {dashboard ? formatClock(dashboard.checkedAt) : '—'} ·{' '}
               {autoRefresh ? 'Auto-refresh 5s' : 'Auto-refresh paused'}
+              {dashboard?.scannedLogFiles ? ` · ${dashboard.scannedLogFiles.length} log files scanned` : ''}
             </div>
           </div>
 
@@ -450,15 +451,24 @@ export function ReflectorsDashboardView({
                     <div className="flex items-start justify-between gap-2">
                       <button
                         type="button"
-                        onClick={() => onSelectReflector(ref.id)}
-                        className="min-w-0 text-left group cursor-pointer"
+                        disabled={Boolean(item.logOnly)}
+                        onClick={() => {
+                          if (!item.logOnly) onSelectReflector(ref.id);
+                        }}
+                        className={`min-w-0 text-left ${item.logOnly ? 'cursor-default' : 'group cursor-pointer'}`}
                       >
                         <div className="text-sm font-semibold text-[#EEF2F6] group-hover:text-[#38BDF8] truncate">
                           {ref.label}
                         </div>
                         <div className="mt-0.5 font-mono text-[11px] text-[#94A3B8] tabular-nums truncate">
-                          <span className={TYPE_ACCENT[ref.type]}>{ref.type}</span> · UDP {ref.port} ·{' '}
-                          {getReflectorDetailText(ref)}
+                          <span className={TYPE_ACCENT[ref.type]}>{ref.type}</span>
+                          {item.logOnly ? (
+                            <> · {ref.fileRoot}</>
+                          ) : (
+                            <>
+                              {' '}· UDP {ref.port} · {getReflectorDetailText(ref)}
+                            </>
+                          )}
                         </div>
                       </button>
 
@@ -510,7 +520,9 @@ export function ReflectorsDashboardView({
 
                     <div className="space-y-0.5 font-mono text-[10.5px] text-[#64748B]">
                       <div className="truncate">
-                        {serviceUnit} · Boot {ref.enableAtBoot ? 'enabled' : 'disabled'}
+                        {item.logOnly
+                          ? `Discovered log source · ${ref.fileRoot}`
+                          : `${serviceUnit} · Boot ${ref.enableAtBoot ? 'enabled' : 'disabled'}`}
                       </div>
                       <div
                         className="truncate"
@@ -523,7 +535,11 @@ export function ReflectorsDashboardView({
 
                   {/* Card Footer Controls */}
                   <div className="flex items-center justify-between gap-2 border-t border-[#1E2734] pt-3">
-                    {isBinInstalled ? (
+                    {item.logOnly ? (
+                      <span className="font-mono text-[10.5px] text-[#64748B]">
+                        Read-only log monitor
+                      </span>
+                    ) : isBinInstalled ? (
                       <div className="inline-flex items-center rounded border border-[#222B38] bg-[#0B0F14] divide-x divide-[#222B38]">
                         <button
                           type="button"
@@ -567,14 +583,16 @@ export function ReflectorsDashboardView({
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      onClick={() => onSelectReflector(ref.id)}
-                      className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#181F29] px-2.5 py-1 text-[11px] font-medium text-[#EEF2F6] hover:border-[#38BDF8] whitespace-nowrap cursor-pointer"
-                    >
-                      <Settings2 className="h-3 w-3 text-[#38BDF8]" />
-                      <span>Configure</span>
-                    </button>
+                    {!item.logOnly && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectReflector(ref.id)}
+                        className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#181F29] px-2.5 py-1 text-[11px] font-medium text-[#EEF2F6] hover:border-[#38BDF8] whitespace-nowrap cursor-pointer"
+                      >
+                        <Settings2 className="h-3 w-3 text-[#38BDF8]" />
+                        <span>Configure</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               );

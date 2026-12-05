@@ -851,6 +851,7 @@ export interface ReflectorDashboardItem {
   pid?: number | null;
   binaryInstalled?: boolean;
   diagnostic?: string | null;
+  logOnly?: boolean;
   uptimeSec: number;
   logFile: string | null;
   connectedClients: P25ReflectorClient[];
@@ -862,6 +863,7 @@ export interface ReflectorDashboardResponse {
   checkedAt: string;
   mode: 'live-debian' | 'workbench';
   dvReflectorsInstalled: boolean;
+  scannedLogFiles?: string[];
   summary: {
     totalReflectors: number;
     runningReflectors: number;

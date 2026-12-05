@@ -210,7 +210,10 @@ import {
   type LiveLogActiveStream,
 } from './src/lib/mmdvmLogParser.ts';
 import { parseP25ReflectorConnectedNodes } from './src/lib/p25ReflectorParser.ts';
-import { parseReflectorActivityLogs } from './src/lib/reflectorLogParser.ts';
+import {
+  parseReflectorActivityLogs,
+  scanAllReflectorDashboardLogs,
+} from './src/lib/reflectorLogParser.ts';
 import {
   addUser,
   findUserByUsername,
@@ -10525,12 +10528,19 @@ async function startServer() {
       if (hostEnv.mode === 'live-debian') {
         await refreshLiveSystemdStatus();
       }
-      const items: ReflectorDashboardItem[] = await Promise.all(
+      const logScan = scanAllReflectorDashboardLogs(state.reflectors);
+
+      const configuredItems: ReflectorDashboardItem[] = await Promise.all(
         state.reflectors.map(async (ref) => {
           const serviceUnit = getReflectorServiceUnit(ref);
           const svc = state.services.find((s) => s.unit === serviceUnit);
           const binaryInstalled = isReflectorTypeInstalled(ref.type);
-          const activity = parseReflectorActivityLogs(ref);
+          const activity = logScan.byReflectorId.get(ref.id) ?? {
+            logFile: null,
+            clients: [],
+            activeTransmission: null,
+            lastHeard: [],
+          };
           const serviceStatus = svc?.status ?? 'stopped';
           let diagnostic: string | null = null;
           if (hostEnv.mode === 'live-debian') {
@@ -10561,6 +10571,38 @@ async function startServer() {
         })
       );
 
+      const discoveredLogItems: ReflectorDashboardItem[] = logScan.unmatchedSources.map((src) => {
+        const syntheticId = `log-${src.type.toLowerCase()}-${src.logRoot
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-')}`;
+        const syntheticRef: ReflectorInstance = createDefaultReflectorInstance(src.type, {
+          id: syntheticId,
+          slug: syntheticId,
+          label: src.label,
+          port: 0,
+          filePath: src.dir,
+          fileRoot: src.logRoot,
+        });
+        return {
+          reflector: syntheticRef,
+          serviceUnit: `${src.logRoot}.log`,
+          serviceStatus:
+            src.activity.activeTransmission || src.activity.clients.length > 0
+              ? 'running'
+              : 'stopped',
+          binaryInstalled: isReflectorTypeInstalled(src.type),
+          diagnostic: null,
+          logOnly: true,
+          uptimeSec: 0,
+          logFile: src.activity.logFile,
+          connectedClients: src.activity.clients,
+          activeTransmission: src.activity.activeTransmission,
+          lastHeard: src.activity.lastHeard,
+        };
+      });
+
+      const items: ReflectorDashboardItem[] = [...configuredItems, ...discoveredLogItems];
+
       const recentHeard: ReflectorHeardEntry[] = items
         .flatMap((item) => item.lastHeard)
         .sort((a, b) => {
@@ -10573,9 +10615,10 @@ async function startServer() {
         checkedAt: new Date().toISOString(),
         mode: hostEnv.mode,
         dvReflectorsInstalled: isDvReflectorsInstalled(),
+        scannedLogFiles: logScan.scannedLogFiles,
         summary: {
-          totalReflectors: items.length,
-          runningReflectors: items.filter((i) => i.serviceStatus === 'running').length,
+          totalReflectors: configuredItems.length,
+          runningReflectors: configuredItems.filter((i) => i.serviceStatus === 'running').length,
           totalConnectedClients: items.reduce((sum, i) => sum + i.connectedClients.length, 0),
           activeTransmissions: items.filter((i) => Boolean(i.activeTransmission)).length,
         },
