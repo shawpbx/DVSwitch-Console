@@ -1103,15 +1103,29 @@ export interface CompositeNodeTarget {
   sourceFile?: string;
 }
 
+export type AnnouncementTtsEngine = 'piper' | 'kokoro';
+
+export interface KokoroVoiceOption {
+  id: string;
+  name: string;
+  locale: string;
+  langCode: string;
+  gender: 'Female' | 'Male';
+  grade?: string;
+}
+
 export interface AnnouncementAudioItem {
   id: string;
   filename: string;
   title: string;
   sourceType: 'tts' | 'upload';
+  ttsEngine?: AnnouncementTtsEngine;
   text?: string;
   voiceModel?: string;
   /** Piper TTS --length_scale phoneme duration multiplier (0.50 = faster, 1.00 = default, 2.00 = slower) */
   lengthScale?: number;
+  /** Kokoro-82M speaking speed multiplier (0.50 = slower, 1.00 = default, 2.00 = faster) */
+  kokoroSpeed?: number;
   durationSec: number;
   sizeBytes: number;
   createdAt: string;
@@ -1238,6 +1252,12 @@ export interface AnnouncementEngineStatus {
   piperInstalled: boolean;
   piperPath: string | null;
   piperMethod: 'binary' | 'python-module' | 'none';
+  kokoroInstalled: boolean;
+  kokoroPythonPath: string | null;
+  kokoroModelPath: string | null;
+  kokoroVoicesPath: string | null;
+  kokoroDir: string;
+  kokoroReady: boolean;
   espeakInstalled: boolean;
   espeakPath: string | null;
   ffmpegInstalled: boolean;

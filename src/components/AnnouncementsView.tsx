@@ -36,14 +36,31 @@ import type {
   AnnouncementPlaybackResult,
   AnnouncementSchedule,
   AnnouncementStateResponse,
+  AnnouncementTtsEngine,
   CompositeNodeTarget,
   CourtesyToneType,
+  KokoroVoiceOption,
   NormalizationTarget,
   PiperCatalogVoice,
   PiperInstalledVoice,
   RemoteSiteRegistration,
 } from '../types/dvswitch';
 import { authFetch } from '../lib/auth';
+
+const DEFAULT_KOKORO_VOICES: KokoroVoiceOption[] = [
+  { id: 'af_heart', name: 'Heart', locale: 'en-US', langCode: 'en-us', gender: 'Female', grade: 'A' },
+  { id: 'af_bella', name: 'Bella', locale: 'en-US', langCode: 'en-us', gender: 'Female', grade: 'A-' },
+  { id: 'af_nicole', name: 'Nicole', locale: 'en-US', langCode: 'en-us', gender: 'Female', grade: 'B-' },
+  { id: 'af_sarah', name: 'Sarah', locale: 'en-US', langCode: 'en-us', gender: 'Female', grade: 'C+' },
+  { id: 'am_michael', name: 'Michael', locale: 'en-US', langCode: 'en-us', gender: 'Male', grade: 'C+' },
+  { id: 'am_fenrir', name: 'Fenrir', locale: 'en-US', langCode: 'en-us', gender: 'Male', grade: 'C+' },
+  { id: 'am_puck', name: 'Puck', locale: 'en-US', langCode: 'en-us', gender: 'Male', grade: 'C+' },
+  { id: 'am_adam', name: 'Adam', locale: 'en-US', langCode: 'en-us', gender: 'Male', grade: 'F+' },
+  { id: 'bf_emma', name: 'Emma', locale: 'en-GB', langCode: 'en-gb', gender: 'Female', grade: 'B-' },
+  { id: 'bf_isabella', name: 'Isabella', locale: 'en-GB', langCode: 'en-gb', gender: 'Female', grade: 'C' },
+  { id: 'bm_george', name: 'George', locale: 'en-GB', langCode: 'en-gb', gender: 'Male', grade: 'C' },
+  { id: 'bm_fable', name: 'Fable', locale: 'en-GB', langCode: 'en-gb', gender: 'Male', grade: 'C' },
+];
 
 type AnnouncementTab = 'create' | 'library' | 'schedules' | 'voices' | 'sync';
 
@@ -280,11 +297,15 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
 
   // Tab 1: Create / Upload state
   const [createMode, setCreateMode] = useState<'tts' | 'upload'>('tts');
+  const [ttsEngine, setTtsEngine] = useState<AnnouncementTtsEngine>('piper');
   const [ttsText, setTtsText] = useState('');
   const [outputFilename, setOutputFilename] = useState('');
   const [outputTitle, setOutputTitle] = useState('');
   const [selectedVoice, setSelectedVoice] = useState('');
   const [lengthScale, setLengthScale] = useState<number>(1.0);
+  const [kokoroVoices, setKokoroVoices] = useState<KokoroVoiceOption[]>(DEFAULT_KOKORO_VOICES);
+  const [selectedKokoroVoice, setSelectedKokoroVoice] = useState<string>('af_heart');
+  const [kokoroSpeed, setKokoroSpeed] = useState<number>(1.0);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [normalizeEnabled, setNormalizeEnabled] = useState(true);
@@ -298,6 +319,9 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
   const [lastCreatedEngine, setLastCreatedEngine] = useState<string | null>(null);
   const [installingEngine, setInstallingEngine] = useState(false);
   const [engineInstallSteps, setEngineInstallSteps] = useState<string[]>([]);
+  const [installingKokoro, setInstallingKokoro] = useState(false);
+  const [kokoroInstallSteps, setKokoroInstallSteps] = useState<string[]>([]);
+  const [testingKokoroVoice, setTestingKokoroVoice] = useState(false);
 
   // Tab 2: Broadcast & Library state
   const [broadcastSelectedNodes, setBroadcastSelectedNodes] = useState<string[]>([]);
@@ -360,9 +384,10 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
     if (!silent) setLoading(true);
     if (!silent) setError(null);
     try {
-      const [stateRes, voicesRes] = await Promise.all([
+      const [stateRes, voicesRes, kokoroRes] = await Promise.all([
         authFetch('/api/announcements/state', { cache: 'no-store' }),
         authFetch('/api/announcements/voices', { cache: 'no-store' }),
+        authFetch('/api/announcements/kokoro/voices', { cache: 'no-store' }),
       ]);
       const stateBody = (await stateRes.json().catch(() => ({}))) as AnnouncementStateResponse & {
         error?: string;
@@ -411,6 +436,14 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
             ? prev
             : vBody.installed?.[0]?.modelName ?? ''
         );
+      }
+      if (kokoroRes.ok) {
+        const kBody = (await kokoroRes.json().catch(() => ({}))) as {
+          voices?: KokoroVoiceOption[];
+        };
+        if (Array.isArray(kBody.voices) && kBody.voices.length > 0) {
+          setKokoroVoices(kBody.voices);
+        }
       }
     } catch (err) {
       if (!silent) {
@@ -487,7 +520,8 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
         body: postBody ? JSON.stringify(postBody) : undefined,
       });
       if (!res.ok) {
-        onNotice?.('Unable to preview audio file.');
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        onNotice?.(errBody.error || 'Unable to preview audio file.');
         return;
       }
       const blob = await res.blob();
@@ -572,6 +606,43 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
     }
   };
 
+  const handleInstallKokoroEngine = async () => {
+    setInstallingKokoro(true);
+    setError(null);
+    setCreateError(null);
+    setKokoroInstallSteps([
+      'Installing Kokoro-82M runtime (/opt/kokoro/venv) and v1.0 model files (~340 MB)… this may take 2–4 minutes.',
+    ]);
+    try {
+      const res = await authFetch('/api/announcements/tts/install-kokoro', {
+        method: 'POST',
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+        error?: string;
+        steps?: string[];
+      };
+      if (Array.isArray(data.steps) && data.steps.length > 0) {
+        setKokoroInstallSteps(data.steps);
+      }
+      if (!res.ok || !data.ok) {
+        const msg = data.error || data.message || 'Kokoro-82M installation failed.';
+        setError(msg);
+        setCreateError(msg);
+        return;
+      }
+      onNotice?.(data.message || 'Kokoro-82M installed and ready.');
+      await loadAll(true);
+    } catch (err) {
+      const msg = (err as Error).message || 'Unable to reach backend to install Kokoro-82M.';
+      setError(msg);
+      setCreateError(msg);
+    } finally {
+      setInstallingKokoro(false);
+    }
+  };
+
   const handleCreateOrUpload = async (e: React.FormEvent) => {
     e.preventDefault();
     setCreatingAudio(true);
@@ -592,8 +663,13 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
             text: ttsText.trim(),
             filename: outputFilename.trim() || undefined,
             title: outputTitle.trim() || undefined,
-            voiceModel: selectedVoice || undefined,
-            lengthScale,
+            ttsEngine,
+            voiceModel:
+              ttsEngine === 'kokoro'
+                ? selectedKokoroVoice || 'af_heart'
+                : selectedVoice || undefined,
+            lengthScale: ttsEngine === 'piper' ? lengthScale : undefined,
+            kokoroSpeed: ttsEngine === 'kokoro' ? kokoroSpeed : undefined,
             normalized: normalizeEnabled,
             normalizationTarget: normTarget,
             courtesyTone,
@@ -1394,7 +1470,7 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
     { id: 'create', label: '1. Create / Upload', icon: Mic },
     { id: 'library', label: '2. Library & Broadcast', icon: Volume2 },
     { id: 'schedules', label: '3. Schedules & Expirations', icon: CalendarClock },
-    { id: 'voices', label: '4. Piper Voice Manager', icon: Sliders },
+    { id: 'voices', label: '4. Voice Manager', icon: Sliders },
     { id: 'sync', label: '5. Node Sync', icon: Globe },
   ];
 
@@ -1494,8 +1570,9 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
          ==================================================================== */}
       {activeTab === 'create' && (
         <form onSubmit={(e) => void handleCreateOrUpload(e)} className="space-y-5">
-          {/* Live Debian TTS Engine Readiness Banner */}
+          {/* Live Debian TTS Engine Readiness Banner (Piper) */}
           {createMode === 'tts' &&
+            ttsEngine === 'piper' &&
             stateData?.engineStatus?.isLiveMode &&
             (!stateData.engineStatus.piperInstalled ||
               stateData.engineStatus.installedVoicesCount === 0 ||
@@ -1556,6 +1633,62 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
               </div>
             )}
 
+          {/* Live Debian TTS Engine Readiness Banner (Kokoro-82M) */}
+          {createMode === 'tts' &&
+            ttsEngine === 'kokoro' &&
+            stateData?.engineStatus?.isLiveMode &&
+            !stateData.engineStatus.kokoroReady && (
+              <div className="rounded-md border border-[#F59E0B]/40 bg-[#231B0E] p-4 space-y-2.5 text-xs text-[#FDE68A]">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#F59E0B]" />
+                    <div className="space-y-1">
+                      <div className="font-semibold text-[#FEF3C7]">
+                        Kokoro-82M Is Not Installed on This Server Yet
+                      </div>
+                      <p className="text-[11px] text-[#FDE68A]/90">
+                        Runtime: <strong>{stateData.engineStatus.kokoroInstalled ? 'Installed' : 'Not Installed'}</strong> ·
+                        Model: <strong>{stateData.engineStatus.kokoroModelPath ? 'Present' : 'Missing (~310 MB)'}</strong> ·
+                        Voices Pack: <strong>{stateData.engineStatus.kokoroVoicesPath ? 'Present' : 'Missing (~27 MB)'}</strong> ·
+                        Dir: <code className="font-mono">{stateData.engineStatus.kokoroDir}</code>
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {role === 'admin' && (
+                      <button
+                        type="button"
+                        disabled={installingKokoro}
+                        onClick={() => void handleInstallKokoroEngine()}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-[#F59E0B] px-3 py-1.5 text-xs font-semibold text-[#0B0F14] hover:bg-[#D97706] disabled:opacity-50 cursor-pointer"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>
+                          {installingKokoro
+                            ? 'Installing Kokoro-82M…'
+                            : 'Install Kokoro-82M (~340 MB)'}
+                        </span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setTtsEngine('piper')}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/50 bg-[#0B0F14] px-3 py-1.5 text-xs font-medium text-[#FEF3C7] hover:border-[#F59E0B] cursor-pointer"
+                    >
+                      <span>Use Piper TTS Instead</span>
+                    </button>
+                  </div>
+                </div>
+                {kokoroInstallSteps.length > 0 && (
+                  <div className="rounded border border-[#F59E0B]/20 bg-[#0B0F14] px-3 py-2 font-mono text-[11px] text-[#CBD5E1] space-y-0.5">
+                    {kokoroInstallSteps.map((line, i) => (
+                      <div key={i}>{line}</div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
           {/* Source Selector */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <button
@@ -1569,9 +1702,9 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
             >
               <Mic className="h-5 w-5 shrink-0 text-[#38BDF8]" />
               <div>
-                <div className="text-xs font-semibold">Option A — Create via Text-to-Speech (Piper TTS)</div>
+                <div className="text-xs font-semibold">Option A — Create via Text-to-Speech (Piper / Kokoro-82M)</div>
                 <div className="text-[11px] text-[#94A3B8]">
-                  Synthesize spoken repeater announcements using local Piper neural voices
+                  Synthesize spoken repeater announcements using local Piper or Kokoro-82M neural voices
                 </div>
               </div>
             </button>
@@ -1600,6 +1733,79 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
             <div className="lg:col-span-2 rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
               {createMode === 'tts' ? (
                 <>
+                  {/* TTS Engine Picker: Piper TTS vs Kokoro-82M */}
+                  <div>
+                    <label className="block text-xs font-medium text-[#CBD5E1]">
+                      TTS Engine
+                    </label>
+                    <div className="mt-1.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <button
+                        type="button"
+                        onClick={() => setTtsEngine('piper')}
+                        className={`flex items-center justify-between gap-2 rounded-md border px-3 py-2.5 text-left transition-colors cursor-pointer ${
+                          ttsEngine === 'piper'
+                            ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                            : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8] hover:border-[#334155]'
+                        }`}
+                      >
+                        <div>
+                          <div className="text-xs font-semibold">Piper TTS</div>
+                          <div className="text-[10px] text-[#94A3B8]">
+                            Ultra-fast · Low RAM · <code className="font-mono">length_scale</code>
+                          </div>
+                        </div>
+                        <span
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                            !stateData?.engineStatus?.isLiveMode ||
+                            (stateData.engineStatus.piperInstalled &&
+                              stateData.engineStatus.installedVoicesCount > 0)
+                              ? 'border-[#22C55E]/40 bg-[#0D2318] text-[#86EFAC]'
+                              : 'border-[#F59E0B]/40 bg-[#231B0E] text-[#FDE68A]'
+                          }`}
+                        >
+                          {!stateData?.engineStatus?.isLiveMode
+                            ? 'Ready'
+                            : stateData.engineStatus.piperInstalled &&
+                              stateData.engineStatus.installedVoicesCount > 0
+                            ? `${stateData.engineStatus.installedVoicesCount} voice${
+                                stateData.engineStatus.installedVoicesCount === 1 ? '' : 's'
+                              }`
+                            : 'Setup'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setTtsEngine('kokoro')}
+                        className={`flex items-center justify-between gap-2 rounded-md border px-3 py-2.5 text-left transition-colors cursor-pointer ${
+                          ttsEngine === 'kokoro'
+                            ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                            : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8] hover:border-[#334155]'
+                        }`}
+                      >
+                        <div>
+                          <div className="text-xs font-semibold">Kokoro-82M (ONNX)</div>
+                          <div className="text-[10px] text-[#94A3B8]">
+                            Broadcast natural cadence · {kokoroVoices.length} voices
+                          </div>
+                        </div>
+                        <span
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                            !stateData?.engineStatus?.isLiveMode ||
+                            stateData.engineStatus.kokoroReady
+                              ? 'border-[#22C55E]/40 bg-[#0D2318] text-[#86EFAC]'
+                              : 'border-[#F59E0B]/40 bg-[#231B0E] text-[#FDE68A]'
+                          }`}
+                        >
+                          {!stateData?.engineStatus?.isLiveMode ||
+                          stateData.engineStatus.kokoroReady
+                            ? 'Ready'
+                            : 'Install'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
                   <div>
                     <label className="block text-xs font-medium text-[#CBD5E1]">
                       Announcement Script
@@ -1613,107 +1819,277 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                     />
                   </div>
 
-                  <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <label className="block text-xs font-medium text-[#CBD5E1]">
-                        Piper TTS Voice Model
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab('voices')}
-                        className="text-[11px] font-medium text-[#38BDF8] hover:underline cursor-pointer"
-                      >
-                        + Download More Voices
-                      </button>
-                    </div>
-                    <select
-                      value={selectedVoice}
-                      onChange={(e) => setSelectedVoice(e.target.value)}
-                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                    >
-                      {installedVoices.length === 0 ? (
-                        <option value="">No local voices installed — open Tab 4 to download</option>
-                      ) : (
-                        installedVoices.map((v) => (
-                          <option key={v.modelName} value={v.modelName}>
-                            {v.voiceName} ({v.locale} · {v.quality}) — {v.modelName}
-                          </option>
-                        ))
-                      )}
-                    </select>
-                  </div>
-
-                  {/* Piper TTS length_scale (Speech Pace) */}
-                  <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] p-3.5 space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
+                  {ttsEngine === 'piper' ? (
+                    <>
                       <div>
-                        <label
-                          htmlFor="piper-length-scale-input"
-                          className="block text-xs font-medium text-[#CBD5E1]"
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="block text-xs font-medium text-[#CBD5E1]">
+                            Piper TTS Voice Model
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('voices')}
+                            className="text-[11px] font-medium text-[#38BDF8] hover:underline cursor-pointer"
+                          >
+                            + Download More Voices
+                          </button>
+                        </div>
+                        <select
+                          value={selectedVoice}
+                          onChange={(e) => setSelectedVoice(e.target.value)}
+                          className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                         >
-                          Speaking Pace (<code className="font-mono text-[#38BDF8]">length_scale</code>)
-                        </label>
-                        <p className="text-[11px] text-[#64748B] mt-0.5">
-                          Lower values speak faster (&lt; 1.00); higher values speak slower (&gt; 1.00).
-                        </p>
+                          {installedVoices.length === 0 ? (
+                            <option value="">No local voices installed — open Tab 4 to download</option>
+                          ) : (
+                            installedVoices.map((v) => (
+                              <option key={v.modelName} value={v.modelName}>
+                                {v.voiceName} ({v.locale} · {v.quality}) — {v.modelName}
+                              </option>
+                            ))
+                          )}
+                        </select>
                       </div>
-                      <div className="flex items-center gap-2">
+
+                      {/* Piper TTS length_scale (Speech Pace) */}
+                      <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] p-3.5 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <label
+                              htmlFor="piper-length-scale-input"
+                              className="block text-xs font-medium text-[#CBD5E1]"
+                            >
+                              Speaking Pace (<code className="font-mono text-[#38BDF8]">length_scale</code>)
+                            </label>
+                            <p className="text-[11px] text-[#64748B] mt-0.5">
+                              Lower values speak faster (&lt; 1.00); higher values speak slower (&gt; 1.00).
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <input
+                              id="piper-length-scale-input"
+                              type="number"
+                              min={0.5}
+                              max={2.0}
+                              step={0.05}
+                              value={lengthScale}
+                              onChange={(e) => {
+                                const v = Number(e.target.value);
+                                if (Number.isFinite(v)) {
+                                  setLengthScale(Math.round(Math.max(0.5, Math.min(2.0, v)) * 100) / 100);
+                                }
+                              }}
+                              className="w-20 rounded-md border border-[#222B38] bg-[#11161D] px-2 py-1 text-right font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                            />
+                            <span className="font-mono text-[11px] text-[#94A3B8]">×</span>
+                          </div>
+                        </div>
                         <input
-                          id="piper-length-scale-input"
-                          type="number"
+                          type="range"
                           min={0.5}
                           max={2.0}
                           step={0.05}
                           value={lengthScale}
-                          onChange={(e) => {
-                            const v = Number(e.target.value);
-                            if (Number.isFinite(v)) {
-                              setLengthScale(Math.round(Math.max(0.5, Math.min(2.0, v)) * 100) / 100);
-                            }
-                          }}
-                          className="w-20 rounded-md border border-[#222B38] bg-[#11161D] px-2 py-1 text-right font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                          onChange={(e) =>
+                            setLengthScale(Math.round(Number(e.target.value) * 100) / 100)
+                          }
+                          aria-label="Piper TTS length_scale"
+                          className="w-full accent-[#38BDF8] cursor-pointer"
                         />
-                        <span className="font-mono text-[11px] text-[#94A3B8]">×</span>
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px] font-mono text-[#64748B]">
+                          <span>0.50 (Fast)</span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {[
+                              { val: 0.8, label: '0.80 Faster' },
+                              { val: 1.0, label: '1.00 Default' },
+                              { val: 1.15, label: '1.15 Slower' },
+                              { val: 1.3, label: '1.30 Deliberate' },
+                            ].map((preset) => (
+                              <button
+                                key={preset.val}
+                                type="button"
+                                onClick={() => setLengthScale(preset.val)}
+                                className={`rounded border px-2 py-0.5 text-[10px] font-mono transition-colors cursor-pointer ${
+                                  Math.abs(lengthScale - preset.val) < 0.001
+                                    ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                                    : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:border-[#334155] hover:text-[#CBD5E1]'
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            ))}
+                          </div>
+                          <span>2.00 (Slow)</span>
+                        </div>
                       </div>
-                    </div>
-                    <input
-                      type="range"
-                      min={0.5}
-                      max={2.0}
-                      step={0.05}
-                      value={lengthScale}
-                      onChange={(e) =>
-                        setLengthScale(Math.round(Number(e.target.value) * 100) / 100)
-                      }
-                      aria-label="Piper TTS length_scale"
-                      className="w-full accent-[#38BDF8] cursor-pointer"
-                    />
-                    <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px] font-mono text-[#64748B]">
-                      <span>0.50 (Fast)</span>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {[
-                          { val: 0.8, label: '0.80 Faster' },
-                          { val: 1.0, label: '1.00 Default' },
-                          { val: 1.15, label: '1.15 Slower' },
-                          { val: 1.3, label: '1.30 Deliberate' },
-                        ].map((preset) => (
+                    </>
+                  ) : (
+                    <>
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="block text-xs font-medium text-[#CBD5E1]">
+                            Kokoro-82M Voice
+                          </label>
                           <button
-                            key={preset.val}
                             type="button"
-                            onClick={() => setLengthScale(preset.val)}
-                            className={`rounded border px-2 py-0.5 text-[10px] font-mono transition-colors cursor-pointer ${
-                              Math.abs(lengthScale - preset.val) < 0.001
-                                ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
-                                : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:border-[#334155] hover:text-[#CBD5E1]'
-                            }`}
+                            disabled={testingKokoroVoice}
+                            onClick={async () => {
+                              setTestingKokoroVoice(true);
+                              await playPreviewAudio(
+                                `kokoro-${selectedKokoroVoice}`,
+                                '/api/announcements/voices/test',
+                                {
+                                  ttsEngine: 'kokoro',
+                                  modelName: selectedKokoroVoice,
+                                  kokoroSpeed,
+                                }
+                              );
+                              setTestingKokoroVoice(false);
+                            }}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-[#38BDF8] hover:underline disabled:opacity-50 cursor-pointer"
                           >
-                            {preset.label}
+                            {playingAudioKey === `kokoro-${selectedKokoroVoice}` ? (
+                              <Pause className="h-3 w-3" />
+                            ) : (
+                              <Play className="h-3 w-3" />
+                            )}
+                            <span>
+                              {testingKokoroVoice
+                                ? 'Generating Sample…'
+                                : playingAudioKey === `kokoro-${selectedKokoroVoice}`
+                                ? 'Stop Sample'
+                                : 'Test Voice Sample'}
+                            </span>
                           </button>
-                        ))}
+                        </div>
+                        <select
+                          value={selectedKokoroVoice}
+                          onChange={(e) => setSelectedKokoroVoice(e.target.value)}
+                          className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                        >
+                          <optgroup label="American English — Female (en-US)">
+                            {kokoroVoices
+                              .filter((v) => v.locale === 'en-US' && v.gender === 'Female')
+                              .map((v) => (
+                                <option key={v.id} value={v.id}>
+                                  {v.name} ({v.id}){v.grade ? ` · Grade ${v.grade}` : ''}
+                                </option>
+                              ))}
+                          </optgroup>
+                          <optgroup label="American English — Male (en-US)">
+                            {kokoroVoices
+                              .filter((v) => v.locale === 'en-US' && v.gender === 'Male')
+                              .map((v) => (
+                                <option key={v.id} value={v.id}>
+                                  {v.name} ({v.id}){v.grade ? ` · Grade ${v.grade}` : ''}
+                                </option>
+                              ))}
+                          </optgroup>
+                          <optgroup label="British English — Female (en-GB)">
+                            {kokoroVoices
+                              .filter((v) => v.locale === 'en-GB' && v.gender === 'Female')
+                              .map((v) => (
+                                <option key={v.id} value={v.id}>
+                                  {v.name} ({v.id}){v.grade ? ` · Grade ${v.grade}` : ''}
+                                </option>
+                              ))}
+                          </optgroup>
+                          <optgroup label="British English — Male (en-GB)">
+                            {kokoroVoices
+                              .filter((v) => v.locale === 'en-GB' && v.gender === 'Male')
+                              .map((v) => (
+                                <option key={v.id} value={v.id}>
+                                  {v.name} ({v.id}){v.grade ? ` · Grade ${v.grade}` : ''}
+                                </option>
+                              ))}
+                          </optgroup>
+                          {kokoroVoices.some((v) => v.locale !== 'en-US' && v.locale !== 'en-GB') && (
+                            <optgroup label="Other Languages">
+                              {kokoroVoices
+                                .filter((v) => v.locale !== 'en-US' && v.locale !== 'en-GB')
+                                .map((v) => (
+                                  <option key={v.id} value={v.id}>
+                                    {v.name} ({v.id} · {v.locale})
+                                  </option>
+                                ))}
+                            </optgroup>
+                          )}
+                        </select>
                       </div>
-                      <span>2.00 (Slow)</span>
-                    </div>
-                  </div>
+
+                      {/* Kokoro-82M Speaking Speed */}
+                      <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] p-3.5 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <label
+                              htmlFor="kokoro-speed-input"
+                              className="block text-xs font-medium text-[#CBD5E1]"
+                            >
+                              Speaking Speed (<code className="font-mono text-[#38BDF8]">speed</code>)
+                            </label>
+                            <p className="text-[11px] text-[#64748B] mt-0.5">
+                              Lower values speak slower (&lt; 1.00); higher values speak faster (&gt; 1.00).
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <input
+                              id="kokoro-speed-input"
+                              type="number"
+                              min={0.5}
+                              max={2.0}
+                              step={0.05}
+                              value={kokoroSpeed}
+                              onChange={(e) => {
+                                const v = Number(e.target.value);
+                                if (Number.isFinite(v)) {
+                                  setKokoroSpeed(Math.round(Math.max(0.5, Math.min(2.0, v)) * 100) / 100);
+                                }
+                              }}
+                              className="w-20 rounded-md border border-[#222B38] bg-[#11161D] px-2 py-1 text-right font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                            />
+                            <span className="font-mono text-[11px] text-[#94A3B8]">×</span>
+                          </div>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.5}
+                          max={2.0}
+                          step={0.05}
+                          value={kokoroSpeed}
+                          onChange={(e) =>
+                            setKokoroSpeed(Math.round(Number(e.target.value) * 100) / 100)
+                          }
+                          aria-label="Kokoro-82M speaking speed"
+                          className="w-full accent-[#38BDF8] cursor-pointer"
+                        />
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px] font-mono text-[#64748B]">
+                          <span>0.50 (Slow)</span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {[
+                              { val: 0.85, label: '0.85 Deliberate' },
+                              { val: 0.95, label: '0.95 Broadcast' },
+                              { val: 1.0, label: '1.00 Default' },
+                              { val: 1.15, label: '1.15 Faster' },
+                            ].map((preset) => (
+                              <button
+                                key={preset.val}
+                                type="button"
+                                onClick={() => setKokoroSpeed(preset.val)}
+                                className={`rounded border px-2 py-0.5 text-[10px] font-mono transition-colors cursor-pointer ${
+                                  Math.abs(kokoroSpeed - preset.val) < 0.001
+                                    ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                                    : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:border-[#334155] hover:text-[#CBD5E1]'
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            ))}
+                          </div>
+                          <span>2.00 (Fast)</span>
+                        </div>
+                      </div>
+                    </>
+                  )}
                 </>
               ) : (
                 <div>
@@ -2101,8 +2477,19 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
                             <div className="font-semibold text-[#EEF2F6]">{item.title}</div>
                             <div className="font-mono text-[11px] text-[#64748B]">
                               {item.filename}.&#123;wav,ulaw&#125; · {formatBytes(item.sizeBytes)}
-                              {item.voiceModel ? ` · ${item.voiceModel}` : ' · upload'}
-                              {typeof item.lengthScale === 'number' && item.lengthScale !== 1
+                              {item.sourceType === 'tts'
+                                ? ` · ${item.ttsEngine === 'kokoro' ? 'Kokoro-82M' : 'Piper'}${
+                                    item.voiceModel ? ` (${item.voiceModel})` : ''
+                                  }`
+                                : ' · upload'}
+                              {item.ttsEngine === 'kokoro' &&
+                              typeof item.kokoroSpeed === 'number' &&
+                              item.kokoroSpeed !== 1
+                                ? ` · speed=${item.kokoroSpeed.toFixed(2)}×`
+                                : ''}
+                              {item.ttsEngine !== 'kokoro' &&
+                              typeof item.lengthScale === 'number' &&
+                              item.lengthScale !== 1
                                 ? ` · length_scale=${item.lengthScale.toFixed(2)}`
                                 : ''}
                             </div>
@@ -2804,10 +3191,73 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
       )}
 
       {/* ====================================================================
-          TAB 4: PIPER VOICE MANAGER
+          TAB 4: VOICE MANAGER (KOKORO-82M & PIPER)
          ==================================================================== */}
       {activeTab === 'voices' && (
         <div className="space-y-5">
+          {/* Kokoro-82M Neural TTS Engine Management Card */}
+          <div className="rounded-md border border-[#1E3A5F] bg-[#11161D] p-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold text-[#EEF2F6]">
+                    Kokoro-82M Neural TTS (ONNX)
+                  </span>
+                  <span
+                    className={`rounded border px-2 py-0.5 font-mono text-[10px] ${
+                      !stateData?.engineStatus?.isLiveMode || stateData.engineStatus.kokoroReady
+                        ? 'border-[#22C55E]/40 bg-[#0D2318] text-[#86EFAC]'
+                        : 'border-[#F59E0B]/40 bg-[#231B0E] text-[#FDE68A]'
+                    }`}
+                  >
+                    {!stateData?.engineStatus?.isLiveMode
+                      ? 'Workbench Preview Ready'
+                      : stateData.engineStatus.kokoroReady
+                      ? 'Installed & Ready'
+                      : 'Not Installed'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#94A3B8]">
+                  High-naturalness Apache 2.0 neural voice engine with {kokoroVoices.length} built-in voices in a single install (<code className="font-mono text-[#CBD5E1]">{stateData?.engineStatus?.kokoroDir || '/opt/kokoro'}</code>).
+                  Runs alongside Piper TTS—pick either engine per announcement in Tab 1.
+                </p>
+                {stateData?.engineStatus?.isLiveMode && (
+                  <p className="font-mono text-[10px] text-[#64748B]">
+                    Python runtime: {stateData.engineStatus.kokoroPythonPath || 'Not installed'} ·
+                    Model: {stateData.engineStatus.kokoroModelPath ? 'kokoro-v1.0.onnx' : 'Missing'} ·
+                    Voices pack: {stateData.engineStatus.kokoroVoicesPath ? 'voices-v1.0.bin' : 'Missing'}
+                  </p>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {role === 'admin' && (
+                  <button
+                    type="button"
+                    disabled={installingKokoro}
+                    onClick={() => void handleInstallKokoroEngine()}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>
+                      {installingKokoro
+                        ? 'Installing Kokoro-82M…'
+                        : stateData?.engineStatus?.kokoroReady
+                        ? 'Verify / Reinstall Kokoro-82M'
+                        : 'Install Kokoro-82M (~340 MB)'}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+            {kokoroInstallSteps.length > 0 && (
+              <div className="rounded border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-[11px] text-[#CBD5E1] space-y-0.5">
+                {kokoroInstallSteps.map((line, i) => (
+                  <div key={i}>{line}</div>
+                ))}
+              </div>
+            )}
+          </div>
+
           {/* Local Voices Directory Path */}
           <div className="rounded-md border border-[#222B38] bg-[#11161D] p-4 flex flex-wrap items-end justify-between gap-3">
             <div className="min-w-0 flex-1">

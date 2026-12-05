@@ -20,12 +20,14 @@ import type {
   AnnouncementSchedule,
   AnnouncementStateResponse,
   AnnouncementSyncConfig,
+  AnnouncementTtsEngine,
   AslConnectedPeer,
   AslConnectionActionType,
   AslScheduledConnection,
   CompositeNodeTarget,
   CourtesyToneType,
   DiscoveredAslNode,
+  KokoroVoiceOption,
   NormalizationTarget,
   PendingRemoteAslCommand,
   PiperCatalogVoice,
@@ -129,11 +131,70 @@ const ASL_ACTIONS_REQUIRING_TARGET = new Set<AslConnectionActionType>([
 
 const SAFE_FILENAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const SAFE_MODEL_NAME_RE = /^[a-zA-Z0-9._-]{3,96}$/;
+const SAFE_KOKORO_VOICE_RE = /^[a-z]{2}_[a-z0-9_]{1,32}$/;
 const SAFE_SITE_ID_RE = /^[a-z0-9_-]{2,40}$/;
 const SAFE_NODE_RE = /^\d{1,7}$/;
 const COMPOSITE_NODE_RE = /^([a-zA-Z0-9_-]{1,48}):(\d{1,7})$/;
 const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
 const MAX_VOICE_BYTES = 250 * 1024 * 1024;
+
+const KOKORO_MODEL_URL =
+  'https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx';
+const KOKORO_VOICES_URL =
+  'https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin';
+
+export const KOKORO_VOICE_CATALOG: KokoroVoiceOption[] = [
+  // American English — Female
+  { id: 'af_heart', name: 'Heart', locale: 'en-US', langCode: 'en-us', gender: 'Female', grade: 'A' },
+  { id: 'af_bella', name: 'Bella', locale: 'en-US', langCode: 'en-us', gender: 'Female', grade: 'A-' },
+  { id: 'af_nicole', name: 'Nicole', locale: 'en-US', langCode: 'en-us', gender: 'Female', grade: 'B-' },
+  { id: 'af_sarah', name: 'Sarah', locale: 'en-US', langCode: 'en-us', gender: 'Female', grade: 'C+' },
+  { id: 'af_aoede', name: 'Aoede', locale: 'en-US', langCode: 'en-us', gender: 'Female', grade: 'C+' },
+  { id: 'af_kore', name: 'Kore', locale: 'en-US', langCode: 'en-us', gender: 'Female', grade: 'C+' },
+  { id: 'af_nova', name: 'Nova', locale: 'en-US', langCode: 'en-us', gender: 'Female', grade: 'C' },
+  { id: 'af_sky', name: 'Sky', locale: 'en-US', langCode: 'en-us', gender: 'Female', grade: 'C-' },
+  { id: 'af_alloy', name: 'Alloy', locale: 'en-US', langCode: 'en-us', gender: 'Female', grade: 'C' },
+  { id: 'af_jessica', name: 'Jessica', locale: 'en-US', langCode: 'en-us', gender: 'Female', grade: 'D' },
+  { id: 'af_river', name: 'River', locale: 'en-US', langCode: 'en-us', gender: 'Female', grade: 'D' },
+  // American English — Male
+  { id: 'am_michael', name: 'Michael', locale: 'en-US', langCode: 'en-us', gender: 'Male', grade: 'C+' },
+  { id: 'am_fenrir', name: 'Fenrir', locale: 'en-US', langCode: 'en-us', gender: 'Male', grade: 'C+' },
+  { id: 'am_puck', name: 'Puck', locale: 'en-US', langCode: 'en-us', gender: 'Male', grade: 'C+' },
+  { id: 'am_adam', name: 'Adam', locale: 'en-US', langCode: 'en-us', gender: 'Male', grade: 'F+' },
+  { id: 'am_echo', name: 'Echo', locale: 'en-US', langCode: 'en-us', gender: 'Male', grade: 'D' },
+  { id: 'am_eric', name: 'Eric', locale: 'en-US', langCode: 'en-us', gender: 'Male', grade: 'D' },
+  { id: 'am_liam', name: 'Liam', locale: 'en-US', langCode: 'en-us', gender: 'Male', grade: 'D' },
+  { id: 'am_onyx', name: 'Onyx', locale: 'en-US', langCode: 'en-us', gender: 'Male', grade: 'D' },
+  // British English — Female
+  { id: 'bf_emma', name: 'Emma', locale: 'en-GB', langCode: 'en-gb', gender: 'Female', grade: 'B-' },
+  { id: 'bf_isabella', name: 'Isabella', locale: 'en-GB', langCode: 'en-gb', gender: 'Female', grade: 'C' },
+  { id: 'bf_alice', name: 'Alice', locale: 'en-GB', langCode: 'en-gb', gender: 'Female', grade: 'D' },
+  { id: 'bf_lily', name: 'Lily', locale: 'en-GB', langCode: 'en-gb', gender: 'Female', grade: 'D' },
+  // British English — Male
+  { id: 'bm_george', name: 'George', locale: 'en-GB', langCode: 'en-gb', gender: 'Male', grade: 'C' },
+  { id: 'bm_fable', name: 'Fable', locale: 'en-GB', langCode: 'en-gb', gender: 'Male', grade: 'C' },
+  { id: 'bm_daniel', name: 'Daniel', locale: 'en-GB', langCode: 'en-gb', gender: 'Male', grade: 'D' },
+  { id: 'bm_lewis', name: 'Lewis', locale: 'en-GB', langCode: 'en-gb', gender: 'Male', grade: 'D+' },
+  // Additional Languages
+  { id: 'ef_dora', name: 'Dora (Spanish)', locale: 'es', langCode: 'es', gender: 'Female' },
+  { id: 'em_alex', name: 'Alex (Spanish)', locale: 'es', langCode: 'es', gender: 'Male' },
+  { id: 'ff_siwis', name: 'Siwis (French)', locale: 'fr-FR', langCode: 'fr-fr', gender: 'Female' },
+  { id: 'if_sara', name: 'Sara (Italian)', locale: 'it', langCode: 'it', gender: 'Female' },
+  { id: 'im_nicola', name: 'Nicola (Italian)', locale: 'it', langCode: 'it', gender: 'Male' },
+  { id: 'pf_dora', name: 'Dora (Portuguese)', locale: 'pt-BR', langCode: 'pt-br', gender: 'Female' },
+  { id: 'pm_alex', name: 'Alex (Portuguese)', locale: 'pt-BR', langCode: 'pt-br', gender: 'Male' },
+];
+
+function resolveKokoroLangCode(voiceId: string): string {
+  const catalogMatch = KOKORO_VOICE_CATALOG.find((v) => v.id === voiceId);
+  if (catalogMatch) return catalogMatch.langCode;
+  if (voiceId.startsWith('bf_') || voiceId.startsWith('bm_')) return 'en-gb';
+  if (voiceId.startsWith('ef_') || voiceId.startsWith('em_')) return 'es';
+  if (voiceId.startsWith('ff_') || voiceId.startsWith('fm_')) return 'fr-fr';
+  if (voiceId.startsWith('if_') || voiceId.startsWith('im_')) return 'it';
+  if (voiceId.startsWith('pf_') || voiceId.startsWith('pm_')) return 'pt-br';
+  return 'en-us';
+}
 
 // Official rhasspy/piper-voices catalog on Hugging Face
 export const PIPER_OFFICIAL_CATALOG: PiperCatalogVoice[] = [
@@ -1514,6 +1575,129 @@ export function registerAnnouncementAndUserRoutes(
     return { method: 'none', commandPath: null };
   };
 
+  const getDefaultKokoroDir = (): string => {
+    if (deps.isLiveMode()) {
+      return '/opt/kokoro';
+    }
+    return path.join(dataDir, 'kokoro');
+  };
+
+  const detectKokoroRuntime = async (): Promise<{
+    kokoroDir: string;
+    pythonPath: string | null;
+    modelPath: string | null;
+    voicesPath: string | null;
+    installed: boolean;
+    ready: boolean;
+  }> => {
+    const kokoroDir = getDefaultKokoroDir();
+    const modelCandidates = [
+      path.join(kokoroDir, 'kokoro-v1.0.onnx'),
+      path.join(kokoroDir, 'kokoro-v1.0.int8.onnx'),
+      path.join(kokoroDir, 'kokoro-v1.0.fp16.onnx'),
+    ];
+    const modelPath =
+      modelCandidates.find((p) => {
+        try {
+          return fs.existsSync(p) && fs.statSync(p).size > 5 * 1024 * 1024;
+        } catch {
+          return false;
+        }
+      }) ?? null;
+
+    const voicesCandidate = path.join(kokoroDir, 'voices-v1.0.bin');
+    let voicesPath: string | null = null;
+    try {
+      if (fs.existsSync(voicesCandidate) && fs.statSync(voicesCandidate).size > 512 * 1024) {
+        voicesPath = voicesCandidate;
+      }
+    } catch {
+      voicesPath = null;
+    }
+
+    const pyCandidates = [
+      path.join(kokoroDir, 'venv', 'bin', 'python3'),
+      path.join(kokoroDir, 'venv', 'bin', 'python'),
+      '/usr/bin/python3',
+      'python3',
+    ];
+    let pythonPath: string | null = null;
+    for (const candidate of pyCandidates) {
+      const resolved = await findBinary([candidate]);
+      if (!resolved) continue;
+      try {
+        await execFileAsync(resolved, ['-c', 'import kokoro_onnx, numpy'], { timeout: 6000 });
+        pythonPath = resolved;
+        break;
+      } catch {
+        // kokoro_onnx not available in this interpreter
+      }
+    }
+
+    const installed = Boolean(pythonPath);
+    const ready = Boolean(pythonPath && modelPath && voicesPath);
+    return {
+      kokoroDir,
+      pythonPath,
+      modelPath,
+      voicesPath,
+      installed,
+      ready,
+    };
+  };
+
+  const ensureKokoroSynthScript = (kokoroDir: string): string => {
+    ensureDir(kokoroDir);
+    const scriptPath = path.join(kokoroDir, 'synthesize_kokoro.py');
+    const scriptBody = `#!/usr/bin/env python3
+"""DVSwitch Console Kokoro-82M ONNX TTS runner (writes 16-bit mono WAV without libsndfile)."""
+import argparse
+import sys
+import wave
+import numpy as np
+from kokoro_onnx import Kokoro
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Synthesize speech with Kokoro-82M ONNX.")
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--voices", required=True)
+    parser.add_argument("--voice", default="af_heart")
+    parser.add_argument("--speed", type=float, default=1.0)
+    parser.add_argument("--lang", default="en-us")
+    parser.add_argument("--output", required=True)
+    args = parser.parse_args()
+
+    text = sys.stdin.read().strip()
+    if not text:
+        sys.stderr.write("No input text provided on stdin.\\n")
+        return 2
+
+    speed = max(0.5, min(2.0, float(args.speed)))
+    kokoro = Kokoro(args.model, args.voices)
+    samples, sample_rate = kokoro.create(
+        text,
+        voice=args.voice,
+        speed=speed,
+        lang=args.lang,
+    )
+    arr = np.asarray(samples, dtype=np.float32)
+    pcm16 = (np.clip(arr, -1.0, 1.0) * 32767.0).astype("<i2")
+    with wave.open(args.output, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(pcm16.tobytes())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+`;
+    fs.writeFileSync(scriptPath, scriptBody, { encoding: 'utf8', mode: 0o755 });
+    return scriptPath;
+  };
+
   const probeTtsEngineStatus = async (): Promise<AnnouncementEngineStatus> => {
     const isLive = deps.isLiveMode();
     const annDir = getAnnouncementsDir();
@@ -1526,8 +1710,9 @@ export function registerAnnouncementAndUserRoutes(
       annDirWritable = false;
     }
 
-    const [piper, espeakPath, ffmpegPath, soxPath] = await Promise.all([
+    const [piper, kokoro, espeakPath, ffmpegPath, soxPath] = await Promise.all([
       detectPiperRuntime(),
+      detectKokoroRuntime(),
       findBinary(['/usr/bin/espeak-ng', 'espeak-ng', '/usr/bin/espeak', 'espeak']),
       findBinary(['/usr/bin/ffmpeg', 'ffmpeg']),
       findBinary(['/usr/bin/sox', 'sox']),
@@ -1538,6 +1723,7 @@ export function registerAnnouncementAndUserRoutes(
     const readyForLiveTts =
       !isLive ||
       (piperInstalled && installedVoices.length > 0) ||
+      kokoro.ready ||
       Boolean(espeakPath);
 
     return {
@@ -1545,6 +1731,12 @@ export function registerAnnouncementAndUserRoutes(
       piperInstalled,
       piperPath: piper.commandPath,
       piperMethod: piper.method,
+      kokoroInstalled: kokoro.installed,
+      kokoroPythonPath: kokoro.pythonPath,
+      kokoroModelPath: kokoro.modelPath,
+      kokoroVoicesPath: kokoro.voicesPath,
+      kokoroDir: kokoro.kokoroDir,
+      kokoroReady: kokoro.ready,
       espeakInstalled: Boolean(espeakPath),
       espeakPath,
       ffmpegInstalled: Boolean(ffmpegPath),
@@ -1843,6 +2035,7 @@ export function registerAnnouncementAndUserRoutes(
 
   const synthesizeTtsAudio = async (opts: {
     text: string;
+    ttsEngine?: AnnouncementTtsEngine;
     voiceModel: string;
     outputBaseName: string;
     normalized: boolean;
@@ -1850,6 +2043,7 @@ export function registerAnnouncementAndUserRoutes(
     courtesyTone: CourtesyToneType;
     customToneFilename?: string;
     lengthScale?: number;
+    kokoroSpeed?: number;
   }): Promise<{
     wavPath: string;
     ulawPath: string;
@@ -1858,98 +2052,176 @@ export function registerAnnouncementAndUserRoutes(
     sha256: string;
     engineUsed: string;
   }> => {
+    const engine: AnnouncementTtsEngine = opts.ttsEngine === 'kokoro' ? 'kokoro' : 'piper';
     const rawScale =
       typeof opts.lengthScale === 'number' && Number.isFinite(opts.lengthScale)
         ? opts.lengthScale
         : 1.0;
     const safeLengthScale = Math.round(Math.max(0.5, Math.min(2.0, rawScale)) * 100) / 100;
+    const rawSpeed =
+      typeof opts.kokoroSpeed === 'number' && Number.isFinite(opts.kokoroSpeed)
+        ? opts.kokoroSpeed
+        : 1.0;
+    const safeKokoroSpeed = Math.round(Math.max(0.5, Math.min(2.0, rawSpeed)) * 100) / 100;
     const isLive = deps.isLiveMode();
-    const piper = await detectPiperRuntime();
-    const installed = scanInstalledPiperVoices();
-    const voice =
-      installed.find((v) => v.modelName === opts.voiceModel) ??
-      installed.find((v) => fs.existsSync(v.onnxPath));
 
     let rawSpeechWav: string | null = null;
     let engineUsed = 'Sandbox Preview';
 
-    if (piper.method !== 'none' && piper.commandPath && voice && fs.existsSync(voice.onnxPath)) {
-      const annDir = getAnnouncementsDir();
-      ensureDir(annDir);
-      rawSpeechWav = path.join(annDir, `.tmp_piper_${opts.outputBaseName}_${Date.now()}.wav`);
+    if (engine === 'kokoro') {
+      const voiceId = SAFE_KOKORO_VOICE_RE.test(opts.voiceModel) ? opts.voiceModel : 'af_heart';
+      const langCode = resolveKokoroLangCode(voiceId);
+      const kokoro = await detectKokoroRuntime();
 
-      const piperDir = path.dirname(piper.commandPath);
-      const piperArgs: string[] = [];
-      if (piper.method === 'python-module') {
-        piperArgs.push('-m', 'piper');
-      }
-      piperArgs.push('--model', voice.onnxPath);
-      if (voice.jsonPath && fs.existsSync(voice.jsonPath)) {
-        piperArgs.push('--config', voice.jsonPath);
-      }
-      const espeakDataDir = path.join(piperDir, 'espeak-ng-data');
-      if (fs.existsSync(espeakDataDir)) {
-        piperArgs.push('--espeak_data', espeakDataDir);
-      }
-      piperArgs.push('--length_scale', safeLengthScale.toFixed(2));
-      piperArgs.push('--output_file', rawSpeechWav);
-
-      const ldPath = [piperDir, '/opt/piper', process.env.LD_LIBRARY_PATH]
-        .filter(Boolean)
-        .join(':');
-
-      await new Promise<void>((resolve, reject) => {
-        const child = spawn(piper.commandPath!, piperArgs, {
-          shell: false,
-          cwd: fs.existsSync(piperDir) ? piperDir : undefined,
-          env: {
-            ...process.env,
-            LD_LIBRARY_PATH: ldPath,
-          },
-          stdio: ['pipe', 'ignore', 'pipe'],
-        });
-        let stderr = '';
-        child.stderr?.on('data', (chunk: Buffer) => {
-          stderr += chunk.toString('utf8');
-        });
-        child.on('error', reject);
-        child.on('close', (code) => {
-          if (code === 0) resolve();
-          else reject(new Error(`piper exited with code ${code}: ${stderr.slice(0, 300)}`));
-        });
-        child.stdin?.write(opts.text + '\n');
-        child.stdin?.end();
-      });
-
-      if (!fs.existsSync(rawSpeechWav) || fs.statSync(rawSpeechWav).size <= 44) {
-        throw new Error('Piper completed without writing valid WAV audio. Verify the selected .onnx voice model and .onnx.json config file.');
-      }
-      engineUsed = `Piper TTS (${voice.modelName})`;
-    } else if (isLive) {
-      const espeakBin = await findBinary(['/usr/bin/espeak-ng', 'espeak-ng', '/usr/bin/espeak', 'espeak']);
-      if (espeakBin) {
+      if (kokoro.ready && kokoro.pythonPath && kokoro.modelPath && kokoro.voicesPath) {
         const annDir = getAnnouncementsDir();
         ensureDir(annDir);
-        rawSpeechWav = path.join(annDir, `.tmp_espeak_${opts.outputBaseName}_${Date.now()}.wav`);
-        const espeakWpm = Math.max(80, Math.min(320, Math.round(155 / safeLengthScale)));
-        await execFileAsync(espeakBin, ['-s', String(espeakWpm), '-w', rawSpeechWav, opts.text], {
-          timeout: 30_000,
+        rawSpeechWav = path.join(annDir, `.tmp_kokoro_${opts.outputBaseName}_${Date.now()}.wav`);
+        const scriptPath = ensureKokoroSynthScript(kokoro.kokoroDir);
+
+        await new Promise<void>((resolve, reject) => {
+          const child = spawn(
+            kokoro.pythonPath!,
+            [
+              scriptPath,
+              '--model',
+              kokoro.modelPath!,
+              '--voices',
+              kokoro.voicesPath!,
+              '--voice',
+              voiceId,
+              '--speed',
+              safeKokoroSpeed.toFixed(2),
+              '--lang',
+              langCode,
+              '--output',
+              rawSpeechWav!,
+            ],
+            {
+              shell: false,
+              cwd: fs.existsSync(kokoro.kokoroDir) ? kokoro.kokoroDir : undefined,
+              stdio: ['pipe', 'ignore', 'pipe'],
+            }
+          );
+          let stderr = '';
+          const timer = setTimeout(() => {
+            child.kill('SIGKILL');
+            reject(new Error('Kokoro-82M synthesis timed out after 180 seconds.'));
+          }, 180_000);
+          child.stderr?.on('data', (chunk: Buffer) => {
+            stderr += chunk.toString('utf8');
+          });
+          child.on('error', (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+          child.on('close', (code) => {
+            clearTimeout(timer);
+            if (code === 0) resolve();
+            else reject(new Error(`Kokoro-82M exited with code ${code}: ${stderr.slice(0, 350)}`));
+          });
+          child.stdin?.write(opts.text + '\n');
+          child.stdin?.end();
         });
+
         if (!fs.existsSync(rawSpeechWav) || fs.statSync(rawSpeechWav).size <= 44) {
-          throw new Error('espeak-ng failed to synthesize audio output.');
+          throw new Error(
+            'Kokoro-82M completed without writing valid WAV audio. Verify kokoro-v1.0.onnx and voices-v1.0.bin in /opt/kokoro.'
+          );
         }
-        engineUsed =
-          piper.method !== 'none'
-            ? 'espeak-ng fallback (download a Piper voice in Tab 4 for neural voices)'
-            : 'espeak-ng fallback (click Install Piper TTS for neural voices)';
-      } else if (piper.method === 'none') {
+        engineUsed = `Kokoro-82M (${voiceId}, speed=${safeKokoroSpeed.toFixed(2)}×)`;
+      } else if (isLive) {
         throw new TtsSetupRequiredError(
-          'Piper TTS is not installed on this server yet. Click "Install Piper TTS + Default Voice" above to install Piper, sox/ffmpeg, and a voice model automatically.'
+          `Kokoro-82M is not installed on this server yet (${kokoro.kokoroDir}). Click "Install Kokoro-82M" above (or in Tab 4) to install kokoro-onnx and the v1.0 model files automatically, or switch back to Piper TTS.`
         );
       } else {
-        throw new TtsSetupRequiredError(
-          `Piper TTS is installed, but no voice model (.onnx) was found in ${store.piperVoicesDir || getDefaultPiperVoicesDir()}. Open Tab 4 (Piper Voice Manager) to download a voice.`
-        );
+        engineUsed = `Kokoro-82M Sandbox Preview (${voiceId}, speed=${safeKokoroSpeed.toFixed(2)}×)`;
+      }
+    } else {
+      const piper = await detectPiperRuntime();
+      const installed = scanInstalledPiperVoices();
+      const voice =
+        installed.find((v) => v.modelName === opts.voiceModel) ??
+        installed.find((v) => fs.existsSync(v.onnxPath));
+
+      if (piper.method !== 'none' && piper.commandPath && voice && fs.existsSync(voice.onnxPath)) {
+        const annDir = getAnnouncementsDir();
+        ensureDir(annDir);
+        rawSpeechWav = path.join(annDir, `.tmp_piper_${opts.outputBaseName}_${Date.now()}.wav`);
+
+        const piperDir = path.dirname(piper.commandPath);
+        const piperArgs: string[] = [];
+        if (piper.method === 'python-module') {
+          piperArgs.push('-m', 'piper');
+        }
+        piperArgs.push('--model', voice.onnxPath);
+        if (voice.jsonPath && fs.existsSync(voice.jsonPath)) {
+          piperArgs.push('--config', voice.jsonPath);
+        }
+        const espeakDataDir = path.join(piperDir, 'espeak-ng-data');
+        if (fs.existsSync(espeakDataDir)) {
+          piperArgs.push('--espeak_data', espeakDataDir);
+        }
+        piperArgs.push('--length_scale', safeLengthScale.toFixed(2));
+        piperArgs.push('--output_file', rawSpeechWav);
+
+        const ldPath = [piperDir, '/opt/piper', process.env.LD_LIBRARY_PATH]
+          .filter(Boolean)
+          .join(':');
+
+        await new Promise<void>((resolve, reject) => {
+          const child = spawn(piper.commandPath!, piperArgs, {
+            shell: false,
+            cwd: fs.existsSync(piperDir) ? piperDir : undefined,
+            env: {
+              ...process.env,
+              LD_LIBRARY_PATH: ldPath,
+            },
+            stdio: ['pipe', 'ignore', 'pipe'],
+          });
+          let stderr = '';
+          child.stderr?.on('data', (chunk: Buffer) => {
+            stderr += chunk.toString('utf8');
+          });
+          child.on('error', reject);
+          child.on('close', (code) => {
+            if (code === 0) resolve();
+            else reject(new Error(`piper exited with code ${code}: ${stderr.slice(0, 300)}`));
+          });
+          child.stdin?.write(opts.text + '\n');
+          child.stdin?.end();
+        });
+
+        if (!fs.existsSync(rawSpeechWav) || fs.statSync(rawSpeechWav).size <= 44) {
+          throw new Error('Piper completed without writing valid WAV audio. Verify the selected .onnx voice model and .onnx.json config file.');
+        }
+        engineUsed = `Piper TTS (${voice.modelName})`;
+      } else if (isLive) {
+        const espeakBin = await findBinary(['/usr/bin/espeak-ng', 'espeak-ng', '/usr/bin/espeak', 'espeak']);
+        if (espeakBin) {
+          const annDir = getAnnouncementsDir();
+          ensureDir(annDir);
+          rawSpeechWav = path.join(annDir, `.tmp_espeak_${opts.outputBaseName}_${Date.now()}.wav`);
+          const espeakWpm = Math.max(80, Math.min(320, Math.round(155 / safeLengthScale)));
+          await execFileAsync(espeakBin, ['-s', String(espeakWpm), '-w', rawSpeechWav, opts.text], {
+            timeout: 30_000,
+          });
+          if (!fs.existsSync(rawSpeechWav) || fs.statSync(rawSpeechWav).size <= 44) {
+            throw new Error('espeak-ng failed to synthesize audio output.');
+          }
+          engineUsed =
+            piper.method !== 'none'
+              ? 'espeak-ng fallback (download a Piper voice in Tab 4 for neural voices)'
+              : 'espeak-ng fallback (click Install Piper TTS for neural voices)';
+        } else if (piper.method === 'none') {
+          throw new TtsSetupRequiredError(
+            'Piper TTS is not installed on this server yet. Click "Install Piper TTS + Default Voice" above to install Piper, sox/ffmpeg, and a voice model automatically.'
+          );
+        } else {
+          throw new TtsSetupRequiredError(
+            `Piper TTS is installed, but no voice model (.onnx) was found in ${store.piperVoicesDir || getDefaultPiperVoicesDir()}. Open Tab 4 (Voice Manager) to download a voice.`
+          );
+        }
       }
     }
 
@@ -3552,7 +3824,7 @@ export function registerAnnouncementAndUserRoutes(
     res.json({ nodes: scopedNodes });
   });
 
-  // Create Announcement via Piper TTS
+  // Create Announcement via Piper TTS or Kokoro-82M
   app.post('/api/announcements/tts', async (req, res) => {
     const session = requireAnnouncementUser(req, res);
     if (!session) return;
@@ -3561,9 +3833,12 @@ export function registerAnnouncementAndUserRoutes(
       text?: unknown;
       filename?: unknown;
       title?: unknown;
+      ttsEngine?: unknown;
       voiceModel?: unknown;
       lengthScale?: unknown;
       length_scale?: unknown;
+      kokoroSpeed?: unknown;
+      speed?: unknown;
       normalized?: unknown;
       normalizationTarget?: unknown;
       courtesyTone?: unknown;
@@ -3576,6 +3851,8 @@ export function registerAnnouncementAndUserRoutes(
       return;
     }
 
+    const ttsEngine: AnnouncementTtsEngine = body?.ttsEngine === 'kokoro' ? 'kokoro' : 'piper';
+
     const filename = sanitizeAnnouncementFilename(
       typeof body?.filename === 'string' && body.filename.trim() ? body.filename : text.slice(0, 32)
     );
@@ -3583,11 +3860,18 @@ export function registerAnnouncementAndUserRoutes(
       typeof body?.title === 'string' && body.title.trim()
         ? body.title.trim().slice(0, 80)
         : filename.replace(/_/g, ' ');
-    const installedVoices = scanInstalledPiperVoices();
-    const voiceModel =
-      typeof body?.voiceModel === 'string' && SAFE_MODEL_NAME_RE.test(body.voiceModel.trim())
-        ? body.voiceModel.trim()
-        : installedVoices[0]?.modelName || 'en_US-lessac-medium';
+
+    let voiceModel: string;
+    if (ttsEngine === 'kokoro') {
+      const candidate = typeof body?.voiceModel === 'string' ? body.voiceModel.trim() : '';
+      voiceModel = SAFE_KOKORO_VOICE_RE.test(candidate) ? candidate : 'af_heart';
+    } else {
+      const installedVoices = scanInstalledPiperVoices();
+      voiceModel =
+        typeof body?.voiceModel === 'string' && SAFE_MODEL_NAME_RE.test(body.voiceModel.trim())
+          ? body.voiceModel.trim()
+          : installedVoices[0]?.modelName || 'en_US-lessac-medium';
+    }
 
     const rawLengthScaleInput = body?.lengthScale ?? body?.length_scale;
     const parsedLengthScale =
@@ -3599,6 +3883,17 @@ export function registerAnnouncementAndUserRoutes(
       return;
     }
     const lengthScale = Math.round(parsedLengthScale * 100) / 100;
+
+    const rawSpeedInput = body?.kokoroSpeed ?? body?.speed;
+    const parsedKokoroSpeed =
+      rawSpeedInput === undefined || rawSpeedInput === null || rawSpeedInput === ''
+        ? 1.0
+        : Number(rawSpeedInput);
+    if (!Number.isFinite(parsedKokoroSpeed) || parsedKokoroSpeed < 0.5 || parsedKokoroSpeed > 2.0) {
+      res.status(400).json({ error: 'Kokoro speed must be a number between 0.50 and 2.00.' });
+      return;
+    }
+    const kokoroSpeed = Math.round(parsedKokoroSpeed * 100) / 100;
 
     const normalized = body?.normalized !== false;
     const normalizationTarget: NormalizationTarget =
@@ -3620,13 +3915,15 @@ export function registerAnnouncementAndUserRoutes(
     try {
       const processed = await synthesizeTtsAudio({
         text,
+        ttsEngine,
         voiceModel,
         outputBaseName: filename,
         normalized,
         normalizationTarget,
         courtesyTone,
         customToneFilename,
-        lengthScale,
+        lengthScale: ttsEngine === 'piper' ? lengthScale : undefined,
+        kokoroSpeed: ttsEngine === 'kokoro' ? kokoroSpeed : undefined,
       });
 
       const nowIso = new Date().toISOString();
@@ -3636,9 +3933,11 @@ export function registerAnnouncementAndUserRoutes(
         filename,
         title,
         sourceType: 'tts',
+        ttsEngine,
         text,
         voiceModel,
-        lengthScale,
+        lengthScale: ttsEngine === 'piper' ? lengthScale : undefined,
+        kokoroSpeed: ttsEngine === 'kokoro' ? kokoroSpeed : undefined,
         durationSec: processed.durationSec,
         sizeBytes: processed.sizeBytes,
         createdAt: existingIdx !== -1 ? store.announcements[existingIdx].createdAt : nowIso,
@@ -3870,6 +4169,208 @@ export function registerAnnouncementAndUserRoutes(
       steps: result.steps,
       engineStatus,
     });
+  });
+
+  const streamUrlToFile = async (
+    url: string,
+    destPath: string,
+    minBytes: number,
+    maxBytes: number,
+    timeoutMs: number
+  ): Promise<number> => {
+    const tmpPath = `${destPath}.${process.pid}.${Date.now()}.tmp`;
+    let writtenBytes = 0;
+    try {
+      const resp = await fetch(url, {
+        redirect: 'follow',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!resp.ok || !resp.body) {
+        throw new Error(`HTTP ${resp.status} downloading ${path.basename(destPath)}`);
+      }
+      const limiter = new Transform({
+        transform(chunk: Buffer, _enc, cb) {
+          writtenBytes += chunk.length;
+          if (writtenBytes > maxBytes) {
+            cb(new Error(`Download exceeded maximum allowed size (${Math.round(maxBytes / (1024 * 1024))} MB).`));
+            return;
+          }
+          cb(null, chunk);
+        },
+      });
+      await pipeline(
+        Readable.fromWeb(resp.body as unknown as Parameters<typeof Readable.fromWeb>[0]),
+        limiter,
+        fs.createWriteStream(tmpPath, { mode: 0o644 })
+      );
+      if (writtenBytes < minBytes) {
+        throw new Error(`Downloaded file ${path.basename(destPath)} was unexpectedly small (${writtenBytes} bytes).`);
+      }
+      fs.renameSync(tmpPath, destPath);
+      return writtenBytes;
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+      throw err;
+    }
+  };
+
+  const installKokoroEngineCore = async (
+    pushLog?: (line: string) => void
+  ): Promise<{ ok: boolean; steps: string[]; error?: string }> => {
+    const steps: string[] = [];
+    const logStep = (msg: string) => {
+      steps.push(msg);
+      pushLog?.(msg);
+    };
+    const kokoroDir = getDefaultKokoroDir();
+    const annDir = getAnnouncementsDir();
+
+    if (!deps.isLiveMode()) {
+      logStep('Workbench preview mode already includes Kokoro-82M preview synthesis.');
+      return { ok: true, steps };
+    }
+
+    try {
+      ensureDir(annDir);
+      ensureDir(kokoroDir);
+
+      // Step 1: Ensure Debian audio + Python venv tools are installed
+      const needApt: string[] = [];
+      if (!(await findBinary(['/usr/bin/sox', 'sox']))) needApt.push('sox');
+      if (!(await findBinary(['/usr/bin/ffmpeg', 'ffmpeg']))) needApt.push('ffmpeg');
+      if (!(await findBinary(['/usr/bin/python3', 'python3']))) needApt.push('python3');
+      needApt.push('python3-venv', 'python3-pip');
+      logStep(`Ensuring system prerequisites (${needApt.join(', ')})...`);
+      await execFileAsync('apt-get', ['update', '-qq'], {
+        timeout: 90_000,
+        env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
+      }).catch(() => {});
+      await execFileAsync('apt-get', ['install', '-y', '-qq', ...needApt], {
+        timeout: 180_000,
+        env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
+      });
+
+      // Step 2: Create isolated Python venv in /opt/kokoro/venv & install kokoro-onnx
+      const venvDir = path.join(kokoroDir, 'venv');
+      const venvPy = path.join(venvDir, 'bin', 'python3');
+      const venvPip = path.join(venvDir, 'bin', 'pip');
+      if (!fs.existsSync(venvPy)) {
+        logStep(`Creating isolated Python virtual environment in ${venvDir}...`);
+        await execFileAsync('python3', ['-m', 'venv', venvDir], { timeout: 90_000 });
+      }
+
+      let hasKokoroPkg = false;
+      try {
+        await execFileAsync(venvPy, ['-c', 'import kokoro_onnx, numpy'], { timeout: 6000 });
+        hasKokoroPkg = true;
+      } catch {
+        hasKokoroPkg = false;
+      }
+      if (!hasKokoroPkg) {
+        logStep('Installing kokoro-onnx into /opt/kokoro/venv (this may take 1–2 minutes)...');
+        await execFileAsync(venvPip, ['install', '--upgrade', '--no-cache-dir', 'pip'], {
+          timeout: 120_000,
+        }).catch(() => {});
+        await execFileAsync(venvPip, ['install', '--no-cache-dir', 'kokoro-onnx'], {
+          timeout: 420_000,
+        });
+        logStep('Installed kokoro-onnx runtime.');
+      } else {
+        logStep('kokoro-onnx Python runtime already installed.');
+      }
+
+      // Step 3: Download Kokoro-82M v1.0 ONNX model (~310 MB) & voices pack (~27 MB)
+      const modelPath = path.join(kokoroDir, 'kokoro-v1.0.onnx');
+      const voicesPath = path.join(kokoroDir, 'voices-v1.0.bin');
+
+      if (!fs.existsSync(voicesPath) || fs.statSync(voicesPath).size < 1024 * 1024) {
+        logStep('Downloading Kokoro-82M v1.0 voice pack (voices-v1.0.bin, ~27 MB)...');
+        const bytes = await streamUrlToFile(
+          KOKORO_VOICES_URL,
+          voicesPath,
+          1024 * 1024,
+          120 * 1024 * 1024,
+          300_000
+        );
+        logStep(`Downloaded voices-v1.0.bin (${(bytes / (1024 * 1024)).toFixed(1)} MB).`);
+      } else {
+        logStep('voices-v1.0.bin already present.');
+      }
+
+      if (!fs.existsSync(modelPath) || fs.statSync(modelPath).size < 20 * 1024 * 1024) {
+        logStep('Downloading Kokoro-82M v1.0 ONNX model (kokoro-v1.0.onnx, ~310 MB)...');
+        const bytes = await streamUrlToFile(
+          KOKORO_MODEL_URL,
+          modelPath,
+          20 * 1024 * 1024,
+          500 * 1024 * 1024,
+          600_000
+        );
+        logStep(`Downloaded kokoro-v1.0.onnx (${(bytes / (1024 * 1024)).toFixed(1)} MB).`);
+      } else {
+        logStep('kokoro-v1.0.onnx already present.');
+      }
+
+      // Step 4: Write runner script
+      ensureKokoroSynthScript(kokoroDir);
+      logStep(`Wrote Kokoro-82M runner script to ${path.join(kokoroDir, 'synthesize_kokoro.py')}.`);
+
+      const status = await probeTtsEngineStatus();
+      return { ok: status.kokoroReady, steps };
+    } catch (err) {
+      return { ok: false, steps, error: (err as Error).message };
+    }
+  };
+
+  // Admin-only 1-Click Kokoro-82M Runtime + Model Installer (Live Debian 13)
+  app.post('/api/announcements/tts/install-kokoro', async (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+
+    if (!deps.isLiveMode()) {
+      const engineStatus = await probeTtsEngineStatus();
+      res.json({
+        ok: true,
+        message: 'Workbench sandbox mode already includes interactive Kokoro-82M preview synthesis.',
+        steps: ['Workbench preview synthesis active (no Debian packages required).'],
+        engineStatus,
+      });
+      return;
+    }
+
+    const result = await installKokoroEngineCore();
+    const engineStatus = await probeTtsEngineStatus();
+    if (!result.ok) {
+      res.status(500).json({
+        ok: false,
+        error: `Kokoro-82M installation failed: ${result.error || 'Runtime check did not pass.'}`,
+        steps: result.steps,
+        engineStatus,
+      });
+      return;
+    }
+
+    deps.appendConsoleLog(
+      'dvswitch-webgui.service',
+      'INFO',
+      `Admin "${admin.username}" installed Kokoro-82M TTS runtime & models in ${engineStatus.kokoroDir}.`
+    );
+    res.json({
+      ok: engineStatus.kokoroReady,
+      message: `Kokoro-82M is ready in ${engineStatus.kokoroDir} (${KOKORO_VOICE_CATALOG.length} voices available).`,
+      steps: result.steps,
+      engineStatus,
+    });
+  });
+
+  app.get('/api/announcements/kokoro/voices', (req, res) => {
+    const session = requireAnnouncementUser(req, res);
+    if (!session) return;
+    res.json({ voices: KOKORO_VOICE_CATALOG });
   });
 
   // Upload Custom Audio (.wav / .mp3 base64 payload)
@@ -4891,22 +5392,50 @@ export function registerAnnouncementAndUserRoutes(
     const session = requireAnnouncementUser(req, res);
     if (!session) return;
 
-    const body = req.body as { modelName?: unknown };
+    const body = req.body as {
+      modelName?: unknown;
+      ttsEngine?: unknown;
+      lengthScale?: unknown;
+      kokoroSpeed?: unknown;
+      speed?: unknown;
+    };
+    const ttsEngine: AnnouncementTtsEngine = body?.ttsEngine === 'kokoro' ? 'kokoro' : 'piper';
     const modelName = typeof body?.modelName === 'string' ? body.modelName.trim() : '';
-    if (!SAFE_MODEL_NAME_RE.test(modelName)) {
+
+    if (ttsEngine === 'kokoro') {
+      if (!SAFE_KOKORO_VOICE_RE.test(modelName)) {
+        res.status(400).json({ error: 'Invalid Kokoro voice ID.' });
+        return;
+      }
+    } else if (!SAFE_MODEL_NAME_RE.test(modelName)) {
       res.status(400).json({ error: 'Invalid voice model name.' });
       return;
     }
 
+    const rawScale = Number(body?.lengthScale ?? 1.0);
+    const lengthScale = Number.isFinite(rawScale) ? Math.max(0.5, Math.min(2.0, rawScale)) : 1.0;
+    const rawSpeed = Number(body?.kokoroSpeed ?? body?.speed ?? 1.0);
+    const kokoroSpeed = Number.isFinite(rawSpeed) ? Math.max(0.5, Math.min(2.0, rawSpeed)) : 1.0;
+
     try {
-      const sampleText = `This is a voice test of ${modelName.replace(/[-_]/g, ' ')} on AllStarLink 3.`;
+      const voiceLabel =
+        ttsEngine === 'kokoro'
+          ? KOKORO_VOICE_CATALOG.find((v) => v.id === modelName)?.name || modelName.replace(/_/g, ' ')
+          : modelName.replace(/[-_]/g, ' ');
+      const sampleText =
+        ttsEngine === 'kokoro'
+          ? `This is a Kokoro 82M voice test of ${voiceLabel} on AllStarLink 3.`
+          : `This is a voice test of ${voiceLabel} on AllStarLink 3.`;
       const processed = await synthesizeTtsAudio({
         text: sampleText,
+        ttsEngine,
         voiceModel: modelName,
         outputBaseName: `voice_sample_${sanitizeAnnouncementFilename(modelName).slice(0, 40)}`,
         normalized: true,
         normalizationTarget: 'broadcast',
         courtesyTone: 'soft_two_tone',
+        lengthScale,
+        kokoroSpeed,
       });
       const wavBuf = fs.readFileSync(processed.wavPath);
       // Clean up temporary sample files after reading into response buffer
@@ -4919,6 +5448,10 @@ export function registerAnnouncementAndUserRoutes(
       res.setHeader('Content-Type', 'audio/wav');
       res.send(wavBuf);
     } catch (err) {
+      if (err instanceof TtsSetupRequiredError) {
+        res.status(400).json({ error: err.message, setupRequired: true });
+        return;
+      }
       res.status(500).json({ error: `Unable to generate voice sample: ${(err as Error).message}` });
     }
   });
