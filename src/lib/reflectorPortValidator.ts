@@ -10,7 +10,12 @@ import type {
   ReflectorPortConflict,
   ReflectorType,
 } from '../types/dvswitch.ts';
-import { getReflectorBinaryName, REFLECTOR_DEFAULT_PORTS } from './generators.ts';
+import {
+  getP25InstancePorts,
+  getReflectorBinaryName,
+  getYsfInstancePorts,
+  REFLECTOR_DEFAULT_PORTS,
+} from './generators.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -127,6 +132,20 @@ export function collectConfiguredServicePorts(
     add(b.usrpTxPort, 'udp', 'dvswitch', `Bridge ${bName}`, 'AllStar USRP TX port');
     if (b.vocoderEngine === 'md380-emu') {
       add(b.vocoderPort, 'udp', 'dvswitch', `Bridge ${bName}`, 'md380-emu vocoder port');
+    }
+    if (b.mode === 'YSF') {
+      const ysfPorts = getYsfInstancePorts(b, state.bridges);
+      add(ysfPorts.networkPort, 'udp', 'dvswitch', `YSFGateway (${bName})`, 'YSFGateway [YSF Network] Port');
+      add(ysfPorts.rptPort, 'udp', 'dvswitch', `YSFGateway (${bName})`, 'YSFGateway RptPort');
+      add(ysfPorts.localPort, 'udp', 'dvswitch', `YSFGateway (${bName})`, 'YSFGateway LocalPort');
+      add(ysfPorts.remotePort, 'udp', 'dvswitch', `YSFGateway (${bName})`, 'YSFGateway Remote Commands');
+    }
+    if (b.mode === 'P25') {
+      const p25Ports = getP25InstancePorts(b, state.bridges);
+      add(p25Ports.networkPort, 'udp', 'dvswitch', `P25Gateway (${bName})`, 'P25Gateway [Network] Port');
+      add(p25Ports.rptPort, 'udp', 'dvswitch', `P25Gateway (${bName})`, 'P25Gateway RptPort');
+      add(p25Ports.localPort, 'udp', 'dvswitch', `P25Gateway (${bName})`, 'P25Gateway LocalPort');
+      add(p25Ports.remotePort, 'udp', 'dvswitch', `P25Gateway (${bName})`, 'P25Gateway Remote Commands');
     }
   }
 

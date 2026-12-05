@@ -10254,6 +10254,36 @@ async function startServer() {
     }
   };
 
+  const sanitizeUfwComment = (label: string, fallback: string): string => {
+    const cleaned = String(label || '')
+      .replace(/[\r\n\0'"`\\]/g, ' ')
+      .replace(/[^A-Za-z0-9 _./()-]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 64);
+    return cleaned || fallback;
+  };
+
+  async function openReflectorUfwPort(ref: ReflectorInstance): Promise<void> {
+    const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
+    const port = Math.round(Number(ref.port));
+    if (!isLive || !Number.isInteger(port) || port < 1024 || port > 65535) {
+      return;
+    }
+    const fallbackComment = `${getReflectorBinaryName(ref.type)}-${ref.slug}`;
+    const comment = sanitizeUfwComment(ref.label, fallbackComment);
+    try {
+      await execFileAsync('ufw', ['allow', `${port}/udp`, 'comment', comment]);
+      appendLog(
+        getReflectorServiceUnit(ref),
+        'INFO',
+        `Opened UFW rule: allow ${port}/udp comment "${comment}"`
+      );
+    } catch {
+      // UFW may not be installed or active on host
+    }
+  }
+
   async function deployReflectorInstance(
     ref: ReflectorInstance,
     applyService: boolean
@@ -10357,16 +10387,7 @@ async function startServer() {
           warnings.push(`systemctl daemon-reload warning: ${(reloadErr as Error).message}`);
         }
 
-        try {
-          await execFileAsync('ufw', [
-            'allow',
-            `${ref.port}/udp`,
-            'comment',
-            `${binaryName}-${ref.slug}`,
-          ]);
-        } catch {
-          // UFW may not be installed
-        }
+        await openReflectorUfwPort(ref);
       }
     } catch (err) {
       warnings.push(`${binaryName} configuration write error: ${(err as Error).message}`);
@@ -10615,6 +10636,7 @@ async function startServer() {
     state.reflectors.push(created);
     syncLegacyReflectorMirrors();
     syncAnalogBridgeServices();
+    await openReflectorUfwPort(created);
     appendLog(
       getReflectorServiceUnit(created),
       'INFO',
@@ -10727,6 +10749,9 @@ async function startServer() {
     state.reflectors[idx] = updated;
     syncLegacyReflectorMirrors();
     syncAnalogBridgeServices();
+    if (updated.port !== cur.port || updated.label !== cur.label) {
+      await openReflectorUfwPort(updated);
+    }
     appendLog(
       getReflectorServiceUnit(updated),
       'INFO',
