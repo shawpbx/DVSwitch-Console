@@ -30,6 +30,7 @@ import type {
   ServiceUnit,
 } from '../types/dvswitch';
 import {
+  buildReflectorLogFileRoot,
   generateReflectorIni,
   getReflectorBinaryName,
   getReflectorConfigPath,
@@ -981,7 +982,22 @@ export function ReflectorsView({
                     type="text"
                     maxLength={48}
                     value={draft.label}
-                    onChange={(e) => setDraft({ ...draft, label: e.target.value })}
+                    onChange={(e) => {
+                      const nextLabel = e.target.value;
+                      const binName = getReflectorBinaryName(draft.type);
+                      const isAutoRoot =
+                        !draft.fileRoot ||
+                        draft.fileRoot === binName ||
+                        draft.fileRoot === `${binName}-${draft.slug}` ||
+                        draft.fileRoot === buildReflectorLogFileRoot(draft.type, draft.label);
+                      setDraft({
+                        ...draft,
+                        label: nextLabel,
+                        ...(isAutoRoot
+                          ? { fileRoot: buildReflectorLogFileRoot(draft.type, nextLabel) }
+                          : {}),
+                      });
+                    }}
                     className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                   />
                 </div>
@@ -1271,16 +1287,38 @@ export function ReflectorsView({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-[#94A3B8]">
-                    Log File Root
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-[#94A3B8]">
+                      Log File Root
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          fileRoot: buildReflectorLogFileRoot(draft.type, draft.label),
+                        })
+                      }
+                      className="font-mono text-[10.5px] text-[#38BDF8] hover:text-[#7DD3FC] cursor-pointer"
+                    >
+                      Use Label ({buildReflectorLogFileRoot(draft.type, draft.label)})
+                    </button>
+                  </div>
                   <input
                     type="text"
                     maxLength={48}
                     value={draft.fileRoot}
-                    onChange={(e) => setDraft({ ...draft, fileRoot: e.target.value })}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        fileRoot: e.target.value.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 48),
+                      })
+                    }
                     className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                   />
+                  <p className="mt-1 font-mono text-[10.5px] text-[#64748B] truncate">
+                    {draft.filePath}/{draft.fileRoot || getReflectorBinaryName(draft.type)}-YYYY-MM-DD.log
+                  </p>
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-[#94A3B8]">

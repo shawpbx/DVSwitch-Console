@@ -3777,6 +3777,21 @@ export function getReflectorLogDir(type: ReflectorType): string {
   return `/var/log/${getReflectorBinaryName(type)}`;
 }
 
+export function buildReflectorLogFileRoot(
+  type: ReflectorType,
+  label?: string
+): string {
+  const bin = getReflectorBinaryName(type);
+  const compact = String(label || '')
+    .replace(/\s+/g, '')
+    .replace(/[^A-Za-z0-9_-]/g, '')
+    .slice(0, 32);
+  if (!compact || compact.toLowerCase() === bin.toLowerCase()) {
+    return bin;
+  }
+  return `${bin}-${compact}`.slice(0, 48);
+}
+
 export function generateNxdnReflectorIni(ref: ReflectorInstance): string {
   const port = Math.max(1, Math.min(65535, Math.round(Number(ref.port) || 41400)));
   const rawTg = String(ref.nxdnTg ?? '65000').replace(/[^0-9]/g, '').slice(0, 5);
@@ -3807,6 +3822,7 @@ DisplayLevel=${displayLevel}
 FileLevel=${fileLevel}
 FilePath=${filePath}
 FileRoot=${fileRoot}
+FileRotate=1
 
 [Network]
 Port=${port}
@@ -3896,12 +3912,19 @@ export function createDefaultReflectorInstance(
     ? sanitizeReflectorSlug(overrides.slug, type)
     : `${type.toLowerCase()}-primary`;
   const isPrimary = baseSlug === `${type.toLowerCase()}-primary`;
+  const defaultFileRoot = (resolvedLabel: string) =>
+    overrides.label && !/\(Primary\)$/i.test(resolvedLabel.trim())
+      ? buildReflectorLogFileRoot(type, resolvedLabel)
+      : isPrimary
+      ? bin
+      : buildReflectorLogFileRoot(type, resolvedLabel);
   if (type === 'YSF') {
+    const label = overrides.label || (isPrimary ? 'YSFReflector (Primary)' : `YSF ${baseSlug}`);
     return {
       id: overrides.id || baseSlug,
       slug: baseSlug,
       type: 'YSF',
-      label: overrides.label || (isPrimary ? 'YSFReflector (Primary)' : `YSF ${baseSlug}`),
+      label,
       enableAtBoot: overrides.enableAtBoot ?? false,
       daemon: overrides.daemon ?? false,
       port: overrides.port ?? REFLECTOR_DEFAULT_PORTS.YSF,
@@ -3914,16 +3937,17 @@ export function createDefaultReflectorInstance(
       displayLevel: overrides.displayLevel ?? 1,
       fileLevel: overrides.fileLevel ?? 1,
       filePath: overrides.filePath ?? `/var/log/${bin}`,
-      fileRoot: overrides.fileRoot ?? (isPrimary ? bin : `${bin}-${baseSlug}`),
+      fileRoot: overrides.fileRoot ?? defaultFileRoot(label),
       debug: overrides.debug ?? false,
     };
   }
   if (type === 'P25') {
+    const label = overrides.label || (isPrimary ? 'P25Reflector (Primary)' : `P25 ${baseSlug}`);
     return {
       id: overrides.id || baseSlug,
       slug: baseSlug,
       type: 'P25',
-      label: overrides.label || (isPrimary ? 'P25Reflector (Primary)' : `P25 ${baseSlug}`),
+      label,
       enableAtBoot: overrides.enableAtBoot ?? false,
       daemon: overrides.daemon ?? false,
       port: overrides.port ?? REFLECTOR_DEFAULT_PORTS.P25,
@@ -3933,15 +3957,16 @@ export function createDefaultReflectorInstance(
       displayLevel: overrides.displayLevel ?? 0,
       fileLevel: overrides.fileLevel ?? 1,
       filePath: overrides.filePath ?? `/var/log/${bin}`,
-      fileRoot: overrides.fileRoot ?? (isPrimary ? bin : `${bin}-${baseSlug}`),
+      fileRoot: overrides.fileRoot ?? defaultFileRoot(label),
       debug: overrides.debug ?? false,
     };
   }
+  const label = overrides.label || (isPrimary ? 'NXDNReflector (Primary)' : `NXDN ${baseSlug}`);
   return {
     id: overrides.id || baseSlug,
     slug: baseSlug,
     type: 'NXDN',
-    label: overrides.label || (isPrimary ? 'NXDNReflector (Primary)' : `NXDN ${baseSlug}`),
+    label,
     enableAtBoot: overrides.enableAtBoot ?? false,
     daemon: overrides.daemon ?? false,
     port: overrides.port ?? REFLECTOR_DEFAULT_PORTS.NXDN,
@@ -3951,7 +3976,7 @@ export function createDefaultReflectorInstance(
     displayLevel: overrides.displayLevel ?? 0,
     fileLevel: overrides.fileLevel ?? 1,
     filePath: overrides.filePath ?? `/var/log/${bin}`,
-    fileRoot: overrides.fileRoot ?? (isPrimary ? bin : `${bin}-${baseSlug}`),
+    fileRoot: overrides.fileRoot ?? defaultFileRoot(label),
     debug: overrides.debug ?? false,
   };
 }

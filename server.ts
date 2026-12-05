@@ -174,6 +174,7 @@ import {
   patchManagerAdminSecret,
   patchRptConfNodeLookupMethod,
   patchYsfGatewayIniCallsign,
+  buildReflectorLogFileRoot,
   createDefaultReflectorInstance,
   generatePrivateNxdnHostsLine,
   generateReflectorIni,
@@ -10724,7 +10725,12 @@ async function startServer() {
       displayLevel: clampInt(body.displayLevel, defaults.displayLevel, 0, 2),
       fileLevel: clampInt(body.fileLevel, defaults.fileLevel, 0, 2),
       filePath: resolveConfinedPath(body.filePath, ['/var/log'], defaults.filePath),
-      fileRoot: cleanSingleLine(body.fileRoot, defaults.fileRoot, 48).replace(/[^A-Za-z0-9_.-]/g, ''),
+      fileRoot:
+        cleanSingleLine(
+          body.fileRoot,
+          buildReflectorLogFileRoot(type, baseLabel),
+          48
+        ).replace(/[^A-Za-z0-9_.-]/g, '') || buildReflectorLogFileRoot(type, baseLabel),
       ...(type === 'YSF'
         ? {
             ysfName: cleanSingleLine(body.ysfName, defaults.ysfName ?? baseLabel.slice(0, 16), 16),
@@ -10826,9 +10832,25 @@ async function startServer() {
       return;
     }
 
+    const nextLabel = cleanSingleLine(body.label, cur.label, 48);
+    const binName = getReflectorBinaryName(cur.type);
+    const prevAutoRoots = new Set([
+      binName,
+      `${binName}-${cur.slug}`,
+      buildReflectorLogFileRoot(cur.type, cur.label),
+    ]);
+    const requestedFileRoot =
+      typeof body.fileRoot === 'string'
+        ? body.fileRoot.replace(/[\r\n\0]/g, '').trim().slice(0, 48).replace(/[^A-Za-z0-9_.-]/g, '')
+        : '';
+    const nextFileRoot =
+      nextLabel !== cur.label && (!requestedFileRoot || prevAutoRoots.has(requestedFileRoot))
+        ? buildReflectorLogFileRoot(cur.type, nextLabel)
+        : requestedFileRoot || cur.fileRoot;
+
     const updated: ReflectorInstance = {
       ...cur,
-      label: cleanSingleLine(body.label, cur.label, 48),
+      label: nextLabel,
       port: Math.round(nextPort),
       enableAtBoot: typeof body.enableAtBoot === 'boolean' ? body.enableAtBoot : cur.enableAtBoot,
       daemon: typeof body.daemon === 'boolean' ? body.daemon : cur.daemon,
@@ -10836,7 +10858,7 @@ async function startServer() {
       displayLevel: clampInt(body.displayLevel, cur.displayLevel, 0, 2),
       fileLevel: clampInt(body.fileLevel, cur.fileLevel, 0, 2),
       filePath: resolveConfinedPath(body.filePath, ['/var/log'], cur.filePath),
-      fileRoot: cleanSingleLine(body.fileRoot, cur.fileRoot, 48).replace(/[^A-Za-z0-9_.-]/g, '') || cur.fileRoot,
+      fileRoot: nextFileRoot,
       ...(cur.type === 'YSF'
         ? {
             ysfName: cleanSingleLine(body.ysfName, cur.ysfName ?? 'YSF Reflector', 16),
@@ -15534,6 +15556,16 @@ async function startServer() {
       }
 
       fs.mkdirSync('/var/lib/mmdvm', { recursive: true });
+      const bundledLookups: Array<{ src: string; dst: string }> = [
+        { src: path.join(srcDir, 'NXDNReflector', 'NXDN.csv'), dst: '/var/lib/mmdvm/NXDN.csv' },
+        { src: path.join(srcDir, 'P25Reflector', 'DMRIds.dat'), dst: '/var/lib/mmdvm/DMRIds.dat' },
+      ];
+      for (const lookup of bundledLookups) {
+        if (!fs.existsSync(lookup.dst) && fs.existsSync(lookup.src)) {
+          fs.copyFileSync(lookup.src, lookup.dst);
+          pushLog(`Installed lookup file ${lookup.dst}`);
+        }
+      }
       for (const ref of state.reflectors) {
         const dep = await deployReflectorInstance(ref, true);
         for (const wf of dep.writtenFiles) {
@@ -15915,20 +15947,25 @@ async function startServer() {
       if (installerJob.logs.length > 400) installerJob.logs.shift();
     };
 
-    void executeSingleComponentAction(comp, action, pushLog).then((code) => {
-      installerJob.exitCode = code;
-      installerJob.finishedAt = new Date().toISOString();
-      installerJob.status = code === 0 ? 'completed' : 'failed';
-      installerJob.currentStep =
-        code === 0
-          ? `${comp.label} ${action} completed`
-          : `${comp.label} ${action} failed (exit ${code})`;
-      appendLog(
-        comp.unit,
-        code === 0 ? 'INFO' : 'ERROR',
-        `Single-service ${action} for ${comp.label} (${comp.pkg}) exited with code ${code}`
-      );
-    });
+    void executeSingleComponentAction(comp, action, pushLog)
+      .catch((err) => {
+        pushLog(`[ERROR] ${(err as Error).message}`);
+        return 1;
+      })
+      .then((code) => {
+        installerJob.exitCode = code;
+        installerJob.finishedAt = new Date().toISOString();
+        installerJob.status = code === 0 ? 'completed' : 'failed';
+        installerJob.currentStep =
+          code === 0
+            ? `${comp.label} ${action} completed`
+            : `${comp.label} ${action} failed (exit ${code})`;
+        appendLog(
+          comp.unit,
+          code === 0 ? 'INFO' : 'ERROR',
+          `Single-service ${action} for ${comp.label} (${comp.pkg}) exited with code ${code}`
+        );
+      });
 
     res.status(202).json(installerJob);
   });
