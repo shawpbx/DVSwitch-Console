@@ -15490,8 +15490,14 @@ async function startServer() {
       if (code !== 0) return code;
 
       fs.mkdirSync('/usr/local/src', { recursive: true });
+      fs.mkdirSync('/usr/local/bin', { recursive: true });
       if (fs.existsSync(path.join(srcDir, '.git'))) {
         code = await runLoggedCommand('git', ['-C', srcDir, 'pull', '--ff-only'], pushLog);
+        if (code !== 0) {
+          pushLog('Fast-forward pull failed; resetting to clean upstream clone...');
+          fs.rmSync(srcDir, { recursive: true, force: true });
+          code = await runLoggedCommand('git', ['clone', '--depth', '1', repoUrl, srcDir], pushLog);
+        }
       } else {
         if (fs.existsSync(srcDir)) {
           fs.rmSync(srcDir, { recursive: true, force: true });
@@ -15518,8 +15524,10 @@ async function startServer() {
           return 2;
         }
         const installTarget = path.join('/usr/local/bin', suite.binary);
-        fs.copyFileSync(builtBinary, installTarget);
-        fs.chmodSync(installTarget, 0o755);
+        const tempTarget = `${installTarget}.new`;
+        fs.copyFileSync(builtBinary, tempTarget);
+        fs.chmodSync(tempTarget, 0o755);
+        fs.renameSync(tempTarget, installTarget);
         fs.mkdirSync(suite.configDir, { recursive: true });
         fs.mkdirSync(suite.logDir, { recursive: true });
         pushLog(`Installed ${installTarget}`);
