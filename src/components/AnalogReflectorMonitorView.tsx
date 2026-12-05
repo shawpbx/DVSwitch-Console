@@ -516,7 +516,14 @@ export function AnalogReflectorMonitorView({
 
   const runAslConnectionAction = useCallback(
     async (
-      action: 'connect' | 'permanent-connect' | 'monitor' | 'disconnect' | 'disconnect-all',
+      action:
+        | 'connect'
+        | 'permanent-connect'
+        | 'monitor'
+        | 'permanent-monitor'
+        | 'disconnect'
+        | 'permanent-disconnect'
+        | 'disconnect-all',
       targetOverride?: string
     ) => {
       const localNode = selectedAslNode.replace(/\D/g, '');
@@ -2132,10 +2139,11 @@ export function AnalogReflectorMonitorView({
                     type="button"
                     disabled={Boolean(aslActionBusy) || !selectedAslNode || !aslTargetNode.trim()}
                     onClick={() => void runAslConnectionAction('permanent-connect')}
+                    title="ASL3 Permanent Transceive (*813)"
                     className="inline-flex items-center gap-1.5 rounded-md border border-[#38BDF8]/50 bg-[#0C2438] px-3 py-2 text-xs font-medium text-[#EEF2F6] hover:bg-[#0E324D] disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >
                     <Zap className="h-3.5 w-3.5 text-[#38BDF8]" />
-                    <span>Perm (*73)</span>
+                    <span>Perm TX (*813)</span>
                   </button>
                   <button
                     type="button"
@@ -2149,11 +2157,31 @@ export function AnalogReflectorMonitorView({
                   <button
                     type="button"
                     disabled={Boolean(aslActionBusy) || !selectedAslNode || !aslTargetNode.trim()}
+                    onClick={() => void runAslConnectionAction('permanent-monitor')}
+                    title="ASL3 Permanent Monitor Only (*812)"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                  >
+                    <Headphones className="h-3.5 w-3.5 text-[#38BDF8]" />
+                    <span>Perm Mon (*812)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(aslActionBusy) || !selectedAslNode || !aslTargetNode.trim()}
                     onClick={() => void runAslConnectionAction('disconnect')}
                     className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#F59E0B] hover:text-[#FCD34D] disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >
                     <Unlink className="h-3.5 w-3.5" />
                     <span>Disconnect (*1)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(aslActionBusy) || !selectedAslNode || !aslTargetNode.trim()}
+                    onClick={() => void runAslConnectionAction('permanent-disconnect')}
+                    title="ASL3 Permanent Disconnect (*811)"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/40 bg-[#1F1A12] px-3 py-2 text-xs font-medium text-[#FCD34D] hover:border-[#F59E0B] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                  >
+                    <Unlink className="h-3.5 w-3.5" />
+                    <span>Perm Disc (*811)</span>
                   </button>
                   <button
                     type="button"

@@ -955,7 +955,7 @@ export function AnalogBridgeView({
         ? '*2'
         : createConnectLinkMode === 'transceive'
         ? '*3'
-        : '*73';
+        : '*813';
 
     const customName =
       createName.trim() ||
@@ -1099,7 +1099,7 @@ export function AnalogBridgeView({
         ? '*2'
         : createConnectLinkMode === 'transceive'
         ? '*3'
-        : '*73';
+        : '*813';
 
     return (
       <div
@@ -1386,7 +1386,7 @@ export function AnalogBridgeView({
                     <div className="mt-1 flex flex-wrap items-center gap-1.5">
                       {(
                         [
-                          { id: 'permanent', label: '*73 Permanent Transceive' },
+                          { id: 'permanent', label: '*813 Permanent Transceive' },
                           { id: 'transceive', label: '*3 Transceive' },
                           { id: 'monitor', label: '*2 Monitor Only' },
                         ] as const
@@ -2075,7 +2075,7 @@ export function AnalogBridgeView({
                     className="mt-1 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                   >
                     <option value="asl-hub">
-                      Local ASL3 Conference Hub (1–6 modes + ASL, or 2–6 digital modes · auto *73 link)
+                      Local ASL3 Conference Hub (1–6 modes + ASL, or 2–6 digital modes · auto *813 link)
                     </option>
                     <option
                       value="direct-usrp"
@@ -2159,7 +2159,7 @@ export function AnalogBridgeView({
                           {Number(resolvedCrossAslNode) >= 2000 ? 'Public' : 'Local'} ASL node{' '}
                           <span className="font-mono text-[#86EFAC]">{resolvedCrossAslNode}</span>{' '}
                           acts directly as the conference hub — every digital leg links straight to it via{' '}
-                          <span className="font-mono text-[#38BDF8]">*73{resolvedCrossAslNode}</span>.
+                          <span className="font-mono text-[#38BDF8]">*813{resolvedCrossAslNode}</span>.
                         </div>
                       </div>
                     )}
@@ -2194,10 +2194,10 @@ export function AnalogBridgeView({
                           <div className="w-full rounded-md border border-[#1E2734] bg-[#0B0F14] px-3 py-2 text-[11px] text-[#94A3B8]">
                             Digital legs connect to local public node{' '}
                             <span className="font-mono text-[#86EFAC]">{effectiveOutboundPublicNode}</span>{' '}
-                            (<span className="font-mono text-[#38BDF8]">*73{effectiveOutboundPublicNode}</span>) and{' '}
+                            (<span className="font-mono text-[#38BDF8]">*813{effectiveOutboundPublicNode}</span>) and{' '}
                             <span className="font-mono text-[#86EFAC]">{effectiveOutboundPublicNode}</span> links out to public ASL node{' '}
                             <span className="font-mono text-[#86EFAC]">{resolvedCrossAslNode}</span>{' '}
-                            (<span className="font-mono text-[#38BDF8]">*73{resolvedCrossAslNode}</span>).
+                            (<span className="font-mono text-[#38BDF8]">*813{resolvedCrossAslNode}</span>).
                           </div>
                         </div>
                       </div>
@@ -2210,13 +2210,13 @@ export function AnalogBridgeView({
                           Local {Number(resolvedCrossAslNode) >= 2000 ? 'public ' : ''}ASL node{' '}
                           <span className="font-mono text-[#86EFAC]">{resolvedCrossAslNode}</span>{' '}
                           will act directly as the conference hub for all selected digital modes (
-                          <span className="font-mono text-[#38BDF8]">*73{resolvedCrossAslNode}</span>).
+                          <span className="font-mono text-[#38BDF8]">*813{resolvedCrossAslNode}</span>).
                         </>
                       ) : effectiveOutboundPublicNode ? null : (
                         <>
                           Leg 1&apos;s private ASL hub will attempt to link to remote ASL node{' '}
                           <span className="font-mono text-[#86EFAC]">{resolvedCrossAslNode}</span>{' '}
-                          via <span className="font-mono text-[#38BDF8]">*73{resolvedCrossAslNode}</span>. Note: linking to external public AllStarLink nodes requires a registered local public node (2000+) configured under ASL Configuration.
+                          via <span className="font-mono text-[#38BDF8]">*813{resolvedCrossAslNode}</span>. Note: linking to external public AllStarLink nodes requires a registered local public node (2000+) configured under ASL Configuration.
                         </>
                       )}
                     </div>
@@ -2226,7 +2226,7 @@ export function AnalogBridgeView({
 
               {!crossBridgeToAsl && crossLinkType === 'asl-hub' && (
                 <div className="rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2 text-[11px] text-[#94A3B8]">
-                  Creates one private USRP ASL node per digital mode and automatically connects all spoke modes to the hub leg via permanent transceive (<span className="font-mono text-[#38BDF8]">*73</span>). Toggle <span className="text-[#CBD5E1]">AllStarLink (ASL) Node</span> in Step 1 if you also want to bridge into an ASL node.
+                  Creates one private USRP ASL node per digital mode and automatically connects all spoke modes to the hub leg via permanent transceive (<span className="font-mono text-[#38BDF8]">*813</span>). Toggle <span className="text-[#CBD5E1]">AllStarLink (ASL) Node</span> in Step 1 if you also want to bridge into an ASL node.
                 </div>
               )}
 
@@ -2319,11 +2319,11 @@ export function AnalogBridgeView({
                             <span className="text-[11px] text-[#94A3B8]">
                               Leg {idx + 1}
                               {targetHubDisplay
-                                ? ` · Auto-Linked Spoke (*73${targetHubDisplay})`
+                                ? ` · Auto-Linked Spoke (*813${targetHubDisplay})`
                                 : crossLinkType === 'asl-hub'
                                 ? idx === 0
                                   ? ' · Conference Hub'
-                                  : ' · Auto-Linked Spoke (*73)'
+                                  : ' · Auto-Linked Spoke (*813)'
                                 : ' · Direct USRP Peer'}
                             </span>
                           </div>

@@ -4238,7 +4238,7 @@ async function linkAslNodesWithRetry(
 
   const modeLabel =
     ilinkCode === 13
-      ? 'permanent transceive (*73)'
+      ? 'permanent transceive (*813)'
       : ilinkCode === 2
       ? 'monitor (*2)'
       : 'transceive (*3)';
@@ -8498,7 +8498,9 @@ async function startServer() {
         | 'connect'
         | 'permanent-connect'
         | 'monitor'
+        | 'permanent-monitor'
         | 'disconnect'
+        | 'permanent-disconnect'
         | 'disconnect-all'
         | 'lat-enable'
         | 'lat-disable';
@@ -8523,18 +8525,28 @@ async function startServer() {
       },
       'permanent-connect': {
         needsTarget: true,
-        label: 'Permanent Connect (*73)',
-        buildCmd: () => `rpt fun ${localNode} *73${targetNode}`,
+        label: 'Permanent Transceive (*813)',
+        buildCmd: () => `rpt fun ${localNode} *813${targetNode}`,
       },
       monitor: {
         needsTarget: true,
         label: 'Monitor (*2)',
         buildCmd: () => `rpt fun ${localNode} *2${targetNode}`,
       },
+      'permanent-monitor': {
+        needsTarget: true,
+        label: 'Permanent Monitor (*812)',
+        buildCmd: () => `rpt fun ${localNode} *812${targetNode}`,
+      },
       disconnect: {
         needsTarget: true,
         label: 'Disconnect (*1)',
         buildCmd: () => `rpt fun ${localNode} *1${targetNode}`,
+      },
+      'permanent-disconnect': {
+        needsTarget: true,
+        label: 'Permanent Disconnect (*811)',
+        buildCmd: () => `rpt fun ${localNode} *811${targetNode}`,
       },
       'disconnect-all': {
         needsTarget: false,
@@ -8581,8 +8593,8 @@ async function startServer() {
       const { stdout, stderr } = await execFileAsync('asterisk', ['-rx', rptArg], { timeout: 8000 });
       let combinedOut = `${stdout || ''}${stderr ? `\n${stderr}` : ''}`.trim();
 
-      // For individual disconnect, verify whether a permanent link (*73 / ilink 13) is still active;
-      // if so, also issue permanent-link disconnect (ilink 11 / *71) so single-node disconnect always succeeds.
+      // For individual disconnect, verify whether an ASL3 permanent link (*813 / *812) is still active;
+      // if so, also issue ASL3 permanent disconnect (*811) so single-node disconnect always succeeds.
       if (action === 'disconnect') {
         await new Promise((resolve) => setTimeout(resolve, 250));
         try {
@@ -8592,7 +8604,7 @@ async function startServer() {
           const remaining = parseRptLstatsOutput(checkRes.stdout || '');
           const stillLinked = remaining.some((p) => p.nodeNumber === targetNode);
           if (stillLinked) {
-            const permDiscArg = `rpt cmd ${localNode} ilink 11 ${targetNode}`;
+            const permDiscArg = `rpt fun ${localNode} *811${targetNode}`;
             executedCommands.push(permDiscArg);
             const permRes = await execFileAsync('asterisk', ['-rx', permDiscArg], { timeout: 8000 });
             const permOut = `${permRes.stdout || ''}${permRes.stderr ? `\n${permRes.stderr}` : ''}`.trim();
@@ -8773,7 +8785,9 @@ async function startServer() {
     }
 
     const connectMode: AslScheduleConnectMode =
-      body?.connectMode === 'permanent-connect' || body?.connectMode === 'monitor'
+      body?.connectMode === 'permanent-connect' ||
+      body?.connectMode === 'monitor' ||
+      body?.connectMode === 'permanent-monitor'
         ? body.connectMode
         : 'connect';
     const afterDurationAction: AslScheduleAfterAction =
@@ -8862,7 +8876,8 @@ async function startServer() {
       connectMode:
         body?.connectMode === 'connect' ||
         body?.connectMode === 'permanent-connect' ||
-        body?.connectMode === 'monitor'
+        body?.connectMode === 'monitor' ||
+        body?.connectMode === 'permanent-monitor'
           ? body.connectMode
           : prev.connectMode,
       daysOfWeek: body?.daysOfWeek !== undefined ? sanitizeDaysOfWeek(body.daysOfWeek) : prev.daysOfWeek,
@@ -12330,7 +12345,7 @@ async function startServer() {
         ? input.aslNodeSetup.connectMode
         : 'permanent';
     const connectDtmfPrefix =
-      connectMode === 'monitor' ? '*2' : connectMode === 'transceive' ? '*3' : '*73';
+      connectMode === 'monitor' ? '*2' : connectMode === 'transceive' ? '*3' : '*813';
     const connectIlinkCode: 13 | 3 | 2 =
       connectMode === 'monitor' ? 2 : connectMode === 'transceive' ? 3 : 13;
     const rawStartupMacro =
@@ -13011,18 +13026,18 @@ async function startServer() {
         if (targetIsLocalAslNode && targetAslNode) {
           // Local (public or private) ASL node acts directly as the conference hub for all digital legs
           hubNodeNumber = targetAslNode;
-          startupMacro = `*73${targetAslNode}`;
+          startupMacro = `*813${targetAslNode}`;
         } else if (outboundPublicGatewayNode) {
           // Route digital legs through a registered local public ASL node, which connects out to the remote public ASL node
           hubNodeNumber = outboundPublicGatewayNode;
-          startupMacro = `*73${outboundPublicGatewayNode}`;
+          startupMacro = `*813${outboundPublicGatewayNode}`;
         } else if (i === 0) {
           hubNodeNumber = nextPrivateNode;
           if (targetAslNode) {
-            startupMacro = `*73${targetAslNode}`;
+            startupMacro = `*813${targetAslNode}`;
           }
         } else {
-          startupMacro = `*73${hubNodeNumber}`;
+          startupMacro = `*813${hubNodeNumber}`;
         }
         const pair = allocFreeUsrpPair();
         usrpTxPort = pair.usrpTxPort;
@@ -13194,7 +13209,7 @@ async function startServer() {
     );
     persistState();
 
-    // Run Asterisk restart + *73 permanent transceive linking asynchronously so the HTTP response never hangs
+    // Run Asterisk restart + *813 permanent transceive linking asynchronously so the HTTP response never hangs
     if (isLive && linkType === 'asl-hub' && hubNodeNumber) {
       const bgHub = hubNodeNumber;
       const bgSpokes = [...spokeNodes];

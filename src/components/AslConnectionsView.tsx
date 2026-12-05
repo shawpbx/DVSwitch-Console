@@ -79,7 +79,8 @@ function formatEndClock(days: number[], hour: number, minute: number, durationMi
 }
 
 function formatConnectModeLabel(mode: AslScheduleConnectMode): string {
-  if (mode === 'permanent-connect') return 'Perm Connect (*73)';
+  if (mode === 'permanent-connect') return 'Perm Transceive (*813)';
+  if (mode === 'permanent-monitor') return 'Perm Monitor (*812)';
   if (mode === 'monitor') return 'Monitor (*2)';
   return 'Connect (*3)';
 }
@@ -257,7 +258,9 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
       | 'connect'
       | 'permanent-connect'
       | 'monitor'
+      | 'permanent-monitor'
       | 'disconnect'
+      | 'permanent-disconnect'
       | 'disconnect-all'
       | 'lat-enable'
       | 'lat-disable',
@@ -267,7 +270,9 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
       action === 'connect' ||
       action === 'permanent-connect' ||
       action === 'monitor' ||
-      action === 'disconnect';
+      action === 'permanent-monitor' ||
+      action === 'disconnect' ||
+      action === 'permanent-disconnect';
     const cleanTarget = (targetNode ?? targetInputs[localNode] ?? '').replace(/\D/g, '').trim();
     if (needsTarget && !cleanTarget) {
       onNotify?.('Enter a target ASL node number first.', 'error');
@@ -291,7 +296,12 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
         throw new Error(payload.error || 'ASL link action failed');
       }
       onNotify?.(payload.message || 'Command sent to Asterisk.', 'success');
-      if (action === 'connect' || action === 'permanent-connect' || action === 'monitor') {
+      if (
+        action === 'connect' ||
+        action === 'permanent-connect' ||
+        action === 'monitor' ||
+        action === 'permanent-monitor'
+      ) {
         setTargetInputs((prev) => ({ ...prev, [localNode]: '' }));
       }
       window.setTimeout(() => {
@@ -719,6 +729,8 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                           {node.connectedNodes.map((peer) => {
                             const isDisconnecting =
                               busyKey === `${node.nodeNumber}:disconnect:${peer.nodeNumber}`;
+                            const isPermDisconnecting =
+                              busyKey === `${node.nodeNumber}:permanent-disconnect:${peer.nodeNumber}`;
                             return (
                               <tr
                                 key={`${node.nodeNumber}-${peer.nodeNumber}`}
@@ -749,22 +761,40 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                                   )}
                                 </td>
                                 <td className="py-2 px-3 text-right">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      void handleLinkAction(
-                                        node.nodeNumber,
-                                        'disconnect',
-                                        peer.nodeNumber
-                                      )
-                                    }
-                                    disabled={isDisconnecting}
-                                    title={`Disconnect node ${peer.nodeNumber} via rpt fun ${node.nodeNumber} *1${peer.nodeNumber} (with permanent link fallback)`}
-                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#1A222D] hover:bg-[#2A1519] border border-[#2D3848] hover:border-[#5B212A] text-[11px] text-[#E6EDF3] hover:text-[#FCA5A5] disabled:opacity-50 cursor-pointer"
-                                  >
-                                    <Link2Off className="w-3 h-3" />
-                                    {isDisconnecting ? 'Disconnecting...' : 'Disconnect (*1)'}
-                                  </button>
+                                  <div className="inline-flex items-center justify-end gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleLinkAction(
+                                          node.nodeNumber,
+                                          'disconnect',
+                                          peer.nodeNumber
+                                        )
+                                      }
+                                      disabled={isDisconnecting || isPermDisconnecting}
+                                      title={`Disconnect node ${peer.nodeNumber} via rpt fun ${node.nodeNumber} *1${peer.nodeNumber} (auto-falls back to *811 if permanent)`}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#1A222D] hover:bg-[#2A1519] border border-[#2D3848] hover:border-[#5B212A] text-[11px] text-[#E6EDF3] hover:text-[#FCA5A5] disabled:opacity-50 cursor-pointer"
+                                    >
+                                      <Link2Off className="w-3 h-3" />
+                                      {isDisconnecting ? 'Disconnecting...' : 'Disconnect (*1)'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleLinkAction(
+                                          node.nodeNumber,
+                                          'permanent-disconnect',
+                                          peer.nodeNumber
+                                        )
+                                      }
+                                      disabled={isDisconnecting || isPermDisconnecting}
+                                      title={`Permanent disconnect node ${peer.nodeNumber} via rpt fun ${node.nodeNumber} *811${peer.nodeNumber}`}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#2A1519] hover:bg-[#3A1C22] border border-[#5B212A] text-[11px] text-[#FCA5A5] disabled:opacity-50 cursor-pointer"
+                                    >
+                                      <Link2Off className="w-3 h-3" />
+                                      {isPermDisconnecting ? 'Dropping...' : 'Perm Disc (*811)'}
+                                    </button>
+                                  </div>
                                 </td>
                               </tr>
                             );
@@ -823,6 +853,7 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                       type="button"
                       onClick={() => void handleLinkAction(node.nodeNumber, 'connect')}
                       disabled={!targetVal || busyKey !== null}
+                      title="Transceive connect (*3<node>)"
                       className="px-2.5 py-1.5 rounded-md bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#0B0F14] text-xs font-semibold disabled:opacity-40 cursor-pointer"
                     >
                       Connect (*3)
@@ -831,26 +862,46 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                       type="button"
                       onClick={() => void handleLinkAction(node.nodeNumber, 'permanent-connect')}
                       disabled={!targetVal || busyKey !== null}
-                      className="px-2.5 py-1.5 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[#E6EDF3] text-xs font-medium disabled:opacity-40 cursor-pointer"
+                      title="ASL3 Permanent Transceive (*813<node>)"
+                      className="px-2.5 py-1.5 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#38BDF8]/40 text-[#E6EDF3] text-xs font-medium disabled:opacity-40 cursor-pointer"
                     >
-                      Perm Connect (*73)
+                      Perm Transceive (*813)
                     </button>
                     <button
                       type="button"
                       onClick={() => void handleLinkAction(node.nodeNumber, 'monitor')}
                       disabled={!targetVal || busyKey !== null}
+                      title="Monitor only (*2<node>)"
                       className="px-2.5 py-1.5 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[#E6EDF3] text-xs font-medium disabled:opacity-40 cursor-pointer"
                     >
                       Monitor (*2)
                     </button>
                     <button
                       type="button"
+                      onClick={() => void handleLinkAction(node.nodeNumber, 'permanent-monitor')}
+                      disabled={!targetVal || busyKey !== null}
+                      title="ASL3 Permanent Monitor Only (*812<node>)"
+                      className="px-2.5 py-1.5 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[#E6EDF3] text-xs font-medium disabled:opacity-40 cursor-pointer"
+                    >
+                      Perm Monitor (*812)
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => void handleLinkAction(node.nodeNumber, 'disconnect')}
                       disabled={!targetVal || busyKey !== null}
-                      className="px-2.5 py-1.5 rounded-md bg-[#2A1519] hover:bg-[#3A1C22] border border-[#5B212A] text-[#FCA5A5] text-xs font-medium disabled:opacity-40 cursor-pointer"
-                      title="Disconnect a specific target node (*1)"
+                      className="px-2.5 py-1.5 rounded-md bg-[#1A222D] hover:bg-[#2A1519] border border-[#5B212A]/80 text-[#FCA5A5] text-xs font-medium disabled:opacity-40 cursor-pointer"
+                      title="Disconnect a specific target node (*1<node>)"
                     >
                       Disconnect (*1)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleLinkAction(node.nodeNumber, 'permanent-disconnect')}
+                      disabled={!targetVal || busyKey !== null}
+                      className="px-2.5 py-1.5 rounded-md bg-[#2A1519] hover:bg-[#3A1C22] border border-[#5B212A] text-[#FCA5A5] text-xs font-medium disabled:opacity-40 cursor-pointer"
+                      title="ASL3 Permanent Disconnect (*811<node>)"
+                    >
+                      Perm Disconnect (*811)
                     </button>
                   </div>
                 </div>
@@ -949,8 +1000,9 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                   className="w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs text-[#E6EDF3] focus:border-[#38BDF8] focus:outline-none"
                 >
                   <option value="connect">Connect (*3)</option>
-                  <option value="permanent-connect">Permanent Connect (*73)</option>
+                  <option value="permanent-connect">Permanent Transceive (*813)</option>
                   <option value="monitor">Monitor Only (*2)</option>
+                  <option value="permanent-monitor">Permanent Monitor Only (*812)</option>
                 </select>
               </div>
 

@@ -494,7 +494,7 @@ export interface AllStarNodeConfig {
   managedByBridgeId?: string;
 }
 
-export type AslScheduleConnectMode = 'connect' | 'permanent-connect' | 'monitor';
+export type AslScheduleConnectMode = 'connect' | 'permanent-connect' | 'monitor' | 'permanent-monitor';
 export type AslScheduleAfterAction = 'enable_lat' | 'disconnect' | 'none';
 
 export interface AslScheduledConnection {

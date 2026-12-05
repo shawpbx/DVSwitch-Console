@@ -74,7 +74,9 @@ export function buildAslScheduleCronLines(
   if (!localNode || !targetNode) return [];
 
   const mode: AslScheduleConnectMode =
-    schedule.connectMode === 'permanent-connect' || schedule.connectMode === 'monitor'
+    schedule.connectMode === 'permanent-connect' ||
+    schedule.connectMode === 'monitor' ||
+    schedule.connectMode === 'permanent-monitor'
       ? schedule.connectMode
       : 'connect';
   const afterAction: AslScheduleAfterAction =
@@ -111,7 +113,7 @@ export function buildAslScheduleCronLines(
 export function buildAslScheduledLinkScript(): string {
   return `#!/usr/bin/env bash
 # Managed by DVSwitch Console — AllStarLink 3 Scheduled Node Connection & Link Activity Timer Runner
-# Usage: asl_scheduled_link.sh <connect|connect_and_lat|finish> <schedule_id> <local_node> <target_node> <connect|permanent-connect|monitor> <enable_lat|disconnect|none>
+# Usage: asl_scheduled_link.sh <connect|connect_and_lat|finish> <schedule_id> <local_node> <target_node> <connect|permanent-connect|monitor|permanent-monitor> <enable_lat|disconnect|none>
 
 set -u
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -165,7 +167,8 @@ run_ast() {
 
 DTMF_PREFIX="*3"
 case "\${CONNECT_MODE}" in
-  permanent-connect) DTMF_PREFIX="*73" ;;
+  permanent-connect) DTMF_PREFIX="*813" ;;
+  permanent-monitor) DTMF_PREFIX="*812" ;;
   monitor) DTMF_PREFIX="*2" ;;
   *) DTMF_PREFIX="*3" ;;
 esac
@@ -207,10 +210,10 @@ case "\${PHASE}" in
       OUT="$(run_ast "rpt fun \${LOCAL_NODE} *1\${TARGET_NODE}")"
       RC=$?
       sleep 1
-      # Ensure permanent links (*73 / ilink 13) are also dropped if still linked
+      # Ensure ASL3 permanent links (*813 / *812) are also dropped if still linked
       if run_ast "rpt lstats \${LOCAL_NODE}" | grep -qE "(^|[[:space:]]|[^0-9])\${TARGET_NODE}([[:space:]]|$)"; then
-        log_msg "Peer \${TARGET_NODE} still linked after *1 — issuing permanent disconnect (ilink 11)"
-        run_ast "rpt cmd \${LOCAL_NODE} ilink 11 \${TARGET_NODE}" >/dev/null || true
+        log_msg "Peer \${TARGET_NODE} still linked after *1 — issuing ASL3 permanent disconnect (*811 / ilink 11)"
+        run_ast "rpt fun \${LOCAL_NODE} *811\${TARGET_NODE}" >/dev/null || true
       fi
       log_msg "Disconnect result (rc=\${RC}): \${OUT}"
       exit \${RC}
