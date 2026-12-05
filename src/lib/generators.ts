@@ -4304,7 +4304,7 @@ export function normalizeSimpleUsbSettings(
       typeof input?.preemphasis === 'boolean'
         ? input.preemphasis
         : defaults.preemphasis,
-    rxondelay: clampInt(input?.rxondelay, defaults.rxondelay ?? 0, 0, 100),
+    rxondelay: clampInt(input?.rxondelay, defaults.rxondelay ?? 0, 0, 250),
     rxaudiodelay: clampInt(input?.rxaudiodelay, defaults.rxaudiodelay, 0, 24),
     rxmixerset: clampInt(input?.rxmixerset, defaults.rxmixerset, 0, 999),
     txmixaset: clampInt(input?.txmixaset, defaults.txmixaset, 0, 999),

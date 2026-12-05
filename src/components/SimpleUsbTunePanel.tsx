@@ -662,14 +662,14 @@ export function SimpleUsbTunePanel({
                     {
                       key: 'txmixaset' as const,
                       label: 'TX Voice Level A (txmixaset)',
-                      hint: 'Option 3 — Left / Channel A transmit audio to radio',
+                      hint: 'Option 3 — Left / Channel A transmit audio (standard CM108 / SHARI)',
                       val: txASlider,
                       setVal: setTxASlider,
                     },
                     {
                       key: 'txmixbset' as const,
                       label: 'TX Voice Level B (txmixbset)',
-                      hint: 'Option 4 — Right / Channel B transmit audio to radio',
+                      hint: 'Option 4 — Right / Channel B transmit audio (aux / secondary)',
                       val: txBSlider,
                       setVal: setTxBSlider,
                     },
@@ -901,15 +901,15 @@ export function SimpleUsbTunePanel({
 
                   <div>
                     <label className="block text-[11px] font-mono text-[#94A3B8]">
-                      rxondelay (0–100)
+                      rxondelay (0–250)
                     </label>
                     <input
                       type="number"
                       min={0}
-                      max={100}
+                      max={250}
                       value={liveSettings.rxondelay ?? 0}
                       onChange={(e) => {
-                        const v = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+                        const v = Math.max(0, Math.min(250, Number(e.target.value) || 0));
                         setLiveSettings((prev) => ({ ...prev, rxondelay: v }));
                       }}
                       onBlur={() => void applyParam('rxondelay', liveSettings.rxondelay ?? 0)}
@@ -968,13 +968,26 @@ export function SimpleUsbTunePanel({
                     <span className="font-mono truncate">{feedback.text}</span>
                   </div>
                   {(rawCliOutput || lastMeterRaw) && (
-                    <button
-                      type="button"
-                      onClick={() => setShowRawCli((prev) => !prev)}
-                      className="font-mono text-[11px] text-[#94A3B8] hover:text-[#EEF2F6] whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      {showRawCli ? 'Hide CLI output' : 'Show CLI output'}
-                    </button>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setShowRawCli((prev) => !prev)}
+                        className="font-mono text-[11px] text-[#94A3B8] hover:text-[#EEF2F6] whitespace-nowrap cursor-pointer"
+                      >
+                        {showRawCli ? 'Hide CLI output' : 'Show CLI output'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRawCliOutput('');
+                          setLastMeterRaw('');
+                          setShowRawCli(false);
+                        }}
+                        className="font-mono text-[11px] text-[#94A3B8] hover:text-[#FCA5A5] whitespace-nowrap cursor-pointer"
+                      >
+                        Clear CLI
+                      </button>
+                    </div>
                   )}
                 </div>
               ) : (
@@ -982,13 +995,26 @@ export function SimpleUsbTunePanel({
                   <span className="truncate">
                     {lastMeterRaw ? `Meter: ${lastMeterRaw}` : 'Asterisk chan_simpleusb CLI ready'}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setShowRawCli((prev) => !prev)}
-                    className="text-[#94A3B8] hover:text-[#EEF2F6] whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    {showRawCli ? 'Hide CLI output' : 'Show CLI output'}
-                  </button>
+                  <div className="flex items-center gap-3 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowRawCli((prev) => !prev)}
+                      className="text-[#94A3B8] hover:text-[#EEF2F6] whitespace-nowrap cursor-pointer"
+                    >
+                      {showRawCli ? 'Hide CLI output' : 'Show CLI output'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRawCliOutput('');
+                        setLastMeterRaw('');
+                        setShowRawCli(false);
+                      }}
+                      className="text-[#94A3B8] hover:text-[#FCA5A5] whitespace-nowrap cursor-pointer"
+                    >
+                      Clear CLI
+                    </button>
+                  </div>
                 </div>
               )}
 

@@ -209,7 +209,7 @@ function buildSimpleUsbFromKv(
       deemphasis: parseIniBool(kv.deemphasis, false),
       preemphasis: parseIniBool(kv.preemphasis, false),
       rxaudiodelay: parseIniInt(kv.rxaudiodelay, 0, 0, 26),
-      rxondelay: parseIniInt(kv.rxondelay, 0, 0, 100),
+      rxondelay: parseIniInt(kv.rxondelay, 0, 0, 250),
       rxmixerset: parseIniInt(kv.rxmixerset, 500, 0, 999),
       txmixaset: parseIniInt(kv.txmixaset, 500, 0, 999),
       txmixbset: parseIniInt(kv.txmixbset, 500, 0, 999),
