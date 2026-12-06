@@ -1634,6 +1634,7 @@ export function registerSimpleUsbTuneRoutes(
       const settings = normalizeSimpleUsbSettings({ ...(match?.simpleusb ?? {}), ...partial }, profile);
       nodes.push({
         node: cleanName,
+        devstr: settings.devstr || '',
         settings,
         configuredInSimpleUsbConf: true,
       });
@@ -2042,6 +2043,7 @@ export function registerSimpleUsbTuneRoutes(
       const payload: SimpleUsbDiscoveredNodesResponse = {
         available: false,
         mode: 'workbench',
+        activeDevice: null,
         localNodes: [],
         nodes: [],
         filteredOutStanzas: [],
@@ -2052,14 +2054,26 @@ export function registerSimpleUsbTuneRoutes(
       return;
     }
 
-    const discovery = await discoverLocalSimpleUsbNodes();
+    const [discovery, activeRes] = await Promise.all([
+      discoverLocalSimpleUsbNodes(),
+      runAsteriskRx('susb active', 3500),
+    ]);
+    let activeDevice: string | null = null;
+    for (const line of activeRes.output.split(/\r?\n/)) {
+      const m = line.match(/(?:set to|is)\s+\[([0-9A-Za-z_-]+)\]/i);
+      if (m) {
+        activeDevice = m[1];
+        break;
+      }
+    }
     const payload: SimpleUsbDiscoveredNodesResponse = {
       available: discovery.ok,
       mode: 'live-debian',
+      activeDevice,
       localNodes: discovery.localNodes,
       nodes: discovery.nodes,
       filteredOutStanzas: discovery.filteredOutStanzas,
-      rawOutput: discovery.rawOutput,
+      rawOutput: [discovery.rawOutput, activeRes.output].filter(Boolean).join('\n'),
       message: !discovery.ok
         ? discovery.error || 'Could not query active local nodes via Asterisk rpt localnodes.'
         : discovery.nodes.length > 0
@@ -2752,6 +2766,53 @@ export function registerSimpleUsbTuneRoutes(
       return;
     }
 
+    if (action === 'select') {
+      // Explicitly run `susb active <device>` so Asterisk sets this stanza active immediately
+      const switchRes = await runAsteriskRx(`susb active ${device}`, 3500);
+      const hwErr = extractSimpleUsbHardwareError(switchRes.output);
+      if (hwErr || (!switchRes.ok && isCliCommandError(switchRes.output))) {
+        res.status(409).json({
+          ok: false,
+          action,
+          appliedVia: 'susb-cli',
+          activeDevice: lastSelectedDevice,
+          settings: null,
+          rawOutput: switchRes.output || switchRes.error || '',
+          error:
+            hwErr ||
+            `Asterisk could not set active SimpleUSB device to [${device}].`,
+          message:
+            hwErr ||
+            `Asterisk could not set active SimpleUSB device to [${device}].`,
+        } satisfies SimpleUsbTuneActionResponse);
+        return;
+      }
+      lastSelectedDevice = device;
+      const confPartial = parseSimpleUsbConfStanza(device);
+      const paramRes = await readLiveParameters(device);
+      const mergedSettings: SimpleUsbNodeSettings = {
+        ...paramRes.settings,
+        devstr: confPartial.devstr ?? paramRes.settings.devstr ?? '',
+      };
+      const sigRes = await readLiveSignals(true, device);
+      const payload: SimpleUsbTuneActionResponse = {
+        ok: true,
+        action,
+        appliedVia: 'susb-cli',
+        activeDevice: device,
+        settings: mergedSettings,
+        signals: sigRes.signals,
+        echoMode: paramRes.echoMode,
+        flashActive: false,
+        pttKeyed: activeTxSafety !== null || sigRes.signals.ptt === 'KEYED',
+        txSafetyRemainingSec: getTxSafetyRemainingSec(),
+        rawOutput: [switchRes.output, paramRes.raw].filter(Boolean).join('\n'),
+        message: `Set active SimpleUSB device to [${device}]${mergedSettings.devstr ? ` (devstr: ${mergedSettings.devstr})` : ''}.`,
+      };
+      res.json(payload);
+      return;
+    }
+
     const devInfo = await ensureActiveDevice(device);
     if (devInfo.switchError && action !== 'unkey' && action !== 'flash-stop') {
       res.status(409).json({
@@ -2762,27 +2823,6 @@ export function registerSimpleUsbTuneRoutes(
         error: devInfo.switchError,
         message: devInfo.switchError,
       });
-      return;
-    }
-
-    if (action === 'select') {
-      const paramRes = await readLiveParameters(device);
-      const sigRes = await readLiveSignals(true, device);
-      const payload: SimpleUsbTuneActionResponse = {
-        ok: true,
-        action,
-        appliedVia: 'susb-cli',
-        activeDevice: device,
-        settings: paramRes.settings,
-        signals: sigRes.signals,
-        echoMode: paramRes.echoMode,
-        flashActive: false,
-        pttKeyed: activeTxSafety !== null || sigRes.signals.ptt === 'KEYED',
-        txSafetyRemainingSec: getTxSafetyRemainingSec(),
-        rawOutput: paramRes.raw,
-        message: `Selected active SimpleUSB device [${device}].`,
-      };
-      res.json(payload);
       return;
     }
 

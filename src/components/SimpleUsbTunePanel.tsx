@@ -33,6 +33,7 @@ interface SimpleUsbTunePanelProps {
   nodeNumber: string;
   currentSettings: SimpleUsbNodeSettings;
   onSyncSettings: (patch: Partial<SimpleUsbNodeSettings>) => void;
+  initialExpanded?: boolean;
 }
 
 const DEFAULT_SIGNALS: SimpleUsbTuneSignals = {
@@ -109,11 +110,14 @@ export function SimpleUsbTunePanel({
   nodeNumber,
   currentSettings,
   onSyncSettings,
+  initialExpanded = true,
 }: SimpleUsbTunePanelProps) {
-  const cleanNode = nodeNumber.replace(/\D/g, '').trim() || '1999';
+  const cleanNode = nodeNumber.replace(/\D/g, '').trim();
+  const hasValidNode = cleanNode.length > 0;
 
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(initialExpanded);
   const [loadingStatus, setLoadingStatus] = useState(false);
+  const [targetingDevice, setTargetingDevice] = useState(false);
   const [status, setStatus] = useState<SimpleUsbTuneStatusResponse | null>(null);
   const [liveSettings, setLiveSettings] = useState<SimpleUsbNodeSettings>(currentSettings);
   const [signals, setSignals] = useState<SimpleUsbTuneSignals>(DEFAULT_SIGNALS);
@@ -221,7 +225,11 @@ export function SimpleUsbTunePanel({
 
   const fetchStatus = useCallback(
     async (targetDevice?: string) => {
-      const dev = (targetDevice || cleanNode).trim();
+      const dev = (targetDevice ?? cleanNode).trim();
+      if (!dev) {
+        setStatus(null);
+        return;
+      }
       setLoadingStatus(true);
       try {
         const res = await authFetch(
@@ -258,6 +266,29 @@ export function SimpleUsbTunePanel({
     [cleanNode, buildLogicDraft]
   );
 
+  // Target this node's SimpleUSB stanza in Asterisk (`susb active <device_name>`) then load status
+  const targetAndLoadNode = useCallback(
+    async (targetDevice: string) => {
+      const dev = targetDevice.trim();
+      if (!dev) {
+        setStatus(null);
+        return;
+      }
+      setTargetingDevice(true);
+      try {
+        await authFetch('/api/allstar/simpleusb-tune/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ node: dev, action: 'select' }),
+        }).catch(() => undefined);
+      } finally {
+        setTargetingDevice(false);
+      }
+      await fetchStatus(dev);
+    },
+    [fetchStatus]
+  );
+
   const stopMeterBackend = useCallback(() => {
     void authFetch('/api/allstar/simpleusb-tune/meter/stop', {
       method: 'POST',
@@ -265,21 +296,29 @@ export function SimpleUsbTunePanel({
     }).catch(() => undefined);
   }, []);
 
-  // Load status when panel mounts or selected node changes (keep live meter OFF until started)
+  // Automatically target this node (`susb active <node>`) whenever SimpleUSB Tune is opened or node changes while open
   useEffect(() => {
     setMonitoring(false);
     setPeakHoldKhz(0);
     setRxLevel(DEFAULT_RX_LEVEL);
     setLastMeterRaw('');
     setFeedback(null);
-    void fetchStatus(cleanNode);
-  }, [cleanNode, fetchStatus]);
+    if (!expanded) {
+      stopMeterBackend();
+      return;
+    }
+    if (!hasValidNode) {
+      setStatus(null);
+      return;
+    }
+    void targetAndLoadNode(cleanNode);
+  }, [cleanNode, expanded, hasValidNode, stopMeterBackend, targetAndLoadNode]);
 
   // Safety unkey & stop live meter PTY on unmount or node change
   useEffect(() => {
     return () => {
       stopMeterBackend();
-      if (txActiveRef.current) {
+      if (txActiveRef.current && activeDeviceRef.current) {
         void authFetch('/api/allstar/simpleusb-tune/action', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -291,7 +330,7 @@ export function SimpleUsbTunePanel({
 
   // Live 250ms polling loop for RX meter & COS/CTCSS/PTT signals
   useEffect(() => {
-    if (!monitoring || !status?.available) return;
+    if (!expanded || !hasValidNode || !monitoring || !status?.available) return;
     let cancelled = false;
 
     const tick = async () => {
@@ -625,12 +664,19 @@ export function SimpleUsbTunePanel({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
               <h4 className="text-xs font-semibold text-[#EEF2F6]">
-                Graphical SimpleUSB Tune Menu
+                SimpleUSB Tune
               </h4>
               <span className="font-mono text-[11px] text-[#94A3B8] tabular-nums">
-                Node {cleanNode}
-                {status?.activeDevice ? ` · Device [${status.activeDevice}]` : ''}
-                {status
+                {hasValidNode ? `Node ${cleanNode}` : 'Node number not set'}
+                {status?.activeDevice ? ` · Active [${status.activeDevice}]` : ''}
+                {liveSettings.devstr || currentSettings.devstr
+                  ? ` · devstr ${liveSettings.devstr || currentSettings.devstr}`
+                  : ''}
+                {!hasValidNode
+                  ? ''
+                  : targetingDevice
+                  ? ' · Targeting device (susb active)...'
+                  : status
                   ? status.available
                     ? ' · chan_simpleusb.so ready'
                     : status.mode === 'workbench'
@@ -638,27 +684,32 @@ export function SimpleUsbTunePanel({
                     : status.asteriskRunning
                     ? ' · chan_simpleusb.so not loaded'
                     : ' · Asterisk offline'
-                  : ' · Connecting...'}
+                  : expanded
+                  ? ' · Connecting...'
+                  : ' · Click Open to target in Asterisk'}
               </span>
             </div>
             <p className="mt-0.5 text-[11px] text-[#94A3B8]">
-              Live <span className="font-mono text-[#CBD5E1]">simpleusb-tune-menu</span> interface over Asterisk CLI: RX deviation meter, COS/CTCSS/PTT monitor, gain sliders, Flash/Echo test, and config sync.
+              Live <span className="font-mono text-[#CBD5E1]">simpleusb-tune-menu</span> controls for this node — automatically runs{' '}
+              <span className="font-mono text-[#CBD5E1]">susb active {cleanNode || '<node>'}</span> when opened.
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            disabled={loadingStatus}
-            onClick={() => void fetchStatus(cleanNode)}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loadingStatus ? 'animate-spin' : ''}`} />
-            <span>Refresh</span>
-          </button>
+          {expanded && hasValidNode && (
+            <button
+              type="button"
+              disabled={loadingStatus || targetingDevice}
+              onClick={() => void targetAndLoadNode(cleanNode)}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingStatus || targetingDevice ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
+            </button>
+          )}
 
-          {isLiveReady && (
+          {expanded && hasValidNode && isLiveReady && (
             <>
               <button
                 type="button"
@@ -709,15 +760,31 @@ export function SimpleUsbTunePanel({
           <button
             type="button"
             onClick={() => setExpanded((prev) => !prev)}
-            aria-label={expanded ? 'Collapse SimpleUSB Tune Menu' : 'Expand SimpleUSB Tune Menu'}
-            className="inline-flex items-center justify-center rounded-md border border-[#222B38] bg-[#181F29] p-1.5 text-[#94A3B8] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+            aria-label={expanded ? 'Collapse SimpleUSB Tune' : 'Open SimpleUSB Tune'}
+            className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              expanded
+                ? 'border-[#222B38] bg-[#181F29] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6]'
+                : 'border-[#38BDF8]/50 bg-[#0C2538] text-[#38BDF8] hover:border-[#38BDF8] hover:text-[#EEF2F6]'
+            }`}
           >
+            <span>{expanded ? 'Hide Tune' : 'Open SimpleUSB Tune'}</span>
             {expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
           </button>
         </div>
       </div>
 
-      {expanded && (
+      {expanded && !hasValidNode && (
+        <div className="p-4">
+          <div className="flex items-start gap-2.5 rounded-md border border-[#334155] bg-[#0B0F14] px-3.5 py-3 text-xs text-[#CBD5E1]">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#F59E0B]" />
+            <div>
+              Enter a <span className="font-mono text-[#EEF2F6]">Node Number</span> above and deploy to Asterisk before opening live SimpleUSB tuning for this node.
+            </div>
+          </div>
+        </div>
+      )}
+
+      {expanded && hasValidNode && (
         <div className="p-4 space-y-5">
           {/* Unavailable / Diagnostic Banner */}
           {!isLiveReady && (

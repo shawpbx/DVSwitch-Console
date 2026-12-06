@@ -4516,7 +4516,7 @@ export const DEFAULT_ALLSCAN_UCI_SIMPLEUSB: SimpleUsbNodeSettings = {
   operatingMode: 'simplex',
   hdwtype: 0,
   rxboost: false,
-  carrierfrom: 'usbinvert',
+  carrierfrom: 'usb',
   ctcssfrom: 'no',
   txmixa: 'voice',
   txmixb: 'no',

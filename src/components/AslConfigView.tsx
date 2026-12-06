@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -34,7 +34,6 @@ import type {
   EchoLinkAnnounceMode,
   RemoteAslNodeEntry,
   SimpleUsbChipModel,
-  SimpleUsbDiscoveredNodesResponse,
   SimpleUsbNodeSettings,
   StationIdentity,
 } from '../types/dvswitch';
@@ -55,7 +54,7 @@ import {
 import { authFetch } from '../lib/auth';
 import { SimpleUsbTunePanel } from './SimpleUsbTunePanel';
 
-export type AslConfigSection = 'nodes' | 'simpleusb-tune' | 'echolink' | 'remote-lan';
+export type AslConfigSection = 'nodes' | 'echolink' | 'remote-lan';
 
 interface AslConfigViewProps {
   station: StationIdentity;
@@ -66,7 +65,6 @@ interface AslConfigViewProps {
   onSaveAllStar: (config: AllStarConfig) => Promise<{ ok: boolean; error?: string }>;
   onDeployAllStar: (restartAsterisk?: boolean) => Promise<DeployConfigResult | null>;
   onImportComplete?: () => void;
-  onOpenNodesSection?: () => void;
 }
 
 function classifyAslNodeNumber(raw: string): {
@@ -170,7 +168,6 @@ export function AslConfigView({
   onSaveAllStar,
   onDeployAllStar,
   onImportComplete,
-  onOpenNodesSection,
 }: AslConfigViewProps) {
   const normalizedInitial = useMemo(() => normalizeDraft(allstar), [allstar]);
   const [draft, setDraft] = useState<AllStarConfig>(normalizedInitial);
@@ -502,130 +499,6 @@ export function AslConfigView({
     ? 'cmedia'
     : 'shari';
 
-  const [discoveredSimpleUsb, setDiscoveredSimpleUsb] =
-    useState<SimpleUsbDiscoveredNodesResponse | null>(null);
-  const [loadingSimpleUsbDiscovery, setLoadingSimpleUsbDiscovery] = useState(false);
-  const [selectedTuneNodeNum, setSelectedTuneNodeNum] = useState<string | null>(null);
-
-  const fetchSimpleUsbDiscovery = useCallback(async () => {
-    setLoadingSimpleUsbDiscovery(true);
-    try {
-      const res = await authFetch('/api/allstar/simpleusb-tune/nodes', { cache: 'no-store' });
-      if (!res.ok) return;
-      const data = (await res.json()) as SimpleUsbDiscoveredNodesResponse;
-      setDiscoveredSimpleUsb(data);
-    } catch {
-      // Keep fallback workbench/console node list if discovery endpoint is unreachable
-    } finally {
-      setLoadingSimpleUsbDiscovery(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (activeSection === 'simpleusb-tune') {
-      void fetchSimpleUsbDiscovery();
-    }
-  }, [activeSection, fetchSimpleUsbDiscovery]);
-
-  const simpleUsbNodes = useMemo(
-    () => nodes.filter((n) => isSimpleUsbChannel(n.rxChannel)),
-    [nodes]
-  );
-
-  // On a live ASL3 host, filter strictly to stanzas in /etc/asterisk/simpleusb.conf
-  // that match active local nodes returned by `asterisk -rx "rpt localnodes"`.
-  const tuneTargets = useMemo(() => {
-    if (discoveredSimpleUsb?.available) {
-      return discoveredSimpleUsb.nodes.map((entry) => {
-        const matchedConsole = nodes.find(
-          (n) => n.nodeNumber.replace(/\D/g, '').trim() === entry.node
-        );
-        return {
-          id: matchedConsole?.id ?? `discovered-${entry.node}`,
-          nodeNumber: entry.node,
-          label: matchedConsole?.label?.trim() || '',
-          settings: entry.settings,
-          consoleNodeId: matchedConsole?.id ?? null,
-          profile:
-            matchedConsole?.rxChannel === 'simpleusb-allscan'
-              ? ('allscan-uci' as const)
-              : matchedConsole?.rxChannel === 'simpleusb-cmedia'
-              ? ('cmedia' as const)
-              : ('shari' as const),
-        };
-      });
-    }
-    return simpleUsbNodes.map((n) => {
-      const cleanNum = n.nodeNumber.replace(/\D/g, '').trim() || '1999';
-      const profile =
-        n.rxChannel === 'simpleusb-allscan'
-          ? ('allscan-uci' as const)
-          : n.rxChannel === 'simpleusb-cmedia'
-          ? ('cmedia' as const)
-          : ('shari' as const);
-      return {
-        id: n.id,
-        nodeNumber: cleanNum,
-        label: n.label?.trim() || '',
-        settings: normalizeSimpleUsbSettings(n.simpleusb, profile),
-        consoleNodeId: n.id,
-        profile,
-      };
-    });
-  }, [discoveredSimpleUsb, nodes, simpleUsbNodes]);
-
-  const selectedTuneTarget = useMemo(() => {
-    if (tuneTargets.length === 0) return null;
-    if (selectedTuneNodeNum) {
-      const byNum = tuneTargets.find((t) => t.nodeNumber === selectedTuneNodeNum);
-      if (byNum) return byNum;
-    }
-    const bySelectedId = tuneTargets.find((t) => t.consoleNodeId === selectedNodeId);
-    return bySelectedId ?? tuneTargets[0];
-  }, [tuneTargets, selectedTuneNodeNum, selectedNodeId]);
-
-  const updateTuneNodeSimpleUsb = (patch: Partial<SimpleUsbNodeSettings>) => {
-    if (!selectedTuneTarget) return;
-    if (discoveredSimpleUsb?.available) {
-      setDiscoveredSimpleUsb((prev) =>
-        prev
-          ? {
-              ...prev,
-              nodes: prev.nodes.map((item) =>
-                item.node === selectedTuneTarget.nodeNumber
-                  ? {
-                      ...item,
-                      settings: normalizeSimpleUsbSettings(
-                        { ...item.settings, ...patch },
-                        selectedTuneTarget.profile
-                      ),
-                    }
-                  : item
-              ),
-            }
-          : prev
-      );
-    }
-    if (!selectedTuneTarget.consoleNodeId) return;
-    const targetConsoleId = selectedTuneTarget.consoleNodeId;
-    applyNodesUpdate((curr) =>
-      curr.map((n) =>
-        n.id === targetConsoleId
-          ? {
-              ...n,
-              simpleusb: normalizeSimpleUsbSettings(
-                {
-                  ...selectedTuneTarget.settings,
-                  ...patch,
-                },
-                selectedTuneTarget.profile
-              ),
-            }
-          : n
-      )
-    );
-  };
-
   const selectedSimpleUsb = useMemo(
     () => normalizeSimpleUsbSettings(selectedNode?.simpleusb, selectedSimpleUsbProfile),
     [selectedNode?.simpleusb, selectedSimpleUsbProfile]
@@ -756,10 +629,10 @@ export function AslConfigView({
           : nextChannel === 'simpleusb-cmedia'
           ? DEFAULT_CMEDIA_SIMPLEUSB
           : DEFAULT_SHARI_SIMPLEUSB;
-      const switchingBetweenProfiles =
-        isSimpleUsbChannel(selectedNode.rxChannel) && selectedNode.rxChannel !== nextChannel;
+      const applyPresetDefaults =
+        !isSimpleUsbChannel(selectedNode.rxChannel) || selectedNode.rxChannel !== nextChannel;
       const nextUsb =
-        selectedNode.simpleusb && !switchingBetweenProfiles
+        selectedNode.simpleusb && !applyPresetDefaults
           ? normalizeSimpleUsbSettings(selectedNode.simpleusb, targetProfile)
           : {
               ...baseDefaults,
@@ -963,21 +836,14 @@ export function AslConfigView({
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-md border border-[#222B38] bg-[#11161D] px-5 py-4">
         <div>
           <h2 className="text-sm font-semibold text-[#EEF2F6]">
-            {activeSection === 'simpleusb-tune'
-              ? 'Graphical SimpleUSB Tune Menu'
-              : activeSection === 'echolink'
+            {activeSection === 'echolink'
               ? 'EchoLink Integration (chan_echolink.so)'
               : activeSection === 'remote-lan'
               ? 'Remote / LAN Nodes (/etc/asterisk/rpt.d/nodes.conf)'
               : 'AllStarLink 3 (ASL3) Node Configuration'}
           </h2>
           <p className="mt-0.5 text-xs text-[#94A3B8]">
-            {activeSection === 'simpleusb-tune' ? (
-              <>
-                Live <span className="font-mono text-[#CBD5E1]">simpleusb-tune-menu</span> workspace over Asterisk{' '}
-                <span className="font-mono text-[#CBD5E1]">chan_simpleusb.so</span> — RX deviation meter, COS/CTCSS/PTT status, audio levels, Flash, TX Test Tone, and Echo Test
-              </>
-            ) : activeSection === 'echolink' ? (
+            {activeSection === 'echolink' ? (
               <>
                 Configure <span className="font-mono text-[#CBD5E1]">/etc/asterisk/echolink.conf</span> and link your EchoLink sysop station into a local ASL3 node
               </>
@@ -987,7 +853,7 @@ export function AslConfigView({
               </>
             ) : (
               <>
-                Configure ASL3 nodes, USRP / SimpleUSB drivers (CM108 / CM119, SHARI, AllScan UCI), and IAX2/AMI settings in{' '}
+                Configure ASL3 nodes, USRP / SimpleUSB drivers (CM108 / CM119, SHARI, AllScan UCI), per-node SimpleUSB Tune, and IAX2/AMI settings in{' '}
                 <span className="font-mono text-[#CBD5E1]">/etc/asterisk/</span>
               </>
             )}
@@ -1862,14 +1728,16 @@ export function AslConfigView({
                     }
                     className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                   >
-                    <option value="usbinvert">
-                      usbinvert ({isSelectedAllScan ? 'AllScan UCI' : 'SHARI'})
-                    </option>
-                    <option value="usb">usb</option>
                     <option value="no">no</option>
+                    <option value="usb">
+                      usb{isSelectedAllScan ? ' (AllScan UCI)' : ''}
+                    </option>
+                    <option value="usbinvert">
+                      usbinvert{!isSelectedAllScan ? ' (SHARI / C-Media)' : ''}
+                    </option>
                     <option value="pp">pp</option>
                     <option value="ppinvert">ppinvert</option>
-                    <option value="vox">vox</option>
+                    {selectedSimpleUsb.carrierfrom === 'vox' && <option value="vox">vox</option>}
                   </select>
                 </div>
 
@@ -1884,9 +1752,9 @@ export function AslConfigView({
                     }
                     className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                   >
-                    <option value="no">no ({isSelectedAllScan ? 'AllScan UCI' : 'SHARI'})</option>
-                    <option value="usbinvert">usbinvert</option>
+                    <option value="no">no (Default)</option>
                     <option value="usb">usb</option>
+                    <option value="usbinvert">usbinvert</option>
                     <option value="pp">pp</option>
                     <option value="ppinvert">ppinvert</option>
                   </select>
@@ -2034,30 +1902,102 @@ export function AslConfigView({
                 </div>
               )}
 
-              <div className="flex flex-wrap gap-x-5 gap-y-2 text-xs text-[#CBD5E1]">
-                {(
-                  [
-                    { key: 'rxboost', label: isSelectedAllScan ? 'rxboost (no)' : 'rxboost (0)' },
-                    { key: 'invertptt', label: 'invertptt (0)' },
-                    { key: 'duplex', label: 'simpleusb duplex (0)' },
-                    { key: 'plfilter', label: isSelectedAllScan ? 'plfilter (no)' : 'plfilter (yes)' },
-                    { key: 'deemphasis', label: 'deemphasis (no)' },
-                    { key: 'preemphasis', label: 'preemphasis (no)' },
-                  ] as const
-                ).map((flag) => (
-                  <label key={flag.key} className="inline-flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={selectedSimpleUsb[flag.key]}
-                      onChange={(e) =>
-                        updateSelectedSimpleUsb({ [flag.key]: e.target.checked })
-                      }
-                      className="h-3.5 w-3.5 accent-[#0284C7]"
-                    />
-                    <span className="font-mono text-[11px]">{flag.label}</span>
-                  </label>
-                ))}
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">rxboost</label>
+                  <select
+                    value={selectedSimpleUsb.rxboost ? '1' : '0'}
+                    onChange={(e) =>
+                      updateSelectedSimpleUsb({ rxboost: e.target.value === '1' })
+                    }
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    <option value="0">0 (Disabled)</option>
+                    <option value="1">1 (Enabled)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">invertptt</label>
+                  <select
+                    value={selectedSimpleUsb.invertptt ? '1' : '0'}
+                    onChange={(e) =>
+                      updateSelectedSimpleUsb({ invertptt: e.target.value === '1' })
+                    }
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    <option value="0">0 (Ground / Active-Low)</option>
+                    <option value="1">1 (Open / Active-High)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">duplex</label>
+                  <select
+                    value={selectedSimpleUsb.duplex ? '1' : '0'}
+                    onChange={(e) =>
+                      handleSelectSimpleUsbOperatingMode(
+                        e.target.value === '1' ? 'duplex' : 'simplex'
+                      )
+                    }
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    <option value="0">0 (Half Duplex)</option>
+                    <option value="1">1 (Full Duplex)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">plfilter</label>
+                  <select
+                    value={selectedSimpleUsb.plfilter ? '1' : '0'}
+                    onChange={(e) =>
+                      updateSelectedSimpleUsb({ plfilter: e.target.value === '1' })
+                    }
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    <option value="0">0 (Disabled)</option>
+                    <option value="1">1 (Enabled)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">deemphasis</label>
+                  <select
+                    value={selectedSimpleUsb.deemphasis ? '1' : '0'}
+                    onChange={(e) =>
+                      updateSelectedSimpleUsb({ deemphasis: e.target.value === '1' })
+                    }
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    <option value="0">0 (Disabled)</option>
+                    <option value="1">1 (Enabled)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">preemphasis</label>
+                  <select
+                    value={selectedSimpleUsb.preemphasis ? '1' : '0'}
+                    onChange={(e) =>
+                      updateSelectedSimpleUsb({ preemphasis: e.target.value === '1' })
+                    }
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    <option value="0">0 (Disabled)</option>
+                    <option value="1">1 (Enabled)</option>
+                  </select>
+                </div>
               </div>
+
+              {/* Per-Node Contextual SimpleUSB Tune Panel */}
+              <SimpleUsbTunePanel
+                key={selectedNode.id}
+                nodeNumber={selectedNode.nodeNumber}
+                currentSettings={selectedSimpleUsb}
+                onSyncSettings={updateSelectedSimpleUsb}
+                initialExpanded={false}
+              />
 
               {/* Live /etc/asterisk/simpleusb.conf Preview */}
               <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] overflow-hidden">
@@ -2360,124 +2300,6 @@ export function AslConfigView({
             />
           </div>
         </section>
-        )}
-
-        {/* Dedicated Tab: Graphical SimpleUSB Tune Menu (Nested under Node Configuration) */}
-        {activeSection === 'simpleusb-tune' && (
-          <div className="space-y-4">
-            {/* Local Node Discovery & Configuration Filter Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#222B38] bg-[#11161D] px-4 py-3">
-              <div className="flex flex-wrap items-center gap-2 text-xs text-[#94A3B8]">
-                <Usb className="h-4 w-4 text-[#38BDF8] shrink-0" />
-                {discoveredSimpleUsb?.available ? (
-                  <span>
-                    Active local nodes (
-                    <span className="font-mono text-[#CBD5E1]">rpt localnodes</span>):{' '}
-                    <span className="font-mono text-[#EEF2F6]">
-                      {discoveredSimpleUsb.localNodes.length > 0
-                        ? discoveredSimpleUsb.localNodes.join(', ')
-                        : 'none'}
-                    </span>
-                    {discoveredSimpleUsb.filteredOutStanzas.length > 0 && (
-                      <span className="ml-2 text-[11px] text-[#64748B]">
-                        · Filtered non-local stanzas:{' '}
-                        <span className="font-mono">
-                          {discoveredSimpleUsb.filteredOutStanzas.join(', ')}
-                        </span>
-                      </span>
-                    )}
-                  </span>
-                ) : (
-                  <span>
-                    SimpleUSB Node Discovery (
-                    <span className="font-mono text-[#CBD5E1]">rpt localnodes</span> +{' '}
-                    <span className="font-mono text-[#CBD5E1]">/etc/asterisk/simpleusb.conf</span>)
-                  </span>
-                )}
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {tuneTargets.length > 1 && selectedTuneTarget && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {tuneTargets.map((target) => {
-                      const isSelected = target.nodeNumber === selectedTuneTarget.nodeNumber;
-                      return (
-                        <button
-                          key={target.id}
-                          type="button"
-                          onClick={() => {
-                            setSelectedTuneNodeNum(target.nodeNumber);
-                            if (target.consoleNodeId) setSelectedNodeId(target.consoleNodeId);
-                          }}
-                          className={`rounded-md border px-3 py-1 font-mono text-xs transition-colors cursor-pointer ${
-                            isSelected
-                              ? 'border-[#38BDF8] bg-[#17202D] text-[#38BDF8] font-semibold'
-                              : 'border-[#222B38] bg-[#0B0F14] text-[#CBD5E1] hover:border-[#334155]'
-                          }`}
-                        >
-                          Node {target.nodeNumber}
-                          {target.label ? ` · ${target.label}` : ''}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-                <button
-                  type="button"
-                  disabled={loadingSimpleUsbDiscovery}
-                  onClick={() => void fetchSimpleUsbDiscovery()}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-2.5 py-1 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer disabled:opacity-50"
-                >
-                  {loadingSimpleUsbDiscovery ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <RefreshCw className="h-3.5 w-3.5" />
-                  )}
-                  <span>Discover Nodes</span>
-                </button>
-              </div>
-            </div>
-
-            {tuneTargets.length === 0 ? (
-              <section className="rounded-md border border-[#222B38] bg-[#11161D] p-6 space-y-3">
-                <div className="flex items-start gap-3">
-                  <Usb className="mt-0.5 h-5 w-5 shrink-0 text-[#38BDF8]" />
-                  <div className="space-y-1.5">
-                    <h3 className="text-sm font-semibold text-[#EEF2F6]">
-                      {discoveredSimpleUsb?.available
-                        ? 'No Matching Local SimpleUSB Stanzas Found'
-                        : 'No SimpleUSB Nodes Configured'}
-                    </h3>
-                    <p className="text-xs text-[#94A3B8]">
-                      {discoveredSimpleUsb?.available
-                        ? discoveredSimpleUsb.message
-                        : 'The Graphical SimpleUSB Tune Menu requires an active local node with a matching stanza in /etc/asterisk/simpleusb.conf (SHARI, AllScan UCI, or C-Media CM108 / CM119 USB interface).'}
-                    </p>
-                    {onOpenNodesSection && (
-                      <div className="pt-2">
-                        <button
-                          type="button"
-                          onClick={onOpenNodesSection}
-                          className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
-                        >
-                          <PhoneCall className="h-3.5 w-3.5" />
-                          <span>Open Node Settings</span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </section>
-            ) : (
-              selectedTuneTarget && (
-                <SimpleUsbTunePanel
-                  key={selectedTuneTarget.nodeNumber}
-                  nodeNumber={selectedTuneTarget.nodeNumber}
-                  currentSettings={selectedTuneTarget.settings}
-                  onSyncSettings={updateTuneNodeSimpleUsb}
-                />
-              )
-            )}
-          </div>
         )}
 
         {/* Card 1B: Remote / LAN AllStarLink [nodes] (/etc/asterisk/rpt.d/nodes.conf) */}

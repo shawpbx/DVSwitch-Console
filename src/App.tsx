@@ -22,7 +22,6 @@ import {
   Server,
   Settings,
   Shield,
-  Sliders,
   SlidersHorizontal,
   TerminalSquare,
   Users,
@@ -180,13 +179,6 @@ const ASL_CONFIG_SUB_TABS: {
     label: 'Node Configuration',
     breadcrumb: 'Node Configuration',
     icon: PhoneCall,
-  },
-  {
-    id: 'simpleusb-tune',
-    label: 'SimpleUSB Tune',
-    breadcrumb: 'Node Configuration / Graphical SimpleUSB Tune Menu',
-    icon: Sliders,
-    nestedUnder: 'nodes',
   },
   {
     id: 'echolink',
@@ -2618,92 +2610,41 @@ export default function App() {
                 {activeTab === 'asl-config' && (
                   <div className="space-y-6">
                     {/* ASL Configuration Sub-Tab Strip */}
-                    <div className="space-y-2">
-                      <div
-                        role="tablist"
-                        aria-label="ASL Configuration Sections"
-                        className="flex flex-wrap items-center gap-1 border-b border-[#222B38]"
-                      >
-                        {visibleAslConfigSubTabs
-                          .filter((sub) => !sub.nestedUnder)
-                          .map((sub) => {
-                            const Icon = sub.icon;
-                            const isActive =
-                              sub.id === aslConfigSubTab ||
-                              (sub.id === 'nodes' && aslConfigSubTab === 'simpleusb-tune');
-                            return (
-                              <button
-                                key={sub.id}
-                                type="button"
-                                role="tab"
-                                aria-selected={isActive}
-                                onClick={() => setAslConfigSubTab(sub.id)}
-                                className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer -mb-px ${
-                                  isActive
-                                    ? 'border-[#38BDF8] bg-[#11161D] text-[#EEF2F6]'
-                                    : 'border-transparent text-[#94A3B8] hover:border-[#334155] hover:text-[#EEF2F6]'
+                    <div
+                      role="tablist"
+                      aria-label="ASL Configuration Sections"
+                      className="flex flex-wrap items-center gap-1 border-b border-[#222B38]"
+                    >
+                      {visibleAslConfigSubTabs
+                        .filter((sub) => !sub.nestedUnder)
+                        .map((sub) => {
+                          const Icon = sub.icon;
+                          const isActive = sub.id === aslConfigSubTab;
+                          return (
+                            <button
+                              key={sub.id}
+                              type="button"
+                              role="tab"
+                              aria-selected={isActive}
+                              onClick={() => setAslConfigSubTab(sub.id)}
+                              className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer -mb-px ${
+                                isActive
+                                  ? 'border-[#38BDF8] bg-[#11161D] text-[#EEF2F6]'
+                                  : 'border-transparent text-[#94A3B8] hover:border-[#334155] hover:text-[#EEF2F6]'
+                              }`}
+                            >
+                              <Icon
+                                className={`h-3.5 w-3.5 shrink-0 ${
+                                  isActive ? 'text-[#38BDF8]' : 'text-[#64748B]'
                                 }`}
-                              >
-                                <Icon
-                                  className={`h-3.5 w-3.5 shrink-0 ${
-                                    isActive ? 'text-[#38BDF8]' : 'text-[#64748B]'
-                                  }`}
-                                />
-                                <span>{sub.label}</span>
-                              </button>
-                            );
-                          })}
-                      </div>
-
-                      {/* Nested Node Configuration Tabs */}
-                      {(aslConfigSubTab === 'nodes' || aslConfigSubTab === 'simpleusb-tune') && (
-                        <div
-                          role="tablist"
-                          aria-label="Node Configuration Sections"
-                          className="flex flex-wrap items-center gap-1.5 pl-1"
-                        >
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={aslConfigSubTab === 'nodes'}
-                            onClick={() => setAslConfigSubTab('nodes')}
-                            className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                              aslConfigSubTab === 'nodes'
-                                ? 'border-[#38BDF8]/60 bg-[#17202D] text-[#EEF2F6]'
-                                : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:border-[#334155] hover:text-[#EEF2F6]'
-                            }`}
-                          >
-                            <PhoneCall
-                              className={`h-3.5 w-3.5 shrink-0 ${
-                                aslConfigSubTab === 'nodes' ? 'text-[#38BDF8]' : 'text-[#64748B]'
-                              }`}
-                            />
-                            <span>Node Settings</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={aslConfigSubTab === 'simpleusb-tune'}
-                            onClick={() => setAslConfigSubTab('simpleusb-tune')}
-                            className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                              aslConfigSubTab === 'simpleusb-tune'
-                                ? 'border-[#38BDF8]/60 bg-[#17202D] text-[#EEF2F6]'
-                                : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:border-[#334155] hover:text-[#EEF2F6]'
-                            }`}
-                          >
-                            <Sliders
-                              className={`h-3.5 w-3.5 shrink-0 ${
-                                aslConfigSubTab === 'simpleusb-tune' ? 'text-[#38BDF8]' : 'text-[#64748B]'
-                              }`}
-                            />
-                            <span>Graphical SimpleUSB Tune Menu</span>
-                          </button>
-                        </div>
-                      )}
+                              />
+                              <span>{sub.label}</span>
+                            </button>
+                          );
+                        })}
                     </div>
 
                     {(aslConfigSubTab === 'nodes' ||
-                      aslConfigSubTab === 'simpleusb-tune' ||
                       aslConfigSubTab === 'echolink' ||
                       aslConfigSubTab === 'remote-lan') && (
                       <AslConfigView
@@ -2715,7 +2656,6 @@ export default function App() {
                         onSaveAllStar={handleSaveAllStar}
                         onDeployAllStar={handleDeployAllStar}
                         onImportComplete={() => void fetchSnapshot()}
-                        onOpenNodesSection={() => setAslConfigSubTab('nodes')}
                       />
                     )}
 

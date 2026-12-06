@@ -423,6 +423,7 @@ export interface SimpleUsbTuneRxLevel {
 
 export interface SimpleUsbDiscoveredNode {
   node: string;
+  devstr: string;
   settings: SimpleUsbNodeSettings;
   configuredInSimpleUsbConf: boolean;
 }
@@ -430,6 +431,7 @@ export interface SimpleUsbDiscoveredNode {
 export interface SimpleUsbDiscoveredNodesResponse {
   available: boolean;
   mode: 'live-debian' | 'workbench';
+  activeDevice: string | null;
   localNodes: string[];
   nodes: SimpleUsbDiscoveredNode[];
   filteredOutStanzas: string[];
