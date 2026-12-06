@@ -2573,6 +2573,26 @@ function safeWriteFileInDir(
   }
 }
 
+function writeSystemdUnitIfChanged(
+  fileName: string,
+  content: string,
+  writtenFiles: string[],
+  warnings: string[]
+): boolean {
+  const targetPath = path.join('/etc/systemd/system', fileName);
+  try {
+    if (fs.existsSync(targetPath)) {
+      const existing = fs.readFileSync(targetPath, 'utf8');
+      if (existing === content) {
+        return false;
+      }
+    }
+  } catch {
+    // Fall through and attempt write
+  }
+  return safeWriteFileInDir('/etc/systemd/system', fileName, content, writtenFiles, warnings);
+}
+
 function ensureBridgeInstanceFolder(
   baseInstancesRoot: string,
   slug: string,
@@ -2633,6 +2653,7 @@ function provisionBridgeInstanceFiles(
   if (isLive) {
     try {
       fs.mkdirSync('/var/log/mmdvm', { recursive: true });
+      fs.mkdirSync('/var/log/dvswitch', { recursive: true });
       fs.mkdirSync('/var/lib/mmdvm', { recursive: true });
       fs.mkdirSync('/var/lib/dvswitch', { recursive: true });
     } catch {
@@ -2661,23 +2682,20 @@ function provisionBridgeInstanceFiles(
     if (dvsFile !== `${slug}.ini`) {
       safeUnlinkInDir('/opt/MMDVM_Bridge', `${slug}.ini`);
     }
-    safeWriteFileInDir(
-      '/etc/systemd/system',
+    writeSystemdUnitIfChanged(
       'analog_bridge@.service',
       generateAnalogBridgeTemplateUnit(),
       writtenFiles,
       warnings
     );
-    safeWriteFileInDir(
-      '/etc/systemd/system',
+    writeSystemdUnitIfChanged(
       'mmdvm_bridge@.service',
       generateMmdvmBridgeTemplateUnit(),
       writtenFiles,
       warnings
     );
     if (bridge.mode === 'STFU') {
-      safeWriteFileInDir(
-        '/etc/systemd/system',
+      writeSystemdUnitIfChanged(
         'stfu@.service',
         generateStfuTemplateUnit(resolveStfuBinaryPath() ?? '/opt/STFU/STFU'),
         writtenFiles,
@@ -2689,8 +2707,7 @@ function provisionBridgeInstanceFiles(
       const md380Cmd = resolveMd380EmuCommand();
       safeWriteFileInDir(instanceDir, `${md380EnvFile}.env`, md380EnvContent, writtenFiles, warnings);
       safeWriteFileInDir('/etc/default', md380EnvFile, md380EnvContent, writtenFiles, warnings);
-      safeWriteFileInDir(
-        '/etc/systemd/system',
+      writeSystemdUnitIfChanged(
         'md380-emu@.service',
         generateMd380EmuTemplateUnit(md380Cmd.binaryPath, md380Cmd.qemuWrapper),
         writtenFiles,
@@ -2706,8 +2723,7 @@ function provisionBridgeInstanceFiles(
         writtenFiles,
         warnings
       );
-      safeWriteFileInDir(
-        '/etc/systemd/system',
+      writeSystemdUnitIfChanged(
         'ysfgateway@.service',
         generateYsfGatewayTemplateUnit(),
         writtenFiles,
@@ -2744,8 +2760,7 @@ function provisionBridgeInstanceFiles(
         writtenFiles,
         warnings
       );
-      safeWriteFileInDir(
-        '/etc/systemd/system',
+      writeSystemdUnitIfChanged(
         'p25gateway@.service',
         generateP25GatewayTemplateUnit(resolveP25GatewayBinaryPath()),
         writtenFiles,
@@ -2957,7 +2972,8 @@ async function startBridgeInstanceServices(bridge: BridgeConfig): Promise<string
   for (const unit of units) {
     if (isLive) {
       try {
-        await execFileAsync('systemctl', ['enable', '--now', unit]);
+        await execFileAsync('systemctl', ['reset-failed', unit]).catch(() => undefined);
+        await execFileAsync('systemctl', ['enable', unit]);
         await execFileAsync('systemctl', ['restart', unit]);
         started.push(unit);
       } catch (err) {
@@ -2977,7 +2993,17 @@ async function startBridgeInstanceServices(bridge: BridgeConfig): Promise<string
   }
 
   if (isLive) {
+    await new Promise((r) => setTimeout(r, 700));
     await refreshLiveSystemdStatus();
+    for (const unit of started) {
+      const svc = state.services.find((s) => s.unit === unit);
+      if (svc && svc.status !== 'running') {
+        const diagLines = await readUnitJournalDiagnostics(unit, 6);
+        for (const line of diagLines) {
+          appendLog(unit, 'ERROR', line);
+        }
+      }
+    }
   }
 
   return started;
@@ -4972,19 +4998,19 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
   if (isLive) {
     writeFileSafe('/opt/MMDVM_Bridge/MMDVM_Bridge.ini', mmdvmContent);
     writeFileSafe('/opt/MMDVM_Bridge/DVSwitch.ini', dvswitchContent);
-    writeFileSafe('/etc/systemd/system/analog_bridge@.service', templateUnitContent);
-    writeFileSafe('/etc/systemd/system/mmdvm_bridge@.service', mmdvmTemplateUnitContent);
+    writeSystemdUnitIfChanged('analog_bridge@.service', templateUnitContent, writtenFiles, warnings);
+    writeSystemdUnitIfChanged('mmdvm_bridge@.service', mmdvmTemplateUnitContent, writtenFiles, warnings);
     if (state.bridges.some((b) => b.mode === 'STFU')) {
-      writeFileSafe('/etc/systemd/system/stfu@.service', stfuTemplateUnitContent);
+      writeSystemdUnitIfChanged('stfu@.service', stfuTemplateUnitContent, writtenFiles, warnings);
     }
     if (state.bridges.some((b) => b.vocoderEngine === 'md380-emu')) {
-      writeFileSafe('/etc/systemd/system/md380-emu@.service', md380TemplateUnitContent);
+      writeSystemdUnitIfChanged('md380-emu@.service', md380TemplateUnitContent, writtenFiles, warnings);
     }
     if (state.bridges.some((b) => b.mode === 'YSF')) {
-      writeFileSafe('/etc/systemd/system/ysfgateway@.service', ysfTemplateUnitContent);
+      writeSystemdUnitIfChanged('ysfgateway@.service', ysfTemplateUnitContent, writtenFiles, warnings);
     }
     if (state.bridges.some((b) => b.mode === 'P25')) {
-      writeFileSafe('/etc/systemd/system/p25gateway@.service', p25TemplateUnitContent);
+      writeSystemdUnitIfChanged('p25gateway@.service', p25TemplateUnitContent, writtenFiles, warnings);
     }
     if (primaryBridge) {
       writeFileSafe(
@@ -5298,7 +5324,8 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
             await execFileAsync('systemctl', ['restart', 'asterisk.service']);
             restartedServices.push(unit);
           } else {
-            await execFileAsync('systemctl', ['enable', '--now', unit]);
+            await execFileAsync('systemctl', ['reset-failed', unit]).catch(() => undefined);
+            await execFileAsync('systemctl', ['enable', unit]);
             await execFileAsync('systemctl', ['restart', unit]);
             restartedServices.push(unit);
           }
@@ -15508,6 +15535,7 @@ async function startServer() {
         (r) => getReflectorServiceUnit(r) === unit
       );
       // Auto-provision missing template units and instance configs before starting/restarting
+      let matchedBridgeForUnit: BridgeConfig | undefined;
       if (action === 'start' || action === 'restart') {
         const tmplMatch = unit.match(
           /^(analog_bridge|mmdvm_bridge|md380-emu|stfu|ysfgateway|p25gateway)@([a-z0-9_-]+)\.service$/
@@ -15515,12 +15543,17 @@ async function startServer() {
         if (tmplMatch) {
           const slug = tmplMatch[2];
           const matchedBridge = state.bridges.find((b) => getBridgeInstanceSlug(b) === slug);
+          matchedBridgeForUnit = matchedBridge;
           if (matchedBridge) {
             provisionBridgeInstanceFiles(matchedBridge, { writeSharedConfigs: false });
             try {
               await execFileAsync('systemctl', ['daemon-reload']);
             } catch {
               // Non-fatal
+            }
+            await execFileAsync('systemctl', ['reset-failed', unit]).catch(() => undefined);
+            if (matchedBridge.enabled) {
+              await execFileAsync('systemctl', ['enable', unit]).catch(() => undefined);
             }
           }
         } else if (unit === 'analog_reflector.service' && fs.existsSync('/opt/Analog_Reflector')) {
@@ -15545,10 +15578,12 @@ async function startServer() {
         return;
       }
       if (
-        (unit === 'analog_reflector.service' || matchedReflector) &&
+        (unit === 'analog_reflector.service' || matchedReflector || matchedBridgeForUnit) &&
         (action === 'start' || action === 'restart')
       ) {
-        await new Promise((r) => setTimeout(r, unit === 'analog_reflector.service' ? 1800 : 1200));
+        await new Promise((r) =>
+          setTimeout(r, unit === 'analog_reflector.service' ? 1800 : matchedReflector ? 1200 : 800)
+        );
       }
       await refreshLiveSystemdStatus();
       if (
@@ -15572,12 +15607,12 @@ async function startServer() {
         return;
       }
       if (
-        matchedReflector &&
+        (matchedReflector || matchedBridgeForUnit) &&
         (action === 'start' || action === 'restart') &&
         service.status !== 'running'
       ) {
-        const diagLines = await readUnitJournalDiagnostics(unit, 8);
-        for (const line of diagLines.slice(-5)) {
+        const diagLines = await readUnitJournalDiagnostics(unit, 10);
+        for (const line of diagLines.slice(-6)) {
           appendLog(unit, 'ERROR', line);
         }
         const summary =

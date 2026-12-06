@@ -447,8 +447,8 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=-/opt/Analog_Bridge
 Environment=AB_LOG_DIR=/opt/dvswitch/instances/%i/logs
-ExecStartPre=/bin/mkdir -p /opt/dvswitch/instances/%i/logs
-ExecStart=/bin/sh -c 'CFG="/opt/dvswitch/instances/%i/Analog_Bridge_%i.ini"; [ -f "$CFG" ] || CFG="/opt/Analog_Bridge/Analog_Bridge_%i.ini"; BIN="/opt/Analog_Bridge/Analog_Bridge"; [ -x "$BIN" ] || BIN="/usr/bin/Analog_Bridge"; exec "$BIN" "$CFG"'
+ExecStartPre=/bin/mkdir -p /opt/dvswitch/instances/%i/logs /var/log/dvswitch /var/lib/dvswitch
+ExecStart=/bin/sh -c 'CFG="/opt/dvswitch/instances/%i/Analog_Bridge_%i.ini"; [ -f "$CFG" ] || CFG="/opt/Analog_Bridge/Analog_Bridge_%i.ini"; if [ ! -f "$CFG" ]; then echo "ERROR: Missing Analog_Bridge config: $CFG" >&2; exit 1; fi; BIN=""; for cand in /opt/Analog_Bridge/Analog_Bridge /usr/bin/Analog_Bridge /usr/local/bin/Analog_Bridge; do if [ -x "$cand" ]; then BIN="$cand"; break; fi; done; if [ -z "$BIN" ]; then BIN="$(command -v Analog_Bridge || true)"; fi; if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then echo "ERROR: Analog_Bridge binary not found in /opt/Analog_Bridge or PATH" >&2; exit 127; fi; exec "$BIN" "$CFG"'
 Restart=on-failure
 RestartSec=3
 
