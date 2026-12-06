@@ -318,7 +318,16 @@ export type AslRxChannelType =
   | 'simpleusb'
   | 'simpleusb-allscan'
   | 'simpleusb-cmedia'
+  | 'simpleusb-hotspotradio-duplex'
+  | 'simpleusb-hotspotradio-pihat'
   | 'usbradio';
+
+export type SimpleUsbProfile =
+  | 'shari'
+  | 'allscan-uci'
+  | 'cmedia'
+  | 'hotspotradio-duplex'
+  | 'hotspotradio-pihat';
 
 export type SimpleUsbChipModel =
   | 'CM108'

@@ -17,7 +17,12 @@ import type {
   SimpleUsbTuneSignals,
   SimpleUsbTuneStatusResponse,
 } from '../types/dvswitch.ts';
-import { getAllStarNodes, normalizeSimpleUsbSettings } from './generators.ts';
+import {
+  getAllStarNodes,
+  getSimpleUsbProfile,
+  isSimpleUsbChannel,
+  normalizeSimpleUsbSettings,
+} from './generators.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -1625,12 +1630,7 @@ export function registerSimpleUsbTuneRoutes(
         continue;
       }
       const match = allstarNodes.find((n) => n.nodeNumber.replace(/\D/g, '') === cleanName);
-      const profile =
-        match?.rxChannel === 'simpleusb-allscan'
-          ? 'allscan-uci'
-          : match?.rxChannel === 'simpleusb-cmedia'
-          ? 'cmedia'
-          : 'shari';
+      const profile = getSimpleUsbProfile(match?.rxChannel);
       const settings = normalizeSimpleUsbSettings({ ...(match?.simpleusb ?? {}), ...partial }, profile);
       nodes.push({
         node: cleanName,
@@ -1710,11 +1710,7 @@ export function registerSimpleUsbTuneRoutes(
     // Fallback to configured SimpleUSB nodes from console state only if no local discovery matched
     if (devices.size === 0 && !hasLocalDiscovery) {
       for (const node of getAllStarNodes(deps.getAllStarConfig())) {
-        if (
-          node.rxChannel === 'simpleusb' ||
-          node.rxChannel === 'simpleusb-allscan' ||
-          node.rxChannel === 'simpleusb-cmedia'
-        ) {
+        if (isSimpleUsbChannel(node.rxChannel)) {
           const clean = node.nodeNumber.replace(/\D/g, '').trim();
           if (clean && DEVICE_NAME_RE.test(clean)) {
             devices.add(clean);
@@ -1770,12 +1766,7 @@ export function registerSimpleUsbTuneRoutes(
     const match = device
       ? getAllStarNodes(allstar).find((n) => n.nodeNumber.replace(/\D/g, '') === device.replace(/\D/g, ''))
       : undefined;
-    const profile =
-      match?.rxChannel === 'simpleusb-allscan'
-        ? 'allscan-uci'
-        : match?.rxChannel === 'simpleusb-cmedia'
-        ? 'cmedia'
-        : 'shari';
+    const profile = getSimpleUsbProfile(match?.rxChannel);
     const base = normalizeSimpleUsbSettings(match?.simpleusb, profile);
     if (!device) return base;
     const fromConf = parseSimpleUsbConfStanza(device);

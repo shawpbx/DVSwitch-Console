@@ -23,6 +23,7 @@ import type {
   Sa818Config,
   SimpleUsbChipModel,
   SimpleUsbNodeSettings,
+  SimpleUsbProfile,
   StationIdentity,
   YsfReflectorConfig,
 } from '../types/dvswitch.ts';
@@ -1835,13 +1836,16 @@ export function generateSingleAslNodeRptConf(
     rxChannelLine = `rxchannel = SimpleUSB/${node}`;
     const isAllScan = n.rxChannel === 'simpleusb-allscan';
     const isCmedia = n.rxChannel === 'simpleusb-cmedia';
-    const usb = normalizeSimpleUsbSettings(
-      n.simpleusb,
-      isAllScan ? 'allscan-uci' : isCmedia ? 'cmedia' : 'shari'
-    );
+    const isHotSpotRadioDuplex = n.rxChannel === 'simpleusb-hotspotradio-duplex';
+    const isHotSpotRadioPiHat = n.rxChannel === 'simpleusb-hotspotradio-pihat';
+    const usb = normalizeSimpleUsbSettings(n.simpleusb, getSimpleUsbProfile(n.rxChannel));
     const chipNote = usb.chipModel ? ` [${usb.chipModel}]` : '';
     const opMode = usb.operatingMode === 'duplex' || usb.duplex ? 'Duplex' : 'Simplex';
-    const profileLabel = isAllScan
+    const profileLabel = isHotSpotRadioDuplex
+      ? `SimpleUSB (HotSpotRadio USB Duplex Repeater${chipNote} · ${opMode})`
+      : isHotSpotRadioPiHat
+      ? `SimpleUSB (HotSpotRadio Pi Hat${chipNote} · ${opMode})`
+      : isAllScan
       ? `SimpleUSB (AllScan UCI${chipNote} · ${opMode})`
       : isCmedia
       ? `SimpleUSB (C-Media${chipNote || ' CM108/CM119'} · ${opMode})`
@@ -4415,8 +4419,18 @@ export function isSimpleUsbChannel(rxChannel: AslRxChannelType): boolean {
   return (
     rxChannel === 'simpleusb' ||
     rxChannel === 'simpleusb-allscan' ||
-    rxChannel === 'simpleusb-cmedia'
+    rxChannel === 'simpleusb-cmedia' ||
+    rxChannel === 'simpleusb-hotspotradio-duplex' ||
+    rxChannel === 'simpleusb-hotspotradio-pihat'
   );
+}
+
+export function getSimpleUsbProfile(rxChannel?: AslRxChannelType | null): SimpleUsbProfile {
+  if (rxChannel === 'simpleusb-hotspotradio-duplex') return 'hotspotradio-duplex';
+  if (rxChannel === 'simpleusb-hotspotradio-pihat') return 'hotspotradio-pihat';
+  if (rxChannel === 'simpleusb-allscan') return 'allscan-uci';
+  if (rxChannel === 'simpleusb-cmedia') return 'cmedia';
+  return 'shari';
 }
 
 export const SIMPLEUSB_CHIP_PRESETS: Record<
@@ -4559,12 +4573,66 @@ export const DEFAULT_CMEDIA_SIMPLEUSB: SimpleUsbNodeSettings = {
   legacyaudioscaling: false,
 };
 
+export const DEFAULT_HOTSPOTRADIO_DUPLEX_SIMPLEUSB: SimpleUsbNodeSettings = {
+  devstr: '',
+  soundCardLabel: '',
+  chipModel: 'CM119B',
+  operatingMode: 'duplex',
+  hdwtype: 0,
+  rxboost: false,
+  carrierfrom: 'usbinvert',
+  ctcssfrom: 'no',
+  txmixa: 'voice',
+  txmixb: 'no',
+  invertptt: false,
+  duplex: true,
+  plfilter: true,
+  deemphasis: false,
+  preemphasis: false,
+  rxondelay: 0,
+  rxaudiodelay: 0,
+  rxmixerset: 500,
+  txmixaset: 500,
+  txmixbset: 500,
+  clipledgpio: 0,
+  legacyaudioscaling: false,
+};
+
+export const DEFAULT_HOTSPOTRADIO_PIHAT_SIMPLEUSB: SimpleUsbNodeSettings = {
+  devstr: '',
+  soundCardLabel: '',
+  chipModel: 'CM119B',
+  operatingMode: 'simplex',
+  hdwtype: 0,
+  rxboost: false,
+  carrierfrom: 'usbinvert',
+  ctcssfrom: 'no',
+  txmixa: 'voice',
+  txmixb: 'no',
+  invertptt: false,
+  duplex: false,
+  plfilter: true,
+  deemphasis: false,
+  preemphasis: false,
+  rxondelay: 0,
+  rxaudiodelay: 0,
+  rxmixerset: 500,
+  txmixaset: 500,
+  txmixbset: 500,
+  clipledgpio: 0,
+  legacyaudioscaling: false,
+};
+
 export function normalizeSimpleUsbSettings(
   input?: Partial<SimpleUsbNodeSettings> | null,
-  profile: 'shari' | 'allscan-uci' | 'cmedia' = 'shari'
+  profile: SimpleUsbProfile = 'shari'
 ): SimpleUsbNodeSettings {
   const defaults =
-    profile === 'allscan-uci'
+    profile === 'hotspotradio-duplex'
+      ? DEFAULT_HOTSPOTRADIO_DUPLEX_SIMPLEUSB
+      : profile === 'hotspotradio-pihat'
+      ? DEFAULT_HOTSPOTRADIO_PIHAT_SIMPLEUSB
+      : profile === 'allscan-uci'
       ? DEFAULT_ALLSCAN_UCI_SIMPLEUSB
       : profile === 'cmedia'
       ? DEFAULT_CMEDIA_SIMPLEUSB
@@ -4685,7 +4753,7 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
   ];
 
   if (simpleUsbNodes.length === 0) {
-    lines.push('; No ASL3 nodes currently use SimpleUSB (CM108/CM119, SHARI, or AllScan UCI).');
+    lines.push('; No ASL3 nodes currently use SimpleUSB (CM108/CM119, SHARI, AllScan UCI, or HotSpotRadio).');
     return `${lines.join('\n')}\n`;
   }
 
@@ -4693,15 +4761,19 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
     const cleanNum = node.nodeNumber.replace(/\D/g, '').slice(0, 7) || '1999';
     const isAllScan = node.rxChannel === 'simpleusb-allscan';
     const isCmedia = node.rxChannel === 'simpleusb-cmedia';
-    const usb = normalizeSimpleUsbSettings(
-      node.simpleusb,
-      isAllScan ? 'allscan-uci' : isCmedia ? 'cmedia' : 'shari'
-    );
+    const isHotSpotRadioDuplex = node.rxChannel === 'simpleusb-hotspotradio-duplex';
+    const isHotSpotRadioPiHat = node.rxChannel === 'simpleusb-hotspotradio-pihat';
+    const usb = normalizeSimpleUsbSettings(node.simpleusb, getSimpleUsbProfile(node.rxChannel));
     const modeLabel = usb.duplex ? 'Duplex' : 'Simplex';
-    const chipLabel = usb.chipModel || 'CM108AH';
+    const chipLabel =
+      usb.chipModel || (isHotSpotRadioDuplex || isHotSpotRadioPiHat ? 'CM119B' : 'CM108AH');
     lines.push(`[${cleanNum}](node-main)`);
     lines.push(
-      isAllScan
+      isHotSpotRadioDuplex
+        ? `; Hardware Profile: HotSpotRadio USB Duplex Repeater (${chipLabel} · ${modeLabel})`
+        : isHotSpotRadioPiHat
+        ? `; Hardware Profile: HotSpotRadio Pi Hat (${chipLabel} · ${modeLabel})`
+        : isAllScan
         ? `; Hardware Profile: AllScan UCI Node (${chipLabel} · ${modeLabel})`
         : isCmedia
         ? `; Hardware Profile: C-Media ${chipLabel} USB Radio Interface (${modeLabel})`
@@ -4716,7 +4788,17 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
       lines.push('; devstr = (run asl-find-sound and select a USB sound card)');
     }
     lines.push(`hdwtype = ${usb.hdwtype}`);
-    lines.push(`rxboost = ${isAllScan || isCmedia ? (usb.rxboost ? 'yes' : 'no') : usb.rxboost ? 1 : 0}`);
+    lines.push(
+      `rxboost = ${
+        isAllScan || isCmedia || isHotSpotRadioDuplex || isHotSpotRadioPiHat
+          ? usb.rxboost
+            ? 'yes'
+            : 'no'
+          : usb.rxboost
+          ? 1
+          : 0
+      }`
+    );
     lines.push(`carrierfrom = ${usb.carrierfrom}`);
     lines.push(`ctcssfrom = ${usb.ctcssfrom}`);
     lines.push(`txmixa = ${usb.txmixa}`);

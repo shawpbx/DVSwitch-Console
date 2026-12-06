@@ -8,6 +8,7 @@ import type {
   AslRxChannelType,
   RemoteAslNodeEntry,
   SimpleUsbNodeSettings,
+  SimpleUsbProfile,
 } from '../types/dvswitch.ts';
 import { normalizeSimpleUsbSettings } from './generators.ts';
 
@@ -170,7 +171,7 @@ function parseSimpleUsbStanzas(content: string): Map<string, { kv: Record<string
 
 function buildSimpleUsbFromKv(
   kv: Record<string, string>,
-  profile: 'shari' | 'allscan-uci' | 'cmedia'
+  profile: SimpleUsbProfile
 ): SimpleUsbNodeSettings {
   const carrierRaw = (kv.carrierfrom ?? '').toLowerCase();
   const carrierfrom: SimpleUsbNodeSettings['carrierfrom'] =
@@ -570,8 +571,23 @@ export function scanExistingAsl3Configs(opts: {
         simpleUsbMap.get(`usb_${nodeNum}`) ??
         simpleUsbMap.get('usb');
       const hintBlob = `${stanzaRef} ${matched?.rawHints ?? ''} ${acc.rawLines.join(' ').toLowerCase()}`;
-      let profile: 'shari' | 'allscan-uci' | 'cmedia' = 'cmedia';
-      if (hintBlob.includes('allscan') || hintBlob.includes('uci')) {
+      let profile: SimpleUsbProfile = 'cmedia';
+      if (
+        hintBlob.includes('hotspotradio pi hat') ||
+        hintBlob.includes('hsr-pihat') ||
+        hintBlob.includes('pihat') ||
+        (hintBlob.includes('hotspotradio') && !hintBlob.includes('duplex'))
+      ) {
+        rxChannel = 'simpleusb-hotspotradio-pihat';
+        profile = 'hotspotradio-pihat';
+      } else if (
+        hintBlob.includes('hotspotradio') ||
+        hintBlob.includes('hsr-usb-duplex') ||
+        hintBlob.includes('hsr duplex')
+      ) {
+        rxChannel = 'simpleusb-hotspotradio-duplex';
+        profile = 'hotspotradio-duplex';
+      } else if (hintBlob.includes('allscan') || hintBlob.includes('uci')) {
         rxChannel = 'simpleusb-allscan';
         profile = 'allscan-uci';
       } else if (hintBlob.includes('shari')) {

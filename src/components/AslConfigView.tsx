@@ -41,12 +41,15 @@ import type {
 import {
   DEFAULT_ALLSCAN_UCI_SIMPLEUSB,
   DEFAULT_CMEDIA_SIMPLEUSB,
+  DEFAULT_HOTSPOTRADIO_DUPLEX_SIMPLEUSB,
+  DEFAULT_HOTSPOTRADIO_PIHAT_SIMPLEUSB,
   DEFAULT_SHARI_SIMPLEUSB,
   detectAslUsrpPortConflicts,
   generateAslRemoteNodesConf,
   generateSimpleUsbConf,
   getAllStarNodes,
   getAslNodeFileName,
+  getSimpleUsbProfile,
   isSimpleUsbChannel,
   normalizeSimpleUsbSettings,
   SIMPLEUSB_CHIP_PRESETS,
@@ -96,6 +99,14 @@ const RX_CHANNEL_OPTIONS: { value: AslRxChannelType; label: string }[] = [
   { value: 'simpleusb-cmedia', label: 'SimpleUSB (CM108 / CM108AH / CM108B / CM119A / CM119B)' },
   { value: 'simpleusb', label: 'SimpleUSB (SHARI Node)' },
   { value: 'simpleusb-allscan', label: 'SimpleUSB (AllScan UCI Node)' },
+  {
+    value: 'simpleusb-hotspotradio-duplex',
+    label: 'SimpleUSB (HotSpotRadio USB Duplex Repeater)',
+  },
+  {
+    value: 'simpleusb-hotspotradio-pihat',
+    label: 'SimpleUSB (HotSpotRadio Pi Hat)',
+  },
   { value: 'usrp', label: 'USRP (DVSwitch Analog_Bridge Loopback)' },
   { value: 'dahdi-pseudo', label: 'DAHDI/pseudo (Hub / Audio-less Node)' },
   { value: 'usbradio', label: 'USBRadio (DSP Squelch / CTCSS)' },
@@ -127,6 +138,16 @@ function rxChannelShortLabel(node: AllStarNodeConfig): string {
     return node.simpleusb?.devstr
       ? `SimpleUSB AllScan UCI (${node.simpleusb.devstr})`
       : 'SimpleUSB (AllScan UCI)';
+  }
+  if (node.rxChannel === 'simpleusb-hotspotradio-duplex') {
+    return node.simpleusb?.devstr
+      ? `SimpleUSB HotSpotRadio Duplex (${node.simpleusb.devstr})`
+      : 'SimpleUSB (HotSpotRadio Duplex)';
+  }
+  if (node.rxChannel === 'simpleusb-hotspotradio-pihat') {
+    return node.simpleusb?.devstr
+      ? `SimpleUSB HotSpotRadio Pi Hat (${node.simpleusb.devstr})`
+      : 'SimpleUSB (HotSpotRadio Pi Hat)';
   }
   if (node.rxChannel === 'usbradio') return 'USBRadio';
   return 'DAHDI/pseudo';
@@ -503,11 +524,11 @@ export function AslConfigView({
 
   const isSelectedAllScan = selectedNode?.rxChannel === 'simpleusb-allscan';
   const isSelectedCmedia = selectedNode?.rxChannel === 'simpleusb-cmedia';
-  const selectedSimpleUsbProfile: 'shari' | 'allscan-uci' | 'cmedia' = isSelectedAllScan
-    ? 'allscan-uci'
-    : isSelectedCmedia
-    ? 'cmedia'
-    : 'shari';
+  const isSelectedHotSpotRadioDuplex =
+    selectedNode?.rxChannel === 'simpleusb-hotspotradio-duplex';
+  const isSelectedHotSpotRadioPiHat =
+    selectedNode?.rxChannel === 'simpleusb-hotspotradio-pihat';
+  const selectedSimpleUsbProfile = getSimpleUsbProfile(selectedNode?.rxChannel);
 
   const selectedSimpleUsb = useMemo(
     () => normalizeSimpleUsbSettings(selectedNode?.simpleusb, selectedSimpleUsbProfile),
@@ -556,7 +577,11 @@ export function AslConfigView({
 
   const handleSelectSoundCard = (card: AslSoundCard) => {
     const label = [card.usbId, card.description].filter(Boolean).join(' ').trim();
-    const targetRx: AslRxChannelType = isSelectedAllScan
+    const targetRx: AslRxChannelType = isSelectedHotSpotRadioDuplex
+      ? 'simpleusb-hotspotradio-duplex'
+      : isSelectedHotSpotRadioPiHat
+      ? 'simpleusb-hotspotradio-pihat'
+      : isSelectedAllScan
       ? 'simpleusb-allscan'
       : isSelectedCmedia
       ? 'simpleusb-cmedia'
@@ -575,12 +600,20 @@ export function AslConfigView({
   };
 
   const handleResetSimpleUsbDefaults = () => {
-    const defaults = isSelectedAllScan
+    const defaults = isSelectedHotSpotRadioDuplex
+      ? DEFAULT_HOTSPOTRADIO_DUPLEX_SIMPLEUSB
+      : isSelectedHotSpotRadioPiHat
+      ? DEFAULT_HOTSPOTRADIO_PIHAT_SIMPLEUSB
+      : isSelectedAllScan
       ? DEFAULT_ALLSCAN_UCI_SIMPLEUSB
       : isSelectedCmedia
       ? DEFAULT_CMEDIA_SIMPLEUSB
       : DEFAULT_SHARI_SIMPLEUSB;
-    const targetRx: AslRxChannelType = isSelectedAllScan
+    const targetRx: AslRxChannelType = isSelectedHotSpotRadioDuplex
+      ? 'simpleusb-hotspotradio-duplex'
+      : isSelectedHotSpotRadioPiHat
+      ? 'simpleusb-hotspotradio-pihat'
+      : isSelectedAllScan
       ? 'simpleusb-allscan'
       : isSelectedCmedia
       ? 'simpleusb-cmedia'
@@ -588,6 +621,7 @@ export function AslConfigView({
     updateSelectedNode({
       rxChannel: targetRx,
       duplex: defaults.duplex ? 2 : 1,
+      ...(isSelectedHotSpotRadioDuplex ? { hangTimeMs: 1000 } : {}),
       simpleusb: {
         ...defaults,
         devstr: selectedSimpleUsb.devstr,
@@ -622,19 +656,14 @@ export function AslConfigView({
         });
         return;
       }
-    } else if (
-      nextChannel === 'simpleusb' ||
-      nextChannel === 'simpleusb-allscan' ||
-      nextChannel === 'simpleusb-cmedia'
-    ) {
-      const targetProfile =
-        nextChannel === 'simpleusb-allscan'
-          ? 'allscan-uci'
-          : nextChannel === 'simpleusb-cmedia'
-          ? 'cmedia'
-          : 'shari';
+    } else if (isSimpleUsbChannel(nextChannel)) {
+      const targetProfile = getSimpleUsbProfile(nextChannel);
       const baseDefaults =
-        nextChannel === 'simpleusb-allscan'
+        nextChannel === 'simpleusb-hotspotradio-duplex'
+          ? DEFAULT_HOTSPOTRADIO_DUPLEX_SIMPLEUSB
+          : nextChannel === 'simpleusb-hotspotradio-pihat'
+          ? DEFAULT_HOTSPOTRADIO_PIHAT_SIMPLEUSB
+          : nextChannel === 'simpleusb-allscan'
           ? DEFAULT_ALLSCAN_UCI_SIMPLEUSB
           : nextChannel === 'simpleusb-cmedia'
           ? DEFAULT_CMEDIA_SIMPLEUSB
@@ -652,6 +681,9 @@ export function AslConfigView({
       updateSelectedNode({
         rxChannel: nextChannel,
         duplex: nextUsb.duplex ? 2 : 1,
+        ...(nextChannel === 'simpleusb-hotspotradio-duplex' && applyPresetDefaults
+          ? { hangTimeMs: 1000 }
+          : {}),
         simpleusb: nextUsb,
       });
       if (!soundCardsScanned && !scanningSoundCards) {
@@ -1601,7 +1633,11 @@ export function AslConfigView({
                   <Usb className="h-4 w-4 text-[#38BDF8]" />
                   <div>
                     <div className="text-xs font-semibold text-[#EEF2F6]">
-                      {isSelectedCmedia
+                      {isSelectedHotSpotRadioDuplex
+                        ? 'SimpleUSB (HotSpotRadio USB Duplex Repeater) — CM119B Full-Duplex ASL3'
+                        : isSelectedHotSpotRadioPiHat
+                        ? 'SimpleUSB (HotSpotRadio Pi Hat) — CM119B Simplex ASL3'
+                        : isSelectedCmedia
                         ? `SimpleUSB (${selectedSimpleUsb.chipModel || 'CM108'} USB Audio Interface) — Simplex & Duplex`
                         : isSelectedAllScan
                         ? 'SimpleUSB (AllScan UCI Node) — USB Sound Card & simpleusb.conf'
@@ -1628,7 +1664,11 @@ export function AslConfigView({
                   >
                     <RotateCcw className="h-3 w-3" />
                     <span>
-                      {isSelectedCmedia
+                      {isSelectedHotSpotRadioDuplex
+                        ? 'HotSpotRadio Duplex Defaults'
+                        : isSelectedHotSpotRadioPiHat
+                        ? 'HotSpotRadio Pi Hat Defaults'
+                        : isSelectedCmedia
                         ? 'CM108/CM119 Defaults'
                         : isSelectedAllScan
                         ? 'AllScan UCI Defaults'
@@ -1753,7 +1793,11 @@ export function AslConfigView({
                 ) : (
                   <div className="rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2.5 font-mono text-[11px] text-[#94A3B8]">
                     {soundCardsMessage ||
-                      (isSelectedAllScan
+                      (isSelectedHotSpotRadioDuplex
+                        ? 'Click "Scan USB Sound Cards (asl-find-sound)" to detect the HotSpotRadio USB Duplex CM119B audio interface, or enter devstr manually below.'
+                        : isSelectedHotSpotRadioPiHat
+                        ? 'Click "Scan USB Sound Cards (asl-find-sound)" to detect the HotSpotRadio Pi Hat CM119B audio interface, or enter devstr manually below.'
+                        : isSelectedAllScan
                         ? 'Click "Scan USB Sound Cards (asl-find-sound)" to detect connected AllScan UCI / C-Media USB sound cards, or enter devstr manually below.'
                         : 'Click "Scan USB Sound Cards (asl-find-sound)" to detect connected SHARI / C-Media USB sound cards, or enter devstr manually below.')}
                   </div>
@@ -1816,7 +1860,14 @@ export function AslConfigView({
                       usb{isSelectedAllScan ? ' (AllScan UCI)' : ''}
                     </option>
                     <option value="usbinvert">
-                      usbinvert{!isSelectedAllScan ? ' (SHARI / C-Media)' : ''}
+                      usbinvert
+                      {isSelectedHotSpotRadioDuplex
+                        ? ' (HotSpotRadio Duplex)'
+                        : isSelectedHotSpotRadioPiHat
+                        ? ' (HotSpotRadio Pi Hat)'
+                        : !isSelectedAllScan
+                        ? ' (SHARI / C-Media)'
+                        : ''}
                     </option>
                     <option value="pp">pp</option>
                     <option value="ppinvert">ppinvert</option>

@@ -164,6 +164,7 @@ import {
   generateYsfGatewayTemplateUnit,
   generateYsfReflectorIni,
   getAllStarNodes,
+  getSimpleUsbProfile,
   getAnalogBridgeFileName,
   getAnalogBridgeUnitName,
   getAslNodeFileName,
@@ -7956,6 +7957,8 @@ async function startServer() {
       val === 'simpleusb' ||
       val === 'simpleusb-allscan' ||
       val === 'simpleusb-cmedia' ||
+      val === 'simpleusb-hotspotradio-duplex' ||
+      val === 'simpleusb-hotspotradio-pihat' ||
       val === 'usbradio'
         ? val
         : fallback;
@@ -8025,12 +8028,7 @@ async function startServer() {
           : 'register.allstarlink.org';
 
         const nextRxChannel = sanitizeRxChannel(raw.rxChannel, fallback?.rxChannel ?? 'usrp');
-        const usbProfile =
-          nextRxChannel === 'simpleusb-allscan'
-            ? 'allscan-uci'
-            : nextRxChannel === 'simpleusb-cmedia'
-            ? 'cmedia'
-            : 'shari';
+        const usbProfile = getSimpleUsbProfile(nextRxChannel);
         nextNodes.push({
           id: cleanId,
           label:
@@ -8136,11 +8134,7 @@ async function startServer() {
         simpleusb: existingNodes[0]?.simpleusb
           ? normalizeSimpleUsbSettings(
               existingNodes[0].simpleusb,
-              nextPrimaryRx === 'simpleusb-allscan'
-                ? 'allscan-uci'
-                : nextPrimaryRx === 'simpleusb-cmedia'
-                ? 'cmedia'
-                : 'shari'
+              getSimpleUsbProfile(nextPrimaryRx)
             )
           : undefined,
         duplex: sanitizeDuplex(patch.duplex, state.allstar.duplex),
@@ -8690,12 +8684,7 @@ async function startServer() {
       const idx = existingNodes.findIndex((n) => n.nodeNumber.replace(/\D/g, '').trim() === cleanNum);
       if (idx < 0) return null;
       const target = existingNodes[idx];
-      const profile =
-        target.rxChannel === 'simpleusb-allscan'
-          ? 'allscan-uci'
-          : target.rxChannel === 'simpleusb-cmedia'
-          ? 'cmedia'
-          : 'shari';
+      const profile = getSimpleUsbProfile(target.rxChannel);
       const nextSimpleUsb = normalizeSimpleUsbSettings(
         { ...(target.simpleusb ?? {}), ...patch },
         profile
