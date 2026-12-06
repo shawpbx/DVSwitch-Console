@@ -26,140 +26,48 @@ Enable only the modules you need under **Advanced Settings → Modules & Portal*
 
 ## Requirements
 
-- **OS**: Debian 13 (Trixie) — `amd64`, `arm64`, or `armhf`
-- **Debian Installer Components**: Select **SSH server** and **standard system utilities** during Debian 13 installation
-- **Privileges**: `root` or `sudo` access (required for APT installation, writing `/opt/*`, `/etc/asterisk/rpt.d/*`, `/var/lib/mmdvm/*`, `/etc/caddy/Caddyfile`, and managing `systemd` units)
-- **Runtime**: Node.js 20+, npm, and Python 3
+- **OS**: Debian 13 (Trixie) or Debian 12 (Bookworm) — `amd64`, `arm64`, or `armhf`
+- **Debian Installer Components**: Select **SSH server** and **standard system utilities** during installation
+- **`sudo` Support**: `sudo` installed and configured for your user account (or direct `root` access) for APT packages, `/opt/*`, `/etc/asterisk/*`, `/var/lib/mmdvm/*`, `/etc/caddy/Caddyfile`, and `systemd` management
+- **Utilities**: `curl` (used to download `install.sh`; all other packages including Node.js 20+ and Python 3 are installed automatically)
 - **Raspberry Pi 4 / Pi 5 Hardware Guide**: See [RASPBERRY_PI_REQUIREMENTS.md](./RASPBERRY_PI_REQUIREMENTS.md) for recommended CPU, RAM, swap, storage, and 64-bit OS setup.
 
 ---
 
 ## Installing DVSwitch Console on Debian 13
 
-### 0. Install `sudo` and Add a User (Fresh Debian 13 Install)
+Use the automated `install.sh` script to install **AllStarLink 3 (`asl3`)**, **`asl3-update-nodelist`**, the **DVSwitch Server suite**, and the **DVSwitch Console** in one pass.
 
-If you set a `root` password during Debian 13 installation, `sudo` is not installed by default. Switch to `root` and install it:
-
-```bash
-su -
-apt-get update
-apt-get install -y sudo
-```
-
-Add an existing user to the `sudo` group (replace `<username>` with your Linux username):
+Download and run `install.sh`:
 
 ```bash
-usermod -aG sudo <username>
+curl -fsSL https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/install.sh -o install.sh
+sudo bash install.sh
 ```
 
-*(If you need to create a new user first, run `adduser <username>` and then `usermod -aG sudo <username>`.)*
+The installer automatically:
+- Installs prerequisites and **Node.js 20+**
+- Configures `armhf` / `qemu-user-static` compatibility for `md380-emu` on 64-bit (`amd64` / `arm64`) hosts
+- Adds the official **AllStarLink 3** and **DVSwitch** APT repositories (with GPG keyring verification)
+- Installs and enables **AllStarLink 3 (`asl3`)** and **`asl3-update-nodelist`**
+- Installs the **DVSwitch Server suite** (`mmdvm-bridge`, `analog-bridge`, `md380-emu`, `ysfgateway`, `p25gateway`, `nxdngateway`)
+- Clones/updates and builds **DVSwitch Console** in `/opt/dvswitch-webgui`, installs and starts `dvswitch-webgui.service` on port `8081`, and opens required UFW ports if UFW is active
 
-Exit the root shell and **log out and back in** (or reconnect via SSH) so the new `sudo` group membership takes effect:
+### Optional Installer Flags
+
+Run `bash install.sh --help` to view all options, or pass flags as needed:
 
 ```bash
-exit
+# Example: custom console port and include optional Analog_Reflector
+sudo bash install.sh --port 8081 --with-analog-reflector
+
+# Example: install only the DVSwitch Console on a host that already has ASL3 & DVSwitch
+sudo bash install.sh --skip-asl3 --skip-dvswitch
 ```
 
-Verify `sudo` works:
+Available flags: `--repo <url>`, `--branch <name>`, `--dir <path>`, `--port <port>`, `--with-analog-reflector`, `--skip-asl3`, `--skip-dvswitch`, `--skip-console`, and `--skip-ufw`.
 
-```bash
-sudo whoami
-```
-
-### 1. Install Prerequisites & Node.js
-
-```bash
-sudo apt-get update
-sudo apt-get install -y git curl ca-certificates gnupg python3 nodejs
-command -v npm >/dev/null 2>&1 || sudo apt-get install -y npm
-```
-
-> **Note:** If your system uses the NodeSource repository, the `nodejs` package already bundles `npm` and conflicts with Debian's separate `npm` package. Installing `nodejs` first avoids that conflict.
-
-Verify Node.js (v20+) and npm are available:
-
-```bash
-node -v && npm -v
-```
-
-### 2. Clone the Repository into `/opt/dvswitch-webgui`
-
-```bash
-sudo mkdir -p /opt/dvswitch-webgui
-sudo git clone https://github.com/shawpbx/DVSwitch-Console.git /opt/dvswitch-webgui
-cd /opt/dvswitch-webgui
-```
-
-### 3. Install Dependencies & Build the Frontend
-
-```bash
-sudo npm install
-sudo npm run build
-```
-
-### 4. Create the Systemd Service (Port 8081)
-
-Create `/etc/systemd/system/dvswitch-webgui.service`:
-
-```bash
-sudo tee /etc/systemd/system/dvswitch-webgui.service > /dev/null << 'EOF'
-[Unit]
-Description=DVSwitch Debian 13 WebGUI Console
-After=network-online.target mmdvm_bridge.service asterisk.service
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=/opt/dvswitch-webgui
-Environment=NODE_ENV=production
-Environment=PORT=8081
-Environment=DVSWITCH_LIVE_MODE=true
-ExecStart=/opt/dvswitch-webgui/node_modules/.bin/tsx /opt/dvswitch-webgui/server.ts
-Restart=on-failure
-RestartSec=3
-User=root
-
-[Install]
-WantedBy=multi-user.target
-EOF
-```
-
-Enable and start the service:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now dvswitch-webgui.service
-sudo systemctl status dvswitch-webgui.service
-```
-
-### 5. Allow Web Access in UFW (If Firewall Is Active)
-
-For initial access on port `8081`:
-
-```bash
-sudo ufw allow 8081/tcp comment "DVSwitch WebGUI Console"
-```
-
-If you plan to enable **1.a SSL (Port 443 — No Port in URL)** via Caddy with an FQDN (Let's Encrypt) or IP address:
-
-```bash
-sudo ufw allow 80/tcp comment "Caddy HTTP Redirect / ACME"
-sudo ufw allow 443/tcp comment "Caddy HTTPS Console & Public Dashboard"
-```
-
-### 6. First-Run Setup in the WebGUI
-
-Navigate to:
-
-```text
-http://<YOUR_DEBIAN13_IP>:8081
-```
-
-1. **Create Admin Account**: On first visit (unless `DVSWITCH_ADMIN_PASSWORD` is configured in `.env` or systemd), create your console administrator username and password.
-2. **Station ID Setup**: Complete your station Callsign, DMR ID, NXDN ID, YSF Suffix, and Grid Square (use the built-in callsign and Zip Code lookup buttons to auto-fill). Once saved, the console opens immediately—no forced package reinstall.
-3. **Pick Active Modules (Optional)**: Open **Advanced Settings → Modules & Portal** to enable or disable Modules 1–6 (ideal if AllStarLink 3 or DVSwitch is already installed on your host).
-4. **Enable Port-443 HTTPS Without a Port (Optional)**: Under **Advanced Settings → Modules & Portal → 1.a SSL (Port 443 · No Port)**, choose **FQDN (Automatic Let's Encrypt)** or **IP Address (Local / Internal HTTPS)** and click **Install & Apply Caddy SSL (Port 443)**.
-5. **Configure Public Live Dashboard & Page Info (Optional)**: Open the **Public Dashboard** sidebar tab to enable a read-only public status page, set an optional dedicated subdomain (e.g. `dash.ke6upi.com`, automatically added to Caddy port-443 HTTPS), customize the notice banner and live telemetry panels, and add editable **Page Info** sections, repeaters, weekly nets, and links.
+Once the script completes, open `http://<YOUR_SERVER_IP>:8081` in your browser to create your Console Admin account and complete initial Station Identity setup.
 
 ---
 
