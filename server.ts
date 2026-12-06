@@ -3210,10 +3210,32 @@ async function runDvswitchAudioGainForBridge(bridge: BridgeConfig): Promise<bool
   const usrpGainScalar = dbToAnalogGain(bridge.txAudioGain);
   const tlvGainScalar = dbToAnalogGain(bridge.rxAudioGain);
 
-  const commands: string[][] = [
-    usrpAudio === 'AUDIO_USE_GAIN' ? ['usrpAudio', usrpAudio, usrpGainScalar] : ['usrpAudio', usrpAudio],
-    tlvAudio === 'AUDIO_USE_GAIN' ? ['tlvAudio', tlvAudio, tlvGainScalar] : ['tlvAudio', tlvAudio],
-  ];
+  // Verify dvswitch.sh explicitly supports usrpGain / tlvGain commands; older builds silently ignore extra args
+  // on usrpAudio/tlvAudio, leaving the running Analog_Bridge stuck on its old gain unless restarted.
+  let scriptSupportsExplicitGain = false;
+  try {
+    const scriptBody = fs.readFileSync(dvswitchBin, 'utf8');
+    scriptSupportsExplicitGain = /\busrpGain\b/.test(scriptBody) && /\btlvGain\b/.test(scriptBody);
+  } catch {
+    scriptSupportsExplicitGain = false;
+  }
+  if (!scriptSupportsExplicitGain && (usrpAudio === 'AUDIO_USE_GAIN' || tlvAudio === 'AUDIO_USE_GAIN')) {
+    appendLog(
+      unit,
+      'INFO',
+      `${path.basename(dvswitchBin)} does not expose explicit usrpGain/tlvGain commands — restarting ${unit} so Analog_Bridge loads usrpGain=${usrpGainScalar}, tlvGain=${tlvGainScalar} from disk`
+    );
+    return false;
+  }
+
+  const commands: string[][] = [['usrpAudio', usrpAudio]];
+  if (usrpAudio === 'AUDIO_USE_GAIN') {
+    commands.push(['usrpGain', usrpGainScalar]);
+  }
+  commands.push(['tlvAudio', tlvAudio]);
+  if (tlvAudio === 'AUDIO_USE_GAIN') {
+    commands.push(['tlvGain', tlvGainScalar]);
+  }
 
   for (const args of commands) {
     try {
@@ -14045,8 +14067,8 @@ async function startServer() {
         patch.stfuTalkerAlias !== undefined
           ? patch.stfuTalkerAlias.replace(/[\r\n]/g, '').trim().slice(0, 27) || undefined
           : existing.stfuTalkerAlias,
-      txAudioGain: Math.max(-12, Math.min(12, Number(patch.txAudioGain ?? existing.txAudioGain))),
-      rxAudioGain: Math.max(-12, Math.min(12, Number(patch.rxAudioGain ?? existing.rxAudioGain))),
+      txAudioGain: Math.max(-18, Math.min(14, Number(patch.txAudioGain ?? existing.txAudioGain))),
+      rxAudioGain: Math.max(-18, Math.min(14, Number(patch.rxAudioGain ?? existing.rxAudioGain))),
       ...((patch.mode ?? existing.mode) === 'DMR' || (patch.mode ?? existing.mode) === 'STFU'
         ? { timeslot: 2 as const, colorCode: 1 }
         : {}),
@@ -14280,6 +14302,8 @@ async function startServer() {
         const appliedLive = await runDvswitchAudioGainForBridge(updated);
         if (!appliedLive) {
           try {
+            await execFileAsync('systemctl', ['reset-failed', abUnit]).catch(() => {});
+            await execFileAsync('systemctl', ['enable', abUnit]).catch(() => {});
             await execFileAsync('systemctl', ['restart', abUnit]);
             appendLog(
               abUnit,
@@ -14704,6 +14728,9 @@ async function startServer() {
     pacerTimer: NodeJS.Timeout | null;
     watchdogTimer: NodeJS.Timeout | null;
     hostProc: ReturnType<typeof spawn> | null;
+    receivedBytes: number;
+    receivedFrames: number;
+    peakSample: number;
   }
 
   const activeUsrpTxSessions = new Map<string, ActiveUsrpTxSession>();
@@ -14787,10 +14814,14 @@ async function startServer() {
 
     const bridge = state.bridges.find((b) => b.id === bridgeId);
     if (wasKeyed && bridge) {
+      const peakDb =
+        sess.peakSample > 0
+          ? `${(20 * Math.log10(sess.peakSample / 32768)).toFixed(1)} dBFS`
+          : 'silent (no PCM audio received)';
       appendLog(
         getAnalogBridgeUnitName(bridge),
-        'INFO',
-        `Audio Monitor PTT released (${sess.source === 'qx18b' ? 'QX18B F2' : 'Workstation Mic Spacebar'})${reason ? ` · ${reason}` : ''}`
+        sess.receivedBytes === 0 || sess.peakSample === 0 ? 'WARN' : 'INFO',
+        `Audio Monitor PTT released (${sess.source === 'qx18b' ? 'QX18B F2' : 'Workstation Mic Spacebar'}) · ${sess.receivedFrames} frames (${sess.receivedBytes} B, peak ${peakDb})${reason ? ` · ${reason}` : ''}`
       );
     }
   };
@@ -14832,6 +14863,9 @@ async function startServer() {
       pacerTimer: null,
       watchdogTimer: null,
       hostProc: null,
+      receivedBytes: 0,
+      receivedFrames: 0,
+      peakSample: 0,
     };
 
     sess.pacerTimer = setInterval(() => {
@@ -14870,11 +14904,18 @@ async function startServer() {
 
   const enqueuePcmToUsrpTxSession = (sess: ActiveUsrpTxSession, pcm: Buffer) => {
     if (!pcm || pcm.length === 0) return;
+    sess.receivedBytes += pcm.length;
+    const samplePairs = Math.floor(pcm.length / 2);
+    for (let i = 0; i < samplePairs; i++) {
+      const absVal = Math.abs(pcm.readInt16LE(i * 2));
+      if (absVal > sess.peakSample) sess.peakSample = absVal;
+    }
     const combined = sess.remainder.length > 0 ? Buffer.concat([sess.remainder, pcm]) : pcm;
     let offset = 0;
     while (offset + USRP_FRAME_PCM_BYTES <= combined.length) {
       const frame = Buffer.from(combined.subarray(offset, offset + USRP_FRAME_PCM_BYTES));
       sess.queue.push(frame);
+      sess.receivedFrames += 1;
       if (sess.queue.length > MAX_USRP_TX_QUEUE_FRAMES) {
         sess.queue.shift();
       }
@@ -14893,7 +14934,7 @@ async function startServer() {
 
   app.post(
     '/api/bridges/:id/usrp-tx',
-    express.raw({ type: ['application/octet-stream', 'audio/pcm'], limit: '64kb' }),
+    express.raw({ type: () => true, limit: '256kb' }),
     (req, res) => {
       const bridge = state.bridges.find((b) => b.id === req.params.id);
       if (!bridge) {
@@ -14923,7 +14964,11 @@ async function startServer() {
       }
 
       const sess = getOrCreateUsrpTxSession(bridge, sourceHeader);
-      const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const rawBuf = Buffer.isBuffer(req.body)
+        ? req.body
+        : req.body instanceof Uint8Array
+        ? Buffer.from(req.body)
+        : Buffer.alloc(0);
       if (rawBuf.length > 0) {
         enqueuePcmToUsrpTxSession(sess, rawBuf);
       }
@@ -14932,6 +14977,8 @@ async function startServer() {
         ok: true,
         keyed: true,
         queuedFrames: sess.queue.length,
+        receivedBytes: sess.receivedBytes,
+        peakSample: sess.peakSample,
         mode: hostEnv.mode,
       });
     }
@@ -15278,7 +15325,7 @@ async function startServer() {
   // Live USRP PTT transmit for Analog_Reflector (Browser Mic via Spacebar or USB QX18B via F2)
   app.post(
     '/api/analog-reflector/usrp-tx',
-    express.raw({ type: ['application/octet-stream', 'audio/pcm'], limit: '64kb' }),
+    express.raw({ type: () => true, limit: '256kb' }),
     (req, res) => {
       const { targetBridge } = resolveAnalogReflectorAudioTarget();
       if (!Number.isInteger(targetBridge.usrpRxPort) || targetBridge.usrpRxPort <= 0 || targetBridge.usrpRxPort > 65535) {
@@ -15299,7 +15346,11 @@ async function startServer() {
       }
 
       const sess = getOrCreateUsrpTxSession(targetBridge, sourceHeader);
-      const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const rawBuf = Buffer.isBuffer(req.body)
+        ? req.body
+        : req.body instanceof Uint8Array
+        ? Buffer.from(req.body)
+        : Buffer.alloc(0);
       if (rawBuf.length > 0) {
         enqueuePcmToUsrpTxSession(sess, rawBuf);
       }
@@ -15308,6 +15359,8 @@ async function startServer() {
         ok: true,
         keyed: true,
         queuedFrames: sess.queue.length,
+        receivedBytes: sess.receivedBytes,
+        peakSample: sess.peakSample,
         mode: hostEnv.mode,
       });
     }

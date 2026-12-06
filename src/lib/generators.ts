@@ -569,7 +569,7 @@ txPort = ${bridge.usrpTxPort}
 rxPort = ${bridge.usrpRxPort}
 usrpAudio = ${usrpAudio}
 usrpGain = ${usrpAudioGain}
-usrpAGC = ${usrpAgc}
+${usrpAudio === 'AUDIO_USE_AGC' ? `usrpAGC = ${usrpAgc}` : `; usrpAGC = ${usrpAgc}`}
 tlvAudio = ${tlvAudio}
 tlvGain = ${ambeAudioGain}
 

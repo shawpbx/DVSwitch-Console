@@ -4289,8 +4289,8 @@ export function AnalogBridgeView({
                 </div>
                 <input
                   type="range"
-                  min={-12}
-                  max={12}
+                  min={-18}
+                  max={14}
                   step={0.5}
                   value={effectiveDraft.txAudioGain}
                   onChange={(e) =>
@@ -4319,8 +4319,8 @@ export function AnalogBridgeView({
                 </div>
                 <input
                   type="range"
-                  min={-12}
-                  max={12}
+                  min={-18}
+                  max={14}
                   step={0.5}
                   value={effectiveDraft.rxAudioGain}
                   onChange={(e) =>

@@ -39,6 +39,12 @@ import {
   isQx18bManagedNode,
 } from '../lib/generators';
 import { authFetch } from '../lib/auth';
+import {
+  createBoostedPlaybackChain,
+  createGestureAudioContext,
+  startBrowserMicCapture,
+  type BrowserMicCaptureHandle,
+} from '../lib/browserMicCapture';
 import { AudioScopeCanvas } from './AudioScopeCanvas';
 
 interface HostEntry {
@@ -749,7 +755,7 @@ export function AnalogReflectorMonitorView({
   // Live RX Monitor Audio (8 kHz Int16LE PCM from /api/analog-reflector/audio-stream)
   // --------------------------------------------------------------------------
   const [monitorAudioOn, setMonitorAudioOn] = useState(false);
-  const [monitorVolume, setMonitorVolume] = useState(1.0);
+  const [monitorVolume, setMonitorVolume] = useState(2.0);
   const [monitorStatus, setMonitorStatus] = useState<
     'off' | 'connecting' | 'listening' | 'receiving' | 'error'
   >('off');
@@ -779,11 +785,9 @@ export function AnalogReflectorMonitorView({
 
     if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
       const ctx = new AudioCtx();
-      const gain = ctx.createGain();
-      gain.gain.value = monitorVolume;
-      gain.connect(ctx.destination);
+      const { gainNode } = createBoostedPlaybackChain(ctx, monitorVolume);
       audioCtxRef.current = ctx;
-      gainNodeRef.current = gain;
+      gainNodeRef.current = gainNode;
       nextPlayTimeRef.current = ctx.currentTime + 0.06;
     }
     if (audioCtxRef.current.state === 'suspended') {
@@ -828,7 +832,7 @@ export function AnalogReflectorMonitorView({
   const [audioInputs, setAudioInputs] = useState<MediaDeviceInfo[]>([]);
   const [workstationMicId, setWorkstationMicId] = useState<string>('');
   const [qx18bMicId, setQx18bMicId] = useState<string>('');
-  const [txMicGain, setTxMicGain] = useState<number>(1.0);
+  const [txMicGain, setTxMicGain] = useState<number>(2.0);
   const [pttActive, setPttActive] = useState(false);
   const [pttActiveSource, setPttActiveSource] = useState<'mic' | 'qx18b' | null>(null);
   const [pttElapsedSec, setPttElapsedSec] = useState(0);
@@ -850,9 +854,8 @@ export function AnalogReflectorMonitorView({
   const pttModeKindRef = useRef<'browser' | 'host-alsa'>('browser');
   const txMicGainRef = useRef(txMicGain);
   const txAudioCtxRef = useRef<AudioContext | null>(null);
-  const txStreamRef = useRef<MediaStream | null>(null);
-  const txProcessorRef = useRef<ScriptProcessorNode | null>(null);
-  const txSourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const txCaptureHandleRef = useRef<BrowserMicCaptureHandle | null>(null);
+  const txSilenceWarnTimerRef = useRef<number | null>(null);
   const txPcmChunksRef = useRef<Int16Array[]>([]);
   const txPcmSamplesRef = useRef(0);
   const txFlushTimerRef = useRef<number | null>(null);
@@ -896,26 +899,17 @@ export function AnalogReflectorMonitorView({
       window.clearInterval(txFlushTimerRef.current);
       txFlushTimerRef.current = null;
     }
-    if (txProcessorRef.current) {
+    if (txSilenceWarnTimerRef.current !== null) {
+      window.clearTimeout(txSilenceWarnTimerRef.current);
+      txSilenceWarnTimerRef.current = null;
+    }
+    if (txCaptureHandleRef.current) {
       try {
-        txProcessorRef.current.disconnect();
+        txCaptureHandleRef.current.stop();
       } catch {
         // Ignore
       }
-      txProcessorRef.current.onaudioprocess = null;
-      txProcessorRef.current = null;
-    }
-    if (txSourceNodeRef.current) {
-      try {
-        txSourceNodeRef.current.disconnect();
-      } catch {
-        // Ignore
-      }
-      txSourceNodeRef.current = null;
-    }
-    if (txStreamRef.current) {
-      txStreamRef.current.getTracks().forEach((t) => t.stop());
-      txStreamRef.current = null;
+      txCaptureHandleRef.current = null;
     }
     if (txAudioCtxRef.current) {
       txAudioCtxRef.current.close().catch(() => {});
@@ -1018,73 +1012,55 @@ export function AnalogReflectorMonitorView({
         setPttElapsedSec((Date.now() - startedAt) / 1000);
       }, 100);
 
+      // Create & resume AudioContext SYNCHRONOUSLY inside the user gesture BEFORE awaiting getUserMedia
+      let ctx: AudioContext;
+      try {
+        ctx = createGestureAudioContext();
+        txAudioCtxRef.current = ctx;
+      } catch (err) {
+        setPttError(`Unable to initialize microphone AudioContext: ${(err as Error).message}`);
+        void stopPtt();
+        return;
+      }
+
       try {
         const pickedDeviceId = source === 'qx18b' ? qx18bMicId : workstationMicId;
-        const audioConstraints: MediaTrackConstraints = {
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          ...(pickedDeviceId ? { deviceId: { exact: pickedDeviceId } } : {}),
-        };
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
-        if (!pttActiveRef.current) {
-          stream.getTracks().forEach((t) => t.stop());
+        const captureHandle = await startBrowserMicCapture({
+          ctx,
+          deviceId: pickedDeviceId || undefined,
+          getGain: () => txMicGainRef.current,
+          isActive: () => pttActiveRef.current,
+          onMicListRefresh: () => void refreshBrowserMicrophones(false),
+          onPcmFrame: (pcm16, rms) => {
+            setTxInputLevel(Math.min(100, Math.round(rms * 240)));
+            if (rms > 0.001) {
+              setPttError((prev) =>
+                prev && prev.startsWith('No microphone signal') ? null : prev
+              );
+            }
+            pushLocalScope('tx', pcm16, rms, 1 / 32768);
+            txPcmChunksRef.current.push(pcm16);
+            txPcmSamplesRef.current += pcm16.length;
+          },
+        });
+        if (!captureHandle || !pttActiveRef.current) {
+          captureHandle?.stop();
           return;
         }
-        txStreamRef.current = stream;
-        void refreshBrowserMicrophones(false);
+        txCaptureHandleRef.current = captureHandle;
 
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        const ctx = new AudioCtx();
-        txAudioCtxRef.current = ctx;
-        if (ctx.state === 'suspended') {
-          await ctx.resume().catch(() => {});
-        }
-
-        const srcNode = ctx.createMediaStreamSource(stream);
-        txSourceNodeRef.current = srcNode;
-        const processor = ctx.createScriptProcessor(1024, 1, 1);
-        txProcessorRef.current = processor;
-
-        const targetRate = 8000;
-        const ratio = ctx.sampleRate / targetRate;
-
-        processor.onaudioprocess = (ev) => {
-          if (!pttActiveRef.current) return;
-          const input = ev.inputBuffer.getChannelData(0);
-          const outLen = Math.max(1, Math.floor(input.length / ratio));
-          const pcm16 = new Int16Array(outLen);
-          const gain = txMicGainRef.current;
-          let sumSq = 0;
-
-          for (let i = 0; i < outLen; i++) {
-            const start = Math.floor(i * ratio);
-            const end = Math.min(input.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
-            let acc = 0;
-            for (let j = start; j < end; j++) {
-              acc += input[j];
-            }
-            const avg = (acc / (end - start)) * gain;
-            const clamped = Math.max(-1, Math.min(1, avg));
-            sumSq += clamped * clamped;
-            pcm16[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+        txSilenceWarnTimerRef.current = window.setTimeout(() => {
+          txSilenceWarnTimerRef.current = null;
+          if (!pttActiveRef.current || !txCaptureHandleRef.current) return;
+          const stats = txCaptureHandleRef.current.getStats();
+          if (stats.samples === 0 || stats.maxRms < 0.0004) {
+            setPttError(
+              stats.samples === 0
+                ? 'No microphone signal captured — check browser microphone permissions and reload the page.'
+                : 'No microphone signal detected (0% input) — check that the selected PC mic is not muted in OS sound settings and raise Mic Gain.'
+            );
           }
-
-          const rms = Math.sqrt(sumSq / outLen);
-          setTxInputLevel(Math.min(100, Math.round(rms * 240)));
-          pushLocalScope('tx', pcm16, rms, 1 / 32768);
-          txPcmChunksRef.current.push(pcm16);
-          txPcmSamplesRef.current += outLen;
-        };
-
-        const silentSink = ctx.createGain();
-        silentSink.gain.value = 0;
-        srcNode.connect(processor);
-        processor.connect(silentSink);
-        silentSink.connect(ctx.destination);
+        }, 750);
 
         void authFetch('/api/analog-reflector/usrp-tx', {
           method: 'POST',
@@ -1543,14 +1519,14 @@ export function AnalogReflectorMonitorView({
               <input
                 type="range"
                 min={0}
-                max={1.5}
-                step={0.05}
+                max={4.0}
+                step={0.1}
                 value={monitorVolume}
                 onChange={(e) => setMonitorVolume(Number(e.target.value))}
                 aria-label="Monitor Audio Volume"
                 className="console-slider w-20"
               />
-              <span className="font-mono text-[11px] text-[#CBD5E1] tabular-nums w-9 text-right">
+              <span className="font-mono text-[11px] text-[#CBD5E1] tabular-nums w-10 text-right">
                 {Math.round(monitorVolume * 100)}%
               </span>
             </div>
@@ -1790,8 +1766,8 @@ export function AnalogReflectorMonitorView({
             <input
               type="range"
               min={0.2}
-              max={3.0}
-              step={0.05}
+              max={6.0}
+              step={0.1}
               value={txMicGain}
               onChange={(e) => setTxMicGain(Number(e.target.value))}
               aria-label="PTT Microphone Gain"
@@ -2619,8 +2595,8 @@ export function AnalogReflectorMonitorView({
                   </div>
                   <input
                     type="range"
-                    min={-12}
-                    max={12}
+                    min={-18}
+                    max={14}
                     step={0.5}
                     value={localTxGain}
                     onChange={(e) => setLocalTxGain(Number(e.target.value))}
@@ -2652,8 +2628,8 @@ export function AnalogReflectorMonitorView({
                   </div>
                   <input
                     type="range"
-                    min={-12}
-                    max={12}
+                    min={-18}
+                    max={14}
                     step={0.5}
                     value={localRxGain}
                     onChange={(e) => setLocalRxGain(Number(e.target.value))}
