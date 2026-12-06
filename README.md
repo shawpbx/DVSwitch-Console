@@ -15,7 +15,7 @@ Enable only the modules you need under **Advanced Settings → Modules & Portal*
 
 | Module | Capabilities |
 | --- | --- |
-| **1. WebUI** | **1.a SSL (Port 443 · No Port)** via Caddy (FQDN Let's Encrypt or LAN IP HTTPS) · **1.b Public Live Dashboard & Editable Page Info** (supports dedicated dashboard subdomain such as `dash.ke6upi.com`, Personal or Ham Radio Club pages, custom info blocks, repeater directory, net schedule, and Operator Sign In) |
+| **1. WebUI** | **1.a SSL (Port 443 · No Port)** via Caddy (FQDN Let's Encrypt or LAN IP HTTPS) · **1.b Public Live Dashboard & Editable Page Info** (supports dedicated dashboard subdomain such as `<your-domain-or-IP-address>`, Personal or Ham Radio Club pages, custom info blocks, repeater directory, net schedule, and Operator Sign In) |
 | **2. ASL3 Configuration** | Multi-node AllStarLink 3 (`rpt.conf` / `rpt.d`), Graphical SimpleUSB Tune, EchoLink, Remote/LAN `[nodes]`, SA818 Radio Programmer, optional QX-18B USB Speaker-Mic (Python USRP), and live **ASL Connections** |
 | **3. DVSwitch Configuration** | **3.a Build `Analog_Bridge`s** (multi-instance `Analog_Bridge`, `MMDVM_Bridge`, gateways, Local ASL3 or Remote AllStarLink USRP, live Audio Monitor & Last Heard) · **3.b Configure Reflectors** (`YSFReflector`, `P25Reflector`, `NXDNReflector` from `nostar/DVReflectors` + live Reflectors Dashboard) |
 | **4. Piper & Kokoro-82M TTS** | Generate AllStarLink 3 voice announcements locally with **Piper TTS** or **Kokoro-82M** neural voices, manage schedules, and broadcast on demand |
@@ -36,9 +36,23 @@ Enable only the modules you need under **Advanced Settings → Modules & Portal*
 
 ## Installing DVSwitch Console on Debian 13
 
-Use the automated `install.sh` script to install **AllStarLink 3 (`asl3`)**, **`asl3-update-nodelist`**, the **DVSwitch Server suite**, and the **DVSwitch Console** in one pass.
+### Optional Installer Flags
 
-Download and run `install.sh`:
+Before running `install.sh`, review any optional flags you may want to pass (or run `bash install.sh --help` to view all options):
+
+```bash
+# Example: custom console port and include optional Analog_Reflector
+sudo bash install.sh --port 8081 --with-analog-reflector
+
+# Example: install only the DVSwitch Console on a host that already has ASL3 & DVSwitch
+sudo bash install.sh --skip-asl3 --skip-dvswitch
+```
+
+Available flags: `--repo <url>`, `--branch <name>`, `--dir <path>`, `--port <port>`, `--with-analog-reflector`, `--skip-asl3`, `--skip-dvswitch`, `--skip-console`, and `--skip-ufw`.
+
+### Download & Run `install.sh`
+
+Use the automated `install.sh` script to install **AllStarLink 3 (`asl3`)**, **`asl3-update-nodelist`**, the **DVSwitch Server suite**, and the **DVSwitch Console** in one pass:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/install.sh -o install.sh
@@ -53,21 +67,7 @@ The installer automatically:
 - Installs the **DVSwitch Server suite** (`mmdvm-bridge`, `analog-bridge`, `md380-emu`, `ysfgateway`, `p25gateway`, `nxdngateway`)
 - Clones/updates and builds **DVSwitch Console** in `/opt/dvswitch-webgui`, installs and starts `dvswitch-webgui.service` on port `8081`, and opens required UFW ports if UFW is active
 
-### Optional Installer Flags
-
-Run `bash install.sh --help` to view all options, or pass flags as needed:
-
-```bash
-# Example: custom console port and include optional Analog_Reflector
-sudo bash install.sh --port 8081 --with-analog-reflector
-
-# Example: install only the DVSwitch Console on a host that already has ASL3 & DVSwitch
-sudo bash install.sh --skip-asl3 --skip-dvswitch
-```
-
-Available flags: `--repo <url>`, `--branch <name>`, `--dir <path>`, `--port <port>`, `--with-analog-reflector`, `--skip-asl3`, `--skip-dvswitch`, `--skip-console`, and `--skip-ufw`.
-
-Once the script completes, open `http://<YOUR_SERVER_IP>:8081` in your browser to create your Console Admin account and complete initial Station Identity setup.
+Once the script completes, open `http://<your-domain-or-IP-address>:8081` in your browser to create your Console Admin account and complete initial Station Identity setup.
 
 ---
 
@@ -95,7 +95,7 @@ Open **Advanced Settings → Systems Installer** to install, update, or remove p
 The built-in **Public Dashboard** is unauthenticated and strictly read-only—it never exposes passwords, tokens, admin controls, or private IP addresses.
 
 - Configure everything in the **Public Dashboard** sidebar tab:
-  - **Public Dashboard Domain (FQDN)** (for example, `dash.ke6upi.com`): Visitors arriving on that hostname automatically land on the live dashboard, and **1.a SSL** automatically generates a Port-443 Let's Encrypt HTTPS site block for it in `/etc/caddy/Caddyfile`.
+  - **Public Dashboard Domain (FQDN)** (for example, `<your-domain-or-IP-address>`): Visitors arriving on that hostname automatically land on the live dashboard, and **1.a SSL** automatically generates a Port-443 Let's Encrypt HTTPS site block for it in `/etc/caddy/Caddyfile`.
   - **Default Public View**: Choose whether root visitors see the **Live Dashboard** or **Station Info** first.
   - **Live Telemetry Panels**: Toggle Digital Voice Bridges (TX/RX status & audio levels), AllStarLink 3 Connected Nodes, Hosted Reflectors, and Last Heard Activity, plus the auto-refresh interval (`3s`–`15s`).
   - **Editable Page Info**: Edit the notice/announcement banner, About copy, unlimited custom **Page Info Sections** (DTMF commands, linking guides, talkgroup lists, rules), Repeater Directory, Net Schedule, and external links.
