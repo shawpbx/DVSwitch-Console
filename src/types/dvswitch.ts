@@ -1704,3 +1704,53 @@ export interface PublicDashboardResponse {
   reflectors: PublicDashboardReflector[];
 }
 
+export type UfwProto = 'tcp' | 'udp';
+
+export interface UfwExpectedRule {
+  id: string;
+  portSpec: string;
+  proto: UfwProto;
+  service: string;
+  category: 'system' | 'webui' | 'asl3' | 'dvswitch' | 'reflectors';
+  reason: string;
+  comment: string;
+  status: 'open' | 'missing';
+  matchedRuleNum: number | null;
+  protected?: boolean;
+}
+
+export interface UfwActiveRule {
+  num: number;
+  to: string;
+  action: string;
+  from: string;
+  comment: string;
+  raw: string;
+  isV6: boolean;
+}
+
+export interface UfwStatusResponse {
+  mode: 'live-debian' | 'workbench';
+  checkedAt: string;
+  installed: boolean;
+  active: boolean;
+  defaultIncoming: string;
+  defaultOutgoing: string;
+  sshPorts: number[];
+  expectedRules: UfwExpectedRule[];
+  activeRules: UfwActiveRule[];
+  openCount: number;
+  missingCount: number;
+  rawStatus: string;
+  warning?: string;
+}
+
+export interface UfwActionResult {
+  ok: boolean;
+  message: string;
+  steps: string[];
+  status: UfwStatusResponse;
+  error?: string;
+}
+
+

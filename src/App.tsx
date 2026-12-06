@@ -21,6 +21,7 @@ import {
   RefreshCw,
   Server,
   Settings,
+  Shield,
   Sliders,
   SlidersHorizontal,
   TerminalSquare,
@@ -71,6 +72,7 @@ import { ModulesPortalView } from './components/ModulesPortalView';
 import { AnnouncementsView } from './components/AnnouncementsView';
 import { UsersRolesView } from './components/UsersRolesView';
 import { BackupRestoreView } from './components/BackupRestoreView';
+import { UfwFirewallView } from './components/UfwFirewallView';
 import { SystemHealthBar } from './components/SystemHealthBar';
 import {
   DEFAULT_QX18B_CONFIG,
@@ -104,6 +106,7 @@ type AdvancedSubTab =
   | 'backup-restore'
   | 'analog-reflector'
   | 'services'
+  | 'ufw-firewall'
   | 'config-files'
   | 'installer';
 
@@ -252,6 +255,12 @@ const ADVANCED_SUB_TABS: {
     label: 'Services & Logs',
     breadcrumb: 'Systemd Daemons & Journal',
     icon: Server,
+  },
+  {
+    id: 'ufw-firewall',
+    label: 'UFW Firewall',
+    breadcrumb: 'UFW Firewall Checker & Rule Updater',
+    icon: Shield,
   },
   {
     id: 'config-files',
@@ -2924,6 +2933,10 @@ export default function App() {
                         onRefreshSnapshot={fetchSnapshot}
                         onNotice={showNotice}
                       />
+                    )}
+
+                    {advancedSubTab === 'ufw-firewall' && (
+                      <UfwFirewallView onNotice={showNotice} />
                     )}
 
                     {advancedSubTab === 'config-files' && (

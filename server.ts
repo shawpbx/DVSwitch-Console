@@ -99,6 +99,13 @@ import {
 } from './src/lib/aslImporter.ts';
 import { collectSystemHealth } from './src/lib/systemHealth.ts';
 import {
+  addCustomUfwRule,
+  deleteUfwRule,
+  inspectUfwStatus,
+  syncRecommendedUfwRules,
+  toggleUfwEnabled,
+} from './src/lib/ufwEngine.ts';
+import {
   buildAslScheduleCronLines,
   LIVE_ASL_SCHED_SCRIPT_PATH,
   sanitizeAslScheduleId,
@@ -7369,6 +7376,88 @@ async function startServer() {
       result.ok
         ? `Applied Caddy port-443 SSL (${result.config.mode}: ${result.recommendedUrl}${dashFqdn ? ` + https://${dashFqdn}` : ''})`
         : `Caddy SSL apply failed: ${result.error ?? result.message}`
+    );
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  // --------------------------------------------------------------------------
+  // UFW Firewall Checker & Rule Updater (Admin Only)
+  // --------------------------------------------------------------------------
+  const buildUfwStateInput = () => ({
+    modules: state.modules,
+    sslProxy: state.sslProxy,
+    installer: state.installer,
+    allstar: state.allstar,
+    bridges: state.bridges,
+    reflectors: state.reflectors,
+    analogReflector: state.analogReflector,
+  });
+
+  const canRunLiveUfw = () =>
+    hostEnv.mode === 'live-debian' &&
+    process.env.DVSWITCH_LIVE_MODE === 'true' &&
+    typeof process.getuid === 'function' &&
+    process.getuid() === 0;
+
+  app.get('/api/firewall/ufw/status', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const status = await inspectUfwStatus(buildUfwStateInput(), canRunLiveUfw());
+    res.json(status);
+  });
+
+  app.post('/api/firewall/ufw/sync', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const enableUfw = Boolean(req.body?.enableUfw);
+    const installIfMissing = req.body?.installIfMissing !== false;
+    const result = await syncRecommendedUfwRules(buildUfwStateInput(), canRunLiveUfw(), {
+      enableUfw,
+      installIfMissing,
+    });
+    appendLog(
+      'dvswitch-webgui.service',
+      result.ok ? 'INFO' : 'ERROR',
+      `UFW sync: ${result.message}`
+    );
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/firewall/ufw/rule', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const result = await addCustomUfwRule(buildUfwStateInput(), canRunLiveUfw(), {
+      portSpec: req.body?.portSpec,
+      proto: req.body?.proto,
+      action: req.body?.action,
+      from: req.body?.from,
+      comment: req.body?.comment,
+    });
+    appendLog(
+      'dvswitch-webgui.service',
+      result.ok ? 'INFO' : 'ERROR',
+      `UFW rule add: ${result.message}`
+    );
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.delete('/api/firewall/ufw/rule/:num', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const num = Number(req.params.num);
+    const result = await deleteUfwRule(buildUfwStateInput(), canRunLiveUfw(), num);
+    appendLog(
+      'dvswitch-webgui.service',
+      result.ok ? 'INFO' : 'ERROR',
+      `UFW rule delete: ${result.message}`
+    );
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/firewall/ufw/toggle', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const enabled = Boolean(req.body?.enabled);
+    const result = await toggleUfwEnabled(buildUfwStateInput(), canRunLiveUfw(), enabled);
+    appendLog(
+      'dvswitch-webgui.service',
+      result.ok ? 'INFO' : 'ERROR',
+      `UFW toggle: ${result.message}`
     );
     res.status(result.ok ? 200 : 400).json(result);
   });
