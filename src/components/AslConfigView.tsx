@@ -9,6 +9,7 @@ import {
   EyeOff,
   Loader2,
   Network,
+  Pencil,
   PhoneCall,
   Plus,
   Radio,
@@ -174,6 +175,9 @@ export function AslConfigView({
   const [selectedNodeId, setSelectedNodeId] = useState<string>(
     normalizedInitial.nodes?.[0]?.id ?? 'asl-node-1'
   );
+  const [nodeModalOpen, setNodeModalOpen] = useState(false);
+  const [nodeModalIsNew, setNodeModalIsNew] = useState(false);
+  const nodeModalSnapshotRef = useRef<AllStarConfig | null>(null);
   const [showAslPwd, setShowAslPwd] = useState(false);
   const [showEchoPwd, setShowEchoPwd] = useState(false);
   const [showManagerSecret, setShowManagerSecret] = useState(false);
@@ -228,7 +232,10 @@ export function AslConfigView({
       (n) => classifyAslNodeNumber(n.nodeNumber).kind === 'placeholder'
     );
     if (existingPlaceholder) {
+      nodeModalSnapshotRef.current = JSON.parse(JSON.stringify(draft)) as AllStarConfig;
       setSelectedNodeId(existingPlaceholder.id);
+      setNodeModalIsNew(false);
+      setNodeModalOpen(true);
       setSaveError(null);
       setVerifyFeedback(null);
       return;
@@ -255,6 +262,7 @@ export function AslConfigView({
       statpostUrl: 'http://stats.allstarlink.org/uhandler',
       startupMacro: '',
     };
+    nodeModalSnapshotRef.current = JSON.parse(JSON.stringify(draft)) as AllStarConfig;
     setDraft((prev) => {
       const prevNodes = getAllStarNodes(prev);
       if (prevNodes.some((n) => classifyAslNodeNumber(n.nodeNumber).kind === 'placeholder')) {
@@ -266,6 +274,8 @@ export function AslConfigView({
       });
     });
     setSelectedNodeId(newId);
+    setNodeModalIsNew(true);
+    setNodeModalOpen(true);
     setSaveError(null);
     setVerifyFeedback(null);
   }, [autoAddNodeTrigger, bridges, draft, station.callsign]);
@@ -652,6 +662,51 @@ export function AslConfigView({
     updateSelectedNode({ rxChannel: nextChannel });
   };
 
+  const handleOpenEditNode = (nodeId: string) => {
+    nodeModalSnapshotRef.current = JSON.parse(JSON.stringify(draft)) as AllStarConfig;
+    setSelectedNodeId(nodeId);
+    setNodeModalIsNew(false);
+    setSaveError(null);
+    setVerifyFeedback(null);
+    setNodeModalOpen(true);
+  };
+
+  const handleCancelNodeModal = () => {
+    if (saving) return;
+    if (nodeModalSnapshotRef.current) {
+      const restored = normalizeDraft(nodeModalSnapshotRef.current);
+      setDraft(restored);
+      setSelectedNodeId((curr) =>
+        restored.nodes?.some((n) => n.id === curr) ? curr : restored.nodes?.[0]?.id ?? ''
+      );
+      nodeModalSnapshotRef.current = null;
+    }
+    setSaveError(null);
+    setNodeModalOpen(false);
+    setNodeModalIsNew(false);
+  };
+
+  useEffect(() => {
+    if (!nodeModalOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !saving) {
+        if (nodeModalSnapshotRef.current) {
+          const restored = normalizeDraft(nodeModalSnapshotRef.current);
+          setDraft(restored);
+          setSelectedNodeId((curr) =>
+            restored.nodes?.some((n) => n.id === curr) ? curr : restored.nodes?.[0]?.id ?? ''
+          );
+          nodeModalSnapshotRef.current = null;
+        }
+        setSaveError(null);
+        setNodeModalOpen(false);
+        setNodeModalIsNew(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [nodeModalOpen, saving]);
+
   const handleAddNode = () => {
     const freePorts = suggestNextFreeUsrpPorts(bridges, nodes);
     const newId = `asl-node-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -676,10 +731,13 @@ export function AslConfigView({
       startupMacro: '',
     };
 
+    nodeModalSnapshotRef.current = JSON.parse(JSON.stringify(draft)) as AllStarConfig;
     setSaveError(null);
     setVerifyFeedback(null);
     applyNodesUpdate((curr) => [...curr, newNode]);
     setSelectedNodeId(newId);
+    setNodeModalIsNew(true);
+    setNodeModalOpen(true);
   };
 
   const handleDeleteNode = (nodeId: string) => {
@@ -687,6 +745,11 @@ export function AslConfigView({
     applyNodesUpdate(() => remaining);
     if (selectedNodeId === nodeId) {
       setSelectedNodeId(remaining[0]?.id ?? '');
+      if (nodeModalOpen) {
+        setNodeModalOpen(false);
+        setNodeModalIsNew(false);
+        nodeModalSnapshotRef.current = null;
+      }
     }
   };
 
@@ -716,7 +779,7 @@ export function AslConfigView({
     }));
   };
 
-  const handleSave = async (e?: React.FormEvent) => {
+  const handleSave = async (e?: React.FormEvent): Promise<boolean> => {
     if (e) e.preventDefault();
     setSaveError(null);
     setSaving(true);
@@ -724,12 +787,23 @@ export function AslConfigView({
       const res = await onSaveAllStar(normalizeDraft(draft));
       if (!res.ok) {
         setSaveError(res.error ?? 'Failed to save AllStarLink settings.');
-        return;
+        return false;
       }
       setSavedFeedback(true);
       window.setTimeout(() => setSavedFeedback(false), 2400);
+      return true;
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveNodeModal = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const ok = await handleSave();
+    if (ok) {
+      nodeModalSnapshotRef.current = null;
+      setNodeModalOpen(false);
+      setNodeModalIsNew(false);
     }
   };
 
@@ -1163,7 +1237,7 @@ export function AslConfigView({
                 </tr>
               ) : (
                 nodes.map((node, index) => {
-                  const isSelected = node.id === selectedNode?.id;
+                  const isEditingThis = nodeModalOpen && node.id === selectedNode?.id;
                   const nodeInfo = classifyAslNodeNumber(node.nodeNumber);
                   const cleanNum = node.nodeNumber.replace(/\D/g, '').trim();
                   const canonicalNum = nodeInfo.numeric > 0 ? String(nodeInfo.numeric) : '';
@@ -1173,9 +1247,8 @@ export function AslConfigView({
                   return (
                     <tr
                       key={node.id}
-                      onClick={() => setSelectedNodeId(node.id)}
-                      className={`cursor-pointer transition-colors ${
-                        isSelected ? 'bg-[#17202D]' : 'hover:bg-[#141B25]'
+                      className={`transition-colors ${
+                        isEditingThis ? 'bg-[#17202D]' : 'hover:bg-[#141B25]'
                       }`}
                     >
                       <td
@@ -1220,18 +1293,26 @@ export function AslConfigView({
                           <span className="text-[#94A3B8]">Public · No password set</span>
                         )}
                       </td>
-                      <td
-                        className="px-5 py-2.5 text-right whitespace-nowrap"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteNode(node.id)}
-                          aria-label={`Remove node ${node.nodeNumber}`}
-                          className="rounded border border-[#222B38] bg-[#0B0F14] p-1.5 text-[#94A3B8] hover:border-[#EF4444] hover:text-[#EF4444] cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                      <td className="px-5 py-2.5 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditNode(node.id)}
+                            aria-label={`Edit node ${node.nodeNumber || 'New'}`}
+                            className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#181F29] px-2.5 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+                          >
+                            <Pencil className="h-3.5 w-3.5 text-[#38BDF8]" />
+                            <span>Edit</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteNode(node.id)}
+                            aria-label={`Remove node ${node.nodeNumber}`}
+                            className="rounded border border-[#222B38] bg-[#0B0F14] p-1.5 text-[#94A3B8] hover:border-[#EF4444] hover:text-[#EF4444] cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -1243,60 +1324,62 @@ export function AslConfigView({
       </section>
       )}
 
-      {/* Full-Width Selected Node / Remote-LAN / EchoLink Configuration Form */}
-      <form onSubmit={handleSave} className="space-y-6">
-        {/* Card 1: Selected AllStarLink 3 Node Configuration */}
-        {activeSection === 'nodes' && !selectedNode && (
-          <section className="rounded-md border border-[#222B38] bg-[#11161D] p-8 text-center space-y-3">
-            <Radio className="mx-auto h-7 w-7 text-[#64748B]" />
-            <div className="text-sm font-semibold text-[#EEF2F6]">No AllStarLink 3 Nodes Configured</div>
-            <p className="mx-auto max-w-md text-xs text-[#94A3B8]">
-              Add your first public or private AllStarLink 3 node, or import existing nodes from{' '}
-              <span className="font-mono text-[#CBD5E1]">/etc/asterisk/rpt.conf</span>.
-            </p>
-            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-              <button
-                type="button"
-                onClick={handleAddNode}
-                className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>Add First ASL Node</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleOpenImportScan()}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-3.5 py-2 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] cursor-pointer"
-              >
-                <Download className="h-3.5 w-3.5" />
-                <span>Import Existing ASL3 Nodes</span>
-              </button>
-            </div>
-          </section>
-        )}
-        {activeSection === 'nodes' && selectedNode && (
-        <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E2734] pb-3.5">
-            <div className="flex items-center gap-2">
-              <Radio className="h-4 w-4 text-[#38BDF8]" />
-              <div>
-                <h3 className="text-sm font-semibold text-[#EEF2F6]">
-                  Node {selectedNode.nodeNumber || 'New'} Configuration
-                </h3>
-                <p className="text-xs text-[#94A3B8]">
-                  Written to{' '}
-                  <span className="font-mono text-[#CBD5E1]">
-                    /etc/asterisk/rpt.d/dvswitch-asl-{selectedNode.nodeNumber || '1999'}.conf
-                  </span>{' '}
-                  (removes duplicate <span className="font-mono">[{selectedNode.nodeNumber || '1999'}]</span> from{' '}
-                  <span className="font-mono">/etc/asterisk/rpt.conf</span> on deploy)
-                </p>
+      {/* Node Configuration Pop-Up Modal Dialog */}
+      {nodeModalOpen && selectedNode && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="asl-node-modal-title"
+        >
+          <form
+            onSubmit={(e) => void handleSaveNodeModal(e)}
+            className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-md border border-[#222B38] bg-[#11161D] shadow-2xl"
+          >
+            {/* Modal Header */}
+            <div className="flex items-start justify-between gap-3 border-b border-[#222B38] bg-[#0E131A] px-5 py-3.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Radio className="h-4 w-4 shrink-0 text-[#38BDF8]" />
+                <div className="min-w-0">
+                  <h3 id="asl-node-modal-title" className="text-sm font-semibold text-[#EEF2F6]">
+                    {nodeModalIsNew
+                      ? 'Add AllStarLink 3 Node'
+                      : `Node ${selectedNode.nodeNumber || 'New'} Configuration`}
+                  </h3>
+                  <p className="mt-0.5 text-xs text-[#94A3B8]">
+                    Written to{' '}
+                    <span className="font-mono text-[#CBD5E1]">
+                      /etc/asterisk/rpt.d/dvswitch-asl-{selectedNode.nodeNumber || '1999'}.conf
+                    </span>{' '}
+                    ·{' '}
+                    <span className="font-mono text-[#38BDF8] tabular-nums">
+                      [{selectedNode.nodeNumber || '1999'}] · {rxChannelShortLabel(selectedNode)}
+                    </span>
+                  </p>
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={handleCancelNodeModal}
+                disabled={saving}
+                className="rounded p-1 text-[#94A3B8] hover:text-[#EEF2F6] disabled:opacity-40 cursor-pointer"
+                aria-label="Close node configuration modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
-            <span className="font-mono text-xs text-[#38BDF8] tabular-nums">
-              [{selectedNode.nodeNumber || '1999'}] · {rxChannelShortLabel(selectedNode)}
-            </span>
-          </div>
+
+            {/* Modal Scrollable Body */}
+            <div className="flex-1 overflow-y-auto p-5 space-y-5">
+              {saveError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2.5 rounded-md border border-[#DC2626]/50 bg-[#261114] px-3.5 py-2.5 text-xs text-[#FCA5A5]"
+                >
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#EF4444]" />
+                  <div className="font-mono text-[11px]">{saveError}</div>
+                </div>
+              )}
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div>
@@ -2299,9 +2382,45 @@ export function AslConfigView({
               className="w-full sm:w-72 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-[11px] text-[#CBD5E1] disabled:opacity-40 focus:border-[#38BDF8] focus:outline-none"
             />
           </div>
-        </section>
-        )}
+            </div>
 
+            {/* Modal Footer */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#222B38] bg-[#0E131A] px-5 py-3">
+              <span className="font-mono text-[11px] text-[#94A3B8]">
+                {nodeModalIsNew
+                  ? 'New node — click Save to add to your ASL3 configuration'
+                  : `Editing node [${selectedNode.nodeNumber || 'New'}]`}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleCancelNodeModal}
+                  disabled={saving}
+                  className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3.5 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#334155] disabled:opacity-40 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving || deploying}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
+                >
+                  {saving ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Save className="h-3.5 w-3.5" />
+                  )}
+                  <span>{saving ? 'Saving…' : 'Save'}</span>
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Remote-LAN / EchoLink Configuration Form */}
+      {activeSection !== 'nodes' && (
+      <form onSubmit={handleSave} className="space-y-6">
         {/* Card 1B: Remote / LAN AllStarLink [nodes] (/etc/asterisk/rpt.d/nodes.conf) */}
         {activeSection === 'remote-lan' && (
         <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
@@ -2778,6 +2897,7 @@ export function AslConfigView({
         </section>
         )}
       </form>
+      )}
 
       {activeSection === 'echolink' && (
       <div className="rounded-md border border-[#222B38] bg-[#11161D] p-4 space-y-2">
