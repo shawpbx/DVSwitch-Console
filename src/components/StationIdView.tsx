@@ -324,10 +324,10 @@ export function StationIdView({
           <Radio className="mt-0.5 h-5 w-5 shrink-0 text-[#38BDF8]" />
           <div>
             <h2 className="text-sm font-semibold text-[#EEF2F6]">
-              Step 1 of 2 — Complete Station ID Setup
+              Initial Setup — Configure Station ID
             </h2>
             <p className="mt-1 text-xs text-[#CBD5E1]">
-              Enter your amateur radio callsign below to automatically look up your DMR and NXDN IDs from RadioID.net, search your ZIP/postal code to populate your Maidenhead Grid Square, then save to proceed to the System Installer.
+              Enter your amateur radio callsign below to automatically look up your DMR and NXDN IDs from RadioID.net, search your ZIP/postal code to populate your Maidenhead Grid Square, then save to open the console.
             </p>
           </div>
         </div>
@@ -381,7 +381,7 @@ export function StationIdView({
                 {saving
                   ? 'Saving...'
                   : onboardingMode
-                  ? 'Save Station ID & Continue to System Installer'
+                  ? 'Save Station ID & Open Console'
                   : 'Save Station ID'}
               </span>
             </button>

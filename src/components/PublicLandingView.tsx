@@ -1,0 +1,1167 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Activity,
+  ArrowLeft,
+  CalendarClock,
+  ExternalLink,
+  Globe,
+  Info,
+  Link2,
+  Lock,
+  Mail,
+  MapPin,
+  Radio,
+  RefreshCw,
+  Server,
+  Waves,
+} from 'lucide-react';
+import type {
+  PublicDashboardResponse,
+  PublicLandingResponse,
+} from '../types/dvswitch';
+import heroSummitImg from '../assets/images/ham_repeater_summit_1796523425723.jpg';
+
+interface PublicLandingViewProps {
+  data: PublicLandingResponse;
+  isPreviewMode?: boolean;
+  onOpenLogin: () => void;
+  onReturnToConsole?: () => void;
+}
+
+type PublicViewTab = 'dashboard' | 'info';
+
+function formatDuration(sec: number | undefined): string {
+  if (!sec || !Number.isFinite(sec) || sec <= 0) return '0s';
+  const rounded = Math.round(sec);
+  if (rounded < 60) return `${rounded}s`;
+  const m = Math.floor(rounded / 60);
+  const s = rounded % 60;
+  return `${m}m ${String(s).padStart(2, '0')}s`;
+}
+
+function formatShortTime(iso: string): string {
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  } catch {
+    return iso;
+  }
+}
+
+function dbToPercent(db: number): number {
+  const clamped = Math.max(-60, Math.min(0, Number.isFinite(db) ? db : -60));
+  return Math.round(((clamped + 60) / 60) * 100);
+}
+
+export function PublicLandingView({
+  data,
+  isPreviewMode = false,
+  onOpenLogin,
+  onReturnToConsole,
+}: PublicLandingViewProps) {
+  const { landing, needsSetup, liveSummary } = data;
+  const [heroImgFailed, setHeroImgFailed] = useState(false);
+
+  const resolveInitialView = (): PublicViewTab => {
+    if (!landing.dashboardEnabled) return 'info';
+    if (typeof window !== 'undefined') {
+      const host = window.location.hostname.toLowerCase();
+      const pathname = window.location.pathname.toLowerCase();
+      if (
+        (landing.dashboardDomain && host === landing.dashboardDomain.toLowerCase()) ||
+        pathname.startsWith('/dashboard') ||
+        pathname.startsWith('/dash')
+      ) {
+        return 'dashboard';
+      }
+    }
+    return landing.defaultPublicView === 'info' ? 'info' : 'dashboard';
+  };
+
+  const [activeView, setActiveView] = useState<PublicViewTab>(resolveInitialView);
+  const [dashData, setDashData] = useState<PublicDashboardResponse | null>(null);
+  const [dashLoading, setDashLoading] = useState(false);
+
+  useEffect(() => {
+    if (!landing.dashboardEnabled && activeView === 'dashboard') {
+      setActiveView('info');
+    }
+  }, [landing.dashboardEnabled, activeView]);
+
+  const fetchPublicDashboard = useCallback(async (quiet = false) => {
+    if (!landing.dashboardEnabled) return;
+    if (!quiet) setDashLoading(true);
+    try {
+      const res = await fetch('/api/public/dashboard', {
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+      });
+      if (!res.ok) return;
+      const contentType = res.headers.get('content-type') ?? '';
+      if (!contentType.includes('application/json')) return;
+      const payload = (await res.json()) as PublicDashboardResponse;
+      setDashData(payload);
+    } catch {
+      // Non-fatal network error on auto-poll
+    } finally {
+      if (!quiet) setDashLoading(false);
+    }
+  }, [landing.dashboardEnabled]);
+
+  useEffect(() => {
+    if (!landing.dashboardEnabled || activeView !== 'dashboard') return;
+    void fetchPublicDashboard(false);
+    const intervalMs = Math.max(3, Math.min(30, landing.refreshIntervalSec || 5)) * 1000;
+    const timer = window.setInterval(() => {
+      void fetchPublicDashboard(true);
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [landing.dashboardEnabled, landing.refreshIntervalSec, activeView, fetchPublicDashboard]);
+
+  const isClub = landing.mode === 'club';
+  const displayTitle =
+    landing.siteTitle.trim() ||
+    landing.callsign.trim() ||
+    (isClub ? 'Amateur Radio Club' : 'Amateur Radio Station');
+  const dashboardHeading =
+    landing.dashboardTitle.trim() ||
+    (landing.callsign.trim()
+      ? `${landing.callsign.trim()} Live Dashboard`
+      : `${displayTitle} Dashboard`);
+
+  const metaParts: string[] = [];
+  if (landing.callsign.trim()) metaParts.push(landing.callsign.trim());
+  if (landing.location.trim()) metaParts.push(landing.location.trim());
+  if (landing.gridSquare.trim()) metaParts.push(`Grid ${landing.gridSquare.trim()}`);
+
+  const hasRepeaters = landing.repeaters.length > 0;
+  const hasNets = landing.nets.length > 0;
+  const hasLinks = landing.links.length > 0;
+  const hasInfoBlocks = (landing.infoBlocks ?? []).length > 0;
+
+  const activeBridgeCount = (dashData?.bridges ?? []).filter((b) => b.state !== 'idle').length;
+  const totalBridgeCount = (dashData?.bridges ?? []).length;
+  const totalAslPeers = (dashData?.aslNodes ?? []).reduce((sum, n) => sum + n.connectedCount, 0);
+  const runningReflectors = (dashData?.reflectors ?? []).filter((r) => r.status === 'running').length;
+  const totalReflectorClients = (dashData?.reflectors ?? []).reduce(
+    (sum, r) => sum + r.connectedCount,
+    0
+  );
+
+  const jumpToInfoSection = (sectionId: string) => {
+    setActiveView('info');
+    window.setTimeout(() => {
+      document.getElementById(sectionId)?.scrollIntoView({ behavior: 'smooth' });
+    }, 60);
+  };
+
+  return (
+    <div className="min-h-screen bg-[#0B0F14] text-[#EEF2F6] flex flex-col">
+      {/* Strict 3-Zone Top Bar */}
+      <header className="sticky top-0 z-30 border-b border-[#222B38] bg-[#0B0F14]/95 backdrop-blur-sm">
+        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-6 px-6">
+          <button
+            type="button"
+            onClick={() => setActiveView(landing.dashboardEnabled ? 'dashboard' : 'info')}
+            className="flex items-center gap-2.5 min-w-0 text-[#EEF2F6] hover:text-white transition-colors cursor-pointer"
+          >
+            <Radio className="h-4 w-4 shrink-0 text-[#38BDF8]" />
+            <span className="font-display text-base font-bold tracking-tight whitespace-nowrap truncate">
+              {displayTitle}
+            </span>
+          </button>
+
+          <nav
+            aria-label="Public portal navigation"
+            className="hidden md:flex items-center gap-7 text-sm"
+          >
+            {landing.dashboardEnabled && (
+              <button
+                type="button"
+                onClick={() => setActiveView('dashboard')}
+                className={`whitespace-nowrap transition-colors cursor-pointer ${
+                  activeView === 'dashboard'
+                    ? 'text-[#38BDF8] font-medium'
+                    : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                }`}
+              >
+                Live Dashboard
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setActiveView('info')}
+              className={`whitespace-nowrap transition-colors cursor-pointer ${
+                activeView === 'info'
+                  ? 'text-[#38BDF8] font-medium'
+                  : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+              }`}
+            >
+              Station Info
+            </button>
+            <button
+              type="button"
+              onClick={() => jumpToInfoSection('repeaters')}
+              className="whitespace-nowrap text-[#94A3B8] hover:text-[#EEF2F6] transition-colors cursor-pointer"
+            >
+              Repeaters
+            </button>
+            <button
+              type="button"
+              onClick={() => jumpToInfoSection('nets')}
+              className="whitespace-nowrap text-[#94A3B8] hover:text-[#EEF2F6] transition-colors cursor-pointer"
+            >
+              Nets
+            </button>
+          </nav>
+
+          <div className="shrink-0">
+            {isPreviewMode && onReturnToConsole ? (
+              <button
+                type="button"
+                onClick={onReturnToConsole}
+                className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-medium text-white hover:bg-[#0369A1] transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>Back to Console</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onOpenLogin}
+                className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-medium text-white hover:bg-[#0369A1] transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Lock className="h-3.5 w-3.5" />
+                <span>{needsSetup ? 'Initial Setup' : 'Sign In'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Compact Mobile View Switcher */}
+        {landing.dashboardEnabled && (
+          <div className="flex md:hidden border-t border-[#1E2734] bg-[#0E131A] px-6 py-2 gap-4 text-xs">
+            <button
+              type="button"
+              onClick={() => setActiveView('dashboard')}
+              className={
+                activeView === 'dashboard'
+                  ? 'font-medium text-[#38BDF8]'
+                  : 'text-[#94A3B8]'
+              }
+            >
+              Live Dashboard
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveView('info')}
+              className={
+                activeView === 'info' ? 'font-medium text-[#38BDF8]' : 'text-[#94A3B8]'
+              }
+            >
+              Station Info
+            </button>
+            <button
+              type="button"
+              onClick={() => jumpToInfoSection('repeaters')}
+              className="text-[#94A3B8]"
+            >
+              Repeaters
+            </button>
+          </div>
+        )}
+      </header>
+
+      {/* =================================================================== */}
+      {/* VIEW A: PUBLIC LIVE DASHBOARD (e.g. dash.ke6upi.com)                */}
+      {/* =================================================================== */}
+      {activeView === 'dashboard' && landing.dashboardEnabled && (
+        <main className="flex-1">
+          {/* Compact Editorial Dashboard Header */}
+          <section className="relative overflow-hidden border-b border-[#222B38] bg-[#0E131A]">
+            {!heroImgFailed && (
+              <img
+                src={heroSummitImg}
+                alt=""
+                aria-hidden="true"
+                onError={() => setHeroImgFailed(true)}
+                className="absolute inset-0 h-full w-full object-cover object-right opacity-25"
+              />
+            )}
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 bg-gradient-to-r from-[#0B0F14] via-[#0B0F14]/92 to-[#0B0F14]/55"
+            />
+            <div className="relative mx-auto max-w-6xl px-6 py-10 flex flex-col md:flex-row md:items-end justify-between gap-6">
+              <div className="space-y-2 max-w-2xl">
+                <p className="font-mono text-xs uppercase tracking-[0.16em] text-[#38BDF8]">
+                  Public Live Dashboard
+                  {landing.dashboardDomain ? ` · ${landing.dashboardDomain}` : ''}
+                </p>
+                <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-[#F8FAFC]">
+                  {dashboardHeading}
+                </h1>
+                {landing.tagline.trim() && (
+                  <p className="text-sm text-[#CBD5E1]">{landing.tagline.trim()}</p>
+                )}
+                {metaParts.length > 0 && (
+                  <div className="flex items-center gap-2 font-mono text-xs text-[#94A3B8] pt-1">
+                    <MapPin className="h-3.5 w-3.5 text-[#64748B]" />
+                    <span>{metaParts.join(' · ')}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-3 shrink-0">
+                <div className="text-right font-mono text-[11px] text-[#94A3B8] tabular-nums">
+                  <div>
+                    Updated {dashData?.polledAt ? formatShortTime(dashData.polledAt) : '—'}
+                  </div>
+                  <div className="text-[#64748B]">
+                    Auto-refresh {landing.refreshIntervalSec || 5}s
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void fetchPublicDashboard(false)}
+                  disabled={dashLoading}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${dashLoading ? 'animate-spin' : ''}`} />
+                  <span>Refresh</span>
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <div className="mx-auto max-w-6xl px-6 py-8 space-y-8">
+            {/* Editable Notice / Announcement Strip */}
+            {landing.dashboardBanner.trim() && (
+              <div className="rounded-md border border-[#38BDF8]/35 bg-[#11161D] px-5 py-4 flex items-start gap-3">
+                <Info className="h-4 w-4 shrink-0 text-[#38BDF8] mt-0.5" />
+                <div className="text-sm text-[#EEF2F6] whitespace-pre-line leading-relaxed">
+                  {landing.dashboardBanner.trim()}
+                </div>
+              </div>
+            )}
+
+            {/* KPI Summary Ledger */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="rounded-md border border-[#222B38] bg-[#11161D] p-4">
+                <div className="font-mono text-[11px] uppercase tracking-wider text-[#64748B]">
+                  Active Audio
+                </div>
+                <div className="mt-1.5 font-mono text-2xl font-semibold text-[#EEF2F6] tabular-nums">
+                  {activeBridgeCount}{' '}
+                  <span className="text-sm font-normal text-[#64748B]">/ {totalBridgeCount}</span>
+                </div>
+                <div className="mt-1 text-xs text-[#94A3B8]">Digital voice bridges</div>
+              </div>
+
+              <div className="rounded-md border border-[#222B38] bg-[#11161D] p-4">
+                <div className="font-mono text-[11px] uppercase tracking-wider text-[#64748B]">
+                  ASL3 Links
+                </div>
+                <div className="mt-1.5 font-mono text-2xl font-semibold text-[#EEF2F6] tabular-nums">
+                  {totalAslPeers}
+                </div>
+                <div className="mt-1 text-xs text-[#94A3B8] tabular-nums">
+                  Across {(dashData?.aslNodes ?? []).length} local{' '}
+                  {(dashData?.aslNodes ?? []).length === 1 ? 'node' : 'nodes'}
+                </div>
+              </div>
+
+              <div className="rounded-md border border-[#222B38] bg-[#11161D] p-4">
+                <div className="font-mono text-[11px] uppercase tracking-wider text-[#64748B]">
+                  Reflectors Online
+                </div>
+                <div className="mt-1.5 font-mono text-2xl font-semibold text-[#EEF2F6] tabular-nums">
+                  {runningReflectors}{' '}
+                  <span className="text-sm font-normal text-[#64748B]">
+                    / {(dashData?.reflectors ?? []).length}
+                  </span>
+                </div>
+                <div className="mt-1 text-xs text-[#94A3B8] tabular-nums">
+                  {totalReflectorClients} connected{' '}
+                  {totalReflectorClients === 1 ? 'station' : 'stations'}
+                </div>
+              </div>
+
+              <div className="rounded-md border border-[#222B38] bg-[#11161D] p-4">
+                <div className="font-mono text-[11px] uppercase tracking-wider text-[#64748B]">
+                  Last Heard
+                </div>
+                <div className="mt-1.5 font-mono text-2xl font-semibold text-[#EEF2F6] tabular-nums">
+                  {(dashData?.heard ?? []).length}
+                </div>
+                <div className="mt-1 text-xs text-[#94A3B8]">Recent transmissions</div>
+              </div>
+            </div>
+
+            {/* Live Digital Voice Bridges */}
+            {landing.showLiveBridges && (
+              <section className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Activity className="h-4 w-4 text-[#38BDF8]" />
+                    <h2 className="font-display text-base font-semibold text-[#EEF2F6]">
+                      Live Digital Voice Bridges
+                    </h2>
+                  </div>
+                  <span className="font-mono text-xs text-[#64748B] tabular-nums">
+                    {totalBridgeCount} configured
+                  </span>
+                </div>
+
+                {totalBridgeCount === 0 ? (
+                  <div className="rounded-md border border-[#222B38] bg-[#11161D] px-5 py-6 text-xs text-[#94A3B8]">
+                    No active digital voice bridges configured yet.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                    {(dashData?.bridges ?? []).map((bridge) => {
+                      const isTx = bridge.state === 'tx';
+                      const isRx = bridge.state === 'rx';
+                      const isActive = bridge.state !== 'idle';
+                      const stateColor = isTx
+                        ? 'text-[#F59E0B]'
+                        : isRx
+                        ? 'text-[#22C55E]'
+                        : isActive
+                        ? 'text-[#38BDF8]'
+                        : 'text-[#64748B]';
+                      const levelPct = isTx
+                        ? dbToPercent(bridge.txLevelDb)
+                        : dbToPercent(bridge.rxLevelDb);
+
+                      return (
+                        <article
+                          key={bridge.id}
+                          className="rounded-md border border-[#222B38] bg-[#11161D] p-4 space-y-3"
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0">
+                              <h3 className="text-sm font-semibold text-[#EEF2F6] truncate">
+                                {bridge.name}
+                              </h3>
+                              <div className="font-mono text-[11px] text-[#94A3B8]">
+                                {bridge.mode}
+                                {bridge.activeTalkgroup ? ` · TG ${bridge.activeTalkgroup}` : ''}
+                              </div>
+                            </div>
+                            <span
+                              className={`font-mono text-xs font-semibold uppercase ${stateColor}`}
+                            >
+                              {bridge.state}
+                            </span>
+                          </div>
+
+                          <div className="flex items-baseline justify-between gap-2 border-t border-[#1E2734] pt-2.5 font-mono text-xs">
+                            <span className={isActive ? 'text-[#EEF2F6] font-semibold' : 'text-[#64748B]'}>
+                              {bridge.activeCallsign || 'Standby'}
+                            </span>
+                            <span className="text-[#94A3B8] tabular-nums">
+                              {isActive ? formatDuration(bridge.activeDurationSec) : 'Idle'}
+                            </span>
+                          </div>
+
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#0B0F14]">
+                            <div
+                              className={`h-full transition-all duration-300 ${
+                                isTx
+                                  ? 'bg-[#F59E0B]'
+                                  : isRx
+                                  ? 'bg-[#22C55E]'
+                                  : 'bg-[#38BDF8]/50'
+                              }`}
+                              style={{ width: `${isActive ? Math.max(8, levelPct) : 0}%` }}
+                            />
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* ASL3 Connections + Hosted Reflectors */}
+            {(landing.showAslConnections || landing.showReflectors) && (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+                {landing.showAslConnections && (
+                  <section className="rounded-md border border-[#222B38] bg-[#11161D] overflow-hidden">
+                    <div className="flex items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
+                      <div className="flex items-center gap-2">
+                        <Link2 className="h-4 w-4 text-[#38BDF8]" />
+                        <h2 className="font-display text-sm font-semibold text-[#EEF2F6]">
+                          AllStarLink 3 Connected Nodes
+                        </h2>
+                      </div>
+                      <span className="font-mono text-[11px] text-[#64748B] tabular-nums">
+                        {totalAslPeers} linked
+                      </span>
+                    </div>
+
+                    {(dashData?.aslNodes ?? []).length === 0 ? (
+                      <div className="px-5 py-6 text-xs text-[#94A3B8]">
+                        No AllStarLink 3 nodes are published yet.
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-[#1E2734]">
+                        {(dashData?.aslNodes ?? []).map((node) => (
+                          <div key={node.nodeNumber} className="px-5 py-4 space-y-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <div>
+                                <span className="font-mono text-sm font-semibold text-[#38BDF8] tabular-nums">
+                                  Node {node.nodeNumber}
+                                </span>
+                                <span className="ml-2 text-xs text-[#94A3B8]">{node.label}</span>
+                              </div>
+                              <span className="font-mono text-xs text-[#CBD5E1] tabular-nums">
+                                {node.connectedCount}{' '}
+                                {node.connectedCount === 1 ? 'link' : 'links'}
+                              </span>
+                            </div>
+
+                            {node.connectedNodes.length === 0 ? (
+                              <p className="font-mono text-[11px] text-[#64748B]">
+                                No remote nodes currently linked.
+                              </p>
+                            ) : (
+                              <div className="overflow-x-auto">
+                                <table className="w-full text-left font-mono text-[11px] tabular-nums">
+                                  <thead>
+                                    <tr className="text-[#64748B] border-b border-[#1E2734]">
+                                      <th className="py-1.5 pr-3 font-normal">Peer</th>
+                                      <th className="py-1.5 pr-3 font-normal">Dir</th>
+                                      <th className="py-1.5 pr-3 font-normal">Mode</th>
+                                      <th className="py-1.5 font-normal text-right">Elapsed</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-[#1A222E] text-[#CBD5E1]">
+                                    {node.connectedNodes.map((peer, idx) => (
+                                      <tr key={`${peer.nodeNumber}-${idx}`}>
+                                        <td className="py-1.5 pr-3 text-[#EEF2F6] font-medium">
+                                          {peer.nodeNumber}
+                                        </td>
+                                        <td className="py-1.5 pr-3 text-[#94A3B8]">
+                                          {peer.direction || '—'}
+                                        </td>
+                                        <td className="py-1.5 pr-3 text-[#94A3B8]">
+                                          {peer.mode || '—'}
+                                        </td>
+                                        <td className="py-1.5 text-right text-[#94A3B8]">
+                                          {peer.elapsed || '—'}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {landing.showReflectors && (
+                  <section className="rounded-md border border-[#222B38] bg-[#11161D] overflow-hidden">
+                    <div className="flex items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
+                      <div className="flex items-center gap-2">
+                        <Server className="h-4 w-4 text-[#38BDF8]" />
+                        <h2 className="font-display text-sm font-semibold text-[#EEF2F6]">
+                          Hosted Reflectors
+                        </h2>
+                      </div>
+                      <span className="font-mono text-[11px] text-[#64748B] tabular-nums">
+                        {runningReflectors} online
+                      </span>
+                    </div>
+
+                    {(dashData?.reflectors ?? []).length === 0 ? (
+                      <div className="px-5 py-6 text-xs text-[#94A3B8]">
+                        No YSF, P25, or NXDN reflectors are published yet.
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-[#1E2734]">
+                        {(dashData?.reflectors ?? []).map((ref) => (
+                          <div key={ref.id} className="px-5 py-4 space-y-2">
+                            <div className="flex items-center justify-between gap-3">
+                              <div className="min-w-0">
+                                <div className="text-sm font-semibold text-[#EEF2F6] truncate">
+                                  {ref.label}
+                                </div>
+                                <div className="font-mono text-[11px] text-[#94A3B8] tabular-nums">
+                                  {ref.type} · UDP {ref.port} · {ref.connectedCount} connected
+                                </div>
+                              </div>
+                              <span
+                                className={`font-mono text-xs font-medium ${
+                                  ref.status === 'running'
+                                    ? 'text-[#22C55E]'
+                                    : ref.status === 'error'
+                                    ? 'text-[#F87171]'
+                                    : 'text-[#64748B]'
+                                }`}
+                              >
+                                {ref.status === 'running'
+                                  ? 'Online'
+                                  : ref.status === 'error'
+                                  ? 'Fault'
+                                  : 'Offline'}
+                              </span>
+                            </div>
+
+                            {ref.activeCallsign && (
+                              <div className="font-mono text-xs text-[#F59E0B]">
+                                Active TX: {ref.activeCallsign}
+                              </div>
+                            )}
+
+                            {ref.connectedClients.length > 0 && (
+                              <div className="font-mono text-[11px] text-[#CBD5E1] leading-relaxed">
+                                Linked: {ref.connectedClients.join(' · ')}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                )}
+              </div>
+            )}
+
+            {/* Last Heard Table */}
+            {landing.showLastHeard && (
+              <section className="rounded-md border border-[#222B38] bg-[#11161D] overflow-hidden">
+                <div className="flex items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
+                  <div className="flex items-center gap-2">
+                    <Waves className="h-4 w-4 text-[#38BDF8]" />
+                    <h2 className="font-display text-sm font-semibold text-[#EEF2F6]">
+                      Last Heard Activity
+                    </h2>
+                  </div>
+                  <span className="font-mono text-[11px] text-[#64748B] tabular-nums">
+                    {(dashData?.heard ?? []).length} entries
+                  </span>
+                </div>
+
+                {(dashData?.heard ?? []).length === 0 ? (
+                  <div className="px-5 py-6 text-xs text-[#94A3B8]">
+                    No transmissions recorded yet. Live activity will appear here automatically.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-[#222B38] bg-[#0E131A] font-mono text-[11px] uppercase tracking-wider text-[#64748B]">
+                          <th className="px-4 py-2.5 font-medium">Time</th>
+                          <th className="px-4 py-2.5 font-medium">Callsign</th>
+                          <th className="px-4 py-2.5 font-medium">Mode</th>
+                          <th className="px-4 py-2.5 font-medium">Target / TG</th>
+                          <th className="px-4 py-2.5 font-medium">Bridge</th>
+                          <th className="px-4 py-2.5 font-medium text-right">Duration</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#1E2734] font-mono tabular-nums">
+                        {(dashData?.heard ?? []).map((entry) => (
+                          <tr key={entry.id} className="hover:bg-[#151C26] transition-colors">
+                            <td className="px-4 py-2.5 text-[#94A3B8] whitespace-nowrap">
+                              {formatShortTime(entry.timestamp)}
+                            </td>
+                            <td className="px-4 py-2.5 font-semibold text-[#38BDF8] whitespace-nowrap">
+                              {entry.callsign}
+                            </td>
+                            <td className="px-4 py-2.5 text-[#CBD5E1] whitespace-nowrap">
+                              {entry.mode}
+                            </td>
+                            <td className="px-4 py-2.5 text-[#EEF2F6] whitespace-nowrap">
+                              {entry.target || '—'}
+                            </td>
+                            <td className="px-4 py-2.5 text-[#94A3B8] whitespace-nowrap">
+                              {entry.bridgeName || '—'}
+                            </td>
+                            <td className="px-4 py-2.5 text-right text-[#CBD5E1] whitespace-nowrap">
+                              {formatDuration(entry.durationSec)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Editable Page Info Blocks on Dashboard */}
+            {(hasInfoBlocks || landing.aboutText.trim()) && (
+              <section className="space-y-4 border-t border-[#1E2734] pt-8">
+                <div className="flex items-center justify-between gap-3">
+                  <h2 className="font-display text-base font-semibold text-[#EEF2F6]">
+                    {landing.aboutHeading.trim() || 'Station Information'}
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setActiveView('info')}
+                    className="text-xs text-[#38BDF8] hover:underline cursor-pointer"
+                  >
+                    View full station info, repeaters &amp; nets →
+                  </button>
+                </div>
+
+                {landing.aboutText.trim() && (
+                  <p className="text-sm text-[#CBD5E1] leading-relaxed whitespace-pre-line max-w-4xl">
+                    {landing.aboutText.trim()}
+                  </p>
+                )}
+
+                {hasInfoBlocks && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
+                    {landing.infoBlocks.map((block) => (
+                      <article
+                        key={block.id}
+                        className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-2"
+                      >
+                        <h3 className="font-display text-sm font-semibold text-[#EEF2F6]">
+                          {block.title || 'Station Note'}
+                        </h3>
+                        <p className="text-xs text-[#CBD5E1] leading-relaxed whitespace-pre-line">
+                          {block.body}
+                        </p>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+          </div>
+        </main>
+      )}
+
+      {/* =================================================================== */}
+      {/* VIEW B: STATION INFO, REPEATERS, NETS & LINKS                       */}
+      {/* =================================================================== */}
+      {activeView === 'info' && (
+        <>
+          {/* Atmospheric Editorial Hero */}
+          <section
+            id="top"
+            className="relative overflow-hidden border-b border-[#222B38] bg-gradient-to-br from-[#0B0F14] via-[#0F1722] to-[#0B0F14]"
+          >
+            {!heroImgFailed && (
+              <img
+                src={heroSummitImg}
+                alt=""
+                aria-hidden="true"
+                onError={() => setHeroImgFailed(true)}
+                className="absolute inset-0 h-full w-full object-cover object-right opacity-55"
+              />
+            )}
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 bg-gradient-to-r from-[#0B0F14] via-[#0B0F14]/88 to-[#0B0F14]/35"
+            />
+            <div
+              aria-hidden="true"
+              className="absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-[#0B0F14] to-transparent"
+            />
+
+            <div className="relative mx-auto max-w-6xl px-6 py-20 md:py-24">
+              <div className="max-w-2xl space-y-6">
+                <p className="font-mono text-xs uppercase tracking-[0.18em] text-[#38BDF8]">
+                  {isClub ? 'Ham Radio Club Portal' : 'Personal Amateur Radio Station'}
+                  {landing.callsign.trim() ? ` · ${landing.callsign.trim()}` : ''}
+                </p>
+
+                <h1 className="font-display text-4xl sm:text-5xl font-bold tracking-tight text-[#F8FAFC] leading-[1.08]">
+                  {displayTitle}
+                </h1>
+
+                {landing.tagline.trim() && (
+                  <p className="text-base sm:text-lg text-[#CBD5E1] leading-relaxed max-w-xl">
+                    {landing.tagline.trim()}
+                  </p>
+                )}
+
+                {metaParts.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 font-mono text-xs text-[#94A3B8]">
+                    <MapPin className="h-3.5 w-3.5 text-[#64748B]" />
+                    <span>{metaParts.join(' · ')}</span>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-3 pt-2">
+                  {landing.dashboardEnabled && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveView('dashboard')}
+                      className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#0369A1] transition-colors cursor-pointer"
+                    >
+                      <Activity className="h-3.5 w-3.5" />
+                      <span>Open Live Dashboard</span>
+                    </button>
+                  )}
+                  <a
+                    href="#repeaters"
+                    className="inline-flex items-center gap-2 rounded-md border border-[#334155] bg-[#11161D]/80 px-4 py-2.5 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] transition-colors"
+                  >
+                    <Waves className="h-3.5 w-3.5 text-[#38BDF8]" />
+                    <span>Repeater &amp; Node Directory</span>
+                  </a>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <main className="flex-1">
+            {/* Overview & Station Summary */}
+            <section id="overview" className="mx-auto max-w-6xl px-6 py-16 border-b border-[#1E2734]">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
+                <div className={liveSummary ? 'lg:col-span-7 space-y-5' : 'lg:col-span-9 space-y-5'}>
+                  <h2 className="font-display text-2xl font-semibold tracking-tight text-[#EEF2F6]">
+                    {landing.aboutHeading.trim() || (isClub ? 'About the Club' : 'About This Station')}
+                  </h2>
+                  <div className="space-y-4 text-sm sm:text-[15px] leading-relaxed text-[#CBD5E1] whitespace-pre-line">
+                    {landing.aboutText.trim() ||
+                      'Welcome to our amateur radio repeater and digital voice portal.'}
+                  </div>
+
+                  {(landing.meetingInfo.trim() ||
+                    landing.contactEmail.trim() ||
+                    landing.websiteUrl.trim()) && (
+                    <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-4 border-t border-[#1E2734] text-xs">
+                      {landing.meetingInfo.trim() && (
+                        <div>
+                          <dt className="font-mono uppercase tracking-wider text-[#64748B]">
+                            {isClub ? 'Club Meetings' : 'Operating Schedule'}
+                          </dt>
+                          <dd className="mt-1 text-sm text-[#EEF2F6]">{landing.meetingInfo.trim()}</dd>
+                        </div>
+                      )}
+                      {landing.contactEmail.trim() && (
+                        <div>
+                          <dt className="font-mono uppercase tracking-wider text-[#64748B]">Contact</dt>
+                          <dd className="mt-1">
+                            <a
+                              href={`mailto:${landing.contactEmail.trim()}`}
+                              className="inline-flex items-center gap-1.5 text-sm text-[#38BDF8] hover:underline"
+                            >
+                              <Mail className="h-3.5 w-3.5" />
+                              <span>{landing.contactEmail.trim()}</span>
+                            </a>
+                          </dd>
+                        </div>
+                      )}
+                      {landing.websiteUrl.trim() && (
+                        <div className="sm:col-span-2">
+                          <dt className="font-mono uppercase tracking-wider text-[#64748B]">Website</dt>
+                          <dd className="mt-1">
+                            <a
+                              href={landing.websiteUrl.trim()}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 text-sm text-[#38BDF8] hover:underline break-all"
+                            >
+                              <Globe className="h-3.5 w-3.5 shrink-0" />
+                              <span>{landing.websiteUrl.trim()}</span>
+                              <ExternalLink className="h-3 w-3 shrink-0" />
+                            </a>
+                          </dd>
+                        </div>
+                      )}
+                    </dl>
+                  )}
+                </div>
+
+                {liveSummary && (
+                  <aside className="lg:col-span-5 rounded-md border border-[#222B38] bg-[#11161D] p-6 space-y-5">
+                    <div className="border-b border-[#1E2734] pb-3">
+                      <h3 className="font-display text-sm font-semibold text-[#EEF2F6]">
+                        Connected Infrastructure
+                      </h3>
+                      <p className="mt-0.5 text-xs text-[#94A3B8]">
+                        Public summary of configured AllStarLink &amp; digital voice services.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-4 border-b border-[#1E2734] pb-5">
+                      <div>
+                        <div className="font-mono text-2xl font-semibold text-[#EEF2F6] tabular-nums">
+                          {liveSummary.aslNodeCount}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[#94A3B8]">ASL3 Nodes</div>
+                      </div>
+                      <div>
+                        <div className="font-mono text-2xl font-semibold text-[#EEF2F6] tabular-nums">
+                          {liveSummary.bridgeCount}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[#94A3B8]">DV Bridges</div>
+                      </div>
+                      <div>
+                        <div className="font-mono text-2xl font-semibold text-[#EEF2F6] tabular-nums">
+                          {liveSummary.reflectorCount}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[#94A3B8]">Reflectors</div>
+                      </div>
+                    </div>
+
+                    {liveSummary.aslNodes.length > 0 && (
+                      <div className="space-y-2">
+                        <div className="font-mono text-[11px] uppercase tracking-wider text-[#64748B]">
+                          AllStarLink Nodes
+                        </div>
+                        <ul className="divide-y divide-[#1E2734] text-xs">
+                          {liveSummary.aslNodes.map((node) => (
+                            <li
+                              key={node.nodeNumber}
+                              className="flex items-center justify-between gap-3 py-2"
+                            >
+                              <span className="text-[#CBD5E1] truncate">{node.label}</span>
+                              <span className="font-mono text-[#38BDF8] tabular-nums shrink-0">
+                                {node.nodeNumber}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {liveSummary.bridgeModes.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="font-mono text-[11px] uppercase tracking-wider text-[#64748B]">
+                          Digital Modes Bridged
+                        </div>
+                        <p className="font-mono text-xs text-[#CBD5E1]">
+                          {liveSummary.bridgeModes.join(' · ')}
+                        </p>
+                      </div>
+                    )}
+
+                    {liveSummary.reflectors.length > 0 && (
+                      <div className="space-y-2">
+                        <div className="font-mono text-[11px] uppercase tracking-wider text-[#64748B]">
+                          Hosted Reflectors
+                        </div>
+                        <ul className="divide-y divide-[#1E2734] text-xs">
+                          {liveSummary.reflectors.map((ref, idx) => (
+                            <li
+                              key={`${ref.label}-${idx}`}
+                              className="flex items-center justify-between gap-3 py-2"
+                            >
+                              <span className="text-[#CBD5E1] truncate">{ref.label}</span>
+                              <span className="font-mono text-[#94A3B8] tabular-nums shrink-0">
+                                {ref.type} · UDP {ref.port}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </aside>
+                )}
+              </div>
+
+              {/* Custom Editable Page Info Blocks */}
+              {hasInfoBlocks && (
+                <div className="mt-10 grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {landing.infoBlocks.map((block) => (
+                    <article
+                      key={block.id}
+                      className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-2"
+                    >
+                      <h3 className="font-display text-base font-semibold text-[#EEF2F6]">
+                        {block.title || 'Station Note'}
+                      </h3>
+                      <p className="text-sm text-[#CBD5E1] leading-relaxed whitespace-pre-line">
+                        {block.body}
+                      </p>
+                    </article>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Repeater & Node Directory */}
+            <section id="repeaters" className="mx-auto max-w-6xl px-6 py-16 border-b border-[#1E2734]">
+              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-8">
+                <div>
+                  <h2 className="font-display text-2xl font-semibold tracking-tight text-[#EEF2F6]">
+                    Repeater &amp; Node Directory
+                  </h2>
+                  <p className="mt-1 text-sm text-[#94A3B8]">
+                    Local RF frequencies, tone access, AllStarLink nodes, and linked digital modes.
+                  </p>
+                </div>
+                {hasRepeaters && (
+                  <span className="font-mono text-xs text-[#64748B] tabular-nums">
+                    {landing.repeaters.length}{' '}
+                    {landing.repeaters.length === 1 ? 'listing' : 'listings'}
+                  </span>
+                )}
+              </div>
+
+              {hasRepeaters ? (
+                <div className="overflow-x-auto rounded-md border border-[#222B38] bg-[#11161D]">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-[#222B38] bg-[#0E131A] font-mono text-[11px] uppercase tracking-wider text-[#64748B]">
+                        <th className="px-4 py-3 font-medium">System</th>
+                        <th className="px-4 py-3 font-medium">Frequency</th>
+                        <th className="px-4 py-3 font-medium">Offset</th>
+                        <th className="px-4 py-3 font-medium">Tone / Access</th>
+                        <th className="px-4 py-3 font-medium">Mode / Node</th>
+                        <th className="px-4 py-3 font-medium">Location &amp; Notes</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#1E2734]">
+                      {landing.repeaters.map((rpt) => (
+                        <tr key={rpt.id} className="hover:bg-[#151C26] transition-colors">
+                          <td className="px-4 py-3.5 font-medium text-[#EEF2F6] whitespace-nowrap">
+                            {rpt.label || 'Repeater'}
+                          </td>
+                          <td className="px-4 py-3.5 font-mono text-[#38BDF8] tabular-nums whitespace-nowrap">
+                            {rpt.frequency || '—'}
+                          </td>
+                          <td className="px-4 py-3.5 font-mono text-[#CBD5E1] tabular-nums whitespace-nowrap">
+                            {rpt.offset || '—'}
+                          </td>
+                          <td className="px-4 py-3.5 font-mono text-[#CBD5E1] tabular-nums whitespace-nowrap">
+                            {rpt.tone || '—'}
+                          </td>
+                          <td className="px-4 py-3.5 font-mono text-[#CBD5E1] tabular-nums whitespace-nowrap">
+                            {[rpt.mode, rpt.nodeNumber ? `ASL ${rpt.nodeNumber}` : '']
+                              .filter(Boolean)
+                              .join(' · ') || '—'}
+                          </td>
+                          <td className="px-4 py-3.5 text-[#94A3B8]">
+                            {[rpt.location, rpt.notes].filter(Boolean).join(' — ') || '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="rounded-md border border-[#222B38] bg-[#11161D] px-6 py-8 text-sm text-[#94A3B8]">
+                  No repeater entries have been published yet.
+                  {isPreviewMode
+                    ? ' Add repeaters from the Landing Page tab in the console.'
+                    : ' Control operators can sign in to publish station repeaters and frequencies.'}
+                </div>
+              )}
+            </section>
+
+            {/* Weekly Nets Schedule */}
+            <section id="nets" className="mx-auto max-w-6xl px-6 py-16 border-b border-[#1E2734]">
+              <div className="mb-8">
+                <h2 className="font-display text-2xl font-semibold tracking-tight text-[#EEF2F6]">
+                  Net Schedule
+                </h2>
+                <p className="mt-1 text-sm text-[#94A3B8]">
+                  Regular on-air check-ins, technical roundtables, and emergency communications nets.
+                </p>
+              </div>
+
+              {hasNets ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {landing.nets.map((netItem) => (
+                    <article
+                      key={netItem.id}
+                      className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-2.5"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <h3 className="font-display text-base font-semibold text-[#EEF2F6]">
+                          {netItem.name || 'Weekly Net'}
+                        </h3>
+                        <CalendarClock className="h-4 w-4 shrink-0 text-[#38BDF8] mt-0.5" />
+                      </div>
+                      <div className="font-mono text-xs text-[#38BDF8] tabular-nums">
+                        {[netItem.schedule, netItem.frequencyOrNode].filter(Boolean).join(' · ')}
+                      </div>
+                      {netItem.netControl && (
+                        <div className="font-mono text-xs text-[#94A3B8]">
+                          Net Control: <span className="text-[#CBD5E1]">{netItem.netControl}</span>
+                        </div>
+                      )}
+                      {netItem.notes && (
+                        <p className="text-xs text-[#94A3B8] leading-relaxed">{netItem.notes}</p>
+                      )}
+                    </article>
+                  ))}
+                </div>
+              ) : (
+                <div className="rounded-md border border-[#222B38] bg-[#11161D] px-6 py-8 text-sm text-[#94A3B8]">
+                  No weekly nets are listed yet.
+                </div>
+              )}
+            </section>
+
+            {/* External Resources / Links */}
+            {hasLinks && (
+              <section id="links" className="mx-auto max-w-6xl px-6 py-16 border-b border-[#1E2734]">
+                <div className="mb-8">
+                  <h2 className="font-display text-2xl font-semibold tracking-tight text-[#EEF2F6]">
+                    Station Resources &amp; Links
+                  </h2>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {landing.links.map((item) => (
+                    <a
+                      key={item.id}
+                      href={item.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="group rounded-md border border-[#222B38] bg-[#11161D] p-5 hover:border-[#38BDF8]/70 transition-colors space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-[#EEF2F6] group-hover:text-[#38BDF8] transition-colors">
+                          {item.label}
+                        </span>
+                        <ExternalLink className="h-3.5 w-3.5 shrink-0 text-[#64748B] group-hover:text-[#38BDF8]" />
+                      </div>
+                      {item.description && (
+                        <p className="text-xs text-[#94A3B8] leading-relaxed">{item.description}</p>
+                      )}
+                    </a>
+                  ))}
+                </div>
+              </section>
+            )}
+          </main>
+        </>
+      )}
+
+      {/* Quiet Footer */}
+      <footer className="border-t border-[#222B38] bg-[#0E131A]">
+        <div className="mx-auto flex max-w-6xl flex-col sm:flex-row items-start sm:items-center justify-between gap-4 px-6 py-6 text-xs text-[#64748B]">
+          <div className="font-mono">
+            {[displayTitle, landing.callsign.trim(), landing.gridSquare.trim()]
+              .filter((v, i, arr) => v && arr.indexOf(v) === i)
+              .join(' · ')}
+          </div>
+          {isPreviewMode && onReturnToConsole ? (
+            <button
+              type="button"
+              onClick={onReturnToConsole}
+              className="text-[#38BDF8] hover:underline cursor-pointer"
+            >
+              Return to Admin Console
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenLogin}
+              className="text-[#94A3B8] hover:text-[#EEF2F6] transition-colors cursor-pointer"
+            >
+              {needsSetup ? 'Initial Console Setup' : 'Operator Console Sign In'}
+            </button>
+          )}
+        </div>
+      </footer>
+    </div>
+  );
+}

@@ -35,6 +35,7 @@ interface AslConnectionsViewProps {
   allstar: AllStarConfig;
   bridges: BridgeConfig[];
   isLiveHost: boolean;
+  syncEnabled?: boolean;
   onAllStarUpdated?: (allstar: AllStarConfig) => void;
   onNotify?: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }
@@ -144,6 +145,7 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
   allstar,
   bridges,
   isLiveHost,
+  syncEnabled = true,
   onAllStarUpdated,
   onNotify,
 }) => {
@@ -168,8 +170,10 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
   const configuredNodes = useMemo(() => getAllStarNodes(allstar), [allstar]);
   const defaultLocalNode = configuredNodes[0]?.nodeNumber ?? allstar.nodeNumber ?? '';
 
-  const remoteSites: AslSyncSiteSummary[] = data?.remoteSites ?? [];
-  const allNodes: AslNodeConnectionStatus[] = data?.nodes ?? [];
+  const remoteSites: AslSyncSiteSummary[] = syncEnabled ? (data?.remoteSites ?? []) : [];
+  const allNodes: AslNodeConnectionStatus[] = syncEnabled
+    ? (data?.nodes ?? [])
+    : (data?.nodes ?? []).filter((n) => !n.isRemoteSite);
 
   // New schedule form state (defaults to Friday 20:00, 1h duration -> Start Link Activity Timer)
   const [newLabel, setNewLabel] = useState('');

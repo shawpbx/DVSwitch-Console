@@ -1,20 +1,26 @@
 # DVSwitch Debian 13 Console
 
-A web-based configuration console, live USRP audio stream monitor, and automated **Debian 13 (Trixie)** installer for **DVSwitch** digital voice bridges (`MMDVM_Bridge`, multi-instance `Analog_Bridge`, `md380-emu`, `YSFGateway`, `P25Gateway`, `NXDNGateway`, `Analog_Reflector`, optional `P25Reflector` and `YSFReflector`) with optional local **AllStarLink 3 (ASL3)** service installation and **Remote AllStarLink** USRP support.
+A modular web-based configuration console, public live dashboard, USRP audio stream monitor, and one-click **Debian 13 (Trixie)** installer for **AllStarLink 3 (ASL3)**, **DVSwitch** (`MMDVM_Bridge`, multi-instance `Analog_Bridge`, `md380-emu`, `YSFGateway`, `P25Gateway`, `NXDNGateway`, `Analog_Reflector`), **DVReflectors** (`YSFReflector`, `P25Reflector`, `NXDNReflector`), and **Piper / Kokoro-82M TTS** announcements.
 
-Default WebGUI port: **`8081`**
+Works equally well on a **fresh Debian 13 server** or on a host that **already has AllStarLink 3 and/or DVSwitch installed**.
+
+- Default local backend port: **`8081`**
+- Standard HTTPS (no port in URL): **`443`** via built-in **1.a Caddy SSL** (FQDN with automatic Let's Encrypt, or IP Address HTTPS)
 
 ---
 
-## Features
+## Modular Architecture (Modules 1–6)
 
-- **Operator Login & Multi-User CLI Management**: Password-protected WebGUI with salted `scrypt` password storage (`dvswitch-users.json`), in-memory Bearer sessions, mandatory first-run **Station ID** onboarding, and a command-line utility (`npm run users`) to reset admin credentials, add users, change passwords, or delete accounts.
-- **Station Identity & Auto-Lookup**: Configure Callsign, DMR ID, NXDN ID, Repeater Suffix, YSF Suffix, and Grid Square—with automatic RadioID.net DMR/NXDN lookup by callsign and Zip/Postal Code lookup for Maidenhead Grid Square & coordinates.
-- **Multi-Instance `Analog_Bridge` & Per-Mode Services**: Run independent `Analog_Bridge-<slug>.ini`, `mmdvm_bridge-<slug>.ini`, and `YSFGateway-<slug>.ini` profiles via systemd template units (`analog_bridge@<slug>.service`, `mmdvm_bridge@<slug>.service`, `ysfgateway@<slug>.service`) with auto-generated non-colliding USRP/TLV ports, Local ASL3 node selection, and **Disable / Enable** controls that immediately stop disabled instances.
-- **Per-Instance Live Audio Monitor & Last Heard**: Dedicated Audio Monitor tab per `Analog_Bridge` instance featuring real-time PCM oscilloscope, Web Audio monitoring, RX/TX gain & AGC staging, and **Last Heard Activity** parsed live from `/var/log/mmdvm/MMDVM_Bridge*.log` (enriched with `DMRIds.dat`).
-- **Local AllStarLink 3 (ASL3) & EchoLink Configuration**: Manage multiple Local ASL3 nodes and EchoLink settings under **Advanced Settings → ASL Configuration** while targeting either Local ASL3 (`127.0.0.1`) or any Remote AllStarLink server per bridge.
-- **Systems Installer (Debian 13 Trixie)**: Generates and runs a Trixie-safe installer with DEB822 `/usr/share/keyrings/` repositories, `armhf` / `qemu-user-static` multiarch support for `md380-emu`, optional **DVSwitch `P25Reflector`** (`p25reflector`), optional **`YSFReflector`** compiled from `g4klx/YSFClients`, optional Local ASL3 + Allmon3, and UFW firewall rules.
-- **Services, Logs & One-Click Host File Sync**: Start, stop, and restart systemd services, inspect journals, and click **Update All Host Files** to download and sync `DMR_Hosts.txt`, `YSFHosts.txt`, `P25Hosts.txt`, and `NXDNHosts.txt` directly into `/var/lib/mmdvm/`.
+Enable only the modules you need under **Advanced Settings → Modules & Portal** (disabled modules are cleanly hidden from the sidebar without deleting saved configs):
+
+| Module | Capabilities |
+| --- | --- |
+| **1. WebUI** | **1.a SSL (Port 443 · No Port)** via Caddy (FQDN Let's Encrypt or LAN IP HTTPS) · **1.b Public Live Dashboard & Editable Page Info** (supports dedicated dashboard subdomain such as `dash.ke6upi.com`, Personal or Ham Radio Club pages, custom info blocks, repeater directory, net schedule, and Operator Sign In) |
+| **2. ASL3 Configuration** | Multi-node AllStarLink 3 (`rpt.conf` / `rpt.d`), Graphical SimpleUSB Tune, EchoLink, Remote/LAN `[nodes]`, SA818 Radio Programmer, optional QX-18B USB Speaker-Mic (Python USRP), and live **ASL Connections** |
+| **3. DVSwitch Configuration** | **3.a Build `Analog_Bridge`s** (multi-instance `Analog_Bridge`, `MMDVM_Bridge`, gateways, Local ASL3 or Remote AllStarLink USRP, live Audio Monitor & Last Heard) · **3.b Configure Reflectors** (`YSFReflector`, `P25Reflector`, `NXDNReflector` from `nostar/DVReflectors` + live Reflectors Dashboard) |
+| **4. Piper & Kokoro-82M TTS** | Generate AllStarLink 3 voice announcements locally with **Piper TTS** or **Kokoro-82M** neural voices, manage schedules, and broadcast on demand |
+| **5. Master & Remote Sync** | Pair Master (Primary) and Remote (Satellite) servers to sync announcements, schedules, and remote ASL links |
+| **6. Backup & Restore** | Create and restore versioned archives to local disk, USB FAT32 drives, or Google Drive |
 
 ---
 
@@ -22,7 +28,7 @@ Default WebGUI port: **`8081`**
 
 - **OS**: Debian 13 (Trixie) — `amd64`, `arm64`, or `armhf`
 - **Debian Installer Components**: Select **SSH server** and **standard system utilities** during Debian 13 installation
-- **Privileges**: `root` or `sudo` access (required for APT installation, writing `/opt/*`, `/etc/asterisk/rpt.d/*`, `/var/lib/mmdvm/*`, and managing `systemd` units)
+- **Privileges**: `root` or `sudo` access (required for APT installation, writing `/opt/*`, `/etc/asterisk/rpt.d/*`, `/var/lib/mmdvm/*`, `/etc/caddy/Caddyfile`, and managing `systemd` units)
 - **Runtime**: Node.js 20+, npm, and Python 3
 - **Raspberry Pi 4 / Pi 5 Hardware Guide**: See [RASPBERRY_PI_REQUIREMENTS.md](./RASPBERRY_PI_REQUIREMENTS.md) for recommended CPU, RAM, swap, storage, and 64-bit OS setup.
 
@@ -126,10 +132,19 @@ sudo systemctl enable --now dvswitch-webgui.service
 sudo systemctl status dvswitch-webgui.service
 ```
 
-### 5. Allow Port 8081 in UFW (If Firewall Is Active)
+### 5. Allow Web Access in UFW (If Firewall Is Active)
+
+For initial access on port `8081`:
 
 ```bash
 sudo ufw allow 8081/tcp comment "DVSwitch WebGUI Console"
+```
+
+If you plan to enable **1.a SSL (Port 443 — No Port in URL)** via Caddy with an FQDN (Let's Encrypt) or IP address:
+
+```bash
+sudo ufw allow 80/tcp comment "Caddy HTTP Redirect / ACME"
+sudo ufw allow 443/tcp comment "Caddy HTTPS Console & Public Dashboard"
 ```
 
 ### 6. First-Run Setup in the WebGUI
@@ -141,8 +156,41 @@ http://<YOUR_DEBIAN13_IP>:8081
 ```
 
 1. **Create Admin Account**: On first visit (unless `DVSWITCH_ADMIN_PASSWORD` is configured in `.env` or systemd), create your console administrator username and password.
-2. **Station ID Setup**: Complete your station Callsign, DMR ID, NXDN ID, YSF Suffix, and Grid Square (use the built-in callsign and Zip Code lookup buttons to auto-fill).
-3. **System Installer**: Pick the DVSwitch & AllStarLink modules to install and click **Run Full Installer** to initialize the host before creating your `Analog_Bridge` instances.
+2. **Station ID Setup**: Complete your station Callsign, DMR ID, NXDN ID, YSF Suffix, and Grid Square (use the built-in callsign and Zip Code lookup buttons to auto-fill). Once saved, the console opens immediately—no forced package reinstall.
+3. **Pick Active Modules (Optional)**: Open **Advanced Settings → Modules & Portal** to enable or disable Modules 1–6 (ideal if AllStarLink 3 or DVSwitch is already installed on your host).
+4. **Enable Port-443 HTTPS Without a Port (Optional)**: Under **Advanced Settings → Modules & Portal → 1.a SSL (Port 443 · No Port)**, choose **FQDN (Automatic Let's Encrypt)** or **IP Address (Local / Internal HTTPS)** and click **Install & Apply Caddy SSL (Port 443)**.
+5. **Configure Public Live Dashboard & Page Info (Optional)**: Open the **Public Dashboard** sidebar tab to enable a read-only public status page, set an optional dedicated subdomain (e.g. `dash.ke6upi.com`, automatically added to Caddy port-443 HTTPS), customize the notice banner and live telemetry panels, and add editable **Page Info** sections, repeaters, weekly nets, and links.
+
+---
+
+## One-Click System Installer (DVSwitch, AllStarLink 3 & Add-Ons)
+
+Open **Advanced Settings → Systems Installer** to install, update, or remove packages directly from the WebUI (or inspect/download the generated `install-dvswitch-debian13.sh` script):
+
+1. **Target Architecture**: Confirm `amd64`, `arm64`, or `armhf` (automatically handles `armhf` + `qemu-user-static` compatibility for `md380-emu` on 64-bit Debian 13).
+2. **DVSwitch Suite (One-Click Install)**: Click **Install DVSwitch Suite** to install all core DVSwitch services together:
+   - `MMDVM_Bridge`, `Analog_Bridge`, `md380-emu`, `YSFGateway`, `P25Gateway`, `NXDNGateway`, and `Analog_Reflector`
+   - Includes live installed status/versions, **Update Suite**, and **Remove Suite**.
+3. **AllStarLink 3 Suite (One-Click Install)**: Choose your ASL3 settings and click **Install AllStarLink 3 Suite** to install both packages together:
+   - **Local AllStarLink 3 (`asl3` / `asterisk.service`)** and **ASL3 Node List Installer (`asl3-update-nodelist`)**
+   - Pick your **Preferred `node_lookup_method`** (`both`, `dns`, or `file` for `/etc/asterisk/rpt.conf [general]`)
+   - Set your **AllStarLink IAX2 UDP Port** (default `4569` for `/etc/asterisk/iax.conf`)
+4. **Optional Add-On Services** (installed individually):
+   - **DVReflectors Suite (`YSFReflector`, `P25Reflector`, `NXDNReflector`)**: Compiled and updated directly from `github.com/nostar/DVReflectors` into `/usr/local/bin`.
+   - **QX-18B USB Speaker-Mic (Python USRP)**: Installs `python3-pyaudio` + `alsa-utils` and provisions a dedicated local ASL node (default `1801`).
+5. **WebUI Updates**: Use **Check for Console Updates** (GitHub) and **Check APT Updates** right from the top bar of **Systems Installer**.
+
+---
+
+## Public Live Dashboard & Port-443 SSL (`dash.example.com`)
+
+The built-in **Public Dashboard** is unauthenticated and strictly read-only—it never exposes passwords, tokens, admin controls, or private IP addresses.
+
+- Configure everything in the **Public Dashboard** sidebar tab:
+  - **Public Dashboard Domain (FQDN)** (for example, `dash.ke6upi.com`): Visitors arriving on that hostname automatically land on the live dashboard, and **1.a SSL** automatically generates a Port-443 Let's Encrypt HTTPS site block for it in `/etc/caddy/Caddyfile`.
+  - **Default Public View**: Choose whether root visitors see the **Live Dashboard** or **Station Info** first.
+  - **Live Telemetry Panels**: Toggle Digital Voice Bridges (TX/RX status & audio levels), AllStarLink 3 Connected Nodes, Hosted Reflectors, and Last Heard Activity, plus the auto-refresh interval (`3s`–`15s`).
+  - **Editable Page Info**: Edit the notice/announcement banner, About copy, unlimited custom **Page Info Sections** (DTMF commands, linking guides, talkgroup lists, rules), Repeater Directory, Net Schedule, and external links.
 
 ---
 
@@ -191,27 +239,6 @@ sudo npm run users -- delete <username>
 
 ---
 
-## Installing DVSwitch, Reflectors & AllStarLink 3 from the Console
-
-The console sidebar is organized into two primary workspaces (**Audio Monitor** and **Analog_Bridge**) plus **Advanced Settings** in the lower-left panel (**Station ID → ASL Configuration → Analog_Reflector → Services & Logs → Configuration Files → Systems Installer**):
-
-1. Open **Analog_Bridge** to configure one or more `Analog_Bridge-<slug>` instances, select each mode and target reflector/talkgroup, choose **Local AllStarLink 3 (`127.0.0.1`)** or **Remote AllStarLink Server**, and enable/disable individual instances.
-2. Open **Advanced Settings → Systems Installer**:
-   - Confirm your target architecture (`amd64`, `arm64`, or `armhf`).
-   - Select the DVSwitch components you want installed (`MMDVM_Bridge`, `Analog_Bridge`, `md380-emu`, `YSFGateway`, `P25Gateway`, `NXDNGateway`, `Analog_Reflector`).
-   - Optionally check **P25Reflector (DVSwitch)** to install the DVSwitch `p25reflector` package (`/opt/P25Reflector`, UDP `41000`), and/or **YSFReflector (g4klx/YSFClients)** to compile and install `YSFReflector` from `https://github.com/g4klx/YSFClients` (`/etc/YSFReflector/YSFReflector.ini`, `ysfreflector.service`, UDP `42000`).
-   - Under **AllStarLink 3 (Local Service)**, keep **Install Local AllStarLink 3 (`asterisk.service`)** checked to install ASL3 locally (plus optional **Allmon3** and your IAX2 UDP port), or uncheck it if you only connect to remote AllStarLink servers.
-   - Click **Install DVSwitch Now** to run the installation directly from the WebUI, or click **Download .sh** and run manually:
-
-```bash
-chmod +x install-dvswitch-debian13.sh
-sudo ./install-dvswitch-debian13.sh
-```
-
-3. If you installed **Local AllStarLink 3**, configure your node(s) in **Advanced Settings → ASL Configuration** (or run `sudo asl-menu`). Your DVSwitch USRP node stanzas are automatically managed in `/etc/asterisk/rpt.d/`.
-
----
-
 ## Applying Configuration Changes & Host Updates Without Reinstalling
 
 - **Save & Reload Configs**: Click **Save & Reload Configs** in the top bar whenever you change talkgroups, audio gains, station identity, or add/disable `Analog_Bridge` instances. The console writes updated files to `/opt/MMDVM_Bridge/`, `/opt/Analog_Bridge/`, `/opt/YSFGateway/`, and `/etc/asterisk/rpt.d/`, stops any disabled instances, and reloads enabled services without reinstalling packages.
@@ -223,19 +250,21 @@ sudo ./install-dvswitch-debian13.sh
 
 | Service | Protocol / Port | Notes |
 | --- | --- | --- |
-| DVSwitch Console WebGUI | `TCP 8081` | Configurable via `PORT` env var or Systems Installer |
-| AllStarLink 3 IAX2 (Local ASL3) | `UDP 4569` | Configurable in ASL Configuration / Systems Installer |
+| Caddy HTTPS Reverse Proxy (1.a SSL) | `TCP 80 / 443` | Standard HTTPS (no port in URL) for console & public dashboard domain |
+| DVSwitch Console Local Backend | `TCP 8081` | Configurable via `PORT` env var; proxied by Caddy when 1.a SSL is enabled |
+| AllStarLink 3 IAX2 (Local ASL3) | `UDP 4569` | Configurable in ASL Configuration or AllStarLink 3 Suite Installer |
 | BrandMeister / DMR Master | `UDP 62031 / 62032` | Master / local DMR network sockets |
 | YSF / P25 / NXDN Gateways | `UDP 42000 / 42020 / 42021` | Digital mode reflector gateways |
-| P25Reflector (Optional) | `UDP 41000` | DVSwitch `p25reflector.service` (`/opt/P25Reflector`) |
-| YSFReflector (Optional) | `UDP 42000` | G4KLX `ysfreflector.service` (`/etc/YSFReflector`) |
-| Analog_Reflector (Optional) | `TCP 8082 / UDP 52999` | Only needed for DVSwitch Mobile / WebRTC browser clients |
+| DVReflectors (Optional) | `UDP 42000 / 41000 / 41400` | `YSFReflector`, `P25Reflector`, and `NXDNReflector` (`nostar/DVReflectors`) |
+| Analog_Reflector (Optional) | `TCP 8082 / UDP 52999` | Needed for DVSwitch Mobile / WebRTC browser clients |
 | Remote AllStarLink USRP | `UDP 32001+ / 34001+` | Only needed externally for Remote ASL bridges; Local ASL3 uses `127.0.0.1` |
 | `md380-emu` Vocoder | `UDP 2470` | Localhost only (`127.0.0.1`) |
 
 ---
 
 ## Updating DVSwitch Console
+
+You can update directly from the WebUI under **Advanced Settings → Systems Installer → Check for Console Updates**, or manually via SSH:
 
 ```bash
 cd /opt/dvswitch-webgui
@@ -253,6 +282,13 @@ Check WebGUI console logs:
 
 ```bash
 sudo journalctl -u dvswitch-webgui.service -n 50 --no-pager
+```
+
+Check Caddy SSL status (when Module 1.a SSL is enabled):
+
+```bash
+sudo systemctl status caddy
+sudo journalctl -u caddy -n 50 --no-pager
 ```
 
 Check DVSwitch and AllStarLink service status:
@@ -275,7 +311,7 @@ Verify listening UDP bridge sockets:
 sudo ss -ulnp
 ```
 
-Check live MMDVM_Bridge voice logs (parsed automatically by **Audio Monitor → Last Heard Activity**):
+Check live MMDVM_Bridge voice logs (parsed automatically by **Audio Monitor → Last Heard Activity** and the **Public Live Dashboard**):
 
 ```bash
 ls -lt /var/log/mmdvm/MMDVM_Bridge*.log

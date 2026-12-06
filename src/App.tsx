@@ -3,9 +3,11 @@ import {
   Activity,
   Archive,
   BadgeCheck,
+  Eye,
   FileCode2,
   GitBranch,
   Globe,
+  Layers,
   LayoutDashboard,
   Link2,
   LogOut,
@@ -34,14 +36,18 @@ import type {
   ConsoleSnapshot,
   ConsoleUserRole,
   DeployConfigResult,
+  EnabledModulesConfig,
   HeardEntry,
   InstallerOptions,
+  LandingPageConfig,
   LogEntry,
+  PublicLandingResponse,
   Qx18bConfig,
   ReflectorInstance,
   ReflectorPortCheckResponse,
   Sa818RadioConfig,
   ServiceUnit,
+  SslProxyConfig,
   StationIdentity,
 } from './types/dvswitch';
 import { AudioMonitorView } from './components/AudioMonitorView';
@@ -60,6 +66,8 @@ import { StationIdView } from './components/StationIdView';
 import { formatConsoleTitle } from './lib/consoleTitle';
 import { ConfigFilesView } from './components/ConfigFilesView';
 import { LoginView } from './components/LoginView';
+import { PublicLandingView } from './components/PublicLandingView';
+import { ModulesPortalView } from './components/ModulesPortalView';
 import { AnnouncementsView } from './components/AnnouncementsView';
 import { UsersRolesView } from './components/UsersRolesView';
 import { BackupRestoreView } from './components/BackupRestoreView';
@@ -84,11 +92,13 @@ type PrimaryTab =
   | 'reflectors'
   | 'asl-config'
   | 'asl-connections'
-  | 'announcements';
+  | 'announcements'
+  | 'landing-page';
 
 type AslConfigSubTab = AslConfigSection | 'sa818' | 'qx18b';
 
 type AdvancedSubTab =
+  | 'modules'
   | 'station-id'
   | 'users'
   | 'backup-restore'
@@ -147,6 +157,12 @@ const PRIMARY_NAV_ITEMS: {
     breadcrumb: 'Announcement Manager (AllStarLink 3)',
     icon: Megaphone,
   },
+  {
+    id: 'landing-page',
+    label: 'Public Dashboard',
+    breadcrumb: 'Public Dashboard & Editable Page Info',
+    icon: Globe,
+  },
 ];
 
 const ASL_CONFIG_SUB_TABS: {
@@ -201,6 +217,12 @@ const ADVANCED_SUB_TABS: {
   breadcrumb: string;
   icon: typeof Activity;
 }[] = [
+  {
+    id: 'modules',
+    label: 'Modules & Portal',
+    breadcrumb: 'Modules (1–6), Port-443 SSL & Public Dashboard',
+    icon: Layers,
+  },
   {
     id: 'station-id',
     label: 'Station ID',
@@ -262,11 +284,29 @@ export default function App() {
   const [createReflectorTrigger, setCreateReflectorTrigger] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [onboardingInstallerStep, setOnboardingInstallerStep] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [deployingConfigs, setDeployingConfigs] = useState(false);
   const [addAslNodeTrigger, setAddAslNodeTrigger] = useState(0);
   const [githubCheckTrigger, setGithubCheckTrigger] = useState(0);
+  const [publicLanding, setPublicLanding] = useState<PublicLandingResponse | null>(null);
+  const [showLoginView, setShowLoginView] = useState(false);
+  const [previewPublicLanding, setPreviewPublicLanding] = useState(false);
+
+  const fetchPublicLanding = useCallback(async () => {
+    try {
+      const res = await fetch('/api/public/landing', {
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+      });
+      if (!res.ok) return;
+      const contentType = res.headers.get('content-type') ?? '';
+      if (!contentType.includes('application/json')) return;
+      const data = (await res.json()) as PublicLandingResponse;
+      setPublicLanding(data);
+    } catch {
+      // Non-fatal fallback to login view
+    }
+  }, []);
 
   const showNotice = useCallback((message: string) => {
     setNotice(message);
@@ -314,7 +354,8 @@ export default function App() {
 
   useEffect(() => {
     void checkAuthStatus();
-  }, [checkAuthStatus]);
+    void fetchPublicLanding();
+  }, [checkAuthStatus, fetchPublicLanding]);
 
   useEffect(() => {
     return subscribeAuthExpired(() => {
@@ -526,6 +567,9 @@ export default function App() {
     setSnapshot(null);
     setStreams([]);
     setMobileNavOpen(false);
+    setPreviewPublicLanding(false);
+    setShowLoginView(false);
+    void fetchPublicLanding();
     setAuthStatus((prev) =>
       prev
         ? {
@@ -560,16 +604,13 @@ export default function App() {
       showNotice(body.error ?? 'Failed to save station identity');
       return;
     }
-    const wasUnconfigured = !snapshot?.station.configured;
     const updated = (await res.json()) as StationIdentity;
     setSnapshot((prev) => (prev ? { ...prev, station: updated } : prev));
     setAuthStatus((prev) =>
       prev ? { ...prev, stationConfigured: true, clubName: updated.clubName ?? '' } : prev
     );
-    if (wasUnconfigured) {
-      setOnboardingInstallerStep(true);
-    }
     await fetchSnapshot();
+    void fetchPublicLanding();
     showNotice(`Saved station ${updated.callsign} (DMR ${updated.dmrId})`);
   };
 
@@ -1189,9 +1230,46 @@ export default function App() {
       snapshot?.host.nxdnReflectorInstalled
   );
 
+  const activeModules: EnabledModulesConfig = snapshot?.modules ?? {
+    webuiSsl: true,
+    landingPage: true,
+    asl3: true,
+    dvswitchAnalogBridges: true,
+    dvswitchReflectors: true,
+    ttsAnnouncements: true,
+    masterRemoteSync: true,
+    backupRestore: true,
+    existingStackMode: false,
+  };
+
   const visibleAslConfigSubTabs = ASL_CONFIG_SUB_TABS.filter(
     (item) => item.id !== 'qx18b' || isQx18bInstalled
   );
+
+  const isPrimaryTabVisibleByModule = (tabId: PrimaryTab): boolean => {
+    if (tabId === 'monitor' || tabId === 'analog-reflector' || tabId === 'analog-bridge') {
+      return activeModules.dvswitchAnalogBridges;
+    }
+    if (tabId === 'reflectors') {
+      return activeModules.dvswitchReflectors;
+    }
+    if (tabId === 'asl-config' || tabId === 'asl-connections') {
+      return activeModules.asl3;
+    }
+    if (tabId === 'announcements') {
+      return activeModules.ttsAnnouncements || activeModules.masterRemoteSync;
+    }
+    if (tabId === 'landing-page') {
+      return activeModules.landingPage;
+    }
+    return true;
+  };
+
+  const visibleAdvancedSubTabs = ADVANCED_SUB_TABS.filter((sub) => {
+    if (sub.id === 'backup-restore') return activeModules.backupRestore;
+    if (sub.id === 'analog-reflector') return activeModules.dvswitchAnalogBridges;
+    return true;
+  });
 
   const isPrimaryTabDisabled = (tabId: PrimaryTab): boolean =>
     tabId === 'analog-reflector' && !isAnalogReflectorInstalled;
@@ -1201,13 +1279,33 @@ export default function App() {
     return false;
   };
 
+  const visiblePrimaryNavItems = (
+    isAnnouncementManager
+      ? PRIMARY_NAV_ITEMS.filter((item) => item.id === 'announcements')
+      : PRIMARY_NAV_ITEMS.filter((item) => isPrimaryTabVisibleByModule(item.id))
+  ).map((item) =>
+    item.id === 'announcements' &&
+    !activeModules.ttsAnnouncements &&
+    activeModules.masterRemoteSync
+      ? {
+          ...item,
+          label: 'Master & Remote Sync',
+          breadcrumb: 'Master & Remote Multi-Site Sync',
+        }
+      : item
+  );
+
   const currentPrimaryNav =
-    PRIMARY_NAV_ITEMS.find((item) => item.id === activeTab) ?? PRIMARY_NAV_ITEMS[0];
+    visiblePrimaryNavItems.find((item) => item.id === activeTab) ??
+    PRIMARY_NAV_ITEMS.find((item) => item.id === activeTab) ??
+    PRIMARY_NAV_ITEMS[0];
   const currentAslSub =
     visibleAslConfigSubTabs.find((item) => item.id === aslConfigSubTab) ??
     visibleAslConfigSubTabs[0];
   const currentAdvancedSub =
-    ADVANCED_SUB_TABS.find((item) => item.id === advancedSubTab) ?? ADVANCED_SUB_TABS[0];
+    visibleAdvancedSubTabs.find((item) => item.id === advancedSubTab) ??
+    visibleAdvancedSubTabs[0] ??
+    ADVANCED_SUB_TABS[0];
   const configuredReflectors = snapshot?.reflectors ?? [];
   const activeReflector =
     configuredReflectors.find((r) => r.id === selectedReflectorId) ??
@@ -1231,18 +1329,44 @@ export default function App() {
   }, [aslConfigSubTab, isQx18bInstalled]);
 
   useEffect(() => {
-    if (!snapshot) return;
-    if (activeTab === 'analog-reflector' && !isAnalogReflectorInstalled) {
-      setActiveTab('monitor');
+    if (!snapshot || isAnnouncementManager) return;
+    if (activeTab !== 'advanced') {
+      const stillVisible = visiblePrimaryNavItems.some(
+        (item) => item.id === activeTab && !isPrimaryTabDisabled(item.id)
+      );
+      if (!stillVisible) {
+        const firstEnabled = visiblePrimaryNavItems.find(
+          (item) => !isPrimaryTabDisabled(item.id)
+        );
+        if (firstEnabled) {
+          setActiveTab(firstEnabled.id);
+        } else {
+          setActiveTab('advanced');
+          setAdvancedSubTab('modules');
+        }
+      }
+    } else {
+      const stillVisibleSub = visibleAdvancedSubTabs.some(
+        (sub) => sub.id === advancedSubTab && !isAdvancedSubTabDisabled(sub.id)
+      );
+      if (!stillVisibleSub) {
+        setAdvancedSubTab('modules');
+      }
     }
-    if (
-      activeTab === 'advanced' &&
-      advancedSubTab === 'analog-reflector' &&
-      !isAnalogReflectorInstalled
-    ) {
-      setAdvancedSubTab('station-id');
-    }
-  }, [snapshot, activeTab, advancedSubTab, isAnalogReflectorInstalled]);
+  }, [
+    snapshot,
+    isAnnouncementManager,
+    activeTab,
+    advancedSubTab,
+    isAnalogReflectorInstalled,
+    activeModules.asl3,
+    activeModules.dvswitchAnalogBridges,
+    activeModules.dvswitchReflectors,
+    activeModules.ttsAnnouncements,
+    activeModules.masterRemoteSync,
+    activeModules.backupRestore,
+    activeModules.landingPage,
+  ]);
 
   if (authLoading) {
     return (
@@ -1274,17 +1398,41 @@ export default function App() {
   }
 
   if (!authStatus.authenticated) {
+    if (publicLanding?.enabled && !showLoginView) {
+      return (
+        <PublicLandingView
+          data={publicLanding}
+          onOpenLogin={() => setShowLoginView(true)}
+        />
+      );
+    }
     return (
       <LoginView
         needsSetup={authStatus.needsSetup}
         envManaged={authStatus.envManaged}
         consoleTitle={consoleTitle}
-        onAuthenticated={handleAuthenticated}
+        landingTitle={publicLanding?.landing.siteTitle}
+        onBackToLanding={publicLanding?.enabled ? () => setShowLoginView(false) : undefined}
+        onAuthenticated={(result) => {
+          setShowLoginView(false);
+          handleAuthenticated(result);
+        }}
       />
     );
   }
 
-  // Mandatory Step 1 of 2: Station ID setup gate when Station ID has not been configured yet (Admin only)
+  if (isAdmin && previewPublicLanding && publicLanding) {
+    return (
+      <PublicLandingView
+        data={publicLanding}
+        isPreviewMode
+        onOpenLogin={() => setPreviewPublicLanding(false)}
+        onReturnToConsole={() => setPreviewPublicLanding(false)}
+      />
+    );
+  }
+
+  // Mandatory Initial Setup: Station ID setup gate when Station ID has not been configured yet (Admin only)
   if (isAdmin && snapshot && !snapshot.station.configured) {
     return (
       <div className="min-h-screen bg-[#0B0F14] text-[#EEF2F6] flex flex-col">
@@ -1295,7 +1443,7 @@ export default function App() {
             </span>
             <span className="text-[#475569]">/</span>
             <span className="font-medium text-[#38BDF8] truncate">
-              Step 1 of 2: Station ID Setup
+              Initial Setup: Station ID
             </span>
           </div>
           <div className="flex items-center gap-3 shrink-0">
@@ -1326,67 +1474,6 @@ export default function App() {
       </div>
     );
   }
-
-  // Mandatory Step 2 of 2: Force user to System Installer after Station ID until Run Full Installer completes (Admin only)
-  if (isAdmin && snapshot && (!snapshot.installer.initialInstallCompleted || onboardingInstallerStep)) {
-    return (
-      <div className="min-h-screen bg-[#0B0F14] text-[#EEF2F6] flex flex-col">
-        <header className="flex h-14 items-center justify-between gap-4 border-b border-[#222B38] bg-[#0E131A] px-6 shrink-0">
-          <div className="flex items-center gap-2 text-sm min-w-0">
-            <span className="font-display font-bold text-[#EEF2F6] whitespace-nowrap">
-              {consoleTitle}
-            </span>
-            <span className="text-[#475569]">/</span>
-            <span className="font-medium text-[#38BDF8] truncate">
-              Step 2 of 2: System Installer
-            </span>
-          </div>
-          <div className="flex items-center gap-3 shrink-0">
-            <span className="hidden sm:inline font-mono text-xs text-[#94A3B8]">
-              {snapshot.station.callsign}
-            </span>
-            {authStatus.username && (
-              <span className="hidden md:inline font-mono text-xs text-[#64748B]">
-                {authStatus.username}
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={() => void handleLogout()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-              <span>Sign Out</span>
-            </button>
-          </div>
-        </header>
-        <main className="flex-1 overflow-y-auto px-6 py-8">
-          <div className="mx-auto max-w-[1280px]">
-            <InstallerView
-              host={snapshot.host}
-              station={snapshot.station}
-              bridges={snapshot.bridges}
-              options={snapshot.installer}
-              analogReflectorEnableAtBoot={Boolean(snapshot.analogReflector.enableAtBoot)}
-              analogReflector={snapshot.analogReflector}
-              onUpdateOptions={handleUpdateInstaller}
-              onDeployConfigs={handleDeployConfigs}
-              onRefreshSnapshot={fetchSnapshot}
-              onboardingMode
-              onCompleteOnboarding={() => {
-                setOnboardingInstallerStep(false);
-                setActiveTab('analog-bridge');
-              }}
-            />
-          </div>
-        </main>
-      </div>
-    );
-  }
-
-  const visiblePrimaryNavItems = isAnnouncementManager
-    ? PRIMARY_NAV_ITEMS.filter((item) => item.id === 'announcements')
-    : PRIMARY_NAV_ITEMS;
 
   return (
     <div className="min-h-screen bg-[#0B0F14] text-[#EEF2F6] flex">
@@ -1668,9 +1755,30 @@ export default function App() {
           })}
         </nav>
 
-        {/* Lower Left Panel: Admin-only Users & Roles, GitHub Updates & Advanced Settings */}
+        {/* Lower Left Panel: Admin-only Modules, Users & Roles, Backup & Restore, GitHub Updates & Advanced Settings */}
         {isAdmin && (
           <div className="border-t border-[#222B38] px-3 py-3 space-y-1">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('advanced');
+                setAdvancedSubTab('modules');
+              }}
+              className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                activeTab === 'advanced' && advancedSubTab === 'modules'
+                  ? 'bg-[#17202D] text-[#EEF2F6]'
+                  : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+              }`}
+            >
+              <Layers
+                className={`h-4 w-4 shrink-0 ${
+                  activeTab === 'advanced' && advancedSubTab === 'modules'
+                    ? 'text-[#38BDF8]'
+                    : 'text-[#64748B]'
+                }`}
+              />
+              <span>Modules &amp; Portal</span>
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -1692,27 +1800,29 @@ export default function App() {
               />
               <span>Users &amp; Roles</span>
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab('advanced');
-                setAdvancedSubTab('backup-restore');
-              }}
-              className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                activeTab === 'advanced' && advancedSubTab === 'backup-restore'
-                  ? 'bg-[#17202D] text-[#EEF2F6]'
-                  : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
-              }`}
-            >
-              <Archive
-                className={`h-4 w-4 shrink-0 ${
+            {activeModules.backupRestore && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('advanced');
+                  setAdvancedSubTab('backup-restore');
+                }}
+                className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                   activeTab === 'advanced' && advancedSubTab === 'backup-restore'
-                    ? 'text-[#38BDF8]'
-                    : 'text-[#64748B]'
+                    ? 'bg-[#17202D] text-[#EEF2F6]'
+                    : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
                 }`}
-              />
-              <span>Backup &amp; Restore</span>
-            </button>
+              >
+                <Archive
+                  className={`h-4 w-4 shrink-0 ${
+                    activeTab === 'advanced' && advancedSubTab === 'backup-restore'
+                      ? 'text-[#38BDF8]'
+                      : 'text-[#64748B]'
+                  }`}
+                />
+                <span>Backup &amp; Restore</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -1728,9 +1838,19 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab('advanced')}
+              onClick={() => {
+                setActiveTab('advanced');
+                if (
+                  advancedSubTab === 'modules' ||
+                  advancedSubTab === 'users' ||
+                  advancedSubTab === 'backup-restore'
+                ) {
+                  setAdvancedSubTab('station-id');
+                }
+              }}
               className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 activeTab === 'advanced' &&
+                advancedSubTab !== 'modules' &&
                 advancedSubTab !== 'users' &&
                 advancedSubTab !== 'backup-restore'
                   ? 'bg-[#17202D] text-[#EEF2F6]'
@@ -1740,6 +1860,7 @@ export default function App() {
               <Settings
                 className={`h-4 w-4 shrink-0 ${
                   activeTab === 'advanced' &&
+                  advancedSubTab !== 'modules' &&
                   advancedSubTab !== 'users' &&
                   advancedSubTab !== 'backup-restore'
                     ? 'text-[#38BDF8]'
@@ -2111,6 +2232,22 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       setActiveTab('advanced');
+                      setAdvancedSubTab('modules');
+                      setMobileNavOpen(false);
+                    }}
+                    className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium cursor-pointer ${
+                      activeTab === 'advanced' && advancedSubTab === 'modules'
+                        ? 'bg-[#17202D] text-[#EEF2F6]'
+                        : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+                    }`}
+                  >
+                    <Layers className="h-4 w-4 text-[#64748B]" />
+                    <span>Modules &amp; Portal</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('advanced');
                       setAdvancedSubTab('users');
                       setMobileNavOpen(false);
                     }}
@@ -2123,22 +2260,24 @@ export default function App() {
                     <Users className="h-4 w-4 text-[#64748B]" />
                     <span>Users &amp; Roles</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveTab('advanced');
-                      setAdvancedSubTab('backup-restore');
-                      setMobileNavOpen(false);
-                    }}
-                    className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium cursor-pointer ${
-                      activeTab === 'advanced' && advancedSubTab === 'backup-restore'
-                        ? 'bg-[#17202D] text-[#EEF2F6]'
-                        : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
-                    }`}
-                  >
-                    <Archive className="h-4 w-4 text-[#64748B]" />
-                    <span>Backup &amp; Restore</span>
-                  </button>
+                  {activeModules.backupRestore && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab('advanced');
+                        setAdvancedSubTab('backup-restore');
+                        setMobileNavOpen(false);
+                      }}
+                      className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium cursor-pointer ${
+                        activeTab === 'advanced' && advancedSubTab === 'backup-restore'
+                          ? 'bg-[#17202D] text-[#EEF2F6]'
+                          : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+                      }`}
+                    >
+                      <Archive className="h-4 w-4 text-[#64748B]" />
+                      <span>Backup &amp; Restore</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -2156,10 +2295,18 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       setActiveTab('advanced');
+                      if (
+                        advancedSubTab === 'modules' ||
+                        advancedSubTab === 'users' ||
+                        advancedSubTab === 'backup-restore'
+                      ) {
+                        setAdvancedSubTab('station-id');
+                      }
                       setMobileNavOpen(false);
                     }}
                     className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium cursor-pointer ${
                       activeTab === 'advanced' &&
+                      advancedSubTab !== 'modules' &&
                       advancedSubTab !== 'users' &&
                       advancedSubTab !== 'backup-restore'
                         ? 'bg-[#17202D] text-[#EEF2F6]'
@@ -2168,7 +2315,10 @@ export default function App() {
                   >
                     <Settings
                       className={`h-4 w-4 ${
-                        activeTab === 'advanced' && advancedSubTab !== 'users'
+                        activeTab === 'advanced' &&
+                        advancedSubTab !== 'modules' &&
+                        advancedSubTab !== 'users' &&
+                        advancedSubTab !== 'backup-restore'
                           ? 'text-[#38BDF8]'
                           : 'text-[#64748B]'
                       }`}
@@ -2262,6 +2412,19 @@ export default function App() {
                   {notice}
                 </span>
               )}
+              {isAdmin && activeModules.landingPage && snapshot?.landingPage.enabled && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void fetchPublicLanding().then(() => setPreviewPublicLanding(true));
+                  }}
+                  title="Preview your public live dashboard and editable station info page"
+                  className="hidden sm:inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Eye className="h-3.5 w-3.5 text-[#38BDF8]" />
+                  <span>Public Dashboard</span>
+                </button>
+              )}
               {isAdmin && (
                 <button
                   type="button"
@@ -2295,6 +2458,8 @@ export default function App() {
               <AnnouncementsView
                 username={authStatus.username}
                 role={userRole ?? 'announcement_manager'}
+                ttsEnabled={isAnnouncementManager ? true : activeModules.ttsAnnouncements}
+                syncEnabled={isAnnouncementManager ? true : activeModules.masterRemoteSync}
                 onNotice={showNotice}
               />
             ) : loading ? (
@@ -2578,10 +2743,48 @@ export default function App() {
                     allstar={snapshot.allstar}
                     bridges={snapshot.bridges}
                     isLiveHost={snapshot.host.mode === 'live-debian'}
+                    syncEnabled={activeModules.masterRemoteSync}
                     onAllStarUpdated={(nextAllstar) =>
                       setSnapshot((prev) => (prev ? { ...prev, allstar: nextAllstar } : prev))
                     }
                     onNotify={(msg) => showNotice(msg)}
+                  />
+                )}
+
+                {activeTab === 'landing-page' && (
+                  <ModulesPortalView
+                    modules={activeModules}
+                    sslProxy={snapshot.sslProxy}
+                    landingPage={snapshot.landingPage}
+                    station={snapshot.station}
+                    initialSubTab="landing"
+                    standaloneLandingOnly
+                    onModulesSaved={(nextModules: EnabledModulesConfig) => {
+                      setSnapshot((prev) =>
+                        prev ? { ...prev, modules: nextModules } : prev
+                      );
+                      void fetchPublicLanding();
+                    }}
+                    onSslSaved={(nextSsl: SslProxyConfig) => {
+                      setSnapshot((prev) =>
+                        prev ? { ...prev, sslProxy: nextSsl } : prev
+                      );
+                    }}
+                    onLandingSaved={(
+                      nextLanding: LandingPageConfig,
+                      nextModules: EnabledModulesConfig
+                    ) => {
+                      setSnapshot((prev) =>
+                        prev
+                          ? { ...prev, landingPage: nextLanding, modules: nextModules }
+                          : prev
+                      );
+                      void fetchPublicLanding();
+                    }}
+                    onPreviewPublicPage={() => {
+                      void fetchPublicLanding().then(() => setPreviewPublicLanding(true));
+                    }}
+                    onNotice={showNotice}
                   />
                 )}
 
@@ -2593,7 +2796,7 @@ export default function App() {
                       aria-label="Advanced Settings Sections"
                       className="flex flex-wrap items-center gap-1 border-b border-[#222B38]"
                     >
-                      {ADVANCED_SUB_TABS.map((sub) => {
+                      {visibleAdvancedSubTabs.map((sub) => {
                         const Icon = sub.icon;
                         const isActive = sub.id === advancedSubTab;
                         const disabled = isAdvancedSubTabDisabled(sub.id);
@@ -2640,6 +2843,41 @@ export default function App() {
                       })}
                     </div>
 
+                    {advancedSubTab === 'modules' && (
+                      <ModulesPortalView
+                        modules={activeModules}
+                        sslProxy={snapshot.sslProxy}
+                        landingPage={snapshot.landingPage}
+                        station={snapshot.station}
+                        onModulesSaved={(nextModules: EnabledModulesConfig) => {
+                          setSnapshot((prev) =>
+                            prev ? { ...prev, modules: nextModules } : prev
+                          );
+                          void fetchPublicLanding();
+                        }}
+                        onSslSaved={(nextSsl: SslProxyConfig) => {
+                          setSnapshot((prev) =>
+                            prev ? { ...prev, sslProxy: nextSsl } : prev
+                          );
+                        }}
+                        onLandingSaved={(
+                          nextLanding: LandingPageConfig,
+                          nextModules: EnabledModulesConfig
+                        ) => {
+                          setSnapshot((prev) =>
+                            prev
+                              ? { ...prev, landingPage: nextLanding, modules: nextModules }
+                              : prev
+                          );
+                          void fetchPublicLanding();
+                        }}
+                        onPreviewPublicPage={() => {
+                          void fetchPublicLanding().then(() => setPreviewPublicLanding(true));
+                        }}
+                        onNotice={showNotice}
+                      />
+                    )}
+
                     {advancedSubTab === 'station-id' && (
                       <StationIdView
                         station={snapshot.station}
@@ -2654,7 +2892,7 @@ export default function App() {
                       />
                     )}
 
-                    {advancedSubTab === 'backup-restore' && (
+                    {advancedSubTab === 'backup-restore' && activeModules.backupRestore && (
                       <BackupRestoreView
                         host={snapshot.host}
                         onRefreshSnapshot={fetchSnapshot}

@@ -81,7 +81,7 @@ interface ComponentRowDef {
   pkg: string;
 }
 
-const DVSWITCH_COMPONENTS: ComponentRowDef[] = [
+const DVSWITCH_SUITE_COMPONENTS: ComponentRowDef[] = [
   {
     componentKey: 'mmdvm-bridge',
     optionKey: 'installMmdvmBridge',
@@ -92,14 +92,14 @@ const DVSWITCH_COMPONENTS: ComponentRowDef[] = [
   {
     componentKey: 'analog-bridge',
     optionKey: 'installAnalogBridge',
-    label: 'Analog_Bridge (Multi-Instance)',
-    description: 'Installs Analog_Bridge + analog_bridge@.service template for all configured bridges',
+    label: 'Analog_Bridge',
+    description: 'Audio transcoding bridge + analog_bridge@.service template for all configured bridges',
     pkg: 'analog-bridge',
   },
   {
     componentKey: 'md380-emu',
     optionKey: 'installMd380Emu',
-    label: 'md380-emu Software Vocoder',
+    label: 'md380-emu',
     description: 'AMBE+2 software vocoder daemon on UDP 2470 (no USB dongle required)',
     pkg: 'md380-emu',
   },
@@ -125,19 +125,22 @@ const DVSWITCH_COMPONENTS: ComponentRowDef[] = [
     pkg: 'nxdngateway',
   },
   {
+    componentKey: 'analog-reflector',
+    optionKey: 'installAnalogReflector',
+    label: 'Analog_Reflector',
+    description: 'Multi-user WebRTC (hUC) and DVSwitch Mobile audio hub with automatic SSL & service setup',
+    pkg: 'analog-reflector',
+  },
+];
+
+const OPTIONAL_ADDON_COMPONENTS: ComponentRowDef[] = [
+  {
     componentKey: 'dvreflectors',
     optionKey: 'installDvReflectors',
     label: 'DVReflectors Suite (YSF / P25 / NXDN)',
     description:
       'Compile, install & update YSFReflector, P25Reflector, and NXDNReflector together from github.com/nostar/DVReflectors (/usr/local/bin)',
     pkg: 'nostar/DVReflectors',
-  },
-  {
-    componentKey: 'analog-reflector',
-    optionKey: 'installAnalogReflector',
-    label: 'Analog_Reflector',
-    description: 'Multi-user WebRTC (hUC) and DVSwitch Mobile audio hub with automatic SSL cert & service setup',
-    pkg: 'analog-reflector',
   },
   {
     componentKey: 'qx18b-usrp',
@@ -163,7 +166,6 @@ export function InstallerView({
   onCompleteOnboarding,
 }: InstallerViewProps) {
   const [copiedScript, setCopiedScript] = useState(false);
-  const [copiedCmd, setCopiedCmd] = useState(false);
   const [portInput, setPortInput] = useState(String(options.webGuiPort));
   const [isEditingPort, setIsEditingPort] = useState(false);
   const [httpsPortInput, setHttpsPortInput] = useState(String(options.webGuiHttpsPort ?? 8443));
@@ -415,18 +417,49 @@ export function InstallerView({
 
   const scriptLineCount = useMemo(() => generatedScript.split('\n').length, [generatedScript]);
 
-  const deployCommand = `chmod +x install-dvswitch-debian13.sh && sudo ./install-dvswitch-debian13.sh`;
-
   const handleCopyScript = async () => {
     await navigator.clipboard.writeText(generatedScript);
     setCopiedScript(true);
     setTimeout(() => setCopiedScript(false), 1800);
   };
 
-  const handleCopyCmd = async () => {
-    await navigator.clipboard.writeText(deployCommand);
-    setCopiedCmd(true);
-    setTimeout(() => setCopiedCmd(false), 1800);
+  const handleBundleAction = async (
+    bundleKey: 'dvswitch-suite' | 'asl3-suite',
+    action: 'install' | 'remove' | 'upgrade'
+  ) => {
+    setActiveComponentKey(bundleKey);
+    try {
+      const bodyPayload: Record<string, unknown> = {
+        bundle: bundleKey,
+        action,
+      };
+      if (bundleKey === 'asl3-suite') {
+        const chosenPort = hasValidIaxPort ? parsedIaxPort : options.aslIaxPort ?? 4569;
+        bodyPayload.aslNodeLookupMethod = options.aslNodeLookupMethod ?? 'both';
+        bodyPayload.aslIaxPort = chosenPort;
+        if (chosenPort !== (options.aslIaxPort ?? 4569)) {
+          await onUpdateOptions({ aslIaxPort: chosenPort });
+        }
+      }
+      const res = await authFetch('/api/installer/bundle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyPayload),
+      });
+      const data = (await res.json()) as InstallerRunState | { job?: InstallerRunState };
+      if ('status' in data) {
+        setInstallJob(data);
+        if (data.status !== 'running') {
+          setActiveComponentKey(null);
+          await fetchPackages();
+          await onRefreshSnapshot();
+        }
+      } else if (data.job) {
+        setInstallJob(data.job);
+      }
+    } catch {
+      setActiveComponentKey(null);
+    }
   };
 
   const handleRunInstallerFromWebUi = async () => {
@@ -812,59 +845,6 @@ export function InstallerView({
             </pre>
           </div>
         )}
-
-        {/* Manual CLI command + standalone script downloads */}
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#1E2734] bg-[#0B0F14] px-4 py-2.5">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <Terminal className="h-4 w-4 shrink-0 text-[#38BDF8]" />
-            <code className="truncate font-mono text-xs text-[#EEF2F6]">{deployCommand}</code>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleCopyCmd}
-              className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {copiedCmd ? (
-                <>
-                  <Check className="h-3 w-3 text-[#22C55E]" />
-                  <span>Copied</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3 w-3" />
-                  <span>Copy Command</span>
-                </>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                void downloadAuthenticatedFile(
-                  '/api/config/dvswitch-webgui.service',
-                  'dvswitch-webgui.service'
-                )
-              }
-              className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Download className="h-3 w-3" />
-              <span>WebGUI Unit</span>
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                void downloadAuthenticatedFile(
-                  '/api/installer/script',
-                  'install-dvswitch-debian13.sh'
-                )
-              }
-              className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Download className="h-3 w-3" />
-              <span>Download .sh</span>
-            </button>
-          </div>
-        </div>
       </section>
 
       {/* Configurator + Script Inspector Split */}
@@ -906,14 +886,370 @@ export function InstallerView({
             </div>
           </section>
 
-          {/* Package Matrix with Single-Service Install/Update/Remove */}
+          {/* Group 1: DVSwitch Core Suite — One-Click Install */}
+          {(() => {
+            const suiteStatuses = DVSWITCH_SUITE_COMPONENTS.map((comp) => {
+              const pkgInfo = packageByKey.get(comp.componentKey);
+              const isInstalled = pkgInfo ? pkgInfo.installed : Boolean(options[comp.optionKey]);
+              return { comp, pkgInfo, isInstalled };
+            });
+            const suiteInstalledCount = suiteStatuses.filter((s) => s.isInstalled).length;
+            const suiteAllInstalled = suiteInstalledCount === DVSWITCH_SUITE_COMPONENTS.length;
+            const suiteHasUpdates = suiteStatuses.some(
+              (s) => s.isInstalled && Boolean(s.pkgInfo?.updateAvailable)
+            );
+            const suiteBusy = activeComponentKey === 'dvswitch-suite' && isRunning;
+
+            return (
+              <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#1E2734] pb-3.5">
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-semibold text-[#EEF2F6]">
+                      DVSwitch Suite (One-Click Install)
+                    </h3>
+                    <p className="text-xs text-[#94A3B8]">
+                      Installs MMDVM_Bridge, Analog_Bridge, md380-emu, YSFGateway, P25Gateway, NXDNGateway, and Analog_Reflector together.
+                    </p>
+                    <div className="font-mono text-[11px] tabular-nums">
+                      <span
+                        className={
+                          suiteAllInstalled
+                            ? 'text-[#22C55E]'
+                            : suiteInstalledCount > 0
+                            ? 'text-[#38BDF8]'
+                            : 'text-[#64748B]'
+                        }
+                      >
+                        {suiteInstalledCount} / {DVSWITCH_SUITE_COMPONENTS.length} installed
+                      </span>
+                      {suiteHasUpdates && (
+                        <span className="ml-2 text-[#F59E0B]">· Update(s) available</span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {!suiteAllInstalled && (
+                      <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={() => void handleBundleAction('dvswitch-suite', 'install')}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-40 cursor-pointer"
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        <span>
+                          {suiteBusy
+                            ? 'Installing Suite...'
+                            : suiteInstalledCount > 0
+                            ? 'Install Missing DVSwitch'
+                            : 'Install DVSwitch Suite'}
+                        </span>
+                      </button>
+                    )}
+                    {suiteHasUpdates && (
+                      <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={() => void handleBundleAction('dvswitch-suite', 'upgrade')}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/60 bg-[#231A0B] px-3 py-2 text-xs font-medium text-[#FCD34D] hover:border-[#F59E0B] disabled:opacity-40 cursor-pointer"
+                      >
+                        <ArrowUpCircle className="h-3.5 w-3.5" />
+                        <span>{suiteBusy ? 'Updating...' : 'Update Suite'}</span>
+                      </button>
+                    )}
+                    {suiteInstalledCount > 0 && (
+                      <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={() => void handleBundleAction('dvswitch-suite', 'remove')}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs font-medium text-[#FCA5A5] hover:border-[#EF4444] disabled:opacity-40 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>{suiteBusy ? 'Working...' : 'Remove Suite'}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="divide-y divide-[#1A222E]">
+                  {suiteStatuses.map(({ comp, pkgInfo, isInstalled }) => (
+                    <div
+                      key={comp.componentKey}
+                      className="flex items-start justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-baseline gap-2">
+                          <span className="text-xs font-medium text-[#EEF2F6]">{comp.label}</span>
+                          <span className="font-mono text-[10.5px] text-[#64748B]">{comp.pkg}</span>
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-[#94A3B8]">{comp.description}</p>
+                      </div>
+                      <div className="shrink-0 text-right font-mono text-[11px] tabular-nums">
+                        {isInstalled ? (
+                          <div className="text-[#22C55E]">
+                            Installed
+                            {pkgInfo?.installedVersion ? (
+                              <div className="text-[10px] text-[#64748B]">
+                                {pkgInfo.installedVersion}
+                              </div>
+                            ) : null}
+                          </div>
+                        ) : (
+                          <span className="text-[#64748B]">Not installed</span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            );
+          })()}
+
+          {/* Group 2: AllStarLink 3 Suite — One-Click Install with node_lookup_method & IAX2 Port */}
+          {(() => {
+            const asl3Pkg = packageByKey.get('asl3');
+            const nodelistPkg = packageByKey.get('asl3-update-nodelist');
+            const asl3Installed = asl3Pkg
+              ? asl3Pkg.installed
+              : Boolean(options.installLocalAllStarLink);
+            const nodelistInstalled = nodelistPkg
+              ? nodelistPkg.installed
+              : Boolean(options.installAsl3UpdateNodelist);
+            const aslInstalledCount = (asl3Installed ? 1 : 0) + (nodelistInstalled ? 1 : 0);
+            const aslAllInstalled = aslInstalledCount === 2;
+            const aslHasUpdates =
+              (asl3Installed && Boolean(asl3Pkg?.updateAvailable)) ||
+              (nodelistInstalled && Boolean(nodelistPkg?.updateAvailable));
+            const aslBusy = activeComponentKey === 'asl3-suite' && isRunning;
+
+            return (
+              <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#1E2734] pb-3.5">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <Server className="h-4 w-4 text-[#22C55E]" />
+                      <h3 className="text-sm font-semibold text-[#EEF2F6]">
+                        AllStarLink 3 Suite (One-Click Install)
+                      </h3>
+                    </div>
+                    <p className="text-xs text-[#94A3B8]">
+                      Installs Local AllStarLink 3 (<span className="font-mono text-[#CBD5E1]">asl3</span>) and Node List Installer (<span className="font-mono text-[#CBD5E1]">asl3-update-nodelist</span>) together with your preferred lookup method and IAX2 port.
+                    </p>
+                    <div className="font-mono text-[11px] tabular-nums">
+                      <span
+                        className={
+                          aslAllInstalled
+                            ? 'text-[#22C55E]'
+                            : aslInstalledCount > 0
+                            ? 'text-[#38BDF8]'
+                            : 'text-[#64748B]'
+                        }
+                      >
+                        {aslInstalledCount} / 2 installed
+                      </span>
+                      <span className="ml-2 text-[#64748B]">
+                        · {localAslBridgeCount} local · {remoteAslBridgeCount} remote
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {!aslAllInstalled && (
+                      <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={() => void handleBundleAction('asl3-suite', 'install')}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-40 cursor-pointer"
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        <span>
+                          {aslBusy ? 'Installing ASL3...' : 'Install AllStarLink 3 Suite'}
+                        </span>
+                      </button>
+                    )}
+                    {aslHasUpdates && (
+                      <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={() => void handleBundleAction('asl3-suite', 'upgrade')}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/60 bg-[#231A0B] px-3 py-2 text-xs font-medium text-[#FCD34D] hover:border-[#F59E0B] disabled:opacity-40 cursor-pointer"
+                      >
+                        <ArrowUpCircle className="h-3.5 w-3.5" />
+                        <span>{aslBusy ? 'Updating...' : 'Update Suite'}</span>
+                      </button>
+                    )}
+                    {aslInstalledCount > 0 && (
+                      <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={() => void handleBundleAction('asl3-suite', 'remove')}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs font-medium text-[#FCA5A5] hover:border-[#EF4444] disabled:opacity-40 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>{aslBusy ? 'Working...' : 'Remove Suite'}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Included packages status */}
+                <div className="divide-y divide-[#1A222E]">
+                  <div className="flex items-start justify-between gap-3 pb-2.5">
+                    <div className="min-w-0">
+                      <div className="flex items-baseline gap-2">
+                        <span className="text-xs font-medium text-[#EEF2F6]">
+                          Local AllStarLink 3 (asterisk.service)
+                        </span>
+                        <span className="font-mono text-[10.5px] text-[#64748B]">asl3</span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-[#94A3B8]">
+                        Adds the official ASL3 Debian 13 repository, installs Asterisk + app_rpt, and deploys /etc/asterisk/rpt.d/dvswitch-usrp.conf.
+                      </p>
+                    </div>
+                    <div className="shrink-0 text-right font-mono text-[11px] tabular-nums">
+                      {asl3Installed ? (
+                        <div className="text-[#22C55E]">
+                          Installed
+                          {asl3Pkg?.installedVersion ? (
+                            <div className="text-[10px] text-[#64748B]">
+                              {asl3Pkg.installedVersion}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : (
+                        <span className="text-[#64748B]">Not installed</span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-start justify-between gap-3 pt-2.5">
+                    <div className="min-w-0">
+                      <div className="flex items-baseline gap-2">
+                        <span className="text-xs font-medium text-[#EEF2F6]">
+                          ASL3 Node List Installer
+                        </span>
+                        <span className="font-mono text-[10.5px] text-[#64748B]">
+                          asl3-update-nodelist
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-[#94A3B8]">
+                        Maintains <span className="font-mono text-[#CBD5E1]">/var/lib/asterisk/rpt_extnodes</span> for local file / hybrid node lookups and node descriptions.
+                      </p>
+                    </div>
+                    <div className="shrink-0 text-right font-mono text-[11px] tabular-nums">
+                      {nodelistInstalled ? (
+                        <div className="text-[#22C55E]">
+                          Installed
+                          {nodelistPkg?.installedVersion ? (
+                            <div className="text-[10px] text-[#64748B]">
+                              {nodelistPkg.installedVersion}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : (
+                        <span className="text-[#64748B]">Not installed</span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Preferred node_lookup_method + IAX2 Port (always accessible) */}
+                <div className="rounded-md border border-[#1E2734] bg-[#0B0F14]/80 p-3.5 space-y-3.5">
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="text-xs font-medium text-[#EEF2F6]">
+                        Preferred <span className="font-mono text-[#38BDF8]">node_lookup_method</span>{' '}
+                        (<span className="font-mono text-[#CBD5E1]">rpt.conf [general]</span>)
+                      </label>
+                      <span className="font-mono text-[11px] text-[#38BDF8]">
+                        node_lookup_method = {options.aslNodeLookupMethod ?? 'both'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {(
+                        [
+                          {
+                            value: 'both' as AslNodeLookupMethod,
+                            title: 'both',
+                            subtitle: 'DNS primary + local rpt_extnodes fallback',
+                          },
+                          {
+                            value: 'dns' as AslNodeLookupMethod,
+                            title: 'dns',
+                            subtitle: 'Live AllStarLink DNS lookup only (ASL3 default)',
+                          },
+                          {
+                            value: 'file' as AslNodeLookupMethod,
+                            title: 'file',
+                            subtitle: 'Local rpt_extnodes file lookup only',
+                          },
+                        ]
+                      ).map((item) => {
+                        const active = (options.aslNodeLookupMethod ?? 'both') === item.value;
+                        return (
+                          <button
+                            key={item.value}
+                            type="button"
+                            onClick={() =>
+                              void onUpdateOptions({ aslNodeLookupMethod: item.value })
+                            }
+                            className={`text-left rounded-md border px-3 py-2 transition-colors cursor-pointer ${
+                              active
+                                ? 'border-[#38BDF8] bg-[#0C2438]/70 text-[#EEF2F6]'
+                                : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:border-[#334155] hover:text-[#EEF2F6]'
+                            }`}
+                          >
+                            <div className="font-mono text-xs font-semibold text-[#EEF2F6]">
+                              {item.title}
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-[#94A3B8] leading-snug">
+                              {item.subtitle}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="border-t border-[#1E2734] pt-3 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <label htmlFor="asl-iax-port" className="block text-xs font-medium text-[#EEF2F6]">
+                        AllStarLink IAX2 UDP Port
+                      </label>
+                      <p className="text-[11px] text-[#94A3B8]">
+                        Configured in <span className="font-mono text-[#CBD5E1]">/etc/asterisk/iax.conf</span> (default 4569, range 1–65535).
+                      </p>
+                    </div>
+                    <input
+                      id="asl-iax-port"
+                      type="text"
+                      inputMode="numeric"
+                      value={iaxPortInput}
+                      onFocus={() => setIsEditingIaxPort(true)}
+                      onChange={(e) => handleIaxPortChange(e.target.value)}
+                      onBlur={commitIaxPort}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      placeholder="4569"
+                      className="w-28 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </div>
+                </div>
+              </section>
+            );
+          })()}
+
+          {/* Optional Add-On Services (DVReflectors & QX-18B) */}
           <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5">
             <div className="mb-3 flex items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold text-[#EEF2F6]">DVSwitch &amp; Reflector Services</h3>
-              <span className="font-mono text-[11px] text-[#64748B]">Single-service actions</span>
+              <h3 className="text-sm font-semibold text-[#EEF2F6]">Optional Add-On Services</h3>
+              <span className="font-mono text-[11px] text-[#64748B]">Install individually</span>
             </div>
             <div className="divide-y divide-[#1A222E]">
-              {DVSWITCH_COMPONENTS.map((comp) => {
+              {OPTIONAL_ADDON_COMPONENTS.map((comp) => {
                 const checked = Boolean(options[comp.optionKey]);
                 return (
                   <div key={comp.componentKey} className="py-3 first:pt-0 last:pb-0">
@@ -939,175 +1275,6 @@ export function InstallerView({
                 );
               })}
             </div>
-          </section>
-
-          {/* Local AllStarLink 3 (ASL3) Service */}
-          <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Server className="h-4 w-4 text-[#22C55E]" />
-                <h3 className="text-sm font-semibold text-[#EEF2F6]">
-                  AllStarLink 3 (Local Service)
-                </h3>
-              </div>
-              <span className="font-mono text-[11px] text-[#94A3B8] tabular-nums">
-                {localAslBridgeCount} local · {remoteAslBridgeCount} remote
-              </span>
-            </div>
-
-            <div>
-              <label className="flex items-start gap-3 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={Boolean(options.installLocalAllStarLink)}
-                  onChange={(e) =>
-                    void onUpdateOptions({ installLocalAllStarLink: e.target.checked })
-                  }
-                  className="mt-0.5 h-4 w-4 accent-[#0284C7]"
-                />
-                <div className="min-w-0 flex-1 text-xs">
-                  <div className="flex items-baseline justify-between gap-2">
-                    <span className="font-medium text-[#EEF2F6]">
-                      Install Local AllStarLink 3 (asterisk.service)
-                    </span>
-                    <span className="font-mono text-[11px] text-[#64748B]">asl3</span>
-                  </div>
-                  <p className="mt-0.5 text-[#94A3B8]">
-                    Adds the official ASL3 Debian 13 repository, installs Asterisk + app_rpt locally, and deploys /etc/asterisk/rpt.d/dvswitch-usrp.conf.
-                  </p>
-                </div>
-              </label>
-              <div className="pl-7">
-                {renderSingleServiceActions('asl3', Boolean(options.installLocalAllStarLink))}
-              </div>
-            </div>
-
-            {options.installLocalAllStarLink && (
-              <div className="space-y-4 border-t border-[#1E2734] pt-3.5 pl-7">
-                {/* asl3-update-nodelist package checklist item */}
-                <div>
-                  <label className="flex items-start gap-3 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(options.installAsl3UpdateNodelist)}
-                      onChange={(e) =>
-                        void onUpdateOptions({ installAsl3UpdateNodelist: e.target.checked })
-                      }
-                      className="mt-0.5 h-4 w-4 accent-[#0284C7]"
-                    />
-                    <div className="min-w-0 flex-1 text-xs">
-                      <div className="flex items-baseline justify-between gap-2">
-                        <span className="font-medium text-[#EEF2F6]">
-                          Install ASL3 Node List Updater (<span className="font-mono text-[#38BDF8]">asl3-update-nodelist</span>)
-                        </span>
-                        <span className="font-mono text-[11px] text-[#64748B]">
-                          sudo apt install asl3-update-nodelist
-                        </span>
-                      </div>
-                      <p className="mt-0.5 text-[#94A3B8]">
-                        Installs <span className="font-mono text-[#CBD5E1]">asl3-update-nodelist</span> to maintain{' '}
-                        <span className="font-mono text-[#CBD5E1]">/var/lib/asterisk/rpt_extnodes</span> for local file / hybrid node lookups and node descriptions.
-                      </p>
-                    </div>
-                  </label>
-                  <div className="pl-7">
-                    {renderSingleServiceActions(
-                      'asl3-update-nodelist',
-                      Boolean(options.installAsl3UpdateNodelist)
-                    )}
-                  </div>
-                </div>
-
-                {/* node_lookup_method prompt for /etc/asterisk/rpt.conf [general] */}
-                <div className="rounded-md border border-[#1E2734] bg-[#0B0F14]/80 p-3.5 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="text-xs font-medium text-[#EEF2F6]">
-                      Preferred <span className="font-mono text-[#38BDF8]">node_lookup_method</span> in{' '}
-                      <span className="font-mono text-[#CBD5E1]">/etc/asterisk/rpt.conf</span>{' '}
-                      <span className="font-mono text-[#94A3B8]">[general]</span>
-                    </label>
-                    <span className="font-mono text-[11px] text-[#38BDF8]">
-                      node_lookup_method = {options.aslNodeLookupMethod ?? 'both'}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    {(
-                      [
-                        {
-                          value: 'both' as AslNodeLookupMethod,
-                          title: 'both',
-                          subtitle: 'DNS primary + local rpt_extnodes fallback',
-                        },
-                        {
-                          value: 'dns' as AslNodeLookupMethod,
-                          title: 'dns',
-                          subtitle: 'Live AllStarLink DNS lookup only (ASL3 default)',
-                        },
-                        {
-                          value: 'file' as AslNodeLookupMethod,
-                          title: 'file',
-                          subtitle: 'Local rpt_extnodes file lookup only',
-                        },
-                      ]
-                    ).map((item) => {
-                      const active = (options.aslNodeLookupMethod ?? 'both') === item.value;
-                      return (
-                        <button
-                          key={item.value}
-                          type="button"
-                          onClick={() =>
-                            void onUpdateOptions({ aslNodeLookupMethod: item.value })
-                          }
-                          className={`text-left rounded-md border px-3 py-2 transition-colors cursor-pointer ${
-                            active
-                              ? 'border-[#38BDF8] bg-[#0C2438]/70 text-[#EEF2F6]'
-                              : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:border-[#334155] hover:text-[#EEF2F6]'
-                          }`}
-                        >
-                          <div className="font-mono text-xs font-semibold text-[#EEF2F6]">
-                            {item.title}
-                          </div>
-                          <div className="mt-0.5 text-[11px] text-[#94A3B8] leading-snug">
-                            {item.subtitle}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                  {(options.aslNodeLookupMethod === 'both' ||
-                    options.aslNodeLookupMethod === 'file') &&
-                    !options.installAsl3UpdateNodelist && (
-                      <p className="text-[11px] text-[#FBBF24]">
-                        Note: Selecting <span className="font-mono">{options.aslNodeLookupMethod}</span> uses{' '}
-                        <span className="font-mono">/var/lib/asterisk/rpt_extnodes</span> — enable{' '}
-                        <span className="font-mono">asl3-update-nodelist</span> above so the file stays updated automatically.
-                      </p>
-                    )}
-                </div>
-
-                <div>
-                  <label htmlFor="asl-iax-port" className="block text-xs text-[#94A3B8]">
-                    AllStarLink IAX2 UDP Port (1–65535)
-                  </label>
-                  <input
-                    id="asl-iax-port"
-                    type="text"
-                    inputMode="numeric"
-                    value={iaxPortInput}
-                    onFocus={() => setIsEditingIaxPort(true)}
-                    onChange={(e) => handleIaxPortChange(e.target.value)}
-                    onBlur={commitIaxPort}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.currentTarget.blur();
-                      }
-                    }}
-                    placeholder="4569"
-                    className="mt-1 w-32 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                  />
-                </div>
-              </div>
-            )}
           </section>
 
           {/* Hardening & Systemd Options */}

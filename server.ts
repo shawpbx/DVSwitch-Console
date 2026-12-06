@@ -41,14 +41,21 @@ import type {
   ConsoleSnapshot,
   DeployConfigResult,
   DigitalMode,
+  EnabledModulesConfig,
   HeardEntry,
   HostEnvironment,
   InstallerOptions,
   InstallerPackageStatus,
   InstallerRunState,
+  LandingPageConfig,
   LogEntry,
   P25ReflectorClientsResponse,
   P25ReflectorConfig,
+  PublicDashboardAslNode,
+  PublicDashboardBridge,
+  PublicDashboardHeard,
+  PublicDashboardReflector,
+  PublicDashboardResponse,
   Qx18bAudioDevice,
   Qx18bConfig,
   Qx18bDevicesResponse,
@@ -67,11 +74,25 @@ import type {
   Sa818SerialPort,
   SatelliteAslNodeStatusReport,
   ServiceUnit,
+  SslProxyConfig,
   StationIdentity,
   TlsStatusInfo,
   YsfReflectorConfig,
   ZipLookupResult,
 } from './src/types/dvswitch.ts';
+import {
+  applyCaddySslConfig,
+  buildPublicLandingPayload,
+  DEFAULT_ENABLED_MODULES,
+  DEFAULT_LANDING_PAGE_CONFIG,
+  DEFAULT_SSL_PROXY_CONFIG,
+  detectHostModules,
+  formatRecommendedSslUrl,
+  generateCaddyfile,
+  sanitizeLandingPageConfig,
+  sanitizeModulesConfig,
+  sanitizeSslProxyConfig,
+} from './src/lib/modularEngine.ts';
 import {
   backupAndCleanThirdPartyRptFiles,
   scanExistingAsl3Configs,
@@ -1168,6 +1189,9 @@ function createInitialState(): {
   ysfReflector: YsfReflectorConfig;
   reflectors: ReflectorInstance[];
   installer: InstallerOptions;
+  modules: EnabledModulesConfig;
+  sslProxy: SslProxyConfig;
+  landingPage: LandingPageConfig;
   services: ServiceUnit[];
   heard: HeardEntry[];
   logs: LogEntry[];
@@ -1342,6 +1366,15 @@ function createInitialState(): {
       backupExistingConfigs: true,
       vocoderDevicePath: '/dev/ttyUSB0',
       initialInstallCompleted: false,
+    },
+    modules: { ...DEFAULT_ENABLED_MODULES },
+    sslProxy: { ...DEFAULT_SSL_PROXY_CONFIG },
+    landingPage: {
+      ...DEFAULT_LANDING_PAGE_CONFIG,
+      infoBlocks: [],
+      repeaters: [],
+      nets: [],
+      links: [],
     },
     services: [
       {
@@ -1761,6 +1794,18 @@ function loadState() {
                 ? parsed.installer.initialInstallCompleted
                 : mergedStation.configured,
           },
+          modules: sanitizeModulesConfig(
+            (parsed as { modules?: unknown }).modules,
+            defaults.modules
+          ),
+          sslProxy: sanitizeSslProxyConfig(
+            (parsed as { sslProxy?: unknown }).sslProxy,
+            defaults.sslProxy
+          ),
+          landingPage: sanitizeLandingPageConfig(
+            (parsed as { landingPage?: unknown }).landingPage,
+            defaults.landingPage
+          ),
         } as ReturnType<typeof createInitialState>;
       }
     }
@@ -6561,6 +6606,161 @@ async function startServer() {
     res.json(payload);
   });
 
+  // Public Personal / Ham Radio Club Landing Page (unauthenticated — strictly public fields only)
+  app.get('/api/public/landing', (_req, res) => {
+    const envPassword = (process.env.DVSWITCH_ADMIN_PASSWORD ?? '').trim();
+    const storedUsers = loadUsersFile(USERS_FILE);
+    const needsSetup = envPassword.length === 0 && storedUsers.length === 0;
+    const payload = buildPublicLandingPayload({
+      modules: state.modules,
+      landingPage: state.landingPage,
+      station: state.station,
+      allstar: state.allstar,
+      bridges: state.bridges,
+      reflectors: state.reflectors,
+      needsSetup,
+    });
+    res.json(payload);
+  });
+
+  // Public Live Dashboard Telemetry (unauthenticated, 2s cached — strictly sanitized public data, zero IPs/secrets)
+  let publicDashboardCache: { expiresAt: number; payload: PublicDashboardResponse } | null = null;
+  app.get('/api/public/dashboard', async (_req, res) => {
+    const landing = state.landingPage;
+    const isEnabled = Boolean(state.modules.landingPage && landing.enabled && landing.dashboardEnabled);
+    const refreshIntervalSec = Math.max(3, Math.min(30, landing.refreshIntervalSec || 5));
+
+    if (!isEnabled) {
+      const empty: PublicDashboardResponse = {
+        enabled: false,
+        polledAt: new Date().toISOString(),
+        mode: hostEnv.mode,
+        refreshIntervalSec,
+        bridges: [],
+        heard: [],
+        aslNodes: [],
+        reflectors: [],
+      };
+      res.json(empty);
+      return;
+    }
+
+    const now = Date.now();
+    if (publicDashboardCache && publicDashboardCache.expiresAt > now) {
+      res.json(publicDashboardCache.payload);
+      return;
+    }
+
+    try {
+      const telemetry = buildTelemetrySnapshot();
+      const telemetryById = new Map(telemetry.map((t) => [t.bridgeId, t]));
+
+      const bridges: PublicDashboardBridge[] = landing.showLiveBridges
+        ? state.bridges
+            .filter((b) => b.enabled !== false)
+            .map((b) => {
+              const st = telemetryById.get(b.id);
+              return {
+                id: b.id,
+                name: b.name || b.mode,
+                mode: b.mode,
+                state: st?.state ?? 'idle',
+                activeCallsign: st?.activeCallsign ?? null,
+                activeTalkgroup: st?.activeTalkgroup || b.talkgroupLabel || b.talkgroup || null,
+                activeDurationSec: st?.streamDurationSec ?? 0,
+                rxLevelDb: st?.rxLevelDb ?? -60,
+                txLevelDb: st?.txLevelDb ?? -60,
+              };
+            })
+        : [];
+
+      const heard: PublicDashboardHeard[] = landing.showLastHeard
+        ? state.heard.slice(0, 30).map((h) => ({
+            id: h.id,
+            timestamp: h.timestamp,
+            callsign: h.callsign,
+            mode: h.mode,
+            target: h.talkgroup,
+            durationSec: h.durationSec,
+            bridgeName: h.bridgeName,
+          }))
+        : [];
+
+      let aslNodes: PublicDashboardAslNode[] = [];
+      if (landing.showAslConnections) {
+        const localNodes = getAllStarNodes(state.allstar);
+        const nodeNums = localNodes
+          .map((n) => n.nodeNumber.replace(/\D/g, '').trim())
+          .filter((n) => /^\d{1,7}$/.test(n));
+        if (nodeNums.length === 0 && /^\d{1,7}$/.test(state.allstar.nodeNumber.trim())) {
+          nodeNums.push(state.allstar.nodeNumber.trim());
+        }
+        const reports = nodeNums.length > 0 ? await collectLocalAslStatusForNodes(nodeNums) : [];
+        aslNodes = reports.map((rep) => ({
+          nodeNumber: rep.nodeNumber,
+          label: rep.label || `Node ${rep.nodeNumber}`,
+          connectedCount: rep.connectedNodes.length,
+          connectedNodes: rep.connectedNodes.map((peer) => ({
+            nodeNumber: peer.nodeNumber,
+            direction: peer.direction || '',
+            mode: peer.mode || '',
+            elapsed: peer.elapsed || '',
+          })),
+        }));
+      }
+
+      let reflectors: PublicDashboardReflector[] = [];
+      if (landing.showReflectors && state.reflectors.length > 0) {
+        const logScan = scanAllReflectorDashboardLogs(state.reflectors);
+        reflectors = state.reflectors.map((ref) => {
+          const serviceUnit = getReflectorServiceUnit(ref);
+          const svc = state.services.find((s) => s.unit === serviceUnit);
+          const activity = logScan.byReflectorId.get(ref.id);
+          const status: 'running' | 'stopped' | 'error' =
+            svc?.status === 'running'
+              ? 'running'
+              : svc?.status === 'error'
+              ? 'error'
+              : 'stopped';
+          const clients = (activity?.clients ?? [])
+            .map((c) => c.callsign?.trim())
+            .filter((c): c is string => Boolean(c));
+          return {
+            id: ref.id,
+            label: ref.label,
+            type: ref.type,
+            port: ref.port,
+            status,
+            connectedCount: clients.length,
+            connectedClients: clients.slice(0, 32),
+            activeCallsign: activity?.activeTransmission?.callsign ?? null,
+            lastHeard: (activity?.lastHeard ?? []).slice(0, 10).map((lh) => ({
+              callsign: lh.callsign,
+              target: lh.target ?? undefined,
+              timestamp: lh.startedAt,
+              durationSec: lh.durationSec ?? undefined,
+            })),
+          };
+        });
+      }
+
+      const payload: PublicDashboardResponse = {
+        enabled: true,
+        polledAt: new Date().toISOString(),
+        mode: hostEnv.mode,
+        refreshIntervalSec,
+        bridges,
+        heard,
+        aslNodes,
+        reflectors,
+      };
+      publicDashboardCache = { expiresAt: now + 2000, payload };
+      res.json(payload);
+    } catch {
+      res.status(500).json({ error: 'Unable to poll public dashboard telemetry.' });
+    }
+  });
+
   app.post('/api/auth/setup', (req, res) => {
     const envPassword = (process.env.DVSWITCH_ADMIN_PASSWORD ?? '').trim();
     const storedUsers = loadUsersFile(USERS_FILE);
@@ -7049,11 +7249,128 @@ async function startServer() {
       ysfReflector: state.ysfReflector,
       reflectors: state.reflectors,
       installer: state.installer,
+      modules: state.modules,
+      sslProxy: state.sslProxy,
+      landingPage: state.landingPage,
       services: state.services,
       heard: state.heard,
       logs: state.logs,
     };
     res.json(snapshot);
+  });
+
+  // --------------------------------------------------------------------------
+  // Modular Setup (Modules 1-6), Port-443 Caddy SSL (1.a) & Public Landing Page (1.b)
+  // --------------------------------------------------------------------------
+  const requireAdminSession = (req: express.Request, res: express.Response): boolean => {
+    const session = getSessionFromRequest(req);
+    if (!session || session.role !== 'admin') {
+      res.status(403).json({ error: 'Administrator privileges required.' });
+      return false;
+    }
+    return true;
+  };
+
+  app.get('/api/modules/status', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const isLive = hostEnv.mode === 'live-debian';
+    const backendPort = Number(process.env.PORT) || PORT || 3000;
+    const detection = await detectHostModules(isLive, hostEnv.localIp, backendPort);
+    const dashFqdn = state.landingPage.dashboardDomain || undefined;
+    res.json({
+      modules: state.modules,
+      sslProxy: state.sslProxy,
+      landingPage: state.landingPage,
+      detection,
+      caddyfilePreview: generateCaddyfile(state.sslProxy, backendPort, dashFqdn),
+      recommendedUrl: formatRecommendedSslUrl(state.sslProxy, hostEnv.localIp),
+    });
+  });
+
+  app.put('/api/modules', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const nextModules = sanitizeModulesConfig(req.body, state.modules);
+    state.modules = nextModules;
+    if (nextModules.existingStackMode) {
+      state.installer.initialInstallCompleted = true;
+    }
+    publicDashboardCache = null;
+    persistState('modules-updated');
+    appendLog(
+      'dvswitch-webgui.service',
+      'INFO',
+      `Updated active modules (ASL3=${nextModules.asl3}, Bridges=${nextModules.dvswitchAnalogBridges}, Reflectors=${nextModules.dvswitchReflectors}, TTS=${nextModules.ttsAnnouncements}, Sync=${nextModules.masterRemoteSync}, Backup=${nextModules.backupRestore})`
+    );
+    res.json({ ok: true, modules: state.modules });
+  });
+
+  app.put('/api/landing-page', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const nextLanding = sanitizeLandingPageConfig(req.body, state.landingPage);
+    state.landingPage = nextLanding;
+    state.modules.landingPage = nextLanding.enabled;
+    publicDashboardCache = null;
+    persistState('landing-page-updated');
+    appendLog(
+      'dvswitch-webgui.service',
+      'INFO',
+      `Updated public landing page (${nextLanding.mode} mode, dashboard=${nextLanding.dashboardEnabled}, domain=${nextLanding.dashboardDomain || 'default'})`
+    );
+    res.json({ ok: true, landingPage: state.landingPage, modules: state.modules });
+  });
+
+  app.get('/api/ssl/caddy/status', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const isLive = hostEnv.mode === 'live-debian';
+    const backendPort = Number(process.env.PORT) || PORT || 3000;
+    const detection = await detectHostModules(isLive, hostEnv.localIp, backendPort);
+    const dashFqdn = state.landingPage.dashboardDomain || undefined;
+    res.json({
+      config: state.sslProxy,
+      detection,
+      caddyfilePreview: generateCaddyfile(state.sslProxy, backendPort, dashFqdn),
+      recommendedUrl: formatRecommendedSslUrl(state.sslProxy, hostEnv.localIp),
+    });
+  });
+
+  app.put('/api/ssl/caddy/config', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const nextSsl = sanitizeSslProxyConfig(req.body, state.sslProxy);
+    state.sslProxy = nextSsl;
+    const backendPort = Number(process.env.PORT) || PORT || 3000;
+    const dashFqdn = state.landingPage.dashboardDomain || undefined;
+    persistState('ssl-proxy-config-saved');
+    res.json({
+      ok: true,
+      config: state.sslProxy,
+      caddyfilePreview: generateCaddyfile(state.sslProxy, backendPort, dashFqdn),
+      recommendedUrl: formatRecommendedSslUrl(state.sslProxy, hostEnv.localIp),
+    });
+  });
+
+  app.post('/api/ssl/caddy/apply', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const incoming = sanitizeSslProxyConfig(req.body ?? state.sslProxy, state.sslProxy);
+    const isLive = hostEnv.mode === 'live-debian';
+    const backendPort = Number(process.env.PORT) || PORT || 3000;
+    const dashFqdn = state.landingPage.dashboardDomain || undefined;
+    const result = await applyCaddySslConfig(
+      incoming,
+      isLive,
+      hostEnv.localIp,
+      backendPort,
+      dashFqdn
+    );
+    state.sslProxy = result.config;
+    persistState('ssl-proxy-applied');
+    appendLog(
+      'dvswitch-webgui.service',
+      result.ok ? 'INFO' : 'ERROR',
+      result.ok
+        ? `Applied Caddy port-443 SSL (${result.config.mode}: ${result.recommendedUrl}${dashFqdn ? ` + https://${dashFqdn}` : ''})`
+        : `Caddy SSL apply failed: ${result.error ?? result.message}`
+    );
+    res.status(result.ok ? 200 : 400).json(result);
   });
 
   // HTTPS / TLS Certificate Management (authenticated)
@@ -15313,6 +15630,7 @@ async function startServer() {
     state.allstar = {
       ...state.allstar,
       nodeLookupMethod: nextLookupMethod,
+      ...(patch.aslIaxPort !== undefined ? { iaxPort: validIaxPort } : {}),
     };
     syncQx18bAslNode();
     syncAnalogBridgeServices();
@@ -16298,6 +16616,170 @@ async function startServer() {
           comp.unit,
           code === 0 ? 'INFO' : 'ERROR',
           `Single-service ${action} for ${comp.label} (${comp.pkg}) exited with code ${code}`
+        );
+      });
+
+    res.status(202).json(installerJob);
+  });
+
+  // Strict allowlist of one-click bundled installer suites
+  const INSTALLER_BUNDLES: Record<
+    string,
+    { label: string; keys: string[]; unit: string }
+  > = {
+    'dvswitch-suite': {
+      label: 'DVSwitch Suite',
+      keys: [
+        'md380-emu',
+        'mmdvm-bridge',
+        'analog-bridge',
+        'ysfgateway',
+        'p25gateway',
+        'nxdngateway',
+        'analog-reflector',
+      ],
+      unit: 'mmdvm_bridge.service',
+    },
+    'asl3-suite': {
+      label: 'AllStarLink 3 Suite',
+      keys: ['asl3', 'asl3-update-nodelist'],
+      unit: 'asterisk.service',
+    },
+  };
+
+  app.post('/api/installer/bundle', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    if (installerJob.status === 'running') {
+      res.status(409).json({ error: 'Another package or installer task is already running', job: installerJob });
+      return;
+    }
+
+    const bundleKey = typeof req.body?.bundle === 'string' ? req.body.bundle.trim() : '';
+    const action = req.body?.action;
+    const bundle = INSTALLER_BUNDLES[bundleKey];
+    if (!bundle) {
+      res.status(400).json({ error: 'Unknown or unsupported installer suite' });
+      return;
+    }
+    if (action !== 'install' && action !== 'remove' && action !== 'upgrade') {
+      res.status(400).json({ error: 'Action must be install, remove, or upgrade' });
+      return;
+    }
+
+    // Apply ASL3 preferences (node_lookup_method & IAX2 port) before installing ASL3 Suite
+    if (bundleKey === 'asl3-suite') {
+      if (req.body?.aslNodeLookupMethod !== undefined) {
+        const nextMethod = sanitizeAslNodeLookupMethod(req.body.aslNodeLookupMethod, 'both');
+        state.installer.aslNodeLookupMethod = nextMethod;
+        state.allstar.nodeLookupMethod = nextMethod;
+      }
+      if (req.body?.aslIaxPort !== undefined) {
+        const rawIax = Number(req.body.aslIaxPort);
+        if (Number.isInteger(rawIax) && rawIax >= 1 && rawIax <= 65535) {
+          state.installer.aslIaxPort = rawIax;
+          state.allstar.iaxPort = rawIax;
+        }
+      }
+      if (action === 'install') {
+        state.installer.installLocalAllStarLink = true;
+        state.installer.installAsl3UpdateNodelist = true;
+      }
+      persistState();
+    } else if (bundleKey === 'dvswitch-suite' && action === 'install') {
+      state.installer.installMmdvmBridge = true;
+      state.installer.installAnalogBridge = true;
+      state.installer.installMd380Emu = true;
+      state.installer.installYsfGateway = true;
+      state.installer.installP25Gateway = true;
+      state.installer.installNxdnGateway = true;
+      state.installer.installAnalogReflector = true;
+      state.analogReflector.enableAtBoot = true;
+      persistState();
+    }
+
+    const executionMode: InstallerRunState['executionMode'] = isLiveRoot()
+      ? 'live-debian'
+      : 'workbench-dry-run';
+    const actionLabel = action === 'install' ? 'Installing' : action === 'remove' ? 'Removing' : 'Updating';
+    const orderedKeys = action === 'remove' ? [...bundle.keys].reverse() : [...bundle.keys];
+
+    installerJob = {
+      status: 'running',
+      executionMode,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      exitCode: null,
+      currentStep: `${actionLabel} ${bundle.label} (${orderedKeys.length} packages)...`,
+      logs: [
+        `[${new Date().toISOString()}] ${actionLabel} ${bundle.label}: ${orderedKeys.join(', ')}`,
+        ...(bundleKey === 'asl3-suite' && action === 'install'
+          ? [
+              `[config] ASL3 node_lookup_method = ${state.allstar.nodeLookupMethod} · IAX2 UDP port = ${state.allstar.iaxPort}`,
+            ]
+          : []),
+      ],
+    };
+
+    const pushLog = (line: string) => {
+      const clean = line.replace(/\r/g, '').trimEnd();
+      if (!clean) return;
+      installerJob.logs.push(clean);
+      if (installerJob.logs.length > 400) installerJob.logs.shift();
+    };
+
+    void (async () => {
+      let exitCode = 0;
+      for (let i = 0; i < orderedKeys.length; i += 1) {
+        const compKey = orderedKeys[i];
+        const comp = MANAGED_COMPONENT_MAP.get(compKey);
+        if (!comp) continue;
+        installerJob.currentStep = `[${i + 1}/${orderedKeys.length}] ${actionLabel} ${comp.label}...`;
+        pushLog(`--- [${i + 1}/${orderedKeys.length}] ${actionLabel} ${comp.label} (${comp.pkg}) ---`);
+        const code = await executeSingleComponentAction(comp, action, pushLog);
+        if (code !== 0) {
+          exitCode = code;
+          pushLog(`[ERROR] ${comp.label} ${action} exited with code ${code}`);
+          break;
+        }
+      }
+
+      // Ensure ASL3 rpt.conf node_lookup_method and iax.conf bindport are deployed after suite install
+      if (exitCode === 0 && bundleKey === 'asl3-suite' && action === 'install' && isLiveRoot()) {
+        try {
+          if (fs.existsSync('/etc/asterisk/rpt.conf')) {
+            const currentRpt = fs.readFileSync('/etc/asterisk/rpt.conf', 'utf8');
+            const lookupMethod = state.allstar.nodeLookupMethod ?? 'both';
+            const patchedRpt = patchRptConfNodeLookupMethod(currentRpt, lookupMethod);
+            if (patchedRpt !== currentRpt) {
+              fs.writeFileSync('/etc/asterisk/rpt.conf', patchedRpt, 'utf8');
+              pushLog(`Applied [general] node_lookup_method = ${lookupMethod} to /etc/asterisk/rpt.conf`);
+            }
+          }
+          await deployAllStarConfigurations(true);
+          pushLog(`Applied AllStarLink 3 configuration (IAX2 UDP ${state.allstar.iaxPort}).`);
+        } catch (err) {
+          pushLog(`[WARN] Post-install ASL3 config warning: ${(err as Error).message}`);
+        }
+      }
+
+      return exitCode;
+    })()
+      .catch((err) => {
+        pushLog(`[ERROR] ${(err as Error).message}`);
+        return 1;
+      })
+      .then((code) => {
+        installerJob.exitCode = code;
+        installerJob.finishedAt = new Date().toISOString();
+        installerJob.status = code === 0 ? 'completed' : 'failed';
+        installerJob.currentStep =
+          code === 0
+            ? `${bundle.label} ${action} completed`
+            : `${bundle.label} ${action} failed (exit ${code})`;
+        appendLog(
+          bundle.unit,
+          code === 0 ? 'INFO' : 'ERROR',
+          `One-click ${action} for ${bundle.label} exited with code ${code}`
         );
       });
 

@@ -1054,6 +1054,9 @@ export interface ConsoleSnapshot {
   ysfReflector: YsfReflectorConfig;
   reflectors: ReflectorInstance[];
   installer: InstallerOptions;
+  modules: EnabledModulesConfig;
+  sslProxy: SslProxyConfig;
+  landingPage: LandingPageConfig;
   services: ServiceUnit[];
   heard: HeardEntry[];
   logs: LogEntry[];
@@ -1470,6 +1473,234 @@ export interface BackupInstallMissingJob {
   logs: string[];
 }
 
+// ============================================================================
+// Modular Setup (Modules 1-6), Caddy SSL (Port 443) & Public Landing Page Types
+// ============================================================================
 
+export interface EnabledModulesConfig {
+  /** Module 1.a: Standard-port HTTPS (443/80 via Caddy, FQDN or IP, no port in URL) */
+  webuiSsl: boolean;
+  /** Module 1.b: Public Personal or Ham Radio Club landing page with operator login */
+  landingPage: boolean;
+  /** Module 2: AllStarLink 3 Configuration, Connections, SA818 & QX-18B */
+  asl3: boolean;
+  /** Module 3.a: DVSwitch Analog_Bridge, MMDVM_Bridge, Analog_Reflector & Audio Monitor */
+  dvswitchAnalogBridges: boolean;
+  /** Module 3.b: DVSwitch Reflectors (YSF, P25, NXDN Reflectors & Dashboard) */
+  dvswitchReflectors: boolean;
+  /** Module 4: Piper & Kokoro-82M TTS Announcement Manager */
+  ttsAnnouncements: boolean;
+  /** Module 5: Master & Remote Multi-Site Sync (Announcements & ASL Connections) */
+  masterRemoteSync: boolean;
+  /** Module 6: Local / USB / Google Drive Backup & Restore */
+  backupRestore: boolean;
+  /** True once admin has acknowledged/configured module selection (or skipped full installer) */
+  existingStackMode?: boolean;
+}
 
+export type SslProxyMode = 'fqdn' | 'ip';
+
+export interface SslProxyConfig {
+  enabled: boolean;
+  mode: SslProxyMode;
+  /** Domain name (e.g. repeater.k1abc.org) when mode='fqdn', or IPv4/IPv6 when mode='ip' */
+  host: string;
+  /** Optional ACME / Let's Encrypt email for certificate expiry notices */
+  email: string;
+  /** Redirect HTTP (port 80) -> HTTPS (port 443) */
+  httpRedirect: boolean;
+  /** Allow automatic installation of Caddy package on Debian when applying */
+  autoInstallCaddy: boolean;
+  lastAppliedAt: string | null;
+  lastError: string | null;
+}
+
+export interface SslPortListener {
+  port: number;
+  process: string;
+  address: string;
+  isCaddy: boolean;
+}
+
+export interface HostModulesDetection {
+  mode: 'live-debian' | 'workbench';
+  asl3Installed: boolean;
+  dvswitchAnalogBridgeInstalled: boolean;
+  dvswitchMmdvmBridgeInstalled: boolean;
+  dvswitchReflectorsInstalled: boolean;
+  piperInstalled: boolean;
+  kokoroInstalled: boolean;
+  caddyInstalled: boolean;
+  caddyServiceStatus: 'running' | 'stopped' | 'not-installed' | 'unknown';
+  portConflicts: SslPortListener[];
+  localIp: string;
+  backendPort: number;
+}
+
+export interface SslCaddyStatusResponse {
+  config: SslProxyConfig;
+  detection: HostModulesDetection;
+  caddyfilePreview: string;
+  recommendedUrl: string;
+}
+
+export interface SslCaddyApplyResult {
+  ok: boolean;
+  mode: 'live-debian' | 'workbench';
+  config: SslProxyConfig;
+  caddyfile: string;
+  recommendedUrl: string;
+  message: string;
+  steps: string[];
+  error?: string;
+}
+
+export type LandingPageMode = 'personal' | 'club';
+export type PublicDefaultView = 'dashboard' | 'info';
+
+export interface LandingInfoBlock {
+  id: string;
+  title: string;
+  body: string;
+}
+
+export interface LandingRepeaterEntry {
+  id: string;
+  label: string;
+  frequency: string;
+  offset: string;
+  tone: string;
+  mode: string;
+  nodeNumber: string;
+  location: string;
+  notes: string;
+}
+
+export interface LandingNetEntry {
+  id: string;
+  name: string;
+  schedule: string;
+  frequencyOrNode: string;
+  netControl: string;
+  notes: string;
+}
+
+export interface LandingLinkEntry {
+  id: string;
+  label: string;
+  url: string;
+  description: string;
+}
+
+export interface LandingPageConfig {
+  enabled: boolean;
+  mode: LandingPageMode;
+  defaultPublicView: PublicDefaultView;
+  dashboardEnabled: boolean;
+  /** Optional dedicated public dashboard hostname (e.g. dash.ke6upi.com) */
+  dashboardDomain: string;
+  dashboardTitle: string;
+  /** Editable notice/announcement strip shown on the public dashboard */
+  dashboardBanner: string;
+  showLiveBridges: boolean;
+  showLastHeard: boolean;
+  showAslConnections: boolean;
+  showReflectors: boolean;
+  refreshIntervalSec: number;
+  siteTitle: string;
+  callsign: string;
+  tagline: string;
+  location: string;
+  gridSquare: string;
+  aboutHeading: string;
+  aboutText: string;
+  meetingInfo: string;
+  contactEmail: string;
+  websiteUrl: string;
+  showLiveStatus: boolean;
+  infoBlocks: LandingInfoBlock[];
+  repeaters: LandingRepeaterEntry[];
+  nets: LandingNetEntry[];
+  links: LandingLinkEntry[];
+}
+
+export interface PublicLandingLiveSummary {
+  aslNodeCount: number;
+  aslNodes: Array<{ nodeNumber: string; label: string }>;
+  bridgeCount: number;
+  bridgeModes: string[];
+  reflectorCount: number;
+  reflectors: Array<{ label: string; type: string; port: number }>;
+}
+
+export interface PublicLandingResponse {
+  enabled: boolean;
+  landing: LandingPageConfig;
+  needsSetup: boolean;
+  liveSummary: PublicLandingLiveSummary | null;
+}
+
+export interface PublicDashboardBridge {
+  id: string;
+  name: string;
+  mode: string;
+  state: 'idle' | 'rx' | 'tx' | 'transcoding';
+  activeCallsign: string | null;
+  activeTalkgroup: string | null;
+  activeDurationSec: number;
+  rxLevelDb: number;
+  txLevelDb: number;
+}
+
+export interface PublicDashboardHeard {
+  id: string;
+  timestamp: string;
+  callsign: string;
+  mode: string;
+  target: string;
+  durationSec: number;
+  bridgeName: string;
+}
+
+export interface PublicDashboardAslPeer {
+  nodeNumber: string;
+  direction: string;
+  mode: string;
+  elapsed: string;
+}
+
+export interface PublicDashboardAslNode {
+  nodeNumber: string;
+  label: string;
+  connectedCount: number;
+  connectedNodes: PublicDashboardAslPeer[];
+}
+
+export interface PublicDashboardReflector {
+  id: string;
+  label: string;
+  type: string;
+  port: number;
+  status: 'running' | 'stopped' | 'error';
+  connectedCount: number;
+  connectedClients: string[];
+  activeCallsign: string | null;
+  lastHeard: Array<{
+    callsign: string;
+    target?: string;
+    timestamp: string;
+    durationSec?: number;
+  }>;
+}
+
+export interface PublicDashboardResponse {
+  enabled: boolean;
+  polledAt: string;
+  mode: 'live-debian' | 'workbench';
+  refreshIntervalSec: number;
+  bridges: PublicDashboardBridge[];
+  heard: PublicDashboardHeard[];
+  aslNodes: PublicDashboardAslNode[];
+  reflectors: PublicDashboardReflector[];
+}
 

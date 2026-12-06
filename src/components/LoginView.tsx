@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Eye, EyeOff, KeyRound, Lock, Radio, ShieldCheck, UserPlus } from 'lucide-react';
+import { ArrowLeft, Eye, EyeOff, KeyRound, Lock, Radio, ShieldCheck, UserPlus } from 'lucide-react';
 import type { ConsoleUserRole } from '../types/dvswitch';
 import { setAuthToken } from '../lib/auth';
 
@@ -7,6 +7,8 @@ interface LoginViewProps {
   needsSetup: boolean;
   envManaged: boolean;
   consoleTitle?: string;
+  landingTitle?: string;
+  onBackToLanding?: () => void;
   onAuthenticated: (result: {
     username: string;
     role: ConsoleUserRole;
@@ -20,6 +22,8 @@ export function LoginView({
   needsSetup,
   envManaged,
   consoleTitle = 'DVSwitch Console',
+  landingTitle,
+  onBackToLanding,
   onAuthenticated,
 }: LoginViewProps) {
   const [username, setUsername] = useState('admin');
@@ -98,6 +102,17 @@ export function LoginView({
   return (
     <div className="min-h-screen bg-[#0B0F14] text-[#EEF2F6] flex flex-col items-center justify-center px-4 py-10">
       <div className="w-full max-w-md space-y-6">
+        {onBackToLanding && (
+          <button
+            type="button"
+            onClick={onBackToLanding}
+            className="inline-flex items-center gap-1.5 text-xs text-[#94A3B8] hover:text-[#38BDF8] transition-colors cursor-pointer"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>Back to {landingTitle?.trim() || 'Public Station Page'}</span>
+          </button>
+        )}
+
         {/* Console Brand Header */}
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-md border border-[#222B38] bg-[#11161D] text-[#38BDF8]">

@@ -67,6 +67,8 @@ type AnnouncementTab = 'create' | 'library' | 'schedules' | 'voices' | 'sync';
 interface AnnouncementsViewProps {
   username: string | null;
   role: 'admin' | 'announcement_manager';
+  ttsEnabled?: boolean;
+  syncEnabled?: boolean;
   onNotice?: (message: string) => void;
 }
 
@@ -282,8 +284,16 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
-export function AnnouncementsView({ username, role, onNotice }: AnnouncementsViewProps) {
-  const [activeTab, setActiveTab] = useState<AnnouncementTab>('create');
+export function AnnouncementsView({
+  username,
+  role,
+  ttsEnabled = true,
+  syncEnabled = true,
+  onNotice,
+}: AnnouncementsViewProps) {
+  const [activeTab, setActiveTab] = useState<AnnouncementTab>(
+    !ttsEnabled && syncEnabled ? 'sync' : 'create'
+  );
   const [stateData, setStateData] = useState<AnnouncementStateResponse | null>(null);
   const [installedVoices, setInstalledVoices] = useState<PiperInstalledVoice[]>([]);
   const [catalogVoices, setCatalogVoices] = useState<PiperCatalogVoice[]>([]);
@@ -1467,12 +1477,24 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
   // ==========================================================================
 
   const TABS: { id: AnnouncementTab; label: string; icon: typeof Megaphone }[] = [
-    { id: 'create', label: '1. Create / Upload', icon: Mic },
-    { id: 'library', label: '2. Library & Broadcast', icon: Volume2 },
-    { id: 'schedules', label: '3. Schedules & Expirations', icon: CalendarClock },
-    { id: 'voices', label: '4. Voice Manager', icon: Sliders },
-    { id: 'sync', label: '5. Node Sync', icon: Globe },
+    ...(ttsEnabled
+      ? [
+          { id: 'create' as const, label: '1. Create / Upload', icon: Mic },
+          { id: 'library' as const, label: '2. Library & Broadcast', icon: Volume2 },
+          { id: 'schedules' as const, label: '3. Schedules & Expirations', icon: CalendarClock },
+          { id: 'voices' as const, label: '4. Voice Manager', icon: Sliders },
+        ]
+      : []),
+    ...(syncEnabled
+      ? [{ id: 'sync' as const, label: ttsEnabled ? '5. Node Sync' : 'Master & Remote Sync', icon: Globe }]
+      : []),
   ];
+
+  useEffect(() => {
+    if (TABS.length > 0 && !TABS.some((t) => t.id === activeTab)) {
+      setActiveTab(TABS[0].id);
+    }
+  }, [activeTab, ttsEnabled, syncEnabled]);
 
   const previewFilename = sanitizeClientFilename(
     outputFilename || (createMode === 'tts' ? ttsText.slice(0, 32) : uploadFile?.name || '')
@@ -1489,17 +1511,21 @@ export function AnnouncementsView({ username, role, onNotice }: AnnouncementsVie
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-sm font-semibold text-[#EEF2F6]">
-                Announcement Manager (AllStarLink 3)
+                {ttsEnabled ? 'Announcement Manager (AllStarLink 3)' : 'Master & Remote Multi-Site Sync'}
               </h2>
-              <span className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[10px] text-[#38BDF8]">
-                {stateData?.sync.mode === 'satellite' ? 'Satellite (Pull) Mode' : 'Primary (Hub) Mode'}
-              </span>
+              {syncEnabled && (
+                <span className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[10px] text-[#38BDF8]">
+                  {stateData?.sync.mode === 'satellite' ? 'Satellite (Pull) Mode' : 'Primary (Hub) Mode'}
+                </span>
+              )}
               <span className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[10px] text-[#94A3B8]">
                 {role === 'admin' ? 'Admin' : `Scoped Operator (${username ?? ''})`}
               </span>
             </div>
             <p className="mt-0.5 text-xs text-[#94A3B8]">
-              Piper TTS synthesis, audio normalization &amp; courtesy chimes, multi-site duplicate private node broadcasting, and cron scheduling with auto-expiration.
+              {ttsEnabled
+                ? 'Piper & Kokoro-82M TTS synthesis, audio normalization, courtesy chimes, and cron scheduling with auto-expiration.'
+                : 'Pair Master (Primary) and Remote (Satellite) consoles to sync announcements, schedules, and ASL node links.'}
             </p>
           </div>
         </div>
