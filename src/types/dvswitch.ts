@@ -360,8 +360,8 @@ export interface SimpleUsbNodeSettings {
   operatingMode?: 'simplex' | 'duplex';
   hdwtype: number;
   rxboost: boolean;
-  carrierfrom: 'no' | 'usb' | 'usbinvert' | 'vox';
-  ctcssfrom: 'no' | 'usb' | 'usbinvert';
+  carrierfrom: 'no' | 'usb' | 'usbinvert' | 'pp' | 'ppinvert' | 'vox';
+  ctcssfrom: 'no' | 'usb' | 'usbinvert' | 'pp' | 'ppinvert';
   txmixa: 'no' | 'voice' | 'tone' | 'composite' | 'auxvoice';
   txmixb: 'no' | 'voice' | 'tone' | 'composite' | 'auxvoice';
   invertptt: boolean;
@@ -369,6 +369,7 @@ export interface SimpleUsbNodeSettings {
   plfilter: boolean;
   deemphasis: boolean;
   preemphasis: boolean;
+  echomode?: boolean;
   rxaudiodelay: number;
   rxondelay?: number;
   rxmixerset: number;
@@ -396,6 +397,8 @@ export type SimpleUsbTuneParamKey =
   | 'carrierfrom'
   | 'ctcssfrom'
   | 'invertptt'
+  | 'echomode'
+  | 'txtesttone'
   | 'duplex'
   | 'rxaudiodelay'
   | 'rxondelay'
@@ -418,12 +421,30 @@ export interface SimpleUsbTuneRxLevel {
   zone: 'idle' | 'low' | 'nominal' | 'hot' | 'clip';
 }
 
+export interface SimpleUsbDiscoveredNode {
+  node: string;
+  settings: SimpleUsbNodeSettings;
+  configuredInSimpleUsbConf: boolean;
+}
+
+export interface SimpleUsbDiscoveredNodesResponse {
+  available: boolean;
+  mode: 'live-debian' | 'workbench';
+  localNodes: string[];
+  nodes: SimpleUsbDiscoveredNode[];
+  filteredOutStanzas: string[];
+  rawOutput: string;
+  message: string;
+}
+
 export interface SimpleUsbTuneStatusResponse {
   available: boolean;
   mode: 'live-debian' | 'workbench';
   asteriskRunning: boolean;
   moduleLoaded: boolean;
   devices: string[];
+  localNodes?: string[];
+  filteredOutStanzas?: string[];
   activeDevice: string | null;
   settings: SimpleUsbNodeSettings | null;
   signals: SimpleUsbTuneSignals;
@@ -461,6 +482,31 @@ export interface SimpleUsbTuneActionResponse {
   pttKeyed?: boolean;
   txSafetyRemainingSec?: number;
   syncedToConsole?: boolean;
+  rawOutput: string;
+  message: string;
+  error?: string;
+}
+
+export interface SimpleUsbBatchUpdateStepResult {
+  param: SimpleUsbTuneParamKey;
+  cliFlag?: string;
+  value: string | number | boolean;
+  commands: string[];
+  applied: boolean;
+  output: string;
+}
+
+export interface SimpleUsbBatchUpdateResponse {
+  ok: boolean;
+  activeDevice: string | null;
+  steps: SimpleUsbBatchUpdateStepResult[];
+  persistedToConf: boolean;
+  updatedConfKeys: string[];
+  syncedToConsole: boolean;
+  settings: SimpleUsbNodeSettings | null;
+  echoMode: boolean;
+  pttKeyed: boolean;
+  txSafetyRemainingSec: number;
   rawOutput: string;
   message: string;
   error?: string;

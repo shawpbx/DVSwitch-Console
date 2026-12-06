@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -9,6 +9,7 @@ import {
   Mic,
   Radio,
   RefreshCw,
+  RotateCcw,
   Save,
   Sliders,
   Square,
@@ -16,6 +17,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  SimpleUsbBatchUpdateResponse,
   SimpleUsbNodeSettings,
   SimpleUsbSignalState,
   SimpleUsbTuneActionResponse,
@@ -129,12 +131,53 @@ export function SimpleUsbTunePanel({
   const [rawCliOutput, setRawCliOutput] = useState('');
   const [showRawCli, setShowRawCli] = useState(false);
 
-  // Local draft values so RX, TX A, and rxboost can be adjusted and applied live to memory
+  // Local draft values for mixer sliders & Live Logic / Routing / Filter Controls
   const [rxSlider, setRxSlider] = useState(currentSettings.rxmixerset);
   const [txASlider, setTxASlider] = useState(currentSettings.txmixaset);
   const [txBSlider, setTxBSlider] = useState(currentSettings.txmixbset);
-  const [rxBoostDraft, setRxBoostDraft] = useState(Boolean(currentSettings.rxboost));
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [updatingLogicBatch, setUpdatingLogicBatch] = useState(false);
+
+  interface LogicDraftState {
+    rxboost: boolean;
+    preemphasis: boolean;
+    deemphasis: boolean;
+    invertptt: boolean;
+    carrierfrom: SimpleUsbNodeSettings['carrierfrom'];
+    ctcssfrom: SimpleUsbNodeSettings['ctcssfrom'];
+    echomode: boolean;
+    plfilter: boolean;
+    txtesttone: boolean;
+    duplex: boolean;
+    txmixa: SimpleUsbNodeSettings['txmixa'];
+    txmixb: SimpleUsbNodeSettings['txmixb'];
+    rxaudiodelay: number;
+    rxondelay: number;
+  }
+
+  const buildLogicDraft = useCallback(
+    (s: SimpleUsbNodeSettings, echo: boolean, toneActive: boolean): LogicDraftState => ({
+      rxboost: Boolean(s.rxboost),
+      preemphasis: Boolean(s.preemphasis),
+      deemphasis: Boolean(s.deemphasis),
+      invertptt: Boolean(s.invertptt),
+      carrierfrom: s.carrierfrom,
+      ctcssfrom: s.ctcssfrom,
+      echomode: Boolean(echo || s.echomode),
+      plfilter: Boolean(s.plfilter),
+      txtesttone: Boolean(toneActive),
+      duplex: Boolean(s.duplex),
+      txmixa: s.txmixa,
+      txmixb: s.txmixb,
+      rxaudiodelay: s.rxaudiodelay ?? 0,
+      rxondelay: s.rxondelay ?? 0,
+    }),
+    []
+  );
+
+  const [logicDraft, setLogicDraft] = useState<LogicDraftState>(() =>
+    buildLogicDraft(currentSettings, Boolean(currentSettings.echomode), false)
+  );
 
   const pollInFlightRef = useRef(false);
   const txActiveRef = useRef(false);
@@ -148,15 +191,16 @@ export function SimpleUsbTunePanel({
     activeDeviceRef.current = cleanNode;
   }, [cleanNode]);
 
-  // Keep local slider baseline synced when user switches nodes or updates static fields before live load
+  // Keep local baseline synced when user switches nodes or updates static fields before live load
   useEffect(() => {
     setLiveSettings(currentSettings);
     setRxSlider(currentSettings.rxmixerset);
     setTxASlider(currentSettings.txmixaset);
     setTxBSlider(currentSettings.txmixbset);
-    setRxBoostDraft(Boolean(currentSettings.rxboost));
+    setLogicDraft(buildLogicDraft(currentSettings, Boolean(currentSettings.echomode), false));
   }, [
     cleanNode,
+    buildLogicDraft,
     currentSettings.rxmixerset,
     currentSettings.txmixaset,
     currentSettings.txmixbset,
@@ -169,6 +213,7 @@ export function SimpleUsbTunePanel({
     currentSettings.deemphasis,
     currentSettings.plfilter,
     currentSettings.invertptt,
+    currentSettings.echomode,
     currentSettings.duplex,
     currentSettings.rxaudiodelay,
     currentSettings.rxondelay,
@@ -190,9 +235,11 @@ export function SimpleUsbTunePanel({
         }
         setStatus(data);
         setSignals(data.signals ?? DEFAULT_SIGNALS);
-        setEchoMode(Boolean(data.echoMode));
+        const nextEcho = Boolean(data.echoMode);
+        const nextPtt = Boolean(data.pttKeyed);
+        setEchoMode(nextEcho);
         setFlashActive(Boolean(data.flashActive));
-        setPttKeyed(Boolean(data.pttKeyed));
+        setPttKeyed(nextPtt);
         setTxSafetySec(data.txSafetyRemainingSec ?? 0);
         setRawCliOutput(data.rawOutput || '');
         if (data.settings) {
@@ -200,7 +247,7 @@ export function SimpleUsbTunePanel({
           setRxSlider(data.settings.rxmixerset);
           setTxASlider(data.settings.txmixaset);
           setTxBSlider(data.settings.txmixbset);
-          setRxBoostDraft(Boolean(data.settings.rxboost));
+          setLogicDraft(buildLogicDraft(data.settings, nextEcho, nextPtt));
         }
       } catch (err) {
         setFeedback({ ok: false, text: (err as Error).message });
@@ -208,7 +255,7 @@ export function SimpleUsbTunePanel({
         setLoadingStatus(false);
       }
     },
-    [cleanNode]
+    [cleanNode, buildLogicDraft]
   );
 
   const stopMeterBackend = useCallback(() => {
@@ -337,7 +384,21 @@ export function SimpleUsbTunePanel({
         if (param === 'rxmixerset') setRxSlider(data.settings.rxmixerset);
         if (param === 'txmixaset') setTxASlider(data.settings.txmixaset);
         if (param === 'txmixbset') setTxBSlider(data.settings.txmixbset);
-        if (param === 'rxboost') setRxBoostDraft(Boolean(data.settings.rxboost));
+        setLogicDraft((prev) => ({
+          ...prev,
+          rxboost: Boolean(data.settings!.rxboost),
+          preemphasis: Boolean(data.settings!.preemphasis),
+          deemphasis: Boolean(data.settings!.deemphasis),
+          invertptt: Boolean(data.settings!.invertptt),
+          carrierfrom: data.settings!.carrierfrom,
+          ctcssfrom: data.settings!.ctcssfrom,
+          plfilter: Boolean(data.settings!.plfilter),
+          duplex: Boolean(data.settings!.duplex),
+          txmixa: data.settings!.txmixa,
+          txmixb: data.settings!.txmixb,
+          rxaudiodelay: data.settings!.rxaudiodelay ?? 0,
+          rxondelay: data.settings!.rxondelay ?? 0,
+        }));
       }
       setHasUnsavedChanges(true);
       setFeedback({ ok: true, text: data.message });
@@ -347,6 +408,86 @@ export function SimpleUsbTunePanel({
       return false;
     } finally {
       setBusyParam(null);
+    }
+  };
+
+  const pendingLogicChanges = useMemo(() => {
+    const changes: Partial<Record<SimpleUsbTuneParamKey, boolean | number | string>> = {};
+    if (logicDraft.rxboost !== Boolean(liveSettings.rxboost)) changes.rxboost = logicDraft.rxboost;
+    if (logicDraft.preemphasis !== Boolean(liveSettings.preemphasis))
+      changes.preemphasis = logicDraft.preemphasis;
+    if (logicDraft.deemphasis !== Boolean(liveSettings.deemphasis))
+      changes.deemphasis = logicDraft.deemphasis;
+    if (logicDraft.invertptt !== Boolean(liveSettings.invertptt))
+      changes.invertptt = logicDraft.invertptt;
+    if (logicDraft.carrierfrom !== liveSettings.carrierfrom)
+      changes.carrierfrom = logicDraft.carrierfrom;
+    if (logicDraft.ctcssfrom !== liveSettings.ctcssfrom) changes.ctcssfrom = logicDraft.ctcssfrom;
+    if (logicDraft.echomode !== Boolean(echoMode)) changes.echomode = logicDraft.echomode;
+    if (logicDraft.plfilter !== Boolean(liveSettings.plfilter))
+      changes.plfilter = logicDraft.plfilter;
+    if (logicDraft.txtesttone !== Boolean(pttKeyed)) changes.txtesttone = logicDraft.txtesttone;
+    if (logicDraft.duplex !== Boolean(liveSettings.duplex)) changes.duplex = logicDraft.duplex;
+    if (logicDraft.txmixa !== liveSettings.txmixa) changes.txmixa = logicDraft.txmixa;
+    if (logicDraft.txmixb !== liveSettings.txmixb) changes.txmixb = logicDraft.txmixb;
+    if (logicDraft.rxaudiodelay !== (liveSettings.rxaudiodelay ?? 0))
+      changes.rxaudiodelay = logicDraft.rxaudiodelay;
+    if (logicDraft.rxondelay !== (liveSettings.rxondelay ?? 0))
+      changes.rxondelay = logicDraft.rxondelay;
+    return changes;
+  }, [logicDraft, liveSettings, echoMode, pttKeyed]);
+
+  const pendingLogicKeys = Object.keys(pendingLogicChanges) as SimpleUsbTuneParamKey[];
+
+  const handleApplyLogicBatch = async (): Promise<boolean> => {
+    if (pendingLogicKeys.length === 0) return true;
+    setUpdatingLogicBatch(true);
+    try {
+      const res = await authFetch('/api/allstar/simpleusb-tune/apply-batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ node: cleanNode, changes: pendingLogicChanges }),
+      });
+      const data = (await res.json()) as SimpleUsbBatchUpdateResponse;
+      if (data.rawOutput) setRawCliOutput(data.rawOutput);
+      if (!res.ok || !data.ok) {
+        setFeedback({
+          ok: false,
+          text: data.error || data.message || 'Failed to apply SimpleUSB control updates.',
+        });
+        return false;
+      }
+      const nextEcho = Boolean(data.echoMode);
+      const nextPtt = Boolean(data.pttKeyed);
+      setEchoMode(nextEcho);
+      setPttKeyed(nextPtt);
+      setTxSafetySec(data.txSafetyRemainingSec ?? 0);
+      if (data.settings) {
+        setLiveSettings(data.settings);
+        setLogicDraft(buildLogicDraft(data.settings, nextEcho, nextPtt));
+        onSyncSettings({
+          rxboost: data.settings.rxboost,
+          preemphasis: data.settings.preemphasis,
+          deemphasis: data.settings.deemphasis,
+          invertptt: data.settings.invertptt,
+          carrierfrom: data.settings.carrierfrom,
+          ctcssfrom: data.settings.ctcssfrom,
+          echomode: nextEcho,
+          plfilter: data.settings.plfilter,
+          duplex: data.settings.duplex,
+          txmixa: data.settings.txmixa,
+          txmixb: data.settings.txmixb,
+          rxaudiodelay: data.settings.rxaudiodelay,
+          rxondelay: data.settings.rxondelay,
+        });
+      }
+      setFeedback({ ok: true, text: data.message });
+      return true;
+    } catch (err) {
+      setFeedback({ ok: false, text: (err as Error).message });
+      return false;
+    } finally {
+      setUpdatingLogicBatch(false);
     }
   };
 
@@ -369,12 +510,14 @@ export function SimpleUsbTunePanel({
         });
         return;
       }
+      const nextEcho = typeof data.echoMode === 'boolean' ? data.echoMode : echoMode;
+      const nextPtt = typeof data.pttKeyed === 'boolean' ? data.pttKeyed : pttKeyed;
       if (data.settings) {
         setLiveSettings(data.settings);
         setRxSlider(data.settings.rxmixerset);
         setTxASlider(data.settings.txmixaset);
         setTxBSlider(data.settings.txmixbset);
-        setRxBoostDraft(Boolean(data.settings.rxboost));
+        setLogicDraft(buildLogicDraft(data.settings, nextEcho, nextPtt));
         if (action === 'save' || action === 'reload') {
           setHasUnsavedChanges(false);
           onSyncSettings({
@@ -386,6 +529,7 @@ export function SimpleUsbTunePanel({
             deemphasis: data.settings.deemphasis,
             plfilter: data.settings.plfilter,
             invertptt: data.settings.invertptt,
+            echomode: nextEcho,
             carrierfrom: data.settings.carrierfrom,
             ctcssfrom: data.settings.ctcssfrom,
             rxondelay: data.settings.rxondelay,
@@ -395,6 +539,12 @@ export function SimpleUsbTunePanel({
             txmixb: data.settings.txmixb,
           });
         }
+      } else {
+        setLogicDraft((prev) => ({
+          ...prev,
+          echomode: nextEcho,
+          txtesttone: nextPtt,
+        }));
       }
       if (data.signals) setSignals(data.signals);
       if (typeof data.echoMode === 'boolean') setEchoMode(data.echoMode);
@@ -418,8 +568,8 @@ export function SimpleUsbTunePanel({
       const ok = await applyParam('txmixaset', txASlider);
       if (!ok) return;
     }
-    if (rxBoostDraft !== Boolean(liveSettings.rxboost)) {
-      const ok = await applyParam('rxboost', rxBoostDraft);
+    if (pendingLogicKeys.length > 0) {
+      const ok = await handleApplyLogicBatch();
       if (!ok) return;
     }
     await runAction('save');
@@ -447,7 +597,7 @@ export function SimpleUsbTunePanel({
   const hasPendingDrafts =
     rxSlider !== liveSettings.rxmixerset ||
     txASlider !== liveSettings.txmixaset ||
-    rxBoostDraft !== Boolean(liveSettings.rxboost);
+    pendingLogicKeys.length > 0;
   const needsWriteSync = hasUnsavedChanges || hasPendingDrafts;
   const filledSegments = Math.round((rxLevel.percent / 100) * METER_SEGMENTS);
   const peakSegment = Math.min(
@@ -882,49 +1032,331 @@ export function SimpleUsbTunePanel({
                 </div>
               </div>
 
-              {/* 5. Live Logic, Routing & Filter Parameters */}
-              <div className="pt-4 border-t border-[#1E2734] space-y-3.5">
-                <div className="text-xs font-semibold text-[#EEF2F6]">
-                  Live Logic, Routing &amp; Audio Filter Controls
+              {/* 5. Live Logic, Routing & Audio Filter Controls */}
+              <div className="pt-4 border-t border-[#1E2734] space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-semibold text-[#EEF2F6]">
+                      Live Logic, Routing &amp; Audio Filter Controls
+                    </div>
+                    <div className="text-[11px] text-[#94A3B8]">
+                      Modify controls below, then click <span className="text-[#EEF2F6] font-medium">Update</span> to apply changes sequentially via{' '}
+                      <span className="font-mono text-[#CBD5E1]">susb tune menu-support</span> and write to{' '}
+                      <span className="font-mono text-[#CBD5E1]">/etc/asterisk/simpleusb.conf</span>.
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {pendingLogicKeys.length > 0 && (
+                      <>
+                        <span className="font-mono text-[11px] text-[#38BDF8]">
+                          {pendingLogicKeys.length} modified
+                        </span>
+                        <button
+                          type="button"
+                          disabled={updatingLogicBatch}
+                          onClick={() =>
+                            setLogicDraft(buildLogicDraft(liveSettings, echoMode, pttKeyed))
+                          }
+                          className="inline-flex items-center gap-1 rounded-md border border-[#222B38] bg-[#181F29] px-2.5 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#334155] hover:text-[#EEF2F6] cursor-pointer disabled:opacity-50"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          <span>Reset</span>
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      disabled={updatingLogicBatch || pendingLogicKeys.length === 0}
+                      onClick={() => void handleApplyLogicBatch()}
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                        pendingLogicKeys.length > 0
+                          ? 'border-[#38BDF8] bg-[#0284C7] text-white hover:bg-[#0369A1]'
+                          : 'border-[#222B38] bg-[#181F29] text-[#94A3B8]'
+                      }`}
+                    >
+                      {updatingLogicBatch ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Save className="h-3.5 w-3.5" />
+                      )}
+                      <span>
+                        {updatingLogicBatch
+                          ? 'Updating...'
+                          : pendingLogicKeys.length > 0
+                          ? `Update (${pendingLogicKeys.length})`
+                          : 'Update'}
+                      </span>
+                    </button>
+                  </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                {/* Primary menu-support dropdown controls (Flags b, d, g, h, i, j, k, l, t) */}
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                   <div>
-                    <label className="block text-[11px] font-mono text-[#94A3B8]">carrierfrom</label>
+                    <label className="flex items-center justify-between text-[11px] text-[#94A3B8]">
+                      <span>
+                        RX Boost <span className="font-mono text-[#64748B]">(rxboost)</span>
+                      </span>
+                      <span className="font-mono text-[10px] text-[#64748B]">flag b</span>
+                    </label>
                     <select
-                      value={liveSettings.carrierfrom}
-                      disabled={busyParam === 'carrierfrom'}
-                      onChange={(e) => void applyParam('carrierfrom', e.target.value)}
-                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      value={logicDraft.rxboost ? '1' : '0'}
+                      disabled={updatingLogicBatch}
+                      onChange={(e) =>
+                        setLogicDraft((prev) => ({ ...prev, rxboost: e.target.value === '1' }))
+                      }
+                      className={`mt-1 w-full rounded-md border bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none ${
+                        pendingLogicChanges.rxboost !== undefined
+                          ? 'border-[#38BDF8]'
+                          : 'border-[#222B38]'
+                      }`}
                     >
-                      <option value="usbinvert">usbinvert</option>
-                      <option value="usb">usb</option>
-                      <option value="no">no</option>
-                      <option value="vox">vox</option>
+                      <option value="0">0 (Disabled)</option>
+                      <option value="1">1 (Enabled)</option>
                     </select>
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-mono text-[#94A3B8]">ctcssfrom</label>
+                    <label className="flex items-center justify-between text-[11px] text-[#94A3B8]">
+                      <span>
+                        Pre-emphasis <span className="font-mono text-[#64748B]">(preemphasis)</span>
+                      </span>
+                      <span className="font-mono text-[10px] text-[#64748B]">flag d</span>
+                    </label>
                     <select
-                      value={liveSettings.ctcssfrom}
-                      disabled={busyParam === 'ctcssfrom'}
-                      onChange={(e) => void applyParam('ctcssfrom', e.target.value)}
-                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      value={logicDraft.preemphasis ? '1' : '0'}
+                      disabled={updatingLogicBatch}
+                      onChange={(e) =>
+                        setLogicDraft((prev) => ({ ...prev, preemphasis: e.target.value === '1' }))
+                      }
+                      className={`mt-1 w-full rounded-md border bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none ${
+                        pendingLogicChanges.preemphasis !== undefined
+                          ? 'border-[#38BDF8]'
+                          : 'border-[#222B38]'
+                      }`}
+                    >
+                      <option value="0">0 (Disabled)</option>
+                      <option value="1">1 (Enabled)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="flex items-center justify-between text-[11px] text-[#94A3B8]">
+                      <span>
+                        De-emphasis <span className="font-mono text-[#64748B]">(deemphasis)</span>
+                      </span>
+                      <span className="font-mono text-[10px] text-[#64748B]">flag g</span>
+                    </label>
+                    <select
+                      value={logicDraft.deemphasis ? '1' : '0'}
+                      disabled={updatingLogicBatch}
+                      onChange={(e) =>
+                        setLogicDraft((prev) => ({ ...prev, deemphasis: e.target.value === '1' }))
+                      }
+                      className={`mt-1 w-full rounded-md border bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none ${
+                        pendingLogicChanges.deemphasis !== undefined
+                          ? 'border-[#38BDF8]'
+                          : 'border-[#222B38]'
+                      }`}
+                    >
+                      <option value="0">0 (Disabled)</option>
+                      <option value="1">1 (Enabled)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="flex items-center justify-between text-[11px] text-[#94A3B8]">
+                      <span>
+                        PTT Mode <span className="font-mono text-[#64748B]">(invertptt)</span>
+                      </span>
+                      <span className="font-mono text-[10px] text-[#64748B]">flag h</span>
+                    </label>
+                    <select
+                      value={logicDraft.invertptt ? '1' : '0'}
+                      disabled={updatingLogicBatch}
+                      onChange={(e) =>
+                        setLogicDraft((prev) => ({ ...prev, invertptt: e.target.value === '1' }))
+                      }
+                      className={`mt-1 w-full rounded-md border bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none ${
+                        pendingLogicChanges.invertptt !== undefined
+                          ? 'border-[#38BDF8]'
+                          : 'border-[#222B38]'
+                      }`}
+                    >
+                      <option value="0">0 (Ground / Active-Low)</option>
+                      <option value="1">1 (Open / Active-High)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="flex items-center justify-between text-[11px] text-[#94A3B8]">
+                      <span>
+                        Carrier From / COS <span className="font-mono text-[#64748B]">(carrierfrom)</span>
+                      </span>
+                      <span className="font-mono text-[10px] text-[#64748B]">flag i</span>
+                    </label>
+                    <select
+                      value={logicDraft.carrierfrom}
+                      disabled={updatingLogicBatch}
+                      onChange={(e) =>
+                        setLogicDraft((prev) => ({
+                          ...prev,
+                          carrierfrom: e.target.value as SimpleUsbNodeSettings['carrierfrom'],
+                        }))
+                      }
+                      className={`mt-1 w-full rounded-md border bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none ${
+                        pendingLogicChanges.carrierfrom !== undefined
+                          ? 'border-[#38BDF8]'
+                          : 'border-[#222B38]'
+                      }`}
                     >
                       <option value="no">no</option>
                       <option value="usb">usb</option>
                       <option value="usbinvert">usbinvert</option>
+                      <option value="pp">pp</option>
+                      <option value="ppinvert">ppinvert</option>
+                      {logicDraft.carrierfrom === 'vox' && <option value="vox">vox</option>}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="flex items-center justify-between text-[11px] text-[#94A3B8]">
+                      <span>
+                        CTCSS From <span className="font-mono text-[#64748B]">(ctcssfrom)</span>
+                      </span>
+                      <span className="font-mono text-[10px] text-[#64748B]">flag j</span>
+                    </label>
+                    <select
+                      value={logicDraft.ctcssfrom}
+                      disabled={updatingLogicBatch}
+                      onChange={(e) =>
+                        setLogicDraft((prev) => ({
+                          ...prev,
+                          ctcssfrom: e.target.value as SimpleUsbNodeSettings['ctcssfrom'],
+                        }))
+                      }
+                      className={`mt-1 w-full rounded-md border bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none ${
+                        pendingLogicChanges.ctcssfrom !== undefined
+                          ? 'border-[#38BDF8]'
+                          : 'border-[#222B38]'
+                      }`}
+                    >
+                      <option value="no">no</option>
+                      <option value="usb">usb</option>
+                      <option value="usbinvert">usbinvert</option>
+                      <option value="pp">pp</option>
+                      <option value="ppinvert">ppinvert</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="flex items-center justify-between text-[11px] text-[#94A3B8]">
+                      <span>
+                        Echo Mode <span className="font-mono text-[#64748B]">(echomode)</span>
+                      </span>
+                      <span className="font-mono text-[10px] text-[#64748B]">flag k</span>
+                    </label>
+                    <select
+                      value={logicDraft.echomode ? '1' : '0'}
+                      disabled={updatingLogicBatch}
+                      onChange={(e) =>
+                        setLogicDraft((prev) => ({ ...prev, echomode: e.target.value === '1' }))
+                      }
+                      className={`mt-1 w-full rounded-md border bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none ${
+                        pendingLogicChanges.echomode !== undefined
+                          ? 'border-[#38BDF8]'
+                          : 'border-[#222B38]'
+                      }`}
+                    >
+                      <option value="0">0 (Disabled)</option>
+                      <option value="1">1 (Enabled)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="flex items-center justify-between text-[11px] text-[#94A3B8]">
+                      <span>
+                        PL Filter <span className="font-mono text-[#64748B]">(plfilter)</span>
+                      </span>
+                      <span className="font-mono text-[10px] text-[#64748B]">flag l</span>
+                    </label>
+                    <select
+                      value={logicDraft.plfilter ? '1' : '0'}
+                      disabled={updatingLogicBatch}
+                      onChange={(e) =>
+                        setLogicDraft((prev) => ({ ...prev, plfilter: e.target.value === '1' }))
+                      }
+                      className={`mt-1 w-full rounded-md border bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none ${
+                        pendingLogicChanges.plfilter !== undefined
+                          ? 'border-[#38BDF8]'
+                          : 'border-[#222B38]'
+                      }`}
+                    >
+                      <option value="0">0 (Disabled)</option>
+                      <option value="1">1 (Enabled)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="flex items-center justify-between text-[11px] text-[#94A3B8]">
+                      <span>Transmit Test Tone</span>
+                      <span className="font-mono text-[10px] text-[#64748B]">flag t</span>
+                    </label>
+                    <select
+                      value={logicDraft.txtesttone ? '1' : '0'}
+                      disabled={updatingLogicBatch}
+                      onChange={(e) =>
+                        setLogicDraft((prev) => ({ ...prev, txtesttone: e.target.value === '1' }))
+                      }
+                      className={`mt-1 w-full rounded-md border bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none ${
+                        pendingLogicChanges.txtesttone !== undefined
+                          ? 'border-[#38BDF8]'
+                          : 'border-[#222B38]'
+                      }`}
+                    >
+                      <option value="0">0 (Disabled)</option>
+                      <option value="1">1 (Enabled · 15s safety)</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Additional Routing & Timing Parameters */}
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5 pt-2 border-t border-[#1E2734]/70">
+                  <div>
+                    <label className="block text-[11px] font-mono text-[#94A3B8]">duplex</label>
+                    <select
+                      value={logicDraft.duplex ? '1' : '0'}
+                      disabled={updatingLogicBatch}
+                      onChange={(e) =>
+                        setLogicDraft((prev) => ({ ...prev, duplex: e.target.value === '1' }))
+                      }
+                      className={`mt-1 w-full rounded-md border bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none ${
+                        pendingLogicChanges.duplex !== undefined
+                          ? 'border-[#38BDF8]'
+                          : 'border-[#222B38]'
+                      }`}
+                    >
+                      <option value="0">0 (Simplex)</option>
+                      <option value="1">1 (Full-Duplex)</option>
                     </select>
                   </div>
 
                   <div>
                     <label className="block text-[11px] font-mono text-[#94A3B8]">txmixa</label>
                     <select
-                      value={liveSettings.txmixa}
-                      disabled={busyParam === 'txmixa'}
-                      onChange={(e) => void applyParam('txmixa', e.target.value)}
-                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      value={logicDraft.txmixa}
+                      disabled={updatingLogicBatch}
+                      onChange={(e) =>
+                        setLogicDraft((prev) => ({
+                          ...prev,
+                          txmixa: e.target.value as SimpleUsbNodeSettings['txmixa'],
+                        }))
+                      }
+                      className={`mt-1 w-full rounded-md border bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none ${
+                        pendingLogicChanges.txmixa !== undefined
+                          ? 'border-[#38BDF8]'
+                          : 'border-[#222B38]'
+                      }`}
                     >
                       <option value="voice">voice</option>
                       <option value="no">no</option>
@@ -937,10 +1369,19 @@ export function SimpleUsbTunePanel({
                   <div>
                     <label className="block text-[11px] font-mono text-[#94A3B8]">txmixb</label>
                     <select
-                      value={liveSettings.txmixb}
-                      disabled={busyParam === 'txmixb'}
-                      onChange={(e) => void applyParam('txmixb', e.target.value)}
-                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      value={logicDraft.txmixb}
+                      disabled={updatingLogicBatch}
+                      onChange={(e) =>
+                        setLogicDraft((prev) => ({
+                          ...prev,
+                          txmixb: e.target.value as SimpleUsbNodeSettings['txmixb'],
+                        }))
+                      }
+                      className={`mt-1 w-full rounded-md border bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none ${
+                        pendingLogicChanges.txmixb !== undefined
+                          ? 'border-[#38BDF8]'
+                          : 'border-[#222B38]'
+                      }`}
                     >
                       <option value="no">no</option>
                       <option value="voice">voice</option>
@@ -958,13 +1399,17 @@ export function SimpleUsbTunePanel({
                       type="number"
                       min={0}
                       max={24}
-                      value={liveSettings.rxaudiodelay}
+                      disabled={updatingLogicBatch}
+                      value={logicDraft.rxaudiodelay}
                       onChange={(e) => {
                         const v = Math.max(0, Math.min(24, Number(e.target.value) || 0));
-                        setLiveSettings((prev) => ({ ...prev, rxaudiodelay: v }));
+                        setLogicDraft((prev) => ({ ...prev, rxaudiodelay: v }));
                       }}
-                      onBlur={() => void applyParam('rxaudiodelay', liveSettings.rxaudiodelay)}
-                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                      className={`mt-1 w-full rounded-md border bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none ${
+                        pendingLogicChanges.rxaudiodelay !== undefined
+                          ? 'border-[#38BDF8]'
+                          : 'border-[#222B38]'
+                      }`}
                     />
                   </div>
 
@@ -976,68 +1421,19 @@ export function SimpleUsbTunePanel({
                       type="number"
                       min={0}
                       max={250}
-                      value={liveSettings.rxondelay ?? 0}
+                      disabled={updatingLogicBatch}
+                      value={logicDraft.rxondelay}
                       onChange={(e) => {
                         const v = Math.max(0, Math.min(250, Number(e.target.value) || 0));
-                        setLiveSettings((prev) => ({ ...prev, rxondelay: v }));
+                        setLogicDraft((prev) => ({ ...prev, rxondelay: v }));
                       }}
-                      onBlur={() => void applyParam('rxondelay', liveSettings.rxondelay ?? 0)}
-                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                      className={`mt-1 w-full rounded-md border bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none ${
+                        pendingLogicChanges.rxondelay !== undefined
+                          ? 'border-[#38BDF8]'
+                          : 'border-[#222B38]'
+                      }`}
                     />
                   </div>
-                </div>
-
-                <div className="flex flex-wrap gap-x-5 gap-y-2 text-xs text-[#CBD5E1]">
-                  {(
-                    [
-                      { key: 'rxboost' as const, label: 'rxboost (+20 dB)' },
-                      { key: 'preemphasis' as const, label: 'preemphasis' },
-                      { key: 'deemphasis' as const, label: 'deemphasis' },
-                      { key: 'plfilter' as const, label: 'plfilter' },
-                      { key: 'invertptt' as const, label: 'invertptt' },
-                      { key: 'duplex' as const, label: 'duplex' },
-                    ] as const
-                  ).map((flag) => {
-                    const isRxBoost = flag.key === 'rxboost';
-                    const checked = isRxBoost ? rxBoostDraft : Boolean(liveSettings[flag.key]);
-                    const rxBoostDirty = isRxBoost && rxBoostDraft !== Boolean(liveSettings.rxboost);
-                    return (
-                      <div key={flag.key} className="inline-flex items-center gap-2">
-                        <label className="inline-flex items-center gap-2 cursor-pointer select-none">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            disabled={busyParam === flag.key}
-                            onChange={(e) => {
-                              if (isRxBoost) {
-                                setRxBoostDraft(e.target.checked);
-                              } else {
-                                void applyParam(flag.key, e.target.checked);
-                              }
-                            }}
-                            className="h-3.5 w-3.5 accent-[#0284C7]"
-                          />
-                          <span className="font-mono text-[11px]">{flag.label}</span>
-                        </label>
-                        {isRxBoost && (rxBoostDirty || busyParam === 'rxboost') && (
-                          <button
-                            type="button"
-                            disabled={busyParam === 'rxboost'}
-                            onClick={() => void applyParam('rxboost', rxBoostDraft)}
-                            title={`Run: asterisk -rx "susb tune rxboost ${rxBoostDraft ? 1 : 0}" (live in memory)`}
-                            className="inline-flex items-center gap-1 rounded border border-[#38BDF8]/60 bg-[#0C2538] px-2 py-0.5 text-[11px] font-medium text-[#7DD3FC] hover:bg-[#10324B] cursor-pointer disabled:opacity-60"
-                          >
-                            {busyParam === 'rxboost' ? (
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                            ) : (
-                              <Save className="h-3 w-3" />
-                            )}
-                            <span>{busyParam === 'rxboost' ? 'Applying...' : 'Apply'}</span>
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
                 </div>
               </div>
             </>

@@ -218,6 +218,7 @@ import {
   REFLECTOR_DEFAULT_PORTS,
   removeLocalNodesFromRptConf,
   removeNodesFromRptConf,
+  resolveBridgeStation,
   SA818_CTCSS_TONES,
   SA818_DCS_CODES,
   sanitizeAslNodeLookupMethod,
@@ -3419,6 +3420,89 @@ async function waitForAbInfoReady(bridge: BridgeConfig, maxWaitMs = 6000): Promi
   return findAbInfoFileForBridge(bridge);
 }
 
+interface ActiveUsrpTxSession {
+  bridgeId: string;
+  rxPort: number;
+  aslRxPort: number | null;
+  callsign: string;
+  subscriberId: string;
+  idLabel: 'DMR' | 'NXDN';
+  seq: number;
+  keyed: boolean;
+  keyedAt: number;
+  source: 'mic' | 'qx18b';
+  queue: Buffer[];
+  remainder: Buffer;
+  socket: dgram.Socket | null;
+  pacerTimer: NodeJS.Timeout | null;
+  watchdogTimer: NodeJS.Timeout | null;
+  hostProc: ReturnType<typeof spawn> | null;
+  receivedBytes: number;
+  receivedFrames: number;
+  peakSample: number;
+}
+
+const activeUsrpTxSessions = new Map<string, ActiveUsrpTxSession>();
+
+function resolveStationTxIdentity(
+  station: StationIdentity,
+  bridge?: BridgeConfig
+): { callsign: string; idStr: string; idNum: number; idLabel: 'DMR' | 'NXDN' } {
+  const resolved = resolveBridgeStation(station, bridge);
+  const callsign = (resolved.callsign || 'N0CALL')
+    .toUpperCase()
+    .replace(/[^A-Z0-9/-]/g, '')
+    .slice(0, 10) || 'N0CALL';
+  const cleanDmrId = (resolved.dmrId || '').replace(/\D/g, '').slice(0, 7);
+  const cleanNxdnId = (resolved.nxdnId || '').replace(/\D/g, '').slice(0, 5);
+  const isNxdn = bridge?.mode === 'NXDN';
+  const idStr = isNxdn ? cleanNxdnId || cleanDmrId || '12345' : cleanDmrId || '1234567';
+  const idNum = Number.parseInt(idStr, 10) || 0;
+  return {
+    callsign,
+    idStr,
+    idNum,
+    idLabel: isNxdn && Boolean(cleanNxdnId) ? 'NXDN' : 'DMR',
+  };
+}
+
+/**
+ * Builds a DVSwitch USRP_TYPE_TEXT (type 2) packet containing TLV_TAG_SET_INFO (0x08)
+ * matching official DVSwitch pyUC.py sendMetadata(), so Analog_Bridge stamps our Station Identity
+ * callsign and DMR/CCS7 ID (or NXDN ID for NXDN) onto outgoing digital transmissions.
+ */
+function buildUsrpSetInfoPacket(seq: number, srcId: number, callsign: string): Buffer {
+  const cleanCall = callsign
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9/-]/g, '')
+    .slice(0, 10);
+  const callBytes = Buffer.from(cleanCall || 'N0CALL', 'ascii');
+  // TLV value length: 3 (srcId) + 4 (rptId) + 3 (tg) + 1 (slot) + 1 (cc) + call + 1 (NUL)
+  const tlvLen = 12 + callBytes.length + 1;
+  const pkt = Buffer.alloc(32 + 14 + callBytes.length + 1);
+  pkt.write('USRP', 0, 4, 'ascii');
+  pkt.writeUInt32BE(seq >>> 0, 4);
+  pkt.writeUInt32BE(0, 8);
+  pkt.writeUInt32BE(0, 12); // keyup=0 for USRP_TYPE_TEXT metadata frame
+  pkt.writeUInt32BE(0, 16); // talkgroup=0 (keep Analog_Bridge active txTg)
+  // Little-endian type=2 (bytes 02 00 00 00), identical to pyUC.py `USRP_TYPE_TEXT << 24` in big-endian `>i`
+  pkt.writeUInt32LE(2, 20);
+  pkt.writeUInt32BE(0, 24);
+  pkt.writeUInt32BE(0, 28);
+
+  const safeId = Math.max(0, Math.min(0xffffff, Math.floor(srcId)));
+  pkt[32] = 0x08; // TLV_TAG_SET_INFO
+  pkt[33] = tlvLen & 0xff;
+  pkt[34] = (safeId >>> 16) & 0xff;
+  pkt[35] = (safeId >>> 8) & 0xff;
+  pkt[36] = safeId & 0xff;
+  // Bytes 37..45 remain 0 so Analog_Bridge preserves its configured repeaterID, txTg, txTs, and colorCode
+  callBytes.copy(pkt, 46);
+  pkt[46 + callBytes.length] = 0x00;
+  return pkt;
+}
+
 async function sendUsrpPttKerchunk(bridge: BridgeConfig, targetTg: string): Promise<void> {
   if (hostEnv.mode !== 'live-debian') return;
   const numericTg = Number(targetTg.replace(/\D/g, ''));
@@ -3454,6 +3538,14 @@ async function sendUsrpPttKerchunk(bridge: BridgeConfig, targetTg: string): Prom
     });
 
   try {
+    const txId = resolveStationTxIdentity(state.station, bridge);
+    if (txId.idNum > 0) {
+      usrpKerchunkSeq = (usrpKerchunkSeq + 1) >>> 0;
+      const metaPkt = buildUsrpSetInfoPacket(usrpKerchunkSeq, txId.idNum, txId.callsign);
+      await new Promise<void>((resolve) => {
+        socket.send(metaPkt, 0, metaPkt.length, rxPort, '127.0.0.1', () => resolve());
+      });
+    }
     for (let i = 0; i < 60; i++) {
       usrpKerchunkSeq = (usrpKerchunkSeq + 1) >>> 0;
       await sendFrame(usrpKerchunkSeq, 1, i);
@@ -5482,9 +5574,10 @@ function startQsoOnBridge(
     overrideStation ??
     SAMPLE_STATIONS[Math.floor(Math.random() * SAMPLE_STATIONS.length)];
   const now = Date.now();
+  const txIdentity = resolveStationTxIdentity(state.station, bridge);
   rt.state = direction === 'tx' ? 'tx' : bridge.endpointType === 'Cross-Mode Bridge' ? 'transcoding' : 'rx';
-  rt.activeCallsign = direction === 'tx' ? state.station.callsign : pick.callsign;
-  rt.activeDmrId = direction === 'tx' ? state.station.dmrId : pick.dmrId;
+  rt.activeCallsign = direction === 'tx' ? txIdentity.callsign : pick.callsign;
+  rt.activeDmrId = direction === 'tx' ? txIdentity.idStr : pick.dmrId;
   rt.activeOperator = direction === 'tx' ? 'Local Station TX' : pick.operator;
   rt.startedAt = now;
   rt.endsAt = now + durationMs;
@@ -6092,10 +6185,14 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
 
     const liveTap = liveTapTelemetry.get(bridge.id);
     const hasFreshLiveTap = Boolean(liveTap && now - liveTap.updatedAt < 850);
+    const activePtt = activeUsrpTxSessions.get(bridge.id);
+    const isLocalPttKeyed = Boolean(activePtt && activePtt.keyed);
     const liveLogActive = bridge.enabled ? liveLogActiveStreams.get(bridge.id) : undefined;
 
     rt.phase += 0.42;
-    const effectiveState = hasFreshLiveTap && liveTap
+    const effectiveState = isLocalPttKeyed
+      ? 'tx'
+      : hasFreshLiveTap && liveTap
       ? liveTap.direction
       : liveLogActive
       ? liveLogActive.direction
@@ -6174,16 +6271,32 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
       berPct: isActive ? Number((0.18 + Math.random() * 0.42).toFixed(2)) : 0,
       bitrateKbps: isActive ? (bridge.mode === 'P25' ? 7.2 : 3.6) : 0,
       sampleRateHz: 8000,
-      activeCallsign: liveLogActive ? liveLogActive.callsign : rt.activeCallsign,
-      activeDmrId: liveLogActive ? liveLogActive.dmrId : rt.activeDmrId,
-      activeOperator: liveLogActive ? liveLogActive.operator : rt.activeOperator,
+      activeCallsign: isLocalPttKeyed && activePtt
+        ? activePtt.callsign
+        : liveLogActive
+        ? liveLogActive.callsign
+        : rt.activeCallsign,
+      activeDmrId: isLocalPttKeyed && activePtt
+        ? activePtt.subscriberId
+        : liveLogActive
+        ? liveLogActive.dmrId
+        : rt.activeDmrId,
+      activeOperator: isLocalPttKeyed && activePtt
+        ? activePtt.source === 'qx18b'
+          ? 'Local Station TX (QX18B)'
+          : 'Local Station TX (PC Mic)'
+        : liveLogActive
+        ? liveLogActive.operator
+        : rt.activeOperator,
       activeTalkgroup: liveLogActive
         ? liveLogActive.talkgroup
-        : bridge.mode === 'DMR' || bridge.mode === 'P25'
+        : bridge.mode === 'DMR' || bridge.mode === 'P25' || bridge.mode === 'NXDN'
         ? `TG ${bridge.talkgroup}`
         : bridge.talkgroupLabel,
       activeSlot: liveLogActive ? liveLogActive.slot : bridge.timeslot,
-      streamDurationSec: liveLogActive
+      streamDurationSec: isLocalPttKeyed && activePtt
+        ? Number(Math.max(0, (now - activePtt.keyedAt) / 1000).toFixed(1))
+        : liveLogActive
         ? Number(Math.max(0, (now - liveLogActive.startedAtMs) / 1000).toFixed(1))
         : rt.startedAt
         ? Number(((now - rt.startedAt) / 1000).toFixed(1))
@@ -6209,6 +6322,12 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
     ? bridgeStreams.find((s) => s.bridgeId === matchedArBridge.id)
     : undefined;
 
+  const activeArPtt =
+    (matchedArBridge ? activeUsrpTxSessions.get(matchedArBridge.id) : undefined) ??
+    Array.from(activeUsrpTxSessions.values()).find(
+      (s) => s.keyed && s.bridgeId.startsWith('analog-reflector')
+    );
+
   if (hasFreshArTap && arTap) {
     const rxDb = Number(Math.max(-60, Math.min(0, arTap.rxLevelDb)).toFixed(1));
     const txDb = Number(Math.max(-60, Math.min(0, arTap.txLevelDb)).toFixed(1));
@@ -6216,7 +6335,7 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
     arRt.txPeakDb = txDb >= arRt.txPeakDb ? txDb : Number(Math.max(txDb, arRt.txPeakDb - 0.6).toFixed(1));
     bridgeStreams.push({
       bridgeId: 'analog-reflector',
-      state: arTap.direction,
+      state: activeArPtt?.keyed ? 'tx' : arTap.direction,
       rxLevelDb: rxDb,
       txLevelDb: txDb,
       rxPeakDb: arRt.rxPeakDb,
@@ -6228,16 +6347,26 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
       berPct: matchedArStream?.berPct ?? 0,
       bitrateKbps: arMode === 'ASL' ? 128 : matchedArStream?.bitrateKbps || 3.6,
       sampleRateHz: 8000,
-      activeCallsign: matchedArStream?.activeCallsign ?? null,
-      activeDmrId: matchedArStream?.activeDmrId ?? null,
-      activeOperator: matchedArStream?.activeOperator ?? null,
+      activeCallsign: activeArPtt?.keyed
+        ? activeArPtt.callsign
+        : matchedArStream?.activeCallsign ?? null,
+      activeDmrId: activeArPtt?.keyed
+        ? activeArPtt.subscriberId
+        : matchedArStream?.activeDmrId ?? null,
+      activeOperator: activeArPtt?.keyed
+        ? activeArPtt.source === 'qx18b'
+          ? 'Local Station TX (QX18B)'
+          : 'Local Station TX (PC Mic)'
+        : matchedArStream?.activeOperator ?? null,
       activeTalkgroup:
         state.analogReflector?.activeTalkgroupLabel ||
         state.analogReflector?.activeTalkgroup ||
         matchedArStream?.activeTalkgroup ||
         arMode,
       activeSlot: matchedArStream?.activeSlot ?? 2,
-      streamDurationSec: matchedArStream?.streamDurationSec ?? 0,
+      streamDurationSec: activeArPtt?.keyed
+        ? Number(Math.max(0, (now - activeArPtt.keyedAt) / 1000).toFixed(1))
+        : matchedArStream?.streamDurationSec ?? 0,
       codecPipeline:
         arMode === 'ASL'
           ? 'AllStarLink USRP PCM 8kHz 16-bit ↔ Analog_Reflector'
@@ -6255,27 +6384,33 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
     arRt.txPeakDb = Number(Math.max(-60, arRt.txPeakDb - 0.6).toFixed(1));
     bridgeStreams.push({
       bridgeId: 'analog-reflector',
-      state: 'idle',
+      state: activeArPtt?.keyed ? 'tx' : 'idle',
       rxLevelDb: -58,
-      txLevelDb: -58,
+      txLevelDb: activeArPtt?.keyed ? -18 : -58,
       rxPeakDb: arRt.rxPeakDb,
       txPeakDb: arRt.txPeakDb,
       clipping: false,
-      vocoderLatencyMs: 0,
-      jitterMs: 0.6,
+      vocoderLatencyMs: activeArPtt?.keyed ? 16.5 : 0,
+      jitterMs: activeArPtt?.keyed ? 2.4 : 0.6,
       packetLossPct: 0,
       berPct: 0,
-      bitrateKbps: 0,
+      bitrateKbps: activeArPtt?.keyed ? (arMode === 'ASL' ? 128 : 3.6) : 0,
       sampleRateHz: 8000,
-      activeCallsign: null,
-      activeDmrId: null,
-      activeOperator: null,
+      activeCallsign: activeArPtt?.keyed ? activeArPtt.callsign : null,
+      activeDmrId: activeArPtt?.keyed ? activeArPtt.subscriberId : null,
+      activeOperator: activeArPtt?.keyed
+        ? activeArPtt.source === 'qx18b'
+          ? 'Local Station TX (QX18B)'
+          : 'Local Station TX (PC Mic)'
+        : null,
       activeTalkgroup:
         state.analogReflector?.activeTalkgroupLabel ||
         state.analogReflector?.activeTalkgroup ||
         arMode,
       activeSlot: 2,
-      streamDurationSec: 0,
+      streamDurationSec: activeArPtt?.keyed
+        ? Number(Math.max(0, (now - activeArPtt.keyedAt) / 1000).toFixed(1))
+        : 0,
       codecPipeline:
         arMode === 'ASL'
           ? 'AllStarLink USRP PCM 8kHz 16-bit ↔ Analog_Reflector'
@@ -14750,26 +14885,6 @@ async function startServer() {
   // Paces 8kHz 16-bit s16le PCM frames into 352-byte USRP UDP packets (20ms/frame)
   // targeted to Analog_Bridge [USRP] rxPort with dead-man watchdog & 180s TX timeout.
   // --------------------------------------------------------------------------
-  interface ActiveUsrpTxSession {
-    bridgeId: string;
-    rxPort: number;
-    aslRxPort: number | null;
-    seq: number;
-    keyed: boolean;
-    keyedAt: number;
-    source: 'mic' | 'qx18b';
-    queue: Buffer[];
-    remainder: Buffer;
-    socket: dgram.Socket | null;
-    pacerTimer: NodeJS.Timeout | null;
-    watchdogTimer: NodeJS.Timeout | null;
-    hostProc: ReturnType<typeof spawn> | null;
-    receivedBytes: number;
-    receivedFrames: number;
-    peakSample: number;
-  }
-
-  const activeUsrpTxSessions = new Map<string, ActiveUsrpTxSession>();
   const USRP_FRAME_PCM_BYTES = 320; // 160 samples * 2 bytes = 20ms @ 8kHz
   const MAX_USRP_TX_QUEUE_FRAMES = 20; // Cap latency at ~400ms
   const MAX_USRP_TX_DURATION_MS = 180_000;
@@ -14884,11 +14999,15 @@ async function startServer() {
       stopUsrpTxSession(bridge.id, 'port changed');
     }
 
+    const txIdentity = resolveStationTxIdentity(state.station, bridge);
     const sock = dgram.createSocket('udp4');
     sess = {
       bridgeId: bridge.id,
       rxPort: bridge.usrpRxPort,
       aslRxPort,
+      callsign: txIdentity.callsign,
+      subscriberId: txIdentity.idStr,
+      idLabel: txIdentity.idLabel,
       seq: (usrpKerchunkSeq + 1) >>> 0,
       keyed: true,
       keyedAt: Date.now(),
@@ -14903,6 +15022,19 @@ async function startServer() {
       receivedFrames: 0,
       peakSample: 0,
     };
+
+    // Send DVSwitch USRP_TYPE_TEXT (TLV_TAG_SET_INFO) before voice frames so Analog_Bridge stamps
+    // our Station Identity callsign + DMR/CCS7 ID (or NXDN ID for NXDN) instead of stale/fallback IDs.
+    if (
+      hostEnv.mode === 'live-debian' &&
+      !bridge.id.startsWith('analog-reflector-asl-') &&
+      txIdentity.idNum > 0
+    ) {
+      sess.seq = (sess.seq + 1) >>> 0;
+      usrpKerchunkSeq = sess.seq;
+      const metaPkt = buildUsrpSetInfoPacket(sess.seq, txIdentity.idNum, txIdentity.callsign);
+      sock.send(metaPkt, 0, metaPkt.length, sess.rxPort, '127.0.0.1', () => {});
+    }
 
     sess.pacerTimer = setInterval(() => {
       if (!sess || !sess.keyed || !sess.socket) return;
@@ -14933,7 +15065,7 @@ async function startServer() {
     appendLog(
       getAnalogBridgeUnitName(bridge),
       'INFO',
-      `Audio Monitor PTT keyed (${source === 'qx18b' ? 'QX18B F2' : 'Workstation Mic Spacebar'}) → 127.0.0.1:${bridge.usrpRxPort}${aslRxPort ? ` & ASL3 127.0.0.1:${aslRxPort}` : ''}`
+      `Audio Monitor PTT keyed as ${txIdentity.callsign} (${txIdentity.idLabel} ${txIdentity.idStr}) (${source === 'qx18b' ? 'QX18B F2' : 'Workstation Mic Spacebar'}) → 127.0.0.1:${bridge.usrpRxPort}${aslRxPort ? ` & ASL3 127.0.0.1:${aslRxPort}` : ''}`
     );
     return sess;
   };

@@ -803,6 +803,10 @@ FileRoot=MMDVM_Bridge
 File=/var/lib/mmdvm/DMRIds.dat
 Time=24
 
+[NXDN Id Lookup]
+File=/var/lib/mmdvm/NXDN.csv
+Time=24
+
 [DMR]
 Enable=${dmrBridge ? 1 : 0}
 ColorCode=${dmrBridge ? dmrBridge.colorCode || 1 : 1}
@@ -935,6 +939,10 @@ FileRoot=MMDVM_Bridge_${slug}
 
 [DMR Id Lookup]
 File=/var/lib/mmdvm/DMRIds.dat
+Time=24
+
+[NXDN Id Lookup]
+File=/var/lib/mmdvm/NXDN.csv
 Time=24
 
 [DMR]
@@ -1107,8 +1115,8 @@ slot = 2
 address = 127.0.0.1
 txPort = ${nxdn.tx}
 rxPort = ${nxdn.rx}
-fallbackID = ${resolved.nxdnId || fallbackId}
-exportTG = ${nxdn.tg}
+fallbackID = ${fallbackId}
+${resolved.nxdnId ? `NXDNFallbackID = ${resolved.nxdnId}\n` : ''}exportTG = ${nxdn.tg}
 slot = 2
 
 [STFU]
@@ -1202,7 +1210,7 @@ address = 127.0.0.1
 txPort = ${nxdn.tx}
 rxPort = ${nxdn.rx}
 fallbackID = ${stfuUserId}
-exportTG = ${nxdn.tg}
+${station?.nxdnId?.replace(/\D/g, '') ? `NXDNFallbackID = ${station.nxdnId.replace(/\D/g, '').slice(0, 5)}\n` : ''}exportTG = ${nxdn.tg}
 slot = 2
 
 [STFU]
@@ -4561,8 +4569,8 @@ export function normalizeSimpleUsbSettings(
       : profile === 'cmedia'
       ? DEFAULT_CMEDIA_SIMPLEUSB
       : DEFAULT_SHARI_SIMPLEUSB;
-  const validCarrier = new Set(['no', 'usb', 'usbinvert', 'vox']);
-  const validCtcss = new Set(['no', 'usb', 'usbinvert']);
+  const validCarrier = new Set(['no', 'usb', 'usbinvert', 'pp', 'ppinvert', 'vox']);
+  const validCtcss = new Set(['no', 'usb', 'usbinvert', 'pp', 'ppinvert']);
   const validTxMix = new Set(['no', 'voice', 'tone', 'composite', 'auxvoice']);
   const validChips = new Set<SimpleUsbChipModel>(['CM108', 'CM108AH', 'CM108B', 'CM119A', 'CM119B']);
 
@@ -4630,6 +4638,7 @@ export function normalizeSimpleUsbSettings(
       typeof input?.preemphasis === 'boolean'
         ? input.preemphasis
         : defaults.preemphasis,
+    echomode: typeof input?.echomode === 'boolean' ? input.echomode : false,
     rxondelay: clampInt(input?.rxondelay, defaults.rxondelay ?? 0, 0, 250),
     rxaudiodelay: clampInt(input?.rxaudiodelay, defaults.rxaudiodelay, 0, 24),
     rxmixerset: clampInt(input?.rxmixerset, defaults.rxmixerset, 0, 999),
@@ -5165,7 +5174,8 @@ class Qx18bUsrpClient:
         d = parser["DEFAULTS"]
         q = parser["QX18B"]
 
-        self.callsign = d.get("myCall", "${cfg.callsign}")
+        self.callsign = d.get("myCall", "${cfg.callsign}").strip().upper()
+        self.subscriber_id = d.getint("subscriberID", ${Number.parseInt(cfg.dmrId.replace(/\D/g, ''), 10) || 0})
         self.usrp_host = d.get("ipAddress", "${cfg.usrpHost}")
         self.tx_port = d.getint("usrpTxPort", ${cfg.usrpTxPort})
         self.rx_port = d.getint("usrpRxPort", ${cfg.usrpRxPort})
@@ -5326,6 +5336,23 @@ class Qx18bUsrpClient:
                     self.set_ptt(False)
             keyed = self.get_ptt()
             if keyed:
+                if not was_keyed and self.subscriber_id > 0:
+                    call_bytes = self.callsign.encode("ascii", errors="ignore")[:10] + b"\\x00"
+                    tlv_len = 3 + 4 + 3 + 1 + 1 + len(call_bytes)
+                    tlv_payload = struct.pack(
+                        "BBBBBBBBBBBBBB",
+                        0x08,
+                        tlv_len,
+                        (self.subscriber_id >> 16) & 0xFF,
+                        (self.subscriber_id >> 8) & 0xFF,
+                        self.subscriber_id & 0xFF,
+                        0, 0, 0, 0,
+                        0, 0, 0,
+                        0, 0,
+                    ) + call_bytes
+                    meta_hdr = struct.pack(USRP_HEADER_FMT, USRP_MAGIC, self.tx_seq, 0, 0, 0, 2 << 24, 0, 0)
+                    self.sock.sendto(meta_hdr + tlv_payload, (self.usrp_host, self.tx_port))
+                    self.tx_seq += 1
                 hdr = struct.pack(USRP_HEADER_FMT, USRP_MAGIC, self.tx_seq, 0, 1, 0, USRP_TYPE_VOICE, 0, 0)
                 self.sock.sendto(hdr + pcm_8k[:USRP_FRAME_BYTES].ljust(USRP_FRAME_BYTES, b"\\x00"), (self.usrp_host, self.tx_port))
                 self.tx_seq += 1

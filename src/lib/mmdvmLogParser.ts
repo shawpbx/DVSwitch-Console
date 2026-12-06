@@ -57,12 +57,62 @@ const MAX_FILES_PER_GROUP = 2;
 const fileReadCache = new Map<string, ParsedFileCache>();
 let dmrIdDirCache: RadioIdDirectoryCache | null = null;
 let lastDmrIdCheckMs = 0;
+let nxdnIdDirCache: RadioIdDirectoryCache | null = null;
+let lastNxdnIdCheckMs = 0;
 
 const DMR_ID_PATHS = [
   '/var/lib/mmdvm/DMRIds.dat',
   '/var/lib/dvswitch/DMRIds.dat',
   '/opt/MMDVM_Bridge/DMRIds.dat',
 ];
+
+const NXDN_ID_PATHS = [
+  '/var/lib/mmdvm/NXDN.csv',
+  '/var/lib/mmdvm/NXDNIds.dat',
+  '/var/lib/dvswitch/NXDN.csv',
+  '/var/lib/dvswitch/NXDNIds.dat',
+  '/opt/MMDVM_Bridge/NXDN.csv',
+];
+
+function parseRadioIdFile(candidate: string, mtimeMs: number): RadioIdDirectoryCache {
+  const content = fs.readFileSync(candidate, 'utf8');
+  const byId = new Map<string, RadioIdRecord>();
+  const byCallsign = new Map<string, RadioIdRecord>();
+
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    // Format: <ID><tab|comma|space><CALLSIGN>[<tab|comma|space><NAME>]
+    const parts = trimmed.split(/[\t,;]+|\s{2,}/);
+    let id = '';
+    let callsign = '';
+    let operator = '';
+    if (parts.length >= 2) {
+      id = parts[0].trim();
+      callsign = parts[1].trim().toUpperCase();
+      operator = parts.slice(2).join(' ').trim();
+    } else {
+      const ws = trimmed.split(/\s+/);
+      if (ws.length < 2) continue;
+      id = ws[0].trim();
+      callsign = ws[1].trim().toUpperCase();
+      operator = ws.slice(2).join(' ').trim();
+    }
+    if (!id || !callsign || !/^\d+$/.test(id)) continue;
+    const rec: RadioIdRecord = { id, callsign, operator };
+    byId.set(id, rec);
+    if (!byCallsign.has(callsign)) {
+      byCallsign.set(callsign, rec);
+    }
+  }
+
+  return {
+    filePath: candidate,
+    mtimeMs,
+    byId,
+    byCallsign,
+  };
+}
 
 function loadDmrIdsDirectory(): RadioIdDirectoryCache | null {
   const now = Date.now();
@@ -84,49 +134,41 @@ function loadDmrIdsDirectory(): RadioIdDirectoryCache | null {
         return dmrIdDirCache;
       }
 
-      const content = fs.readFileSync(candidate, 'utf8');
-      const byId = new Map<string, RadioIdRecord>();
-      const byCallsign = new Map<string, RadioIdRecord>();
-
-      for (const line of content.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith('#')) continue;
-        // Format: <DMR_ID><tab|space><CALLSIGN>[<tab|space><NAME>]
-        const parts = trimmed.split(/[\t,;]+|\s{2,}/);
-        let id = '';
-        let callsign = '';
-        let operator = '';
-        if (parts.length >= 2) {
-          id = parts[0].trim();
-          callsign = parts[1].trim().toUpperCase();
-          operator = parts.slice(2).join(' ').trim();
-        } else {
-          const ws = trimmed.split(/\s+/);
-          if (ws.length < 2) continue;
-          id = ws[0].trim();
-          callsign = ws[1].trim().toUpperCase();
-          operator = ws.slice(2).join(' ').trim();
-        }
-        if (!id || !callsign) continue;
-        const rec: RadioIdRecord = { id, callsign, operator };
-        byId.set(id, rec);
-        if (!byCallsign.has(callsign)) {
-          byCallsign.set(callsign, rec);
-        }
-      }
-
-      dmrIdDirCache = {
-        filePath: candidate,
-        mtimeMs: stat.mtimeMs,
-        byId,
-        byCallsign,
-      };
+      dmrIdDirCache = parseRadioIdFile(candidate, stat.mtimeMs);
       return dmrIdDirCache;
     } catch {
       // Ignore missing or unreadable DMRIds.dat candidate
     }
   }
   return dmrIdDirCache;
+}
+
+function loadNxdnIdsDirectory(): RadioIdDirectoryCache | null {
+  const now = Date.now();
+  if (nxdnIdDirCache && now - lastNxdnIdCheckMs < 60_000) {
+    return nxdnIdDirCache;
+  }
+  lastNxdnIdCheckMs = now;
+
+  for (const candidate of NXDN_ID_PATHS) {
+    try {
+      const stat = fs.statSync(candidate);
+      if (!stat.isFile()) continue;
+      if (
+        nxdnIdDirCache &&
+        nxdnIdDirCache.filePath === candidate &&
+        nxdnIdDirCache.mtimeMs === stat.mtimeMs
+      ) {
+        return nxdnIdDirCache;
+      }
+
+      nxdnIdDirCache = parseRadioIdFile(candidate, stat.mtimeMs);
+      return nxdnIdDirCache;
+    } catch {
+      // Ignore missing or unreadable NXDN lookup candidate
+    }
+  }
+  return nxdnIdDirCache;
 }
 
 function readTailText(filePath: string): string {
@@ -194,22 +236,54 @@ function extractBaseCallsign(source: string): string {
 function resolveStationDetails(
   rawSource: string,
   station: StationIdentity,
-  dir: RadioIdDirectoryCache | null
+  dir: RadioIdDirectoryCache | null,
+  options?: {
+    mode?: DigitalMode;
+    bridge?: BridgeConfig;
+    nxdnDir?: RadioIdDirectoryCache | null;
+  }
 ): { callsign: string; dmrId: string; operator: string } {
   const cleaned = normalizeSource(rawSource);
-  const isNumericId = /^\d{4,10}$/.test(cleaned);
-  const localCallsign = station.callsign.trim().toUpperCase();
-  const localDmrId = station.dmrId.trim();
+  const isNumericId = /^\d{1,10}$/.test(cleaned);
+  const mode = options?.mode;
+  const bridge = options?.bridge;
+  const nxdnDir = options?.nxdnDir ?? null;
+  const localCallsign = (bridge?.callsignOverride?.trim() || station.callsign || '').trim().toUpperCase();
+  const localDmrId = (
+    bridge?.dmrIdOverride?.replace(/\D/g, '') ||
+    station.dmrId?.replace(/\D/g, '') ||
+    ''
+  ).slice(0, 7);
+  const localNxdnId = (station.nxdnId ?? '').replace(/\D/g, '').slice(0, 5);
+  const preferredLocalId = mode === 'NXDN' ? localNxdnId || localDmrId : localDmrId;
 
   if (isNumericId) {
-    if (localDmrId && cleaned === localDmrId) {
+    // P25Gateway uses hardcoded Source ID 10999 for local voice announcements ("Linked to ...", etc.)
+    if (mode === 'P25' && cleaned === '10999') {
+      return {
+        callsign: 'P25 Voice',
+        dmrId: '10999',
+        operator: 'P25Gateway Announcement',
+      };
+    }
+    if (mode === 'NXDN' && localNxdnId && cleaned === localNxdnId) {
       return {
         callsign: localCallsign || cleaned,
-        dmrId: cleaned,
+        dmrId: localNxdnId,
         operator: 'Local Station',
       };
     }
-    const found = dir?.byId.get(cleaned);
+    if (localDmrId && (cleaned === localDmrId || cleaned.startsWith(localDmrId))) {
+      return {
+        callsign: localCallsign || cleaned,
+        dmrId: preferredLocalId || cleaned,
+        operator: 'Local Station',
+      };
+    }
+    const found =
+      mode === 'NXDN'
+        ? nxdnDir?.byId.get(cleaned) ?? dir?.byId.get(cleaned)
+        : dir?.byId.get(cleaned);
     if (found) {
       return {
         callsign: found.callsign,
@@ -223,15 +297,21 @@ function resolveStationDetails(
   const baseCall = extractBaseCallsign(cleaned);
   const displayCall = cleaned.toUpperCase();
 
-  if (localCallsign && baseCall === localCallsign) {
+  if (localCallsign && baseCall === extractBaseCallsign(localCallsign)) {
     return {
       callsign: displayCall,
-      dmrId: localDmrId || '—',
+      dmrId: preferredLocalId || '—',
       operator: 'Local Station',
     };
   }
 
-  const found = dir?.byCallsign.get(baseCall) ?? dir?.byCallsign.get(displayCall);
+  const found =
+    mode === 'NXDN'
+      ? nxdnDir?.byCallsign.get(baseCall) ??
+        nxdnDir?.byCallsign.get(displayCall) ??
+        dir?.byCallsign.get(baseCall) ??
+        dir?.byCallsign.get(displayCall)
+      : dir?.byCallsign.get(baseCall) ?? dir?.byCallsign.get(displayCall);
   if (found) {
     return {
       callsign: displayCall,
@@ -385,6 +465,7 @@ export function parseMmdvmLogDirectory(
   }
 
   const dmrDir = loadDmrIdsDirectory();
+  const nxdnDir = loadNxdnIdsDirectory();
   const allHeard: HeardEntry[] = [];
   const seenIds = new Set<string>();
   const nowMs = Date.now();
@@ -425,7 +506,11 @@ export function parseMmdvmLogDirectory(
           ? prev.rawTarget
           : explicitTargetClean || prev?.rawTarget || '';
       const talkgroup = formatTargetLabel(mode, rawTarget, bridge);
-      const resolved = resolveStationDetails(rawSource, station, dmrDir);
+      const resolved = resolveStationDetails(rawSource, station, dmrDir, {
+        mode,
+        bridge,
+        nxdnDir,
+      });
 
       const bridgeId = bridge?.id ?? `mmdvm-${groupKey}`;
       const bridgeName = bridge?.name ?? (groupSlug ? `Analog_Bridge-${groupSlug}` : `MMDVM_Bridge (${mode})`);
@@ -624,7 +709,11 @@ export function parseMmdvmLogDirectory(
       }
       const bridge = resolveBridgeForEvent(groupSlug, session.mode, bridges);
       if (!bridge || !bridge.enabled) continue;
-      const resolved = resolveStationDetails(session.rawSource, station, dmrDir);
+      const resolved = resolveStationDetails(session.rawSource, station, dmrDir, {
+        mode: session.mode,
+        bridge,
+        nxdnDir,
+      });
       const existing = result.activeStreams.get(bridge.id);
       if (!existing || session.startedAtMs > existing.startedAtMs) {
         result.activeStreams.set(bridge.id, {
@@ -691,7 +780,10 @@ export function parseStfuLogLines(
     const prev = activeSession;
     activeSession = null;
 
-    const resolved = resolveStationDetails(prev.rawSource, station, dmrDir);
+    const resolved = resolveStationDetails(prev.rawSource, station, dmrDir, {
+      mode: 'STFU',
+      bridge,
+    });
     const talkgroup = formatTargetLabel('STFU', prev.rawTarget, bridge);
     const elapsedSec =
       tsMs >= prev.startedAtMs && tsMs - prev.startedAtMs < 600_000
@@ -777,7 +869,10 @@ export function parseStfuLogLines(
     nowMs - activeSession.startedAtMs <= ACTIVE_SESSION_MAX_AGE_MS &&
     activeSession.startedAtMs <= nowMs + 60_000
   ) {
-    const resolved = resolveStationDetails(activeSession.rawSource, station, dmrDir);
+    const resolved = resolveStationDetails(activeSession.rawSource, station, dmrDir, {
+      mode: 'STFU',
+      bridge,
+    });
     activeStream = {
       bridgeId: bridge.id,
       mode: 'STFU',

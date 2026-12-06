@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -34,6 +34,7 @@ import type {
   EchoLinkAnnounceMode,
   RemoteAslNodeEntry,
   SimpleUsbChipModel,
+  SimpleUsbDiscoveredNodesResponse,
   SimpleUsbNodeSettings,
   StationIdentity,
 } from '../types/dvswitch';
@@ -501,42 +502,123 @@ export function AslConfigView({
     ? 'cmedia'
     : 'shari';
 
+  const [discoveredSimpleUsb, setDiscoveredSimpleUsb] =
+    useState<SimpleUsbDiscoveredNodesResponse | null>(null);
+  const [loadingSimpleUsbDiscovery, setLoadingSimpleUsbDiscovery] = useState(false);
+  const [selectedTuneNodeNum, setSelectedTuneNodeNum] = useState<string | null>(null);
+
+  const fetchSimpleUsbDiscovery = useCallback(async () => {
+    setLoadingSimpleUsbDiscovery(true);
+    try {
+      const res = await authFetch('/api/allstar/simpleusb-tune/nodes', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as SimpleUsbDiscoveredNodesResponse;
+      setDiscoveredSimpleUsb(data);
+    } catch {
+      // Keep fallback workbench/console node list if discovery endpoint is unreachable
+    } finally {
+      setLoadingSimpleUsbDiscovery(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeSection === 'simpleusb-tune') {
+      void fetchSimpleUsbDiscovery();
+    }
+  }, [activeSection, fetchSimpleUsbDiscovery]);
+
   const simpleUsbNodes = useMemo(
     () => nodes.filter((n) => isSimpleUsbChannel(n.rxChannel)),
     [nodes]
   );
 
-  const selectedTuneNode = useMemo(
-    () => simpleUsbNodes.find((n) => n.id === selectedNodeId) ?? simpleUsbNodes[0] ?? null,
-    [simpleUsbNodes, selectedNodeId]
-  );
+  // On a live ASL3 host, filter strictly to stanzas in /etc/asterisk/simpleusb.conf
+  // that match active local nodes returned by `asterisk -rx "rpt localnodes"`.
+  const tuneTargets = useMemo(() => {
+    if (discoveredSimpleUsb?.available) {
+      return discoveredSimpleUsb.nodes.map((entry) => {
+        const matchedConsole = nodes.find(
+          (n) => n.nodeNumber.replace(/\D/g, '').trim() === entry.node
+        );
+        return {
+          id: matchedConsole?.id ?? `discovered-${entry.node}`,
+          nodeNumber: entry.node,
+          label: matchedConsole?.label?.trim() || '',
+          settings: entry.settings,
+          consoleNodeId: matchedConsole?.id ?? null,
+          profile:
+            matchedConsole?.rxChannel === 'simpleusb-allscan'
+              ? ('allscan-uci' as const)
+              : matchedConsole?.rxChannel === 'simpleusb-cmedia'
+              ? ('cmedia' as const)
+              : ('shari' as const),
+        };
+      });
+    }
+    return simpleUsbNodes.map((n) => {
+      const cleanNum = n.nodeNumber.replace(/\D/g, '').trim() || '1999';
+      const profile =
+        n.rxChannel === 'simpleusb-allscan'
+          ? ('allscan-uci' as const)
+          : n.rxChannel === 'simpleusb-cmedia'
+          ? ('cmedia' as const)
+          : ('shari' as const);
+      return {
+        id: n.id,
+        nodeNumber: cleanNum,
+        label: n.label?.trim() || '',
+        settings: normalizeSimpleUsbSettings(n.simpleusb, profile),
+        consoleNodeId: n.id,
+        profile,
+      };
+    });
+  }, [discoveredSimpleUsb, nodes, simpleUsbNodes]);
 
-  const selectedTuneSimpleUsbProfile: 'shari' | 'allscan-uci' | 'cmedia' =
-    selectedTuneNode?.rxChannel === 'simpleusb-allscan'
-      ? 'allscan-uci'
-      : selectedTuneNode?.rxChannel === 'simpleusb-cmedia'
-      ? 'cmedia'
-      : 'shari';
-
-  const selectedTuneSimpleUsb = useMemo(
-    () =>
-      normalizeSimpleUsbSettings(selectedTuneNode?.simpleusb, selectedTuneSimpleUsbProfile),
-    [selectedTuneNode?.simpleusb, selectedTuneSimpleUsbProfile]
-  );
+  const selectedTuneTarget = useMemo(() => {
+    if (tuneTargets.length === 0) return null;
+    if (selectedTuneNodeNum) {
+      const byNum = tuneTargets.find((t) => t.nodeNumber === selectedTuneNodeNum);
+      if (byNum) return byNum;
+    }
+    const bySelectedId = tuneTargets.find((t) => t.consoleNodeId === selectedNodeId);
+    return bySelectedId ?? tuneTargets[0];
+  }, [tuneTargets, selectedTuneNodeNum, selectedNodeId]);
 
   const updateTuneNodeSimpleUsb = (patch: Partial<SimpleUsbNodeSettings>) => {
-    if (!selectedTuneNode) return;
+    if (!selectedTuneTarget) return;
+    if (discoveredSimpleUsb?.available) {
+      setDiscoveredSimpleUsb((prev) =>
+        prev
+          ? {
+              ...prev,
+              nodes: prev.nodes.map((item) =>
+                item.node === selectedTuneTarget.nodeNumber
+                  ? {
+                      ...item,
+                      settings: normalizeSimpleUsbSettings(
+                        { ...item.settings, ...patch },
+                        selectedTuneTarget.profile
+                      ),
+                    }
+                  : item
+              ),
+            }
+          : prev
+      );
+    }
+    if (!selectedTuneTarget.consoleNodeId) return;
+    const targetConsoleId = selectedTuneTarget.consoleNodeId;
     applyNodesUpdate((curr) =>
       curr.map((n) =>
-        n.id === selectedTuneNode.id
+        n.id === targetConsoleId
           ? {
               ...n,
               simpleusb: normalizeSimpleUsbSettings(
                 {
-                  ...selectedTuneSimpleUsb,
+                  ...selectedTuneTarget.settings,
                   ...patch,
                 },
-                selectedTuneSimpleUsbProfile
+                selectedTuneTarget.profile
               ),
             }
           : n
@@ -1785,6 +1867,8 @@ export function AslConfigView({
                     </option>
                     <option value="usb">usb</option>
                     <option value="no">no</option>
+                    <option value="pp">pp</option>
+                    <option value="ppinvert">ppinvert</option>
                     <option value="vox">vox</option>
                   </select>
                 </div>
@@ -1803,6 +1887,8 @@ export function AslConfigView({
                     <option value="no">no ({isSelectedAllScan ? 'AllScan UCI' : 'SHARI'})</option>
                     <option value="usbinvert">usbinvert</option>
                     <option value="usb">usb</option>
+                    <option value="pp">pp</option>
+                    <option value="ppinvert">ppinvert</option>
                   </select>
                 </div>
 
@@ -2279,17 +2365,92 @@ export function AslConfigView({
         {/* Dedicated Tab: Graphical SimpleUSB Tune Menu (Nested under Node Configuration) */}
         {activeSection === 'simpleusb-tune' && (
           <div className="space-y-4">
-            {simpleUsbNodes.length === 0 ? (
+            {/* Local Node Discovery & Configuration Filter Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#222B38] bg-[#11161D] px-4 py-3">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-[#94A3B8]">
+                <Usb className="h-4 w-4 text-[#38BDF8] shrink-0" />
+                {discoveredSimpleUsb?.available ? (
+                  <span>
+                    Active local nodes (
+                    <span className="font-mono text-[#CBD5E1]">rpt localnodes</span>):{' '}
+                    <span className="font-mono text-[#EEF2F6]">
+                      {discoveredSimpleUsb.localNodes.length > 0
+                        ? discoveredSimpleUsb.localNodes.join(', ')
+                        : 'none'}
+                    </span>
+                    {discoveredSimpleUsb.filteredOutStanzas.length > 0 && (
+                      <span className="ml-2 text-[11px] text-[#64748B]">
+                        · Filtered non-local stanzas:{' '}
+                        <span className="font-mono">
+                          {discoveredSimpleUsb.filteredOutStanzas.join(', ')}
+                        </span>
+                      </span>
+                    )}
+                  </span>
+                ) : (
+                  <span>
+                    SimpleUSB Node Discovery (
+                    <span className="font-mono text-[#CBD5E1]">rpt localnodes</span> +{' '}
+                    <span className="font-mono text-[#CBD5E1]">/etc/asterisk/simpleusb.conf</span>)
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {tuneTargets.length > 1 && selectedTuneTarget && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {tuneTargets.map((target) => {
+                      const isSelected = target.nodeNumber === selectedTuneTarget.nodeNumber;
+                      return (
+                        <button
+                          key={target.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedTuneNodeNum(target.nodeNumber);
+                            if (target.consoleNodeId) setSelectedNodeId(target.consoleNodeId);
+                          }}
+                          className={`rounded-md border px-3 py-1 font-mono text-xs transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'border-[#38BDF8] bg-[#17202D] text-[#38BDF8] font-semibold'
+                              : 'border-[#222B38] bg-[#0B0F14] text-[#CBD5E1] hover:border-[#334155]'
+                          }`}
+                        >
+                          Node {target.nodeNumber}
+                          {target.label ? ` · ${target.label}` : ''}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  disabled={loadingSimpleUsbDiscovery}
+                  onClick={() => void fetchSimpleUsbDiscovery()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-2.5 py-1 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer disabled:opacity-50"
+                >
+                  {loadingSimpleUsbDiscovery ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  <span>Discover Nodes</span>
+                </button>
+              </div>
+            </div>
+
+            {tuneTargets.length === 0 ? (
               <section className="rounded-md border border-[#222B38] bg-[#11161D] p-6 space-y-3">
                 <div className="flex items-start gap-3">
                   <Usb className="mt-0.5 h-5 w-5 shrink-0 text-[#38BDF8]" />
                   <div className="space-y-1.5">
                     <h3 className="text-sm font-semibold text-[#EEF2F6]">
-                      No SimpleUSB Nodes Configured
+                      {discoveredSimpleUsb?.available
+                        ? 'No Matching Local SimpleUSB Stanzas Found'
+                        : 'No SimpleUSB Nodes Configured'}
                     </h3>
                     <p className="text-xs text-[#94A3B8]">
-                      The Graphical SimpleUSB Tune Menu requires a node configured with a SimpleUSB RX channel
-                      (SHARI, AllScan UCI, or C-Media CM108 / CM119 USB interface).
+                      {discoveredSimpleUsb?.available
+                        ? discoveredSimpleUsb.message
+                        : 'The Graphical SimpleUSB Tune Menu requires an active local node with a matching stanza in /etc/asterisk/simpleusb.conf (SHARI, AllScan UCI, or C-Media CM108 / CM119 USB interface).'}
                     </p>
                     {onOpenNodesSection && (
                       <div className="pt-2">
@@ -2307,46 +2468,14 @@ export function AslConfigView({
                 </div>
               </section>
             ) : (
-              <>
-                {simpleUsbNodes.length > 1 && selectedTuneNode && (
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#222B38] bg-[#11161D] px-4 py-3">
-                    <div className="flex items-center gap-2 text-xs text-[#94A3B8]">
-                      <Usb className="h-4 w-4 text-[#38BDF8]" />
-                      <span>Select SimpleUSB Node to Tune:</span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {simpleUsbNodes.map((n) => {
-                        const isSelected = n.id === selectedTuneNode.id;
-                        const cleanNum = n.nodeNumber.replace(/\D/g, '').trim() || '1999';
-                        return (
-                          <button
-                            key={n.id}
-                            type="button"
-                            onClick={() => setSelectedNodeId(n.id)}
-                            className={`rounded-md border px-3 py-1.5 font-mono text-xs transition-colors cursor-pointer ${
-                              isSelected
-                                ? 'border-[#38BDF8] bg-[#17202D] text-[#38BDF8] font-semibold'
-                                : 'border-[#222B38] bg-[#0B0F14] text-[#CBD5E1] hover:border-[#334155]'
-                            }`}
-                          >
-                            Node {cleanNum}
-                            {n.label?.trim() ? ` · ${n.label.trim()}` : ''}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                {selectedTuneNode && (
-                  <SimpleUsbTunePanel
-                    key={selectedTuneNode.id}
-                    nodeNumber={selectedTuneNode.nodeNumber || '1999'}
-                    currentSettings={selectedTuneSimpleUsb}
-                    onSyncSettings={updateTuneNodeSimpleUsb}
-                  />
-                )}
-              </>
+              selectedTuneTarget && (
+                <SimpleUsbTunePanel
+                  key={selectedTuneTarget.nodeNumber}
+                  nodeNumber={selectedTuneTarget.nodeNumber}
+                  currentSettings={selectedTuneTarget.settings}
+                  onSyncSettings={updateTuneNodeSimpleUsb}
+                />
+              )
             )}
           </div>
         )}
