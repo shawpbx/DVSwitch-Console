@@ -94,6 +94,7 @@ export interface AnnouncementEngineDeps {
   revokeUserSessions: (username: string) => void;
   appendConsoleLog: (unit: string, level: 'INFO' | 'WARN' | 'ERROR', message: string) => void;
   onStoreChanged?: (reason: string) => void;
+  onSyncConfigChanged?: () => void;
   collectLocalAslStatus?: (nodeNumbers: string[]) => Promise<SatelliteAslNodeStatusReport[]>;
   executeLocalAslAction?: (
     localNode: string,
@@ -1085,6 +1086,23 @@ export function registerAnnouncementAndUserRoutes(
       }
     | { ok: false; status: number; error: string };
   markSitePendingAslSync: (siteId: string) => void;
+  authenticateSatelliteToken: (token: string) => { siteId: string; siteName: string } | null;
+  getRemoteControlSyncInfo: () => {
+    mode: 'primary' | 'satellite';
+    primaryUrl: string;
+    pairingToken: string;
+    allowSelfSignedTls: boolean;
+    assignedSiteId: string | null;
+    assignedSiteName: string | null;
+    sites: Array<{
+      siteId: string;
+      siteName: string;
+      online: boolean;
+      lastSeen: string | null;
+      discoveredNodes: DiscoveredAslNode[];
+      manualNodes: DiscoveredAslNode[];
+    }>;
+  };
 } {
   const dataDir = path.join(deps.rootDir, 'data');
   const storePath = path.join(dataDir, 'announcements-state.json');
@@ -5544,6 +5562,7 @@ if __name__ == "__main__":
     appendSyncLog('INFO', `Sync mode updated to ${store.sync.mode.toUpperCase()}.`);
     persistStore();
     scheduleNextSatellitePoll();
+    deps.onSyncConfigChanged?.();
     res.json({ sync: store.sync });
   });
 
@@ -5581,6 +5600,7 @@ if __name__ == "__main__":
 
     const cycleRes = await runSatelliteSyncCycle();
     scheduleNextSatellitePoll();
+    deps.onSyncConfigChanged?.();
     if (!cycleRes.ok) {
       res.status(502).json({ ok: false, error: cycleRes.error, sync: store.sync });
       return;
@@ -5721,6 +5741,7 @@ if __name__ == "__main__":
     remoteAslStatusBySite.delete(siteId);
     appendSyncLog('WARN', `Removed remote site "${removed.siteName}" (${removed.siteId}).`);
     persistStore();
+    deps.onSyncConfigChanged?.();
     res.json({ ok: true, deletedSiteId: siteId });
   });
 
@@ -5844,6 +5865,46 @@ if __name__ == "__main__":
         site.syncState = 'pending';
         persistStore();
       }
+    },
+    authenticateSatelliteToken: (token: string) => {
+      const candidate = String(token ?? '').trim();
+      if (!candidate) return null;
+      for (const site of store.sync.sites) {
+        if (constantTimeTokenEquals(candidate, site.pairingToken)) {
+          return { siteId: site.siteId, siteName: site.siteName };
+        }
+      }
+      return null;
+    },
+    getRemoteControlSyncInfo: () => {
+      const nowMs = Date.now();
+      const isLive = deps.isLiveMode();
+      const sites = store.sync.sites.map((site) => {
+        const isOnline = refreshSiteOnlineStatus(site, isLive, nowMs);
+        const normalizedDiscovered = (Array.isArray(site.discoveredNodes) ? site.discoveredNodes : [])
+          .map((raw) => normalizeNodeEntry(raw, false))
+          .filter((n): n is DiscoveredAslNode => n !== null);
+        const normalizedManual = (Array.isArray(site.manualNodes) ? site.manualNodes : [])
+          .map((raw) => normalizeNodeEntry(raw, true))
+          .filter((n): n is DiscoveredAslNode => n !== null);
+        return {
+          siteId: site.siteId,
+          siteName: site.siteName,
+          online: isOnline,
+          lastSeen: site.lastSeen,
+          discoveredNodes: normalizedDiscovered,
+          manualNodes: normalizedManual,
+        };
+      });
+      return {
+        mode: store.sync.mode === 'satellite' ? 'satellite' : 'primary',
+        primaryUrl: store.sync.satellite.primaryUrl || '',
+        pairingToken: store.sync.satellite.pairingToken || '',
+        allowSelfSignedTls: store.sync.satellite.allowSelfSignedTls !== false,
+        assignedSiteId: store.sync.satellite.assignedSiteId ?? null,
+        assignedSiteName: store.sync.satellite.assignedSiteName ?? null,
+        sites,
+      };
     },
   };
 }

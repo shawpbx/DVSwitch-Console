@@ -18,6 +18,7 @@ import {
   Save,
   Server,
   ShieldCheck,
+  Terminal,
   Trash2,
   Users,
   Waves,
@@ -169,6 +170,7 @@ export function ModulesPortalView({
       draftModules.ttsAnnouncements,
       draftModules.masterRemoteSync,
       draftModules.backupRestore,
+      draftModules.remoteControl,
     ].filter(Boolean).length;
   }, [draftModules]);
 
@@ -423,6 +425,7 @@ export function ModulesPortalView({
         ttsAnnouncements: true,
         masterRemoteSync: true,
         backupRestore: true,
+        remoteControl: true,
         existingStackMode: draftModules.existingStackMode,
       });
     } else if (preset === 'asl3-only') {
@@ -435,6 +438,7 @@ export function ModulesPortalView({
         ttsAnnouncements: true,
         masterRemoteSync: true,
         backupRestore: true,
+        remoteControl: true,
         existingStackMode: true,
       });
     } else if (preset === 'dvswitch-only') {
@@ -447,6 +451,7 @@ export function ModulesPortalView({
         ttsAnnouncements: false,
         masterRemoteSync: false,
         backupRestore: true,
+        remoteControl: false,
         existingStackMode: true,
       });
     } else {
@@ -459,6 +464,7 @@ export function ModulesPortalView({
         ttsAnnouncements: true,
         masterRemoteSync: true,
         backupRestore: true,
+        remoteControl: true,
         existingStackMode: true,
       });
     }
@@ -484,7 +490,7 @@ export function ModulesPortalView({
               }`}
             >
               <Layers className={`h-3.5 w-3.5 ${subTab === 'modules' ? 'text-[#38BDF8]' : 'text-[#64748B]'}`} />
-              <span>Active Modules (1–6)</span>
+              <span>Active Modules (1–7)</span>
             </button>
 
             {draftModules.webuiSsl && (
@@ -556,7 +562,7 @@ export function ModulesPortalView({
                 Designed for systems that already have AllStarLink 3 and/or DVSwitch installed. Enable only the modules you need — disabled modules are hidden cleanly from navigation without deleting your saved configs.
               </p>
               <div className="pt-1 font-mono text-[11px] text-[#64748B] tabular-nums">
-                {activeModuleCount} of 8 optional capabilities enabled · Host mode:{' '}
+                {activeModuleCount} of 9 optional capabilities enabled · Host mode:{' '}
                 <span className="text-[#CBD5E1]">
                   {detection?.mode === 'live-debian' ? 'Live Debian Linux' : 'Workbench Preview'}
                 </span>
@@ -794,11 +800,11 @@ export function ModulesPortalView({
               </div>
             </section>
 
-            {/* Modules 4, 5, 6 */}
+            {/* Modules 4, 5, 6, 7 */}
             <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-3">
               <div className="border-b border-[#1E2734] pb-3">
                 <h3 className="text-sm font-semibold text-[#EEF2F6]">
-                  4–6. Announcements, Multi-Site Sync &amp; Backups
+                  4–7. Announcements, Sync, Backups &amp; Remote Control
                 </h3>
                 <p className="text-xs text-[#94A3B8]">
                   Optional operational modules that plug into your existing ASL3 &amp; DVSwitch stack.
@@ -872,6 +878,26 @@ export function ModulesPortalView({
                   checked={draftModules.backupRestore}
                   onChange={(e) =>
                     setDraftModules((prev) => ({ ...prev, backupRestore: e.target.checked }))
+                  }
+                  className="mt-1 h-4 w-4 accent-[#0284C7] cursor-pointer"
+                />
+              </label>
+
+              <label className="flex items-start justify-between gap-4 rounded border border-[#1E2734] bg-[#0B0F14] p-3.5 cursor-pointer hover:border-[#334155]">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 text-xs font-medium text-[#EEF2F6]">
+                    <Terminal className="h-3.5 w-3.5 text-[#38BDF8]" />
+                    <span>7. Remote Control (Reverse HTTPS &amp; SSH)</span>
+                  </div>
+                  <p className="text-[11px] text-[#94A3B8]">
+                    Adds the Remote Control tab to access paired Satellite Web Consoles over reverse HTTPS and open interactive SSH prompts through outbound tunnels.
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={draftModules.remoteControl}
+                  onChange={(e) =>
+                    setDraftModules((prev) => ({ ...prev, remoteControl: e.target.checked }))
                   }
                   className="mt-1 h-4 w-4 accent-[#0284C7] cursor-pointer"
                 />

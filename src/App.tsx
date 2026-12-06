@@ -3,6 +3,7 @@ import {
   Activity,
   Archive,
   BadgeCheck,
+  ChevronRight,
   Eye,
   FileCode2,
   GitBranch,
@@ -23,6 +24,7 @@ import {
   Settings,
   Shield,
   SlidersHorizontal,
+  Terminal,
   TerminalSquare,
   Users,
   X,
@@ -72,6 +74,7 @@ import { AnnouncementsView } from './components/AnnouncementsView';
 import { UsersRolesView } from './components/UsersRolesView';
 import { BackupRestoreView } from './components/BackupRestoreView';
 import { UfwFirewallView } from './components/UfwFirewallView';
+import { RemoteControlView } from './components/RemoteControlView';
 import { SystemHealthBar } from './components/SystemHealthBar';
 import {
   DEFAULT_QX18B_CONFIG,
@@ -94,6 +97,7 @@ type PrimaryTab =
   | 'asl-config'
   | 'asl-connections'
   | 'announcements'
+  | 'remote-control'
   | 'landing-page';
 
 type AslConfigSubTab = AslConfigSection | 'sa818' | 'qx18b';
@@ -160,6 +164,12 @@ const PRIMARY_NAV_ITEMS: {
     icon: Megaphone,
   },
   {
+    id: 'remote-control',
+    label: 'Remote Control',
+    breadcrumb: 'Remote Control (Reverse HTTPS & SSH)',
+    icon: Terminal,
+  },
+  {
     id: 'landing-page',
     label: 'Public Dashboard',
     breadcrumb: 'Public Dashboard & Editable Page Info',
@@ -215,7 +225,7 @@ const ADVANCED_SUB_TABS: {
   {
     id: 'modules',
     label: 'Modules & Portal',
-    breadcrumb: 'Modules (1–6), Port-443 SSL & Public Dashboard',
+    breadcrumb: 'Modules (1–7), Port-443 SSL & Public Dashboard',
     icon: Layers,
   },
   {
@@ -276,6 +286,9 @@ export default function App() {
   const [monitorViewMode, setMonitorViewMode] = useState<'all' | 'single'>('all');
   const [aslConfigSubTab, setAslConfigSubTab] = useState<AslConfigSubTab>('nodes');
   const [advancedSubTab, setAdvancedSubTab] = useState<AdvancedSubTab>('station-id');
+  const [expandedNavSections, setExpandedNavSections] = useState<Partial<Record<PrimaryTab, boolean>>>({
+    monitor: true,
+  });
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [snapshot, setSnapshot] = useState<ConsoleSnapshot | null>(null);
   const [streams, setStreams] = useState<AudioStreamTelemetry[]>([]);
@@ -1240,6 +1253,7 @@ export default function App() {
     ttsAnnouncements: true,
     masterRemoteSync: true,
     backupRestore: true,
+    remoteControl: true,
     existingStackMode: false,
   };
 
@@ -1259,6 +1273,9 @@ export default function App() {
     }
     if (tabId === 'announcements') {
       return activeModules.ttsAnnouncements || activeModules.masterRemoteSync;
+    }
+    if (tabId === 'remote-control') {
+      return activeModules.remoteControl !== false;
     }
     if (tabId === 'landing-page') {
       return activeModules.landingPage;
@@ -1329,6 +1346,71 @@ export default function App() {
     }
   }, [aslConfigSubTab, isQx18bInstalled]);
 
+  const hasNestedNavItems = (tabId: PrimaryTab): boolean => {
+    if (tabId === 'monitor' || tabId === 'analog-bridge') {
+      return Boolean(snapshot && snapshot.bridges.length > 0);
+    }
+    if (tabId === 'reflectors') {
+      return Boolean(snapshot);
+    }
+    if (tabId === 'asl-config') {
+      return visibleAslConfigSubTabs.length > 0;
+    }
+    return false;
+  };
+
+  const toggleNavSection = (tabId: PrimaryTab) => {
+    setExpandedNavSections((prev) => ({
+      ...prev,
+      [tabId]: !prev[tabId],
+    }));
+  };
+
+  const handlePrimaryNavClick = (tabId: PrimaryTab, closeMobileDrawer = false) => {
+    const hasChildren = hasNestedNavItems(tabId);
+    if (tabId === activeTab) {
+      if (hasChildren) {
+        toggleNavSection(tabId);
+      } else if (closeMobileDrawer) {
+        setMobileNavOpen(false);
+      }
+      if (tabId === 'monitor' && monitorViewMode === 'single') {
+        setMonitorViewMode('all');
+      }
+      if (tabId === 'reflectors' && reflectorsSubView === 'detail') {
+        setReflectorsSubView('dashboard');
+      }
+      return;
+    }
+
+    setActiveTab(tabId);
+    if (tabId === 'monitor') {
+      setMonitorViewMode('all');
+    }
+    if (tabId === 'reflectors') {
+      setReflectorsSubView('dashboard');
+    }
+    if (hasChildren) {
+      setExpandedNavSections({ [tabId]: true });
+    } else if (closeMobileDrawer) {
+      setMobileNavOpen(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === 'advanced') return;
+    if (
+      activeTab === 'monitor' ||
+      activeTab === 'analog-bridge' ||
+      activeTab === 'reflectors' ||
+      activeTab === 'asl-config'
+    ) {
+      setExpandedNavSections((prev) =>
+        prev[activeTab] ? prev : { [activeTab]: true }
+      );
+    }
+  }, [activeTab]);
+
   useEffect(() => {
     if (!snapshot || isAnnouncementManager) return;
     if (activeTab !== 'advanced') {
@@ -1366,6 +1448,7 @@ export default function App() {
     activeModules.ttsAnnouncements,
     activeModules.masterRemoteSync,
     activeModules.backupRestore,
+    activeModules.remoteControl,
     activeModules.landingPage,
   ]);
 
@@ -1494,261 +1577,325 @@ export default function App() {
             const Icon = item.icon;
             const active = item.id === activeTab;
             const disabled = isPrimaryTabDisabled(item.id);
+            const hasChildren = !disabled && hasNestedNavItems(item.id);
+            const isExpanded = hasChildren && Boolean(expandedNavSections[item.id]);
             return (
               <div key={item.id}>
-                <button
-                  type="button"
-                  disabled={disabled}
-                  title={
+                <div
+                  className={`flex w-full items-center rounded-md transition-colors ${
                     disabled
-                      ? `${item.label} is not installed. Install it from Systems Installer.`
-                      : undefined
-                  }
-                  onClick={() => {
-                    if (disabled) return;
-                    setActiveTab(item.id);
-                    if (item.id === 'monitor') {
-                      setMonitorViewMode('all');
-                    }
-                    if (item.id === 'reflectors') {
-                      setReflectorsSubView('dashboard');
-                    }
-                  }}
-                  className={`flex w-full items-center justify-between gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
-                    disabled
-                      ? 'text-[#475569] opacity-50 cursor-not-allowed'
+                      ? 'text-[#475569] opacity-50'
                       : active
-                      ? 'bg-[#17202D] text-[#EEF2F6] cursor-pointer'
-                      : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6] cursor-pointer'
+                      ? 'bg-[#17202D] text-[#EEF2F6]'
+                      : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
                   }`}
                 >
-                  <span className="flex items-center gap-3 min-w-0">
-                    <Icon
-                      className={`h-4 w-4 shrink-0 ${
-                        disabled
-                          ? 'text-[#475569]'
-                          : active
-                          ? 'text-[#38BDF8]'
-                          : 'text-[#64748B]'
-                      }`}
-                    />
-                    <span className="truncate">{item.label}</span>
-                  </span>
-                  {disabled && (
-                    <span className="font-mono text-[10px] text-[#64748B] shrink-0">
-                      Not installed
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    aria-expanded={hasChildren ? isExpanded : undefined}
+                    title={
+                      disabled
+                        ? `${item.label} is not installed. Install it from Systems Installer.`
+                        : undefined
+                    }
+                    onClick={() => {
+                      if (disabled) return;
+                      handlePrimaryNavClick(item.id, false);
+                    }}
+                    className={`flex flex-1 min-w-0 items-center justify-between gap-2 py-2.5 pl-3 text-sm font-medium whitespace-nowrap ${
+                      hasChildren ? 'pr-1' : 'pr-3'
+                    } ${disabled ? 'cursor-not-allowed' : 'cursor-pointer'}`}
+                  >
+                    <span className="flex items-center gap-3 min-w-0">
+                      <Icon
+                        className={`h-4 w-4 shrink-0 ${
+                          disabled
+                            ? 'text-[#475569]'
+                            : active
+                            ? 'text-[#38BDF8]'
+                            : 'text-[#64748B]'
+                        }`}
+                      />
+                      <span className="truncate">{item.label}</span>
                     </span>
+                    {disabled && (
+                      <span className="font-mono text-[10px] text-[#64748B] shrink-0">
+                        Not installed
+                      </span>
+                    )}
+                  </button>
+                  {hasChildren && (
+                    <button
+                      type="button"
+                      aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${item.label} submenu`}
+                      aria-expanded={isExpanded}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleNavSection(item.id);
+                      }}
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[#64748B] hover:text-[#EEF2F6] transition-colors cursor-pointer mr-1"
+                    >
+                      <ChevronRight
+                        className={`h-3.5 w-3.5 transition-transform duration-200 motion-reduce:transition-none ${
+                          isExpanded ? 'rotate-90 text-[#38BDF8]' : 'rotate-0'
+                        }`}
+                      />
+                    </button>
                   )}
-                </button>
+                </div>
 
                 {item.id === 'monitor' && snapshot && snapshot.bridges.length > 0 && (
-                  <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
-                    {snapshot.bridges.map((bridge) => {
-                      const slug = getBridgeInstanceSlug(bridge);
-                      const st = streams.find((s) => s.bridgeId === bridge.id);
-                      const isMonitorActive =
-                        activeTab === 'monitor' &&
-                        monitorViewMode === 'single' &&
-                        selectedBridgeId === bridge.id;
-                      const dotColor =
-                        st?.state === 'tx'
-                          ? 'bg-[#F59E0B]'
-                          : st?.state === 'rx'
-                          ? 'bg-[#22C55E]'
-                          : st?.state === 'transcoding'
-                          ? 'bg-[#38BDF8]'
-                          : bridge.enabled
-                          ? 'bg-[#475569]'
-                          : 'bg-[#334155]';
-                      const displayName = getBridgeDisplayName(bridge);
-                      return (
-                        <button
-                          key={bridge.id}
-                          type="button"
-                          title={`Audio Monitor · ${displayName} (Analog_Bridge-${slug})`}
-                          onClick={() => {
-                            setSelectedBridgeId(bridge.id);
-                            setMonitorViewMode('single');
-                            setActiveTab('monitor');
-                          }}
-                          className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
-                            isMonitorActive
-                              ? 'bg-[#17202D] text-[#38BDF8] font-medium'
-                              : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
-                          }`}
-                        >
-                          <span className="truncate">{displayName}</span>
-                          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotColor}`} />
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {item.id === 'analog-bridge' && snapshot && snapshot.bridges.length > 0 && (
-                  <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
-                    {snapshot.bridges.map((bridge) => {
-                      const slug = getBridgeInstanceSlug(bridge);
-                      const displayName = getBridgeDisplayName(bridge);
-                      const isBridgeActive =
-                        activeTab === 'analog-bridge' && selectedBridgeId === bridge.id;
-                      return (
-                        <button
-                          key={bridge.id}
-                          type="button"
-                          title={`${displayName} (Analog_Bridge-${slug})`}
-                          onClick={() => {
-                            setSelectedBridgeId(bridge.id);
-                            setActiveTab('analog-bridge');
-                          }}
-                          className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
-                            isBridgeActive
-                              ? 'bg-[#17202D] text-[#38BDF8] font-medium'
-                              : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
-                          }`}
-                        >
-                          <span className="truncate">{displayName}</span>
-                          <span
-                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                              bridge.enabled ? 'bg-[#22C55E]' : 'bg-[#475569]'
-                            }`}
-                          />
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {item.id === 'reflectors' && snapshot && (
-                  <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
-                    <button
-                      type="button"
-                      title="Reflectors Dashboard — Live status, linked nodes & last heard"
-                      onClick={() => {
-                        setReflectorsSubView('dashboard');
-                        setActiveTab('reflectors');
-                      }}
-                      className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
-                        activeTab === 'reflectors' && reflectorsSubView === 'dashboard'
-                          ? 'bg-[#17202D] text-[#38BDF8] font-medium'
-                          : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
-                      }`}
-                    >
-                      <LayoutDashboard className="h-3.5 w-3.5 shrink-0" />
-                      <span className="truncate">Dashboard</span>
-                    </button>
-                    {configuredReflectors.map((ref) => {
-                      const unitName = getReflectorServiceUnit(ref);
-                      const svc = snapshot.services.find((s) => s.unit === unitName);
-                      const isRefActive =
-                        activeTab === 'reflectors' &&
-                        reflectorsSubView === 'detail' &&
-                        activeReflector?.id === ref.id;
-                      const dotClass =
-                        svc?.status === 'running'
-                          ? 'bg-[#22C55E]'
-                          : svc?.status === 'error'
-                          ? 'bg-[#EF4444]'
-                          : 'bg-[#475569]';
-                      return (
-                        <button
-                          key={ref.id}
-                          type="button"
-                          title={`${ref.label} (${ref.type} · UDP ${ref.port})`}
-                          onClick={() => {
-                            setSelectedReflectorId(ref.id);
-                            setReflectorsSubView('detail');
-                            setActiveTab('reflectors');
-                          }}
-                          className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
-                            isRefActive
-                              ? 'bg-[#17202D] text-[#38BDF8] font-medium'
-                              : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
-                          }`}
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate">{ref.label}</div>
-                            <div className="font-mono text-[10px] text-[#64748B] tabular-nums">
-                              {ref.type} · {ref.port}
-                            </div>
-                          </div>
-                          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
-                        </button>
-                      );
-                    })}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setReflectorsSubView('detail');
-                        setActiveTab('reflectors');
-                        setCreateReflectorTrigger((n) => n + 1);
-                      }}
-                      className="flex w-full items-center gap-1.5 rounded px-2.5 py-1.5 text-left text-[11px] font-medium text-[#38BDF8]/90 hover:bg-[#131922] hover:text-[#38BDF8] transition-colors cursor-pointer"
-                    >
-                      <Plus className="h-3 w-3 shrink-0" />
-                      <span className="truncate">Add Reflector</span>
-                    </button>
-                  </div>
-                )}
-
-                {item.id === 'asl-config' && (
-                  <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
-                    {visibleAslConfigSubTabs
-                      .filter((sub) => !sub.nestedUnder)
-                      .map((sub) => {
-                        const SubIcon = sub.icon;
-                        const children = visibleAslConfigSubTabs.filter(
-                          (c) => c.nestedUnder === sub.id
-                        );
-                        const isSubActive =
-                          activeTab === 'asl-config' && aslConfigSubTab === sub.id;
-                        return (
-                          <div key={sub.id} className="space-y-0.5">
+                  <div
+                    aria-hidden={!isExpanded}
+                    className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
+                      isExpanded ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+                    }`}
+                  >
+                    <div className="overflow-hidden">
+                      <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5 pb-0.5">
+                        {snapshot.bridges.map((bridge) => {
+                          const slug = getBridgeInstanceSlug(bridge);
+                          const st = streams.find((s) => s.bridgeId === bridge.id);
+                          const isMonitorActive =
+                            activeTab === 'monitor' &&
+                            monitorViewMode === 'single' &&
+                            selectedBridgeId === bridge.id;
+                          const dotColor =
+                            st?.state === 'tx'
+                              ? 'bg-[#F59E0B]'
+                              : st?.state === 'rx'
+                              ? 'bg-[#22C55E]'
+                              : st?.state === 'transcoding'
+                              ? 'bg-[#38BDF8]'
+                              : bridge.enabled
+                              ? 'bg-[#475569]'
+                              : 'bg-[#334155]';
+                          const displayName = getBridgeDisplayName(bridge);
+                          return (
                             <button
+                              key={bridge.id}
                               type="button"
+                              tabIndex={isExpanded ? 0 : -1}
+                              title={`Audio Monitor · ${displayName} (Analog_Bridge-${slug})`}
                               onClick={() => {
-                                setActiveTab('asl-config');
-                                setAslConfigSubTab(sub.id);
+                                setSelectedBridgeId(bridge.id);
+                                setMonitorViewMode('single');
+                                setActiveTab('monitor');
                               }}
-                              className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
-                                isSubActive
+                              className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                                isMonitorActive
                                   ? 'bg-[#17202D] text-[#38BDF8] font-medium'
                                   : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
                               }`}
                             >
-                              <SubIcon className="h-3.5 w-3.5 shrink-0" />
-                              <span className="truncate">{sub.label}</span>
+                              <span className="truncate">{displayName}</span>
+                              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotColor}`} />
                             </button>
-                            {children.length > 0 && (
-                              <div className="ml-3.5 border-l border-[#222B38] pl-2.5 space-y-0.5">
-                                {children.map((child) => {
-                                  const ChildIcon = child.icon;
-                                  const isChildActive =
-                                    activeTab === 'asl-config' && aslConfigSubTab === child.id;
-                                  return (
-                                    <button
-                                      key={child.id}
-                                      type="button"
-                                      onClick={() => {
-                                        setActiveTab('asl-config');
-                                        setAslConfigSubTab(child.id);
-                                      }}
-                                      className={`flex w-full items-center gap-2 rounded px-2 py-1 text-left text-[11px] transition-colors cursor-pointer ${
-                                        isChildActive
-                                          ? 'bg-[#17202D] text-[#38BDF8] font-medium'
-                                          : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
-                                      }`}
-                                    >
-                                      <ChildIcon className="h-3 w-3 shrink-0" />
-                                      <span className="truncate">{child.label}</span>
-                                    </button>
-                                  );
-                                })}
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {item.id === 'analog-bridge' && snapshot && snapshot.bridges.length > 0 && (
+                  <div
+                    aria-hidden={!isExpanded}
+                    className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
+                      isExpanded ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+                    }`}
+                  >
+                    <div className="overflow-hidden">
+                      <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5 pb-0.5">
+                        {snapshot.bridges.map((bridge) => {
+                          const slug = getBridgeInstanceSlug(bridge);
+                          const displayName = getBridgeDisplayName(bridge);
+                          const isBridgeActive =
+                            activeTab === 'analog-bridge' && selectedBridgeId === bridge.id;
+                          return (
+                            <button
+                              key={bridge.id}
+                              type="button"
+                              tabIndex={isExpanded ? 0 : -1}
+                              title={`${displayName} (Analog_Bridge-${slug})`}
+                              onClick={() => {
+                                setSelectedBridgeId(bridge.id);
+                                setActiveTab('analog-bridge');
+                              }}
+                              className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                                isBridgeActive
+                                  ? 'bg-[#17202D] text-[#38BDF8] font-medium'
+                                  : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+                              }`}
+                            >
+                              <span className="truncate">{displayName}</span>
+                              <span
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                  bridge.enabled ? 'bg-[#22C55E]' : 'bg-[#475569]'
+                                }`}
+                              />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {item.id === 'reflectors' && snapshot && (
+                  <div
+                    aria-hidden={!isExpanded}
+                    className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
+                      isExpanded ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+                    }`}
+                  >
+                    <div className="overflow-hidden">
+                      <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5 pb-0.5">
+                        <button
+                          type="button"
+                          tabIndex={isExpanded ? 0 : -1}
+                          title="Reflectors Dashboard — Live status, linked nodes & last heard"
+                          onClick={() => {
+                            setReflectorsSubView('dashboard');
+                            setActiveTab('reflectors');
+                          }}
+                          className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                            activeTab === 'reflectors' && reflectorsSubView === 'dashboard'
+                              ? 'bg-[#17202D] text-[#38BDF8] font-medium'
+                              : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+                          }`}
+                        >
+                          <LayoutDashboard className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">Dashboard</span>
+                        </button>
+                        {configuredReflectors.map((ref) => {
+                          const unitName = getReflectorServiceUnit(ref);
+                          const svc = snapshot.services.find((s) => s.unit === unitName);
+                          const isRefActive =
+                            activeTab === 'reflectors' &&
+                            reflectorsSubView === 'detail' &&
+                            activeReflector?.id === ref.id;
+                          const dotClass =
+                            svc?.status === 'running'
+                              ? 'bg-[#22C55E]'
+                              : svc?.status === 'error'
+                              ? 'bg-[#EF4444]'
+                              : 'bg-[#475569]';
+                          return (
+                            <button
+                              key={ref.id}
+                              type="button"
+                              tabIndex={isExpanded ? 0 : -1}
+                              title={`${ref.label} (${ref.type} · UDP ${ref.port})`}
+                              onClick={() => {
+                                setSelectedReflectorId(ref.id);
+                                setReflectorsSubView('detail');
+                                setActiveTab('reflectors');
+                              }}
+                              className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                                isRefActive
+                                  ? 'bg-[#17202D] text-[#38BDF8] font-medium'
+                                  : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate">{ref.label}</div>
+                                <div className="font-mono text-[10px] text-[#64748B] tabular-nums">
+                                  {ref.type} · {ref.port}
+                                </div>
                               </div>
-                            )}
-                          </div>
-                        );
-                      })}
+                              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
+                            </button>
+                          );
+                        })}
+                        <button
+                          type="button"
+                          tabIndex={isExpanded ? 0 : -1}
+                          onClick={() => {
+                            setReflectorsSubView('detail');
+                            setActiveTab('reflectors');
+                            setCreateReflectorTrigger((n) => n + 1);
+                          }}
+                          className="flex w-full items-center gap-1.5 rounded px-2.5 py-1.5 text-left text-[11px] font-medium text-[#38BDF8]/90 hover:bg-[#131922] hover:text-[#38BDF8] transition-colors cursor-pointer"
+                        >
+                          <Plus className="h-3 w-3 shrink-0" />
+                          <span className="truncate">Add Reflector</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {item.id === 'asl-config' && (
+                  <div
+                    aria-hidden={!isExpanded}
+                    className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
+                      isExpanded ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+                    }`}
+                  >
+                    <div className="overflow-hidden">
+                      <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5 pb-0.5">
+                        {visibleAslConfigSubTabs
+                          .filter((sub) => !sub.nestedUnder)
+                          .map((sub) => {
+                            const SubIcon = sub.icon;
+                            const children = visibleAslConfigSubTabs.filter(
+                              (c) => c.nestedUnder === sub.id
+                            );
+                            const isSubActive =
+                              activeTab === 'asl-config' && aslConfigSubTab === sub.id;
+                            return (
+                              <div key={sub.id} className="space-y-0.5">
+                                <button
+                                  type="button"
+                                  tabIndex={isExpanded ? 0 : -1}
+                                  onClick={() => {
+                                    setActiveTab('asl-config');
+                                    setAslConfigSubTab(sub.id);
+                                  }}
+                                  className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                                    isSubActive
+                                      ? 'bg-[#17202D] text-[#38BDF8] font-medium'
+                                      : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+                                  }`}
+                                >
+                                  <SubIcon className="h-3.5 w-3.5 shrink-0" />
+                                  <span className="truncate">{sub.label}</span>
+                                </button>
+                                {children.length > 0 && (
+                                  <div className="ml-3.5 border-l border-[#222B38] pl-2.5 space-y-0.5">
+                                    {children.map((child) => {
+                                      const ChildIcon = child.icon;
+                                      const isChildActive =
+                                        activeTab === 'asl-config' && aslConfigSubTab === child.id;
+                                      return (
+                                        <button
+                                          key={child.id}
+                                          type="button"
+                                          tabIndex={isExpanded ? 0 : -1}
+                                          onClick={() => {
+                                            setActiveTab('asl-config');
+                                            setAslConfigSubTab(child.id);
+                                          }}
+                                          className={`flex w-full items-center gap-2 rounded px-2 py-1 text-left text-[11px] transition-colors cursor-pointer ${
+                                            isChildActive
+                                              ? 'bg-[#17202D] text-[#38BDF8] font-medium'
+                                              : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+                                          }`}
+                                        >
+                                          <ChildIcon className="h-3 w-3 shrink-0" />
+                                          <span className="truncate">{child.label}</span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                      </div>
+                    </div>
                   </div>
                 )}
               </div>
@@ -1957,269 +2104,333 @@ export default function App() {
               {visiblePrimaryNavItems.map((item) => {
                 const Icon = item.icon;
                 const active = item.id === activeTab;
+                const disabled = isPrimaryTabDisabled(item.id);
+                const hasChildren = !disabled && hasNestedNavItems(item.id);
+                const isExpanded = hasChildren && Boolean(expandedNavSections[item.id]);
                 return (
                   <div key={item.id}>
-                    <button
-                      type="button"
-                      disabled={isPrimaryTabDisabled(item.id)}
-                      title={
-                        isPrimaryTabDisabled(item.id)
-                          ? `${item.label} is not installed. Install it from Systems Installer.`
-                          : undefined
-                      }
-                      onClick={() => {
-                        if (isPrimaryTabDisabled(item.id)) return;
-                        setActiveTab(item.id);
-                        if (item.id === 'monitor') {
-                          setMonitorViewMode('all');
-                        }
-                        if (item.id === 'reflectors') {
-                          setReflectorsSubView('dashboard');
-                        }
-                        setMobileNavOpen(false);
-                      }}
-                      className={`flex w-full items-center justify-between gap-2 rounded-md px-3 py-2.5 text-sm font-medium ${
-                        isPrimaryTabDisabled(item.id)
-                          ? 'text-[#475569] opacity-50 cursor-not-allowed'
+                    <div
+                      className={`flex w-full items-center rounded-md transition-colors ${
+                        disabled
+                          ? 'text-[#475569] opacity-50'
                           : active
-                          ? 'bg-[#17202D] text-[#EEF2F6] cursor-pointer'
-                          : 'text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer'
+                          ? 'bg-[#17202D] text-[#EEF2F6]'
+                          : 'text-[#94A3B8] hover:text-[#EEF2F6]'
                       }`}
                     >
-                      <span className="flex items-center gap-3 min-w-0">
-                        <Icon
-                          className={`h-4 w-4 shrink-0 ${
-                            isPrimaryTabDisabled(item.id)
-                              ? 'text-[#475569]'
-                              : active
-                              ? 'text-[#38BDF8]'
-                              : 'text-[#64748B]'
-                          }`}
-                        />
-                        <span className="truncate">{item.label}</span>
-                      </span>
-                      {isPrimaryTabDisabled(item.id) && (
-                        <span className="font-mono text-[10px] text-[#64748B] shrink-0">
-                          Not installed
+                      <button
+                        type="button"
+                        disabled={disabled}
+                        aria-expanded={hasChildren ? isExpanded : undefined}
+                        title={
+                          disabled
+                            ? `${item.label} is not installed. Install it from Systems Installer.`
+                            : undefined
+                        }
+                        onClick={() => {
+                          if (disabled) return;
+                          handlePrimaryNavClick(item.id, true);
+                        }}
+                        className={`flex flex-1 min-w-0 items-center justify-between gap-2 py-2.5 pl-3 text-sm font-medium whitespace-nowrap ${
+                          hasChildren ? 'pr-1' : 'pr-3'
+                        } ${disabled ? 'cursor-not-allowed' : 'cursor-pointer'}`}
+                      >
+                        <span className="flex items-center gap-3 min-w-0">
+                          <Icon
+                            className={`h-4 w-4 shrink-0 ${
+                              disabled
+                                ? 'text-[#475569]'
+                                : active
+                                ? 'text-[#38BDF8]'
+                                : 'text-[#64748B]'
+                            }`}
+                          />
+                          <span className="truncate">{item.label}</span>
                         </span>
+                        {disabled && (
+                          <span className="font-mono text-[10px] text-[#64748B] shrink-0">
+                            Not installed
+                          </span>
+                        )}
+                      </button>
+                      {hasChildren && (
+                        <button
+                          type="button"
+                          aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${item.label} submenu`}
+                          aria-expanded={isExpanded}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleNavSection(item.id);
+                          }}
+                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[#64748B] hover:text-[#EEF2F6] transition-colors cursor-pointer mr-1"
+                        >
+                          <ChevronRight
+                            className={`h-3.5 w-3.5 transition-transform duration-200 motion-reduce:transition-none ${
+                              isExpanded ? 'rotate-90 text-[#38BDF8]' : 'rotate-0'
+                            }`}
+                          />
+                        </button>
                       )}
-                    </button>
+                    </div>
 
                     {item.id === 'monitor' && snapshot && snapshot.bridges.length > 0 && (
-                      <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
-                        {snapshot.bridges.map((bridge) => {
-                          const slug = getBridgeInstanceSlug(bridge);
-                          const st = streams.find((s) => s.bridgeId === bridge.id);
-                          const isMonitorActive =
-                            activeTab === 'monitor' &&
-                            monitorViewMode === 'single' &&
-                            selectedBridgeId === bridge.id;
-                          const dotColor =
-                            st?.state === 'tx'
-                              ? 'bg-[#F59E0B]'
-                              : st?.state === 'rx'
-                              ? 'bg-[#22C55E]'
-                              : st?.state === 'transcoding'
-                              ? 'bg-[#38BDF8]'
-                              : bridge.enabled
-                              ? 'bg-[#475569]'
-                              : 'bg-[#334155]';
-                          const displayName = getBridgeDisplayName(bridge);
-                          return (
-                            <button
-                              key={bridge.id}
-                              type="button"
-                              title={`Audio Monitor · ${displayName} (Analog_Bridge-${slug})`}
-                              onClick={() => {
-                                setSelectedBridgeId(bridge.id);
-                                setMonitorViewMode('single');
-                                setActiveTab('monitor');
-                                setMobileNavOpen(false);
-                              }}
-                              className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs cursor-pointer ${
-                                isMonitorActive
-                                  ? 'bg-[#17202D] text-[#38BDF8] font-medium'
-                                  : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                              }`}
-                            >
-                              <span className="truncate">{displayName}</span>
-                              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotColor}`} />
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {item.id === 'analog-bridge' && snapshot && snapshot.bridges.length > 0 && (
-                      <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
-                        {snapshot.bridges.map((bridge) => {
-                          const slug = getBridgeInstanceSlug(bridge);
-                          const displayName = getBridgeDisplayName(bridge);
-                          const isBridgeActive =
-                            activeTab === 'analog-bridge' && selectedBridgeId === bridge.id;
-                          return (
-                            <button
-                              key={bridge.id}
-                              type="button"
-                              title={`${displayName} (Analog_Bridge-${slug})`}
-                              onClick={() => {
-                                setSelectedBridgeId(bridge.id);
-                                setActiveTab('analog-bridge');
-                                setMobileNavOpen(false);
-                              }}
-                              className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs cursor-pointer ${
-                                isBridgeActive
-                                  ? 'bg-[#17202D] text-[#38BDF8] font-medium'
-                                  : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                              }`}
-                            >
-                              <span className="truncate">{displayName}</span>
-                              <span
-                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                  bridge.enabled ? 'bg-[#22C55E]' : 'bg-[#475569]'
-                                }`}
-                              />
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {item.id === 'reflectors' && snapshot && (
-                      <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
-                        <button
-                          type="button"
-                          title="Reflectors Dashboard — Live status, linked nodes & last heard"
-                          onClick={() => {
-                            setReflectorsSubView('dashboard');
-                            setActiveTab('reflectors');
-                            setMobileNavOpen(false);
-                          }}
-                          className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs cursor-pointer ${
-                            activeTab === 'reflectors' && reflectorsSubView === 'dashboard'
-                              ? 'bg-[#17202D] text-[#38BDF8] font-medium'
-                              : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                          }`}
-                        >
-                          <LayoutDashboard className="h-3.5 w-3.5 shrink-0" />
-                          <span className="truncate">Dashboard</span>
-                        </button>
-                        {configuredReflectors.map((ref) => {
-                          const unitName = getReflectorServiceUnit(ref);
-                          const svc = snapshot.services.find((s) => s.unit === unitName);
-                          const isRefActive =
-                            activeTab === 'reflectors' &&
-                            reflectorsSubView === 'detail' &&
-                            activeReflector?.id === ref.id;
-                          const dotClass =
-                            svc?.status === 'running'
-                              ? 'bg-[#22C55E]'
-                              : svc?.status === 'error'
-                              ? 'bg-[#EF4444]'
-                              : 'bg-[#475569]';
-                          return (
-                            <button
-                              key={ref.id}
-                              type="button"
-                              title={`${ref.label} (${ref.type} · UDP ${ref.port})`}
-                              onClick={() => {
-                                setSelectedReflectorId(ref.id);
-                                setReflectorsSubView('detail');
-                                setActiveTab('reflectors');
-                                setMobileNavOpen(false);
-                              }}
-                              className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs cursor-pointer ${
-                                isRefActive
-                                  ? 'bg-[#17202D] text-[#38BDF8] font-medium'
-                                  : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                              }`}
-                            >
-                              <div className="min-w-0 flex-1">
-                                <div className="truncate">{ref.label}</div>
-                                <div className="font-mono text-[10px] text-[#64748B] tabular-nums">
-                                  {ref.type} · {ref.port}
-                                </div>
-                              </div>
-                              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
-                            </button>
-                          );
-                        })}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setReflectorsSubView('detail');
-                            setActiveTab('reflectors');
-                            setCreateReflectorTrigger((n) => n + 1);
-                            setMobileNavOpen(false);
-                          }}
-                          className="flex w-full items-center gap-1.5 rounded px-2.5 py-1.5 text-left text-[11px] font-medium text-[#38BDF8]/90 hover:text-[#38BDF8] cursor-pointer"
-                        >
-                          <Plus className="h-3 w-3 shrink-0" />
-                          <span className="truncate">Add Reflector</span>
-                        </button>
-                      </div>
-                    )}
-
-                    {item.id === 'asl-config' && (
-                      <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5">
-                        {visibleAslConfigSubTabs
-                          .filter((sub) => !sub.nestedUnder)
-                          .map((sub) => {
-                            const SubIcon = sub.icon;
-                            const children = visibleAslConfigSubTabs.filter(
-                              (c) => c.nestedUnder === sub.id
-                            );
-                            const isSubActive =
-                              activeTab === 'asl-config' && aslConfigSubTab === sub.id;
-                            return (
-                              <div key={sub.id} className="space-y-0.5">
+                      <div
+                        aria-hidden={!isExpanded}
+                        className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
+                          isExpanded ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+                        }`}
+                      >
+                        <div className="overflow-hidden">
+                          <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5 pb-0.5">
+                            {snapshot.bridges.map((bridge) => {
+                              const slug = getBridgeInstanceSlug(bridge);
+                              const st = streams.find((s) => s.bridgeId === bridge.id);
+                              const isMonitorActive =
+                                activeTab === 'monitor' &&
+                                monitorViewMode === 'single' &&
+                                selectedBridgeId === bridge.id;
+                              const dotColor =
+                                st?.state === 'tx'
+                                  ? 'bg-[#F59E0B]'
+                                  : st?.state === 'rx'
+                                  ? 'bg-[#22C55E]'
+                                  : st?.state === 'transcoding'
+                                  ? 'bg-[#38BDF8]'
+                                  : bridge.enabled
+                                  ? 'bg-[#475569]'
+                                  : 'bg-[#334155]';
+                              const displayName = getBridgeDisplayName(bridge);
+                              return (
                                 <button
+                                  key={bridge.id}
                                   type="button"
+                                  tabIndex={isExpanded ? 0 : -1}
+                                  title={`Audio Monitor · ${displayName} (Analog_Bridge-${slug})`}
                                   onClick={() => {
-                                    setActiveTab('asl-config');
-                                    setAslConfigSubTab(sub.id);
+                                    setSelectedBridgeId(bridge.id);
+                                    setMonitorViewMode('single');
+                                    setActiveTab('monitor');
                                     setMobileNavOpen(false);
                                   }}
-                                  className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs cursor-pointer ${
-                                    isSubActive
+                                  className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs cursor-pointer ${
+                                    isMonitorActive
                                       ? 'bg-[#17202D] text-[#38BDF8] font-medium'
                                       : 'text-[#94A3B8] hover:text-[#EEF2F6]'
                                   }`}
                                 >
-                                  <SubIcon className="h-3.5 w-3.5 shrink-0" />
-                                  <span className="truncate">{sub.label}</span>
+                                  <span className="truncate">{displayName}</span>
+                                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotColor}`} />
                                 </button>
-                                {children.length > 0 && (
-                                  <div className="ml-3.5 border-l border-[#222B38] pl-2.5 space-y-0.5">
-                                    {children.map((child) => {
-                                      const ChildIcon = child.icon;
-                                      const isChildActive =
-                                        activeTab === 'asl-config' && aslConfigSubTab === child.id;
-                                      return (
-                                        <button
-                                          key={child.id}
-                                          type="button"
-                                          onClick={() => {
-                                            setActiveTab('asl-config');
-                                            setAslConfigSubTab(child.id);
-                                            setMobileNavOpen(false);
-                                          }}
-                                          className={`flex w-full items-center gap-2 rounded px-2 py-1 text-left text-[11px] cursor-pointer ${
-                                            isChildActive
-                                              ? 'bg-[#17202D] text-[#38BDF8] font-medium'
-                                              : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                                          }`}
-                                        >
-                                          <ChildIcon className="h-3 w-3 shrink-0" />
-                                          <span className="truncate">{child.label}</span>
-                                        </button>
-                                      );
-                                    })}
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {item.id === 'analog-bridge' && snapshot && snapshot.bridges.length > 0 && (
+                      <div
+                        aria-hidden={!isExpanded}
+                        className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
+                          isExpanded ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+                        }`}
+                      >
+                        <div className="overflow-hidden">
+                          <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5 pb-0.5">
+                            {snapshot.bridges.map((bridge) => {
+                              const slug = getBridgeInstanceSlug(bridge);
+                              const displayName = getBridgeDisplayName(bridge);
+                              const isBridgeActive =
+                                activeTab === 'analog-bridge' && selectedBridgeId === bridge.id;
+                              return (
+                                <button
+                                  key={bridge.id}
+                                  type="button"
+                                  tabIndex={isExpanded ? 0 : -1}
+                                  title={`${displayName} (Analog_Bridge-${slug})`}
+                                  onClick={() => {
+                                    setSelectedBridgeId(bridge.id);
+                                    setActiveTab('analog-bridge');
+                                    setMobileNavOpen(false);
+                                  }}
+                                  className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs cursor-pointer ${
+                                    isBridgeActive
+                                      ? 'bg-[#17202D] text-[#38BDF8] font-medium'
+                                      : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                                  }`}
+                                >
+                                  <span className="truncate">{displayName}</span>
+                                  <span
+                                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                      bridge.enabled ? 'bg-[#22C55E]' : 'bg-[#475569]'
+                                    }`}
+                                  />
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {item.id === 'reflectors' && snapshot && (
+                      <div
+                        aria-hidden={!isExpanded}
+                        className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
+                          isExpanded ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+                        }`}
+                      >
+                        <div className="overflow-hidden">
+                          <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5 pb-0.5">
+                            <button
+                              type="button"
+                              tabIndex={isExpanded ? 0 : -1}
+                              title="Reflectors Dashboard — Live status, linked nodes & last heard"
+                              onClick={() => {
+                                setReflectorsSubView('dashboard');
+                                setActiveTab('reflectors');
+                                setMobileNavOpen(false);
+                              }}
+                              className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs cursor-pointer ${
+                                activeTab === 'reflectors' && reflectorsSubView === 'dashboard'
+                                  ? 'bg-[#17202D] text-[#38BDF8] font-medium'
+                                  : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                              }`}
+                            >
+                              <LayoutDashboard className="h-3.5 w-3.5 shrink-0" />
+                              <span className="truncate">Dashboard</span>
+                            </button>
+                            {configuredReflectors.map((ref) => {
+                              const unitName = getReflectorServiceUnit(ref);
+                              const svc = snapshot.services.find((s) => s.unit === unitName);
+                              const isRefActive =
+                                activeTab === 'reflectors' &&
+                                reflectorsSubView === 'detail' &&
+                                activeReflector?.id === ref.id;
+                              const dotClass =
+                                svc?.status === 'running'
+                                  ? 'bg-[#22C55E]'
+                                  : svc?.status === 'error'
+                                  ? 'bg-[#EF4444]'
+                                  : 'bg-[#475569]';
+                              return (
+                                <button
+                                  key={ref.id}
+                                  type="button"
+                                  tabIndex={isExpanded ? 0 : -1}
+                                  title={`${ref.label} (${ref.type} · UDP ${ref.port})`}
+                                  onClick={() => {
+                                    setSelectedReflectorId(ref.id);
+                                    setReflectorsSubView('detail');
+                                    setActiveTab('reflectors');
+                                    setMobileNavOpen(false);
+                                  }}
+                                  className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs cursor-pointer ${
+                                    isRefActive
+                                      ? 'bg-[#17202D] text-[#38BDF8] font-medium'
+                                      : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                                  }`}
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate">{ref.label}</div>
+                                    <div className="font-mono text-[10px] text-[#64748B] tabular-nums">
+                                      {ref.type} · {ref.port}
+                                    </div>
                                   </div>
-                                )}
-                              </div>
-                            );
-                          })}
+                                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
+                                </button>
+                              );
+                            })}
+                            <button
+                              type="button"
+                              tabIndex={isExpanded ? 0 : -1}
+                              onClick={() => {
+                                setReflectorsSubView('detail');
+                                setActiveTab('reflectors');
+                                setCreateReflectorTrigger((n) => n + 1);
+                                setMobileNavOpen(false);
+                              }}
+                              className="flex w-full items-center gap-1.5 rounded px-2.5 py-1.5 text-left text-[11px] font-medium text-[#38BDF8]/90 hover:text-[#38BDF8] cursor-pointer"
+                            >
+                              <Plus className="h-3 w-3 shrink-0" />
+                              <span className="truncate">Add Reflector</span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {item.id === 'asl-config' && (
+                      <div
+                        aria-hidden={!isExpanded}
+                        className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
+                          isExpanded ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+                        }`}
+                      >
+                        <div className="overflow-hidden">
+                          <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5 pb-0.5">
+                            {visibleAslConfigSubTabs
+                              .filter((sub) => !sub.nestedUnder)
+                              .map((sub) => {
+                                const SubIcon = sub.icon;
+                                const children = visibleAslConfigSubTabs.filter(
+                                  (c) => c.nestedUnder === sub.id
+                                );
+                                const isSubActive =
+                                  activeTab === 'asl-config' && aslConfigSubTab === sub.id;
+                                return (
+                                  <div key={sub.id} className="space-y-0.5">
+                                    <button
+                                      type="button"
+                                      tabIndex={isExpanded ? 0 : -1}
+                                      onClick={() => {
+                                        setActiveTab('asl-config');
+                                        setAslConfigSubTab(sub.id);
+                                        setMobileNavOpen(false);
+                                      }}
+                                      className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs cursor-pointer ${
+                                        isSubActive
+                                          ? 'bg-[#17202D] text-[#38BDF8] font-medium'
+                                          : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                                      }`}
+                                    >
+                                      <SubIcon className="h-3.5 w-3.5 shrink-0" />
+                                      <span className="truncate">{sub.label}</span>
+                                    </button>
+                                    {children.length > 0 && (
+                                      <div className="ml-3.5 border-l border-[#222B38] pl-2.5 space-y-0.5">
+                                        {children.map((child) => {
+                                          const ChildIcon = child.icon;
+                                          const isChildActive =
+                                            activeTab === 'asl-config' && aslConfigSubTab === child.id;
+                                          return (
+                                            <button
+                                              key={child.id}
+                                              type="button"
+                                              tabIndex={isExpanded ? 0 : -1}
+                                              onClick={() => {
+                                                setActiveTab('asl-config');
+                                                setAslConfigSubTab(child.id);
+                                                setMobileNavOpen(false);
+                                              }}
+                                              className={`flex w-full items-center gap-2 rounded px-2 py-1 text-left text-[11px] cursor-pointer ${
+                                                isChildActive
+                                                  ? 'bg-[#17202D] text-[#38BDF8] font-medium'
+                                                  : 'text-[#94A3B8] hover:text-[#EEF2F6]'
+                                              }`}
+                                            >
+                                              <ChildIcon className="h-3 w-3 shrink-0" />
+                                              <span className="truncate">{child.label}</span>
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                          </div>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -2697,6 +2908,13 @@ export default function App() {
                       setSnapshot((prev) => (prev ? { ...prev, allstar: nextAllstar } : prev))
                     }
                     onNotify={(msg) => showNotice(msg)}
+                  />
+                )}
+
+                {activeTab === 'remote-control' && (
+                  <RemoteControlView
+                    onOpenSyncSetup={() => setActiveTab('announcements')}
+                    onNotice={showNotice}
                   />
                 )}
 

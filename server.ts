@@ -114,6 +114,10 @@ import {
 } from './src/lib/aslScheduler.ts';
 import { registerSimpleUsbTuneRoutes } from './src/lib/simpleUsbTuneEngine.ts';
 import {
+  registerRemoteControlRoutes,
+  type RemoteControlHandle,
+} from './src/lib/remoteControlEngine.ts';
+import {
   buildSa818CliArgs,
   dbToAnalogGain,
   DEFAULT_ALLMON3_SYSCMDS,
@@ -1053,11 +1057,14 @@ function hashFingerprint(raw: string): string {
   return crypto.createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 24);
 }
 
+let remoteControlHandle: RemoteControlHandle | null = null;
+
 function revokeSessionsForUser(username: string): void {
   const needle = username.trim().toLowerCase();
   for (const [token, sess] of activeSessions.entries()) {
     if (sess.username.toLowerCase() === needle) {
       activeSessions.delete(token);
+      remoteControlHandle?.revokeSessionsForAdminToken(token);
     }
   }
 }
@@ -6700,6 +6707,7 @@ async function startOrReloadHttpsListener(
     tlsRuntime.server = server;
     tlsRuntime.active = true;
     tlsRuntime.listeningPort = httpsPort;
+    remoteControlHandle?.attachToServer(server);
     tlsRuntime.certPath = certPath;
     tlsRuntime.keyPath = keyPath;
     tlsRuntime.error = null;
@@ -6723,7 +6731,14 @@ async function startServer() {
   app.use('/api/announcements/upload', express.json({ limit: '24mb' }));
   app.use('/api/announcements/custom-tones', express.json({ limit: '4mb' }));
   app.use('/api/backups/upload', express.json({ limit: '40mb' }));
-  app.use(express.json({ limit: '1mb' }));
+  const defaultJsonParser = express.json({ limit: '1mb' });
+  app.use((req, res, next) => {
+    if (req.path.startsWith('/remote-proxy/')) {
+      next();
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
 
   // Baseline security headers & optional HTTP -> HTTPS redirect
   app.use((req, res, next) => {
@@ -7112,6 +7127,7 @@ async function startServer() {
     const token = extractBearerToken(req);
     if (token) {
       activeSessions.delete(token);
+      remoteControlHandle?.revokeSessionsForAdminToken(token);
     }
     res.json({ ok: true });
   });
@@ -7167,6 +7183,7 @@ async function startServer() {
     revokeUserSessions: (username) => revokeSessionsForUser(username),
     appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
     onStoreChanged: (reason) => backupEngineHandle?.scheduleAutoBackup(reason),
+    onSyncConfigChanged: () => remoteControlHandle?.reconcileTunnelClient(),
     collectLocalAslStatus: (nodeNumbers) => collectLocalAslStatusForNodes(nodeNumbers),
     executeLocalAslAction: (localNode, action, targetNode) =>
       executeLocalAslConnectionAction(localNode, action, targetNode),
@@ -7174,6 +7191,42 @@ async function startServer() {
       getScheduledConnections().filter((s) => s.siteId === siteId),
     applySyncedAslSchedules: (siteId, siteName, incoming) =>
       applyPrimarySyncedAslSchedules(siteId, siteName, incoming),
+  });
+
+  // Register Module 7: Remote Control (Reverse HTTPS Console & SSH Tunnel) routes
+  remoteControlHandle = registerRemoteControlRoutes(app, {
+    rootDir: __dirname,
+    isLiveMode: () => hostEnv.mode === 'live-debian',
+    isModuleEnabled: () => state.modules.remoteControl !== false,
+    getLocalConsoleTarget: () => {
+      const wantsHttpsOnly =
+        process.env.NODE_ENV === 'production' &&
+        isHttpsListenerRequested() &&
+        resolveEffectiveHttpsPort() === PORT &&
+        tlsRuntime.active;
+      return {
+        protocol: wantsHttpsOnly ? 'https' : 'http',
+        port: PORT,
+      };
+    },
+    getSession: (req) => {
+      const sess = getSessionFromRequest(req);
+      if (!sess) return null;
+      return { username: sess.username, role: sess.role };
+    },
+    getSessionToken: (req) => extractBearerToken(req),
+    isSessionActive: (token) => {
+      const sess = activeSessions.get(token);
+      if (!sess) return false;
+      if (sess.expiresAt <= Date.now()) {
+        activeSessions.delete(token);
+        return false;
+      }
+      return sess.role === 'admin';
+    },
+    authenticateSatelliteToken: (token) => announcementEngine.authenticateSatelliteToken(token),
+    getSyncInfo: () => announcementEngine.getRemoteControlSyncInfo(),
+    appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
   });
 
   // Register Backup & Restore (/api/backups/*) routes (Local Disk + Auto-Backup + FAT32 USB)
@@ -7519,10 +7572,11 @@ async function startServer() {
     }
     publicDashboardCache = null;
     persistState('modules-updated');
+    remoteControlHandle?.reconcileTunnelClient();
     appendLog(
       'dvswitch-webgui.service',
       'INFO',
-      `Updated active modules (SSL443=${nextModules.webuiSsl}, ASL3=${nextModules.asl3}, Bridges=${nextModules.dvswitchAnalogBridges}, Reflectors=${nextModules.dvswitchReflectors}, TTS=${nextModules.ttsAnnouncements}, Sync=${nextModules.masterRemoteSync}, Backup=${nextModules.backupRestore})`
+      `Updated active modules (SSL443=${nextModules.webuiSsl}, ASL3=${nextModules.asl3}, Bridges=${nextModules.dvswitchAnalogBridges}, Reflectors=${nextModules.dvswitchReflectors}, TTS=${nextModules.ttsAnnouncements}, Sync=${nextModules.masterRemoteSync}, Backup=${nextModules.backupRestore}, RemoteControl=${nextModules.remoteControl})`
     );
     res.json({ ok: true, modules: state.modules, sslProxy: state.sslProxy });
   });
@@ -18457,12 +18511,16 @@ async function startServer() {
     const tlsStatus = await startOrReloadHttpsListener(app);
     if (!tlsStatus.active) {
       // Fallback to HTTP so the operator is never locked out if custom certs fail
-      http.createServer(app).listen(PORT, '0.0.0.0', () => {
+      const fallbackServer = http.createServer(app);
+      remoteControlHandle?.attachToServer(fallbackServer);
+      fallbackServer.listen(PORT, '0.0.0.0', () => {
         console.log(`DVSwitch Debian 13 Console fallback listening on http://0.0.0.0:${PORT} (${hostEnv.mode})`);
       });
     }
   } else {
-    http.createServer(app).listen(PORT, '0.0.0.0', () => {
+    const httpServer = http.createServer(app);
+    remoteControlHandle?.attachToServer(httpServer);
+    httpServer.listen(PORT, '0.0.0.0', () => {
       console.log(`DVSwitch Debian 13 Console listening on http://0.0.0.0:${PORT} (${hostEnv.mode})`);
     });
 

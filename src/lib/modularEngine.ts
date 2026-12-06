@@ -35,6 +35,7 @@ export const DEFAULT_ENABLED_MODULES: EnabledModulesConfig = {
   ttsAnnouncements: true,
   masterRemoteSync: true,
   backupRestore: true,
+  remoteControl: true,
   existingStackMode: false,
 };
 
@@ -212,6 +213,8 @@ export function sanitizeModulesConfig(
         : fallback.masterRemoteSync,
     backupRestore:
       typeof obj.backupRestore === 'boolean' ? obj.backupRestore : fallback.backupRestore,
+    remoteControl:
+      typeof obj.remoteControl === 'boolean' ? obj.remoteControl : fallback.remoteControl,
     existingStackMode:
       typeof obj.existingStackMode === 'boolean'
         ? obj.existingStackMode

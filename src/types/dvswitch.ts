@@ -1551,6 +1551,8 @@ export interface EnabledModulesConfig {
   masterRemoteSync: boolean;
   /** Module 6: Local / USB / Google Drive Backup & Restore */
   backupRestore: boolean;
+  /** Module 7: Remote Control (Reverse HTTPS Web Console & SSH Tunnel to Satellites) */
+  remoteControl: boolean;
   /** True once admin has acknowledged/configured module selection (or skipped full installer) */
   existingStackMode?: boolean;
 }
@@ -1809,5 +1811,84 @@ export interface UfwActionResult {
   status: UfwStatusResponse;
   error?: string;
 }
+
+// ============================================================================
+// Module 7: Remote Control (Reverse HTTPS Console & SSH Tunnel) Types
+// ============================================================================
+
+export interface RemoteControlSatelliteSettings {
+  allowRemoteHttps: boolean;
+  allowRemoteSsh: boolean;
+  sshPort: number;
+}
+
+export interface RemoteControlSiteEntry {
+  siteId: string;
+  siteName: string;
+  /** Sync heartbeat online status from Master/Remote Sync */
+  syncOnline: boolean;
+  /** True when the Satellite has an active outbound reverse WebSocket tunnel to this Primary */
+  tunnelConnected: boolean;
+  tunnelConnectedAt: string | null;
+  lastHeartbeatAt: string | null;
+  remoteHostname: string | null;
+  remotePlatform: string | null;
+  allowRemoteHttps: boolean;
+  allowRemoteSsh: boolean;
+  sshPort: number;
+  localConsolePort: number | null;
+  activeHttpChannels: number;
+  activeSshSessions: number;
+  nodeCount: number;
+  nodeNumbers: string[];
+}
+
+export interface RemoteControlAuditEntry {
+  id: string;
+  timestamp: string;
+  level: 'INFO' | 'WARN' | 'ERROR';
+  siteId?: string;
+  siteName?: string;
+  message: string;
+}
+
+export interface RemoteControlStatusResponse {
+  mode: 'primary' | 'satellite';
+  moduleEnabled: boolean;
+  hostMode: 'live-debian' | 'workbench';
+  /** Populated on Primary: all registered Satellite servers merged with live reverse tunnel status */
+  sites: RemoteControlSiteEntry[];
+  /** Populated on Satellite: outbound reverse tunnel connection status to Primary */
+  satelliteTunnel: {
+    status: 'connected' | 'connecting' | 'disconnected' | 'error' | 'disabled';
+    primaryUrl: string;
+    assignedSiteName: string | null;
+    connectedAt: string | null;
+    lastError: string | null;
+    activeHttpChannels: number;
+    activeSshSessions: number;
+    settings: RemoteControlSatelliteSettings;
+  };
+  auditLog: RemoteControlAuditEntry[];
+}
+
+export interface RemoteControlHttpsSessionResponse {
+  ok: boolean;
+  siteId: string;
+  siteName: string;
+  proxyPath: string;
+  launchUrl: string;
+  expiresInSec: number;
+}
+
+export interface RemoteControlSshTicketResponse {
+  ok: boolean;
+  siteId: string;
+  siteName: string;
+  ticket: string;
+  wsPath: string;
+  expiresInSec: number;
+}
+
 
 
