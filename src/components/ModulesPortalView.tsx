@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -107,16 +107,32 @@ export function ModulesPortalView({
 
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
+  const lastModulesJsonRef = useRef<string>(JSON.stringify(modules));
+  const lastSslJsonRef = useRef<string>(JSON.stringify(sslProxy));
+  const lastLandingJsonRef = useRef<string>(JSON.stringify(landingPage));
+
   useEffect(() => {
-    setDraftModules(modules);
+    const serialized = JSON.stringify(modules);
+    if (serialized !== lastModulesJsonRef.current) {
+      lastModulesJsonRef.current = serialized;
+      setDraftModules(modules);
+    }
   }, [modules]);
 
   useEffect(() => {
-    setDraftSsl(sslProxy);
+    const serialized = JSON.stringify(sslProxy);
+    if (serialized !== lastSslJsonRef.current) {
+      lastSslJsonRef.current = serialized;
+      setDraftSsl(sslProxy);
+    }
   }, [sslProxy]);
 
   useEffect(() => {
-    setDraftLanding(landingPage);
+    const serialized = JSON.stringify(landingPage);
+    if (serialized !== lastLandingJsonRef.current) {
+      lastLandingJsonRef.current = serialized;
+      setDraftLanding(landingPage);
+    }
   }, [landingPage]);
 
   const fetchStatus = useCallback(async () => {
@@ -221,11 +237,19 @@ export function ModulesPortalView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(draftSsl),
       });
-      const body = (await res.json().catch(() => ({}))) as SslCaddyApplyResult;
+      const body = (await res.json().catch(() => ({}))) as SslCaddyApplyResult & {
+        modules?: EnabledModulesConfig;
+      };
       setSslApplyResult(body);
       if (body.config) {
+        lastSslJsonRef.current = JSON.stringify(body.config);
         setDraftSsl(body.config);
         onSslSaved(body.config);
+      }
+      if (body.modules) {
+        lastModulesJsonRef.current = JSON.stringify(body.modules);
+        setDraftModules(body.modules);
+        onModulesSaved(body.modules);
       }
       if (body.caddyfile) setCaddyfilePreview(body.caddyfile);
       if (body.recommendedUrl) setRecommendedUrl(body.recommendedUrl);

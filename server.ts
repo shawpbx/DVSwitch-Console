@@ -6582,6 +6582,8 @@ async function startOrReloadHttpsListener(
 
 async function startServer() {
   const app = express();
+  // Trust local reverse-proxy headers (Caddy on 127.0.0.1 / ::1) so req.secure & req.protocol reflect port-443 HTTPS
+  app.set('trust proxy', 'loopback');
   app.use('/api/announcements/upload', express.json({ limit: '24mb' }));
   app.use('/api/announcements/custom-tones', express.json({ limit: '4mb' }));
   app.use('/api/backups/upload', express.json({ limit: '40mb' }));
@@ -6590,22 +6592,45 @@ async function startServer() {
   // Baseline security headers & optional HTTP -> HTTPS redirect
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    if (req.secure) {
+    const forwardedProto = String(req.headers['x-forwarded-proto'] ?? '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const isHttpsRequest = req.secure || forwardedProto === 'https';
+
+    if (isHttpsRequest) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000');
     } else if (
       isHttpRedirectEnabled() &&
-      tlsRuntime.active &&
-      tlsRuntime.listeningPort &&
-      tlsRuntime.listeningPort !== PORT &&
       req.path !== '/api/health'
     ) {
-      const rawHost = (req.hostname || hostEnv.localIp || 'localhost').replace(/[^a-zA-Z0-9.-]/g, '');
-      const safeHost = rawHost || 'localhost';
-      const portSuffix = tlsRuntime.listeningPort === 443 ? '' : `:${tlsRuntime.listeningPort}`;
-      const safePath = req.originalUrl.startsWith('/') ? req.originalUrl : '/';
-      const redirectStatus = req.method === 'GET' || req.method === 'HEAD' ? 302 : 307;
-      res.redirect(redirectStatus, `https://${safeHost}${portSuffix}${safePath}`);
-      return;
+      const caddy443Active = Boolean(
+        state.modules.webuiSsl && state.sslProxy.enabled && state.sslProxy.lastAppliedAt
+      );
+      if (caddy443Active) {
+        const rawHost = (req.hostname || state.sslProxy.host || hostEnv.localIp || 'localhost').replace(
+          /[^a-zA-Z0-9.-]/g,
+          ''
+        );
+        const safeHost = rawHost || 'localhost';
+        const safePath = req.originalUrl.startsWith('/') ? req.originalUrl : '/';
+        const redirectStatus = req.method === 'GET' || req.method === 'HEAD' ? 302 : 307;
+        res.redirect(redirectStatus, `https://${safeHost}${safePath}`);
+        return;
+      }
+      if (
+        tlsRuntime.active &&
+        tlsRuntime.listeningPort &&
+        tlsRuntime.listeningPort !== PORT
+      ) {
+        const rawHost = (req.hostname || hostEnv.localIp || 'localhost').replace(/[^a-zA-Z0-9.-]/g, '');
+        const safeHost = rawHost || 'localhost';
+        const portSuffix = tlsRuntime.listeningPort === 443 ? '' : `:${tlsRuntime.listeningPort}`;
+        const safePath = req.originalUrl.startsWith('/') ? req.originalUrl : '/';
+        const redirectStatus = req.method === 'GET' || req.method === 'HEAD' ? 302 : 307;
+        res.redirect(redirectStatus, `https://${safeHost}${portSuffix}${safePath}`);
+        return;
+      }
     }
     next();
   });
@@ -7345,8 +7370,14 @@ async function startServer() {
 
   app.put('/api/modules', (req, res) => {
     if (!requireAdminSession(req, res)) return;
+    const prevWebuiSsl = state.modules.webuiSsl;
     const nextModules = sanitizeModulesConfig(req.body, state.modules);
     state.modules = nextModules;
+    if (prevWebuiSsl && !nextModules.webuiSsl) {
+      state.sslProxy = { ...state.sslProxy, enabled: false };
+    } else if (!prevWebuiSsl && nextModules.webuiSsl && state.sslProxy.lastAppliedAt) {
+      state.sslProxy = { ...state.sslProxy, enabled: true };
+    }
     if (nextModules.existingStackMode) {
       state.installer.initialInstallCompleted = true;
     }
@@ -7355,9 +7386,9 @@ async function startServer() {
     appendLog(
       'dvswitch-webgui.service',
       'INFO',
-      `Updated active modules (ASL3=${nextModules.asl3}, Bridges=${nextModules.dvswitchAnalogBridges}, Reflectors=${nextModules.dvswitchReflectors}, TTS=${nextModules.ttsAnnouncements}, Sync=${nextModules.masterRemoteSync}, Backup=${nextModules.backupRestore})`
+      `Updated active modules (SSL443=${nextModules.webuiSsl}, ASL3=${nextModules.asl3}, Bridges=${nextModules.dvswitchAnalogBridges}, Reflectors=${nextModules.dvswitchReflectors}, TTS=${nextModules.ttsAnnouncements}, Sync=${nextModules.masterRemoteSync}, Backup=${nextModules.backupRestore})`
     );
-    res.json({ ok: true, modules: state.modules });
+    res.json({ ok: true, modules: state.modules, sslProxy: state.sslProxy });
   });
 
   app.put('/api/landing-page', (req, res) => {
@@ -7418,6 +7449,11 @@ async function startServer() {
       dashFqdn
     );
     state.sslProxy = result.config;
+    if (result.ok) {
+      state.modules = { ...state.modules, webuiSsl: true };
+      // Disable legacy :8443 redirect so Caddy port-443 HTTPS is the sole HTTPS entry point
+      state.installer = { ...state.installer, webGuiRedirectHttpToHttps: false };
+    }
     persistState('ssl-proxy-applied');
     appendLog(
       'dvswitch-webgui.service',
@@ -7426,7 +7462,7 @@ async function startServer() {
         ? `Applied Caddy port-443 SSL (${result.config.mode}: ${result.recommendedUrl}${dashFqdn ? ` + https://${dashFqdn}` : ''})`
         : `Caddy SSL apply failed: ${result.error ?? result.message}`
     );
-    res.status(result.ok ? 200 : 400).json(result);
+    res.status(result.ok ? 200 : 400).json({ ...result, modules: state.modules });
   });
 
   // --------------------------------------------------------------------------

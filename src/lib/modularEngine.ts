@@ -432,6 +432,7 @@ export function generateCaddyfile(
       `${formattedHost} {`,
       '  encode zstd gzip',
       `  reverse_proxy 127.0.0.1:${safePort} {`,
+      '    header_up X-Forwarded-Proto {scheme}',
       '    flush_interval -1',
       '  }',
       '}'
@@ -442,6 +443,7 @@ export function generateCaddyfile(
       '  tls internal',
       '  encode zstd gzip',
       `  reverse_proxy 127.0.0.1:${safePort} {`,
+      '    header_up X-Forwarded-Proto {scheme}',
       '    flush_interval -1',
       '  }',
       '}'
@@ -463,6 +465,7 @@ export function generateCaddyfile(
       `${extraDomain} {`,
       '  encode zstd gzip',
       `  reverse_proxy 127.0.0.1:${safePort} {`,
+      '    header_up X-Forwarded-Proto {scheme}',
       '    flush_interval -1',
       '  }',
       '}'
