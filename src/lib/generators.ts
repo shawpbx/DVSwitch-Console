@@ -4530,7 +4530,7 @@ export const DEFAULT_ALLSCAN_UCI_SIMPLEUSB: SimpleUsbNodeSettings = {
   operatingMode: 'simplex',
   hdwtype: 0,
   rxboost: false,
-  carrierfrom: 'usb',
+  carrierfrom: 'usbinvert',
   ctcssfrom: 'no',
   txmixa: 'voice',
   txmixb: 'no',
@@ -4800,12 +4800,20 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
       }`
     );
     lines.push(`carrierfrom = ${usb.carrierfrom}`);
-    lines.push(`ctcssfrom = ${usb.ctcssfrom}`);
+    lines.push(
+      isAllScan
+        ? `ctcssfrom = ${usb.ctcssfrom}           ; Important! ASL won't see COS if this is yes`
+        : `ctcssfrom = ${usb.ctcssfrom}`
+    );
     lines.push(`txmixa = ${usb.txmixa}`);
     lines.push(`txmixb = ${usb.txmixb}`);
     lines.push(`invertptt = ${usb.invertptt ? 1 : 0}`);
     lines.push(`duplex = ${usb.duplex ? 1 : 0}`);
-    lines.push(`plfilter = ${usb.plfilter ? 'yes' : 'no'}`);
+    lines.push(
+      isAllScan
+        ? `plfilter = ${usb.plfilter ? 'yes' : 'no'}            ; 'no' for increased bass / 'yes' to reduce low frequency noise`
+        : `plfilter = ${usb.plfilter ? 'yes' : 'no'}`
+    );
     lines.push(`deemphasis = ${usb.deemphasis ? 'yes' : 'no'}`);
     lines.push(`preemphasis = ${usb.preemphasis ? 'yes' : 'no'}`);
     lines.push(`rxondelay = ${usb.rxondelay ?? 0}`);
@@ -4814,7 +4822,11 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
     lines.push(`txmixaset = ${usb.txmixaset}`);
     lines.push(`txmixbset = ${usb.txmixbset}`);
     if (isAllScan || (usb.clipledgpio ?? 0) > 0) {
-      lines.push(`clipledgpio = ${usb.clipledgpio ?? 1}`);
+      lines.push(
+        isAllScan
+          ? `clipledgpio = ${usb.clipledgpio ?? 1}          ; Supports ADC Clip LED`
+          : `clipledgpio = ${usb.clipledgpio ?? 1}`
+      );
       lines.push(`legacyaudioscaling = ${usb.legacyaudioscaling ? 'yes' : 'no'}`);
     }
     lines.push('');

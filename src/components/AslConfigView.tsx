@@ -1856,18 +1856,16 @@ export function AslConfigView({
                     className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                   >
                     <option value="no">no</option>
-                    <option value="usb">
-                      usb{isSelectedAllScan ? ' (AllScan UCI)' : ''}
-                    </option>
+                    <option value="usb">usb</option>
                     <option value="usbinvert">
                       usbinvert
                       {isSelectedHotSpotRadioDuplex
                         ? ' (HotSpotRadio Duplex)'
                         : isSelectedHotSpotRadioPiHat
                         ? ' (HotSpotRadio Pi Hat)'
-                        : !isSelectedAllScan
-                        ? ' (SHARI / C-Media)'
-                        : ''}
+                        : isSelectedAllScan
+                        ? ' (AllScan UCI)'
+                        : ' (SHARI / C-Media)'}
                     </option>
                     <option value="pp">pp</option>
                     <option value="ppinvert">ppinvert</option>
