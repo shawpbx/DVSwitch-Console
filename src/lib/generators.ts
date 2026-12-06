@@ -36,7 +36,7 @@ export function dbToAnalogGain(db: number): string {
 
 export function resolveAnalogAudioModes(bridge: BridgeConfig): {
   usrpAudio: 'AUDIO_UNITY' | 'AUDIO_USE_GAIN' | 'AUDIO_USE_AGC';
-  tlvAudio: 'AUDIO_UNITY' | 'AUDIO_USE_GAIN' | 'AUDIO_BPF';
+  tlvAudio: 'AUDIO_UNITY' | 'AUDIO_USE_GAIN';
 } {
   const defaultUsrpAudio: 'AUDIO_USE_AGC' | 'AUDIO_USE_GAIN' =
     bridge.agcEnabled && (bridge.txAudioGain ?? 0) === 0 ? 'AUDIO_USE_AGC' : 'AUDIO_USE_GAIN';
@@ -49,11 +49,11 @@ export function resolveAnalogAudioModes(bridge: BridgeConfig): {
       ? 'AUDIO_UNITY'
       : defaultUsrpAudio;
 
-  const tlvAudio: 'AUDIO_UNITY' | 'AUDIO_USE_GAIN' | 'AUDIO_BPF' =
-    bridge.tlvAudioMode === 'AUDIO_USE_GAIN' ||
-    bridge.tlvAudioMode === 'AUDIO_UNITY' ||
-    bridge.tlvAudioMode === 'AUDIO_BPF'
-      ? bridge.tlvAudioMode
+  const tlvAudio: 'AUDIO_UNITY' | 'AUDIO_USE_GAIN' =
+    bridge.tlvAudioMode === 'AUDIO_USE_GAIN'
+      ? 'AUDIO_USE_GAIN'
+      : bridge.tlvAudioMode === 'AUDIO_UNITY' || bridge.tlvAudioMode === 'AUDIO_BPF'
+      ? 'AUDIO_UNITY'
       : 'AUDIO_USE_GAIN';
 
   return { usrpAudio, tlvAudio };

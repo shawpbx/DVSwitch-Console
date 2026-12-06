@@ -185,7 +185,6 @@ const USRP_AUDIO_MODES: AnalogAudioMode[] = [
 const TLV_AUDIO_MODES: AnalogAudioMode[] = [
   'AUDIO_UNITY',
   'AUDIO_USE_GAIN',
-  'AUDIO_BPF',
 ];
 
 function getAllowedAmbeModes(mode: DigitalMode): string[] {
@@ -2569,7 +2568,12 @@ export function AnalogBridgeView({
       ? 'AUDIO_UNITY'
       : effectiveDraft.usrpAudioMode ?? defaultUsrpAudioMode;
   const rawTlvAudioMode = effectiveDraft.tlvAudioMode ?? 'AUDIO_USE_GAIN';
-  const tlvAudioMode = rawTlvAudioMode === 'AUDIO_USE_AGC' ? 'AUDIO_USE_GAIN' : rawTlvAudioMode;
+  const tlvAudioMode =
+    rawTlvAudioMode === 'AUDIO_BPF'
+      ? 'AUDIO_UNITY'
+      : rawTlvAudioMode === 'AUDIO_USE_AGC'
+      ? 'AUDIO_USE_GAIN'
+      : rawTlvAudioMode;
 
   const enabledCount = bridges.filter((b) => b.enabled).length;
   const disabledCount = bridges.length - enabledCount;
