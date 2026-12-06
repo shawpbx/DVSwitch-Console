@@ -9,7 +9,7 @@ Works equally well on a **fresh Debian 13 server** or on a host that **already h
 
 ---
 
-## Modular Architecture (Modules 1–6)
+## Modular Architecture (Modules 1–7)
 
 Enable only the modules you need under **Advanced Settings → Modules & Portal** (disabled modules are cleanly hidden from the sidebar without deleting saved configs):
 
@@ -21,6 +21,14 @@ Enable only the modules you need under **Advanced Settings → Modules & Portal*
 | **4. Piper & Kokoro-82M TTS** | Generate AllStarLink 3 voice announcements locally with **Piper TTS** or **Kokoro-82M** neural voices, manage schedules, and broadcast on demand |
 | **5. Master & Remote Sync** | Pair Master (Primary) and Remote (Satellite) servers to sync announcements, schedules, and remote ASL links |
 | **6. Backup & Restore** | Create and restore versioned archives to local disk, USB FAT32 drives, or Google Drive |
+| **7. Remote Control** | Access paired Satellite servers behind NAT or firewalls from the Primary console via **Reverse HTTPS Web Console** and **Browser SSH Terminal** (requires no inbound ports on Satellites) |
+
+### How Remote Control Reverse Tunnels Work (Module 7)
+
+Remote Control uses a **two-layer design** — a persistent lightweight control link, with HTTPS and SSH sessions opened only on demand:
+
+- **Persistent Control Tunnel (`Tunnel Online`)**: Each paired Satellite maintains one lightweight outbound encrypted WebSocket connection (`wss://.../ws/remote-tunnel`) to the Primary server with a 20-second keepalive ping and automatic reconnect. Because the Satellite initiates the connection outbound, the Primary can reach Satellites behind NAT or firewalls without port forwarding.
+- **On-Demand HTTPS & SSH Channels**: While idle, no web console proxy or SSH session is active on the Satellite. Only when an administrator clicks **HTTPS** or **SSH** does the Primary issue a short-lived one-time ticket and open a temporary multiplexed channel over that tunnel—proxying strictly to the Satellite's local web console (`127.0.0.1`) or opening a local TCP connection to `127.0.0.1:<sshPort>` (`sshd`) after SSH credentials are submitted—and immediately tears down the channel when the session closes.
 
 ---
 
