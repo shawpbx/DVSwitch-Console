@@ -66,6 +66,7 @@ export const DEFAULT_LANDING_PAGE_CONFIG: LandingPageConfig = {
   publicAudioMonitorBridgeIds: [],
   publicAudioMonitorTimeoutMin: 10,
   publicAudioMonitorMaxListeners: 5,
+  publicAudioMonitorRequireName: true,
   refreshIntervalSec: 5,
   siteTitle: '',
   callsign: '',
@@ -381,6 +382,10 @@ export function sanitizeLandingPageConfig(
       Number.isFinite(obj.publicAudioMonitorMaxListeners)
         ? Math.max(1, Math.min(25, Math.round(obj.publicAudioMonitorMaxListeners)))
         : fallback.publicAudioMonitorMaxListeners,
+    publicAudioMonitorRequireName:
+      typeof obj.publicAudioMonitorRequireName === 'boolean'
+        ? obj.publicAudioMonitorRequireName
+        : fallback.publicAudioMonitorRequireName,
     refreshIntervalSec,
     siteTitle: cleanText(obj.siteTitle, 100, fallback.siteTitle),
     callsign: cleanText(obj.callsign, 24, fallback.callsign).toUpperCase(),

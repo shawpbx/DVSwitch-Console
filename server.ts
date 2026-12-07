@@ -51,6 +51,10 @@ import type {
   LogEntry,
   P25ReflectorClientsResponse,
   P25ReflectorConfig,
+  PublicAudioAdminResponse,
+  PublicAudioBlockEntry,
+  PublicAudioLogEntry,
+  PublicAudioPublicListener,
   PublicDashboardAslNode,
   PublicDashboardBridge,
   PublicDashboardHeard,
@@ -7188,18 +7192,158 @@ async function startServer() {
     res.json(payload);
   });
 
-  // Public RX-Only Audio Monitor shared fan-out hub (1 passive USRP tap per bridge, hard session timeout & listener caps)
+  // Public RX-Only Audio Monitor shared fan-out hub, 5-day admin listener log, & IP/callsign blocklist
+  const PUBLIC_AUDIO_ADMIN_FILE = path.join(__dirname, 'public-audio-admin.json');
+  const PUBLIC_AUDIO_LOG_RETENTION_DAYS = 5;
+  const PUBLIC_AUDIO_LOG_RETENTION_MS = PUBLIC_AUDIO_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  const PUBLIC_AUDIO_MAX_LOG_ENTRIES = 2000;
+
+  interface PublicAudioAdminStore {
+    logs: PublicAudioLogEntry[];
+    blocked: PublicAudioBlockEntry[];
+  }
+
+  const normalizeClientIp = (raw: string): string => {
+    const trimmed = raw.trim();
+    if (!trimmed) return 'unknown';
+    if (trimmed.startsWith('::ffff:')) return trimmed.slice(7);
+    return trimmed;
+  };
+
+  const extractNormalizedClientIp = (req: express.Request): string => {
+    const socketIp = normalizeClientIp(req.socket.remoteAddress || req.ip || 'unknown');
+    // Only trust X-Forwarded-For when traffic arrives through the local reverse proxy (Caddy/loopback)
+    const isLocalProxy = socketIp === '127.0.0.1' || socketIp === '::1';
+    if (isLocalProxy) {
+      const xff = req.headers['x-forwarded-for'];
+      const firstHop = Array.isArray(xff)
+        ? xff[0]
+        : typeof xff === 'string'
+        ? xff.split(',')[0]
+        : '';
+      const candidate = normalizeClientIp(firstHop || '');
+      if (candidate && candidate !== 'unknown' && /^[0-9a-fA-F:.]{3,45}$/.test(candidate)) {
+        return candidate;
+      }
+    }
+    return socketIp;
+  };
+
+  const sanitizePublicListenerName = (raw: unknown): string => {
+    if (typeof raw !== 'string') return '';
+    return raw
+      .replace(/[\x00-\x1f\x7f]/g, '')
+      .replace(/[^a-zA-Z0-9 _./-]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 32);
+  };
+
+  const prunePublicAudioLogs = (logs: PublicAudioLogEntry[]): PublicAudioLogEntry[] => {
+    const cutoff = Date.now() - PUBLIC_AUDIO_LOG_RETENTION_MS;
+    return logs
+      .filter((entry) => {
+        const ts = Date.parse(entry.disconnectedAt || entry.connectedAt);
+        return Number.isFinite(ts) && ts >= cutoff;
+      })
+      .slice(0, PUBLIC_AUDIO_MAX_LOG_ENTRIES);
+  };
+
+  const loadPublicAudioAdminStore = (): PublicAudioAdminStore => {
+    try {
+      if (fs.existsSync(PUBLIC_AUDIO_ADMIN_FILE)) {
+        const raw = JSON.parse(fs.readFileSync(PUBLIC_AUDIO_ADMIN_FILE, 'utf8')) as Partial<PublicAudioAdminStore>;
+        const logs = Array.isArray(raw.logs)
+          ? prunePublicAudioLogs(
+              raw.logs.map((entry) =>
+                entry.status === 'active'
+                  ? {
+                      ...entry,
+                      status: 'disconnected' as const,
+                      disconnectedAt: entry.disconnectedAt || new Date().toISOString(),
+                    }
+                  : entry
+              )
+            )
+          : [];
+        const blocked = Array.isArray(raw.blocked)
+          ? raw.blocked.filter(
+              (b): b is PublicAudioBlockEntry =>
+                Boolean(b) &&
+                (b.type === 'ip' || b.type === 'callsign') &&
+                typeof b.value === 'string' &&
+                b.value.trim().length > 0
+            )
+          : [];
+        return { logs, blocked };
+      }
+    } catch {
+      // Fall back to empty store if file is unreadable
+    }
+    return { logs: [], blocked: [] };
+  };
+
+  const publicAudioAdminStore: PublicAudioAdminStore = loadPublicAudioAdminStore();
+
+  const persistPublicAudioAdminStore = () => {
+    try {
+      publicAudioAdminStore.logs = prunePublicAudioLogs(publicAudioAdminStore.logs);
+      fs.writeFileSync(
+        PUBLIC_AUDIO_ADMIN_FILE,
+        JSON.stringify(publicAudioAdminStore, null, 2),
+        { encoding: 'utf8', mode: 0o600 }
+      );
+    } catch {
+      // Non-fatal persistence error
+    }
+  };
+
+  // Periodically prune logs older than 5 days
+  setInterval(() => {
+    const before = publicAudioAdminStore.logs.length;
+    publicAudioAdminStore.logs = prunePublicAudioLogs(publicAudioAdminStore.logs);
+    if (publicAudioAdminStore.logs.length !== before) {
+      persistPublicAudioAdminStore();
+    }
+  }, 60 * 60 * 1000).unref();
+
+  const findMatchingPublicAudioBlock = (
+    clientIp: string,
+    listenerName: string
+  ): PublicAudioBlockEntry | null => {
+    const normIp = normalizeClientIp(clientIp).toLowerCase();
+    const normName = listenerName.trim().toLowerCase();
+    for (const entry of publicAudioAdminStore.blocked) {
+      const val = entry.value.trim().toLowerCase();
+      if (!val) continue;
+      if (entry.type === 'ip' && normIp === val) {
+        return entry;
+      }
+      if (entry.type === 'callsign' && normName && normName === val) {
+        return entry;
+      }
+    }
+    return null;
+  };
+
+  type PublicAudioEndReason = 'disconnected' | 'timeout' | 'kicked' | 'blocked' | 'disabled';
+
   interface PublicAudioSubscriber {
     id: string;
     bridgeId: string;
+    bridgeName: string;
+    listenerName: string;
     clientIp: string;
+    startedAtMs: number;
+    startedAtIso: string;
+    expiresAtIso: string;
     res: express.Response;
     timeoutSec: number;
     headersSent: boolean;
     timeoutHandle: ReturnType<typeof setTimeout> | null;
     beginStream: () => void;
     failBeforeStream: (message: string) => void;
-    cleanup: () => void;
+    cleanup: (reason?: PublicAudioEndReason) => void;
   }
   interface PublicBridgeAudioChannel {
     bridgeId: string;
@@ -7224,6 +7368,7 @@ async function startServer() {
     const timeoutMin = Math.max(1, Math.min(30, Math.round(landing.publicAudioMonitorTimeoutMin || 10)));
     const timeoutSec = timeoutMin * 60;
     const maxListeners = Math.max(1, Math.min(25, Math.round(landing.publicAudioMonitorMaxListeners || 5)));
+    const requireListenerName = landing.publicAudioMonitorRequireName !== false;
     const enabledBridges = state.bridges.filter((b) => b.enabled !== false);
     const configuredIds = Array.isArray(landing.publicAudioMonitorBridgeIds)
       ? landing.publicAudioMonitorBridgeIds
@@ -7243,6 +7388,7 @@ async function startServer() {
       enabled,
       timeoutSec,
       maxListeners,
+      requireListenerName,
       allowedBridgeIds,
       allowedBridges,
     };
@@ -7263,7 +7409,9 @@ async function startServer() {
     const allowedSet = new Set(policy.allowedBridgeIds);
     for (const sub of Array.from(publicAudioListeners)) {
       if (!policy.enabled || !allowedSet.has(sub.bridgeId)) {
-        sub.cleanup();
+        sub.cleanup('disabled');
+      } else if (findMatchingPublicAudioBlock(sub.clientIp, sub.listenerName)) {
+        sub.cleanup('blocked');
       }
     }
   };
@@ -7275,13 +7423,23 @@ async function startServer() {
     const isEnabled = Boolean(state.modules.landingPage && landing.enabled && landing.dashboardEnabled);
     const refreshIntervalSec = Math.max(3, Math.min(30, landing.refreshIntervalSec || 5));
     const audioPolicy = getPublicAudioMonitorPolicy();
+    const publicActiveListeners: PublicAudioPublicListener[] = Array.from(publicAudioListeners).map(
+      (sub) => ({
+        id: sub.id,
+        name: sub.listenerName,
+        bridgeName: sub.bridgeName,
+        startedAt: sub.startedAtIso,
+      })
+    );
     const publicAudioMonitorInfo = {
       enabled: audioPolicy.enabled,
       timeoutSec: audioPolicy.timeoutSec,
       maxListeners: audioPolicy.maxListeners,
-      activeListeners: publicAudioListeners.size,
+      activeListeners: publicActiveListeners.length,
+      requireListenerName: audioPolicy.requireListenerName,
       allowedBridgeIds: audioPolicy.allowedBridgeIds,
       allowedBridges: audioPolicy.allowedBridges,
+      listeners: publicActiveListeners,
     };
 
     if (!isEnabled) {
@@ -7299,7 +7457,9 @@ async function startServer() {
           timeoutSec: audioPolicy.timeoutSec,
           maxListeners: audioPolicy.maxListeners,
           activeListeners: 0,
+          requireListenerName: audioPolicy.requireListenerName,
           allowedBridgeIds: [],
+          listeners: [],
         },
       };
       res.json(empty);
@@ -7455,6 +7615,24 @@ async function startServer() {
       return;
     }
 
+    const clientIp = extractNormalizedClientIp(req);
+    const rawListenerName = sanitizePublicListenerName(req.query.listener);
+    if (policy.requireListenerName && !rawListenerName) {
+      res.status(400).json({
+        error: 'Please enter your Callsign or Name before listening.',
+      });
+      return;
+    }
+    const listenerName = rawListenerName || 'Anonymous';
+
+    const matchedBlock = findMatchingPublicAudioBlock(clientIp, listenerName);
+    if (matchedBlock) {
+      res.status(403).json({
+        error: 'Access to the public audio monitor has been restricted by the station administrator.',
+      });
+      return;
+    }
+
     if (publicAudioListeners.size >= policy.maxListeners) {
       res.status(429).json({
         error: `Public audio monitor listener limit reached (${policy.maxListeners} active). Please try again shortly.`,
@@ -7462,7 +7640,6 @@ async function startServer() {
       return;
     }
 
-    const clientIp = (req.ip || req.socket.remoteAddress || 'unknown').trim();
     let activeFromIp = 0;
     for (const sub of publicAudioListeners) {
       if (sub.clientIp === clientIp) activeFromIp += 1;
@@ -7592,10 +7769,32 @@ async function startServer() {
 
     let cleanedUp = false;
     const activeChannel = channel;
+    const startedAtMs = Date.now();
+    const startedAtIso = new Date(startedAtMs).toISOString();
+    const expiresAtIso = new Date(startedAtMs + policy.timeoutSec * 1000).toISOString();
+    const subscriberId = `${startedAtMs.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const bridgeDisplayName = bridge.name || bridge.mode;
+
+    let sessionLogEntry: PublicAudioLogEntry | null = null;
+    const finalizeSessionLog = (reason: PublicAudioEndReason) => {
+      if (!sessionLogEntry) return;
+      if (sessionLogEntry.disconnectedAt) return;
+      const endedAtMs = Date.now();
+      sessionLogEntry.disconnectedAt = new Date(endedAtMs).toISOString();
+      sessionLogEntry.durationSec = Math.max(1, Math.round((endedAtMs - startedAtMs) / 1000));
+      sessionLogEntry.status = reason;
+      persistPublicAudioAdminStore();
+    };
+
     const subscriber: PublicAudioSubscriber = {
-      id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      id: subscriberId,
       bridgeId: bridge.id,
+      bridgeName: bridgeDisplayName,
+      listenerName,
       clientIp,
+      startedAtMs,
+      startedAtIso,
+      expiresAtIso,
       res,
       timeoutSec: policy.timeoutSec,
       headersSent: false,
@@ -7603,6 +7802,20 @@ async function startServer() {
       beginStream: () => {
         if (cleanedUp || subscriber.headersSent || res.writableEnded || res.destroyed) return;
         subscriber.headersSent = true;
+        sessionLogEntry = {
+          id: subscriberId,
+          name: listenerName,
+          ip: clientIp,
+          bridgeId: bridge.id,
+          bridgeName: bridgeDisplayName,
+          connectedAt: startedAtIso,
+          disconnectedAt: null,
+          durationSec: 0,
+          status: 'active',
+        };
+        publicAudioAdminStore.logs.unshift(sessionLogEntry);
+        persistPublicAudioAdminStore();
+
         req.socket?.setNoDelay(true);
         res.socket?.setNoDelay(true);
         res.setHeader('Content-Type', 'application/octet-stream');
@@ -7615,7 +7828,7 @@ async function startServer() {
         res.flushHeaders();
         res.write(Buffer.alloc(320));
         subscriber.timeoutHandle = setTimeout(() => {
-          subscriber.cleanup();
+          subscriber.cleanup('timeout');
         }, subscriber.timeoutSec * 1000);
       },
       failBeforeStream: (message: string) => {
@@ -7624,6 +7837,7 @@ async function startServer() {
         if (subscriber.timeoutHandle) clearTimeout(subscriber.timeoutHandle);
         publicAudioListeners.delete(subscriber);
         activeChannel.subscribers.delete(subscriber);
+        finalizeSessionLog('disconnected');
         if (!subscriber.headersSent && !res.writableEnded && !res.destroyed) {
           res.status(503).json({ error: message });
         } else if (!res.writableEnded && !res.destroyed) {
@@ -7637,12 +7851,13 @@ async function startServer() {
           teardownPublicAudioChannel(bridge.id);
         }
       },
-      cleanup: () => {
+      cleanup: (reason: PublicAudioEndReason = 'disconnected') => {
         if (cleanedUp) return;
         cleanedUp = true;
         if (subscriber.timeoutHandle) clearTimeout(subscriber.timeoutHandle);
         publicAudioListeners.delete(subscriber);
         activeChannel.subscribers.delete(subscriber);
+        finalizeSessionLog(reason);
         if (!res.writableEnded && !res.destroyed) {
           try {
             res.end();
@@ -7663,9 +7878,9 @@ async function startServer() {
       subscriber.beginStream();
     }
 
-    req.on('close', () => subscriber.cleanup());
-    res.on('close', () => subscriber.cleanup());
-    res.on('error', () => subscriber.cleanup());
+    req.on('close', () => subscriber.cleanup('disconnected'));
+    res.on('close', () => subscriber.cleanup('disconnected'));
+    res.on('error', () => subscriber.cleanup('disconnected'));
   });
 
   app.post('/api/auth/setup', (req, res) => {
@@ -8279,6 +8494,146 @@ async function startServer() {
       `Updated public landing page (${nextLanding.mode} mode, dashboard=${nextLanding.dashboardEnabled}, domain=${nextLanding.dashboardDomain || 'default'})`
     );
     res.json({ ok: true, landingPage: state.landingPage, modules: state.modules });
+  });
+
+  // Admin-Only Public Audio Monitor Moderation (Active Listeners with IPs, 5-Day Log, & Blocklist)
+  const buildPublicAudioAdminPayload = (): PublicAudioAdminResponse => {
+    publicAudioAdminStore.logs = prunePublicAudioLogs(publicAudioAdminStore.logs);
+    const nowMs = Date.now();
+    const activeById = new Map<string, PublicAudioSubscriber>();
+    const activeListeners = Array.from(publicAudioListeners).map((sub) => {
+      activeById.set(sub.id, sub);
+      return {
+        id: sub.id,
+        name: sub.listenerName,
+        ip: sub.clientIp,
+        bridgeId: sub.bridgeId,
+        bridgeName: sub.bridgeName,
+        startedAt: sub.startedAtIso,
+        expiresAt: sub.expiresAtIso,
+      };
+    });
+    const logs = publicAudioAdminStore.logs.slice(0, 500).map((entry) => {
+      const live = activeById.get(entry.id);
+      if (live) {
+        return {
+          ...entry,
+          status: 'active' as const,
+          durationSec: Math.max(0, Math.round((nowMs - live.startedAtMs) / 1000)),
+        };
+      }
+      return entry;
+    });
+    return {
+      retentionDays: PUBLIC_AUDIO_LOG_RETENTION_DAYS,
+      activeListeners,
+      logs,
+      blocked: publicAudioAdminStore.blocked,
+    };
+  };
+
+  app.get('/api/public-audio/admin', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    res.json(buildPublicAudioAdminPayload());
+  });
+
+  app.post('/api/public-audio/disconnect/:listenerId', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const listenerId = String(req.params.listenerId ?? '').trim();
+    let disconnected = false;
+    for (const sub of Array.from(publicAudioListeners)) {
+      if (sub.id === listenerId) {
+        sub.cleanup('kicked');
+        disconnected = true;
+        break;
+      }
+    }
+    if (!disconnected) {
+      res.status(404).json({ error: 'Listener session is no longer active.' });
+      return;
+    }
+    res.json({ ok: true, data: buildPublicAudioAdminPayload() });
+  });
+
+  app.post('/api/public-audio/block', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const adminUsername = getSessionFromRequest(req)?.username || 'admin';
+    const body = req.body as { type?: unknown; value?: unknown; reason?: unknown };
+    const type = body?.type === 'ip' || body?.type === 'callsign' ? body.type : null;
+    if (!type) {
+      res.status(400).json({ error: 'Block type must be "ip" or "callsign".' });
+      return;
+    }
+
+    let value = '';
+    if (type === 'ip') {
+      const normalized = normalizeClientIp(typeof body.value === 'string' ? body.value : '');
+      if (!/^[0-9a-fA-F:.]{3,45}$/.test(normalized) || normalized === 'unknown') {
+        res.status(400).json({ error: 'Enter a valid IPv4 or IPv6 address to block.' });
+        return;
+      }
+      value = normalized;
+    } else {
+      const cleaned = sanitizePublicListenerName(body.value);
+      if (!cleaned) {
+        res.status(400).json({ error: 'Enter a valid Callsign or Name to block.' });
+        return;
+      }
+      value = cleaned;
+    }
+
+    const reason =
+      typeof body.reason === 'string'
+        ? body.reason.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 120)
+        : '';
+
+    const exists = publicAudioAdminStore.blocked.some(
+      (entry) => entry.type === type && entry.value.toLowerCase() === value.toLowerCase()
+    );
+    if (!exists) {
+      publicAudioAdminStore.blocked.unshift({
+        id: `blk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        type,
+        value,
+        reason,
+        blockedAt: new Date().toISOString(),
+        blockedBy: adminUsername,
+      });
+    }
+    persistPublicAudioAdminStore();
+    reconcilePublicAudioListeners();
+    appendLog(
+      'dvswitch-webgui.service',
+      'WARN',
+      `Blocked public audio ${type} "${value}" (${adminUsername}${reason ? `: ${reason}` : ''})`
+    );
+    res.status(201).json({ ok: true, data: buildPublicAudioAdminPayload() });
+  });
+
+  app.delete('/api/public-audio/block/:blockId', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const adminUsername = getSessionFromRequest(req)?.username || 'admin';
+    const blockId = String(req.params.blockId ?? '').trim();
+    const before = publicAudioAdminStore.blocked.length;
+    publicAudioAdminStore.blocked = publicAudioAdminStore.blocked.filter((b) => b.id !== blockId);
+    if (publicAudioAdminStore.blocked.length === before) {
+      res.status(404).json({ error: 'Block entry not found.' });
+      return;
+    }
+    persistPublicAudioAdminStore();
+    appendLog(
+      'dvswitch-webgui.service',
+      'INFO',
+      `Removed public audio block entry ${blockId} (${adminUsername})`
+    );
+    res.json({ ok: true, data: buildPublicAudioAdminPayload() });
+  });
+
+  app.delete('/api/public-audio/logs', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    publicAudioAdminStore.logs = publicAudioAdminStore.logs.filter((e) => e.status === 'active');
+    persistPublicAudioAdminStore();
+    res.json({ ok: true, data: buildPublicAudioAdminPayload() });
   });
 
   app.get('/api/ssl/caddy/status', async (req, res) => {

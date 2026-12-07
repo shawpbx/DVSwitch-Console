@@ -16,6 +16,7 @@ import {
   RefreshCw,
   RotateCcw,
   Server,
+  Users,
   Volume2,
   VolumeX,
   Waves,
@@ -157,6 +158,11 @@ export function PublicLandingView({
       .map((b) => ({ id: b.id, name: b.name, mode: b.mode }));
   }, [dashData?.bridges, publicAudioInfo?.allowedBridges]);
 
+  const requireListenerName =
+    publicAudioInfo?.requireListenerName ?? landing.publicAudioMonitorRequireName !== false;
+  const publicListenersList = publicAudioInfo?.listeners ?? [];
+
+  const [listenerName, setListenerName] = useState<string>('');
   const [selectedAudioBridgeId, setSelectedAudioBridgeId] = useState<string>('');
   const [audioMonitorOn, setAudioMonitorOn] = useState(false);
   const [audioSessionNonce, setAudioSessionNonce] = useState(0);
@@ -235,6 +241,16 @@ export function PublicLandingView({
   const startOrSwitchPublicAudio = useCallback(
     (targetBridgeId: string) => {
       if (!publicAudioEnabled || !targetBridgeId) return;
+      const cleanedName = listenerName
+        .replace(/[^a-zA-Z0-9 _./-]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 32);
+      if (requireListenerName && !cleanedName) {
+        setAudioStatus('error');
+        setAudioError('Please enter your Callsign or Name before listening.');
+        return;
+      }
       const ctx = ensurePublicAudioContext();
       if (!ctx) {
         setAudioStatus('error');
@@ -248,7 +264,7 @@ export function PublicLandingView({
       setAudioMonitorOn(true);
       setAudioSessionNonce((n) => n + 1);
     },
-    [ensurePublicAudioContext, publicAudioEnabled]
+    [ensurePublicAudioContext, listenerName, publicAudioEnabled, requireListenerName]
   );
 
   const handleTogglePublicAudio = () => {
@@ -331,8 +347,14 @@ export function PublicLandingView({
       }
 
       try {
+        const cleanedName = listenerName
+          .replace(/[^a-zA-Z0-9 _./-]/g, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 32);
+        const query = cleanedName ? `?listener=${encodeURIComponent(cleanedName)}` : '';
         const res = await fetch(
-          `/api/public/audio-stream/${encodeURIComponent(selectedAudioBridgeId)}`,
+          `/api/public/audio-stream/${encodeURIComponent(selectedAudioBridgeId)}${query}`,
           {
             signal: controller.signal,
             cache: 'no-store',
@@ -522,6 +544,7 @@ export function PublicLandingView({
     ensurePublicAudioContext,
     stopPublicAudio,
     fetchPublicDashboard,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   ]);
 
   const isClub = landing.mode === 'club';
@@ -860,6 +883,22 @@ export function PublicLandingView({
                       </span>
                     )}
 
+                    <input
+                      type="text"
+                      value={listenerName}
+                      onChange={(e) => {
+                        setListenerName(e.target.value.slice(0, 32));
+                        if (audioError?.includes('Callsign or Name')) {
+                          setAudioError(null);
+                        }
+                      }}
+                      disabled={audioMonitorOn}
+                      maxLength={32}
+                      placeholder={requireListenerName ? 'Callsign or Name *' : 'Callsign or Name (optional)'}
+                      aria-label="Listener Callsign or Name"
+                      className="w-44 rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] placeholder:text-[#64748B] focus:border-[#38BDF8] focus:outline-none disabled:opacity-70"
+                    />
+
                     <select
                       aria-label="Select bridge to listen"
                       value={selectedAudioBridgeId}
@@ -928,6 +967,26 @@ export function PublicLandingView({
                     </button>
                   </div>
                 </div>
+
+                {publicListenersList.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2 border-t border-[#1E2734] pt-3">
+                    <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[#64748B]">
+                      <Users className="h-3.5 w-3.5 text-[#38BDF8]" />
+                      <span>Active Listeners:</span>
+                    </span>
+                    {publicListenersList.map((listener) => (
+                      <span
+                        key={listener.id}
+                        className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1]"
+                      >
+                        <span className="h-1.5 w-1.5 rounded-full bg-[#22C55E]" />
+                        <span className="font-semibold text-[#EEF2F6]">{listener.name}</span>
+                        <span className="text-[#64748B]">·</span>
+                        <span className="text-[#94A3B8]">{listener.bridgeName}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
 
                 {audioError && (
                   <div

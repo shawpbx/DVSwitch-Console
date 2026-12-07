@@ -3,7 +3,9 @@ import {
   Activity,
   AlertTriangle,
   Archive,
+  Ban,
   Check,
+  Clock,
   Copy,
   Eye,
   FileText,
@@ -22,6 +24,7 @@ import {
   Terminal,
   Trash2,
   Users,
+  UserX,
   Waves,
 } from 'lucide-react';
 import type {
@@ -33,6 +36,7 @@ import type {
   LandingNetEntry,
   LandingPageConfig,
   LandingRepeaterEntry,
+  PublicAudioAdminResponse,
   SslCaddyApplyResult,
   SslProxyConfig,
   StationIdentity,
@@ -110,6 +114,15 @@ export function ModulesPortalView({
   const [draftLanding, setDraftLanding] = useState<LandingPageConfig>(landingPage);
   const [savingLanding, setSavingLanding] = useState(false);
 
+  // Admin Public Audio Monitor Moderation (Active Listeners with IPs, 5-day log, Blocklist)
+  const [publicAudioAdmin, setPublicAudioAdmin] = useState<PublicAudioAdminResponse | null>(null);
+  const [loadingPublicAudioAdmin, setLoadingPublicAudioAdmin] = useState(false);
+  const [blockType, setBlockType] = useState<'ip' | 'callsign'>('ip');
+  const [blockValue, setBlockValue] = useState('');
+  const [blockReason, setBlockReason] = useState('');
+  const [blockSubmitting, setBlockSubmitting] = useState(false);
+  const [publicAudioAdminError, setPublicAudioAdminError] = useState<string | null>(null);
+
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const lastModulesJsonRef = useRef<string>(JSON.stringify(modules));
@@ -139,6 +152,127 @@ export function ModulesPortalView({
       setDraftLanding(landingPage);
     }
   }, [landingPage]);
+
+  const fetchPublicAudioAdmin = useCallback(async (quiet = false) => {
+    if (!quiet) setLoadingPublicAudioAdmin(true);
+    try {
+      const res = await authFetch('/api/public-audio/admin');
+      if (!res.ok) return;
+      const data = (await res.json()) as PublicAudioAdminResponse;
+      setPublicAudioAdmin(data);
+    } catch {
+      // Non-fatal
+    } finally {
+      if (!quiet) setLoadingPublicAudioAdmin(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (subTab !== 'landing') return;
+    void fetchPublicAudioAdmin(false);
+    const timer = window.setInterval(() => {
+      void fetchPublicAudioAdmin(true);
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [subTab, fetchPublicAudioAdmin]);
+
+  const handleKickPublicListener = async (listenerId: string, name: string) => {
+    setPublicAudioAdminError(null);
+    try {
+      const res = await authFetch(`/api/public-audio/disconnect/${encodeURIComponent(listenerId)}`, {
+        method: 'POST',
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        data?: PublicAudioAdminResponse;
+      };
+      if (!res.ok) {
+        setPublicAudioAdminError(body.error ?? 'Failed to disconnect listener.');
+        return;
+      }
+      if (body.data) setPublicAudioAdmin(body.data);
+      onNotice?.(`Disconnected public listener "${name}"`);
+    } catch (err) {
+      setPublicAudioAdminError((err as Error).message || 'Failed to disconnect listener.');
+    }
+  };
+
+  const handleBlockPublicListener = async (
+    type: 'ip' | 'callsign',
+    value: string,
+    reason = ''
+  ) => {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      setPublicAudioAdminError(`Enter ${type === 'ip' ? 'an IP address' : 'a Callsign or Name'} to block.`);
+      return;
+    }
+    setBlockSubmitting(true);
+    setPublicAudioAdminError(null);
+    try {
+      const res = await authFetch('/api/public-audio/block', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type, value: trimmed, reason: reason.trim() }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        data?: PublicAudioAdminResponse;
+      };
+      if (!res.ok) {
+        setPublicAudioAdminError(body.error ?? 'Failed to add block rule.');
+        return;
+      }
+      if (body.data) setPublicAudioAdmin(body.data);
+      setBlockValue('');
+      setBlockReason('');
+      onNotice?.(`Blocked public audio ${type}: ${trimmed}`);
+    } catch (err) {
+      setPublicAudioAdminError((err as Error).message || 'Failed to add block rule.');
+    } finally {
+      setBlockSubmitting(false);
+    }
+  };
+
+  const handleUnblockPublicListener = async (blockId: string, value: string) => {
+    setPublicAudioAdminError(null);
+    try {
+      const res = await authFetch(`/api/public-audio/block/${encodeURIComponent(blockId)}`, {
+        method: 'DELETE',
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        data?: PublicAudioAdminResponse;
+      };
+      if (!res.ok) {
+        setPublicAudioAdminError(body.error ?? 'Failed to remove block rule.');
+        return;
+      }
+      if (body.data) setPublicAudioAdmin(body.data);
+      onNotice?.(`Unblocked "${value}"`);
+    } catch (err) {
+      setPublicAudioAdminError((err as Error).message || 'Failed to remove block rule.');
+    }
+  };
+
+  const handleClearPublicAudioLogs = async () => {
+    setPublicAudioAdminError(null);
+    try {
+      const res = await authFetch('/api/public-audio/logs', { method: 'DELETE' });
+      const body = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        data?: PublicAudioAdminResponse;
+      };
+      if (!res.ok) {
+        setPublicAudioAdminError(body.error ?? 'Failed to clear listener history.');
+        return;
+      }
+      if (body.data) setPublicAudioAdmin(body.data);
+      onNotice?.('Cleared completed public audio listener logs');
+    } catch (err) {
+      setPublicAudioAdminError((err as Error).message || 'Failed to clear listener history.');
+    }
+  };
 
   const fetchStatus = useCallback(async () => {
     setLoadingStatus(true);
@@ -1489,6 +1623,23 @@ export function ModulesPortalView({
                     </div>
                   </div>
 
+                  <label className="flex items-center gap-2.5 text-xs text-[#CBD5E1] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={draftLanding.publicAudioMonitorRequireName !== false}
+                      onChange={(e) =>
+                        setDraftLanding((prev) => ({
+                          ...prev,
+                          publicAudioMonitorRequireName: e.target.checked,
+                        }))
+                      }
+                      className="h-3.5 w-3.5 accent-[#0284C7] cursor-pointer"
+                    />
+                    <span>
+                      Require visitors to enter a Callsign or Name before listening (names shown publicly; IP addresses logged admin-only)
+                    </span>
+                  </label>
+
                   {bridges.filter((b) => b.enabled !== false).length > 0 && (
                     <div className="space-y-2 border-t border-[#1E2734] pt-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1543,6 +1694,312 @@ export function ModulesPortalView({
                       </p>
                     </div>
                   )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Admin-Only Public Audio Listeners, 5-Day Activity Log & Blocklist */}
+          <div className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2734] pb-3.5">
+              <div>
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="h-4 w-4 text-[#38BDF8]" />
+                  <h3 className="text-sm font-semibold text-[#EEF2F6]">
+                    Public Audio Listeners, 5-Day Log &amp; Blocklist (Admin Only)
+                  </h3>
+                </div>
+                <p className="mt-1 text-xs text-[#94A3B8]">
+                  Visitor IP addresses are logged strictly for administrators and retained automatically for 5 days. Public dashboard visitors only see Callsigns/Names.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void fetchPublicAudioAdmin(false)}
+                  disabled={loadingPublicAudioAdmin}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loadingPublicAudioAdmin ? 'animate-spin' : ''}`} />
+                  <span>Refresh</span>
+                </button>
+              </div>
+            </div>
+
+            {publicAudioAdminError && (
+              <div
+                role="alert"
+                className="rounded-md border border-[#EF4444]/40 bg-[#261216] px-3.5 py-2 text-xs text-[#FCA5A5]"
+              >
+                {publicAudioAdminError}
+              </div>
+            )}
+
+            {/* Active Public Listeners (with IP & Kick/Block actions) */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-xs font-semibold text-[#EEF2F6]">
+                  Active Listeners ({publicAudioAdmin?.activeListeners.length ?? 0})
+                </span>
+                <span className="font-mono text-[11px] text-[#64748B]">
+                  Live RX connections
+                </span>
+              </div>
+
+              {(publicAudioAdmin?.activeListeners ?? []).length === 0 ? (
+                <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] px-4 py-3 text-xs text-[#64748B]">
+                  No visitors are currently listening on the Public Dashboard audio monitor.
+                </div>
+              ) : (
+                <div className="overflow-x-auto rounded-md border border-[#1E2734] bg-[#0B0F14]">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-[#1E2734] font-mono text-[11px] text-[#64748B]">
+                      <tr>
+                        <th className="px-3 py-2">Callsign / Name</th>
+                        <th className="px-3 py-2">IP Address</th>
+                        <th className="px-3 py-2">Bridge</th>
+                        <th className="px-3 py-2">Connected</th>
+                        <th className="px-3 py-2 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#1E2734] font-mono">
+                      {(publicAudioAdmin?.activeListeners ?? []).map((listener) => (
+                        <tr key={listener.id} className="text-[#CBD5E1]">
+                          <td className="px-3 py-2 font-semibold text-[#EEF2F6]">
+                            {listener.name}
+                          </td>
+                          <td className="px-3 py-2 text-[#38BDF8] tabular-nums">
+                            {listener.ip}
+                          </td>
+                          <td className="px-3 py-2">{listener.bridgeName}</td>
+                          <td className="px-3 py-2 text-[#94A3B8] tabular-nums">
+                            {new Date(listener.startedAt).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                              second: '2-digit',
+                            })}
+                          </td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap space-x-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void handleKickPublicListener(listener.id, listener.name)}
+                              className="inline-flex items-center gap-1 rounded border border-[#334155] bg-[#11161D] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-[#F59E0B] hover:text-[#FCD34D] cursor-pointer"
+                            >
+                              <UserX className="h-3 w-3" />
+                              <span>Disconnect</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleBlockPublicListener(
+                                  'ip',
+                                  listener.ip,
+                                  `Blocked from active session (${listener.name})`
+                                )
+                              }
+                              className="inline-flex items-center gap-1 rounded border border-[#EF4444]/40 bg-[#261216] px-2 py-1 text-[11px] text-[#FCA5A5] hover:border-[#EF4444] cursor-pointer"
+                            >
+                              <Ban className="h-3 w-3" />
+                              <span>Block IP</span>
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            {/* Blocklist Manager */}
+            <div className="space-y-3 border-t border-[#1E2734] pt-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-mono text-xs font-semibold text-[#EEF2F6]">
+                  Blocked Users ({publicAudioAdmin?.blocked.length ?? 0})
+                </span>
+                <span className="font-mono text-[11px] text-[#64748B]">
+                  Blocks immediately disconnect active streams &amp; reject future connections
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                <select
+                  aria-label="Block rule type"
+                  value={blockType}
+                  onChange={(e) => setBlockType(e.target.value === 'callsign' ? 'callsign' : 'ip')}
+                  className="sm:col-span-3 rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  <option value="ip">Block IP Address</option>
+                  <option value="callsign">Block Callsign / Name</option>
+                </select>
+                <input
+                  type="text"
+                  value={blockValue}
+                  onChange={(e) => setBlockValue(e.target.value)}
+                  placeholder={blockType === 'ip' ? 'e.g. 203.0.113.42' : 'e.g. N0CALL'}
+                  className="sm:col-span-4 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] placeholder:text-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                />
+                <input
+                  type="text"
+                  value={blockReason}
+                  onChange={(e) => setBlockReason(e.target.value)}
+                  placeholder="Optional reason"
+                  className="sm:col-span-3 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs text-[#EEF2F6] placeholder:text-[#64748B] focus:border-[#38BDF8] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={blockSubmitting || !blockValue.trim()}
+                  onClick={() => void handleBlockPublicListener(blockType, blockValue, blockReason)}
+                  className="sm:col-span-2 inline-flex items-center justify-center gap-1.5 rounded-md border border-[#EF4444]/50 bg-[#261216] px-3 py-2 text-xs font-semibold text-[#FCA5A5] hover:border-[#EF4444] hover:bg-[#33161C] disabled:opacity-50 cursor-pointer"
+                >
+                  <Ban className="h-3.5 w-3.5" />
+                  <span>Block</span>
+                </button>
+              </div>
+
+              {(publicAudioAdmin?.blocked ?? []).length > 0 && (
+                <div className="divide-y divide-[#1E2734] rounded-md border border-[#1E2734] bg-[#0B0F14]">
+                  {(publicAudioAdmin?.blocked ?? []).map((entry) => (
+                    <div
+                      key={entry.id}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-2 font-mono">
+                        <span className="rounded border border-[#EF4444]/40 bg-[#261216] px-1.5 py-0.5 text-[10px] uppercase text-[#FCA5A5]">
+                          {entry.type}
+                        </span>
+                        <span className="font-semibold text-[#EEF2F6]">{entry.value}</span>
+                        {entry.reason && (
+                          <span className="font-sans text-[#94A3B8]">— {entry.reason}</span>
+                        )}
+                        <span className="text-[10px] text-[#64748B]">
+                          ({new Date(entry.blockedAt).toLocaleDateString()})
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleUnblockPublicListener(entry.id, entry.value)}
+                        className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1 text-[11px] text-[#CBD5E1] hover:border-[#22C55E] hover:text-[#4ADE80] cursor-pointer"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        <span>Unblock</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* 5-Day Listener History Log */}
+            <div className="space-y-2.5 border-t border-[#1E2734] pt-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Clock className="h-3.5 w-3.5 text-[#38BDF8]" />
+                  <span className="font-mono text-xs font-semibold text-[#EEF2F6]">
+                    5-Day Listener Log ({publicAudioAdmin?.logs.length ?? 0} sessions)
+                  </span>
+                </div>
+                {(publicAudioAdmin?.logs ?? []).length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleClearPublicAudioLogs()}
+                    className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1 text-[11px] text-[#94A3B8] hover:border-[#EF4444]/50 hover:text-[#FCA5A5] cursor-pointer"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    <span>Clear History</span>
+                  </button>
+                )}
+              </div>
+
+              {(publicAudioAdmin?.logs ?? []).length === 0 ? (
+                <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] px-4 py-3 text-xs text-[#64748B]">
+                  No public audio listener sessions logged in the past 5 days.
+                </div>
+              ) : (
+                <div className="max-h-72 overflow-y-auto overflow-x-auto rounded-md border border-[#1E2734] bg-[#0B0F14]">
+                  <table className="w-full text-left text-xs">
+                    <thead className="sticky top-0 bg-[#0E131B] border-b border-[#1E2734] font-mono text-[11px] text-[#64748B]">
+                      <tr>
+                        <th className="px-3 py-2">Date / Time</th>
+                        <th className="px-3 py-2">Callsign / Name</th>
+                        <th className="px-3 py-2">IP Address</th>
+                        <th className="px-3 py-2">Bridge</th>
+                        <th className="px-3 py-2">Duration</th>
+                        <th className="px-3 py-2">Status</th>
+                        <th className="px-3 py-2 text-right">Moderate</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#1E2734] font-mono">
+                      {(publicAudioAdmin?.logs ?? []).map((entry) => {
+                        const mins = Math.floor(entry.durationSec / 60);
+                        const secs = entry.durationSec % 60;
+                        const durText = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+                        const statusColor =
+                          entry.status === 'active'
+                            ? 'text-[#4ADE80]'
+                            : entry.status === 'blocked' || entry.status === 'kicked'
+                            ? 'text-[#FCA5A5]'
+                            : entry.status === 'timeout'
+                            ? 'text-[#FCD34D]'
+                            : 'text-[#94A3B8]';
+                        return (
+                          <tr key={entry.id} className="text-[#CBD5E1]">
+                            <td className="px-3 py-2 text-[#94A3B8] whitespace-nowrap tabular-nums">
+                              {new Date(entry.connectedAt).toLocaleString([], {
+                                month: 'short',
+                                day: 'numeric',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </td>
+                            <td className="px-3 py-2 font-semibold text-[#EEF2F6]">
+                              {entry.name}
+                            </td>
+                            <td className="px-3 py-2 text-[#38BDF8] tabular-nums">
+                              {entry.ip}
+                            </td>
+                            <td className="px-3 py-2">{entry.bridgeName}</td>
+                            <td className="px-3 py-2 tabular-nums text-[#94A3B8]">{durText}</td>
+                            <td className={`px-3 py-2 uppercase text-[10px] ${statusColor}`}>
+                              {entry.status}
+                            </td>
+                            <td className="px-3 py-2 text-right whitespace-nowrap space-x-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleBlockPublicListener(
+                                    'ip',
+                                    entry.ip,
+                                    `Blocked from 5-day log (${entry.name})`
+                                  )
+                                }
+                                title={`Block IP ${entry.ip}`}
+                                className="rounded border border-[#222B38] bg-[#11161D] px-2 py-0.5 text-[10px] text-[#FCA5A5] hover:border-[#EF4444] cursor-pointer"
+                              >
+                                Block IP
+                              </button>
+                              {entry.name && entry.name !== 'Anonymous' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleBlockPublicListener(
+                                      'callsign',
+                                      entry.name,
+                                      `Blocked from 5-day log (${entry.ip})`
+                                    )
+                                  }
+                                  title={`Block Callsign/Name ${entry.name}`}
+                                  className="rounded border border-[#222B38] bg-[#11161D] px-2 py-0.5 text-[10px] text-[#CBD5E1] hover:border-[#F59E0B] hover:text-[#FCD34D] cursor-pointer"
+                                >
+                                  Block Name
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
               )}
             </div>

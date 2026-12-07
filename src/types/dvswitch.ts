@@ -1675,6 +1675,8 @@ export interface LandingPageConfig {
   publicAudioMonitorTimeoutMin: number;
   /** Maximum concurrent public audio listeners across all bridges (default 5) */
   publicAudioMonitorMaxListeners: number;
+  /** Require visitors to enter a Callsign or Name before starting public RX audio (default true) */
+  publicAudioMonitorRequireName: boolean;
   refreshIntervalSec: number;
   siteTitle: string;
   callsign: string;
@@ -1763,13 +1765,60 @@ export interface PublicDashboardReflector {
   }>;
 }
 
+export interface PublicAudioPublicListener {
+  id: string;
+  name: string;
+  bridgeName: string;
+  startedAt: string;
+}
+
 export interface PublicDashboardAudioMonitorInfo {
   enabled: boolean;
   timeoutSec: number;
   maxListeners: number;
   activeListeners: number;
+  requireListenerName: boolean;
   allowedBridgeIds: string[];
   allowedBridges?: Array<{ id: string; name: string; mode: string }>;
+  listeners?: PublicAudioPublicListener[];
+}
+
+export interface PublicAudioAdminActiveListener {
+  id: string;
+  name: string;
+  ip: string;
+  bridgeId: string;
+  bridgeName: string;
+  startedAt: string;
+  expiresAt: string;
+}
+
+export interface PublicAudioLogEntry {
+  id: string;
+  name: string;
+  ip: string;
+  bridgeId: string;
+  bridgeName: string;
+  connectedAt: string;
+  disconnectedAt: string | null;
+  durationSec: number;
+  status: 'active' | 'disconnected' | 'timeout' | 'kicked' | 'blocked' | 'disabled';
+}
+
+export interface PublicAudioBlockEntry {
+  id: string;
+  type: 'ip' | 'callsign';
+  value: string;
+  reason: string;
+  blockedAt: string;
+  blockedBy: string;
+}
+
+export interface PublicAudioAdminResponse {
+  retentionDays: number;
+  activeListeners: PublicAudioAdminActiveListener[];
+  logs: PublicAudioLogEntry[];
+  blocked: PublicAudioBlockEntry[];
 }
 
 export interface PublicDashboardResponse {
