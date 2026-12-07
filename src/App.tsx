@@ -82,6 +82,7 @@ import { RemoteControlView, type RemoteControlSubTab } from './components/Remote
 import { FileManagerView } from './components/FileManagerView';
 import { PrivateHostsView } from './components/PrivateHostsView';
 import { SystemHealthBar } from './components/SystemHealthBar';
+import { UsrpClientView } from './components/UsrpClientView';
 import {
   DEFAULT_QX18B_CONFIG,
   getBridgeDisplayName,
@@ -96,6 +97,7 @@ import {
 } from './lib/auth';
 
 type PrimaryTab =
+  | 'usrp-client'
   | 'monitor'
   | 'analog-reflector'
   | 'analog-bridge'
@@ -129,6 +131,12 @@ const PRIMARY_NAV_ITEMS: {
   breadcrumb: string;
   icon: typeof Activity;
 }[] = [
+  {
+    id: 'usrp-client',
+    label: 'USRP Client (pyUC)',
+    breadcrumb: 'DVSwitch USRP Client (Web pyUC)',
+    icon: Mic,
+  },
   {
     id: 'monitor',
     label: 'Audio Monitor',
@@ -302,7 +310,7 @@ export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('monitor');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('usrp-client');
   const [monitorViewMode, setMonitorViewMode] = useState<'all' | 'single'>('all');
   const [aslConfigSubTab, setAslConfigSubTab] = useState<AslConfigSubTab>('nodes');
   const [advancedSubTab, setAdvancedSubTab] = useState<AdvancedSubTab>('station-id');
@@ -1437,7 +1445,12 @@ export default function App() {
   );
 
   const isPrimaryTabVisibleByModule = (tabId: PrimaryTab): boolean => {
-    if (tabId === 'monitor' || tabId === 'analog-reflector' || tabId === 'analog-bridge') {
+    if (
+      tabId === 'usrp-client' ||
+      tabId === 'monitor' ||
+      tabId === 'analog-reflector' ||
+      tabId === 'analog-bridge'
+    ) {
       return activeModules.dvswitchAnalogBridges;
     }
     if (tabId === 'reflectors') {
@@ -2966,6 +2979,40 @@ export default function App() {
               </div>
             ) : (
               <>
+                {activeTab === 'usrp-client' && (
+                  <UsrpClientView
+                    station={snapshot.station}
+                    bridges={snapshot.bridges}
+                    streams={streams}
+                    heard={snapshot.heard}
+                    isLiveHost={snapshot.host.mode === 'live-debian'}
+                    tls={snapshot.host.tls}
+                    selectedBridgeId={selectedBridgeId}
+                    onSelectBridge={setSelectedBridgeId}
+                    onUpdateBridge={handleUpdateBridge}
+                    onBridgeTuned={(updated) => {
+                      setSnapshot((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              bridges: prev.bridges.map((b) =>
+                                b.id === updated.id ? updated : b
+                              ),
+                            }
+                          : prev
+                      );
+                    }}
+                    onNotice={showNotice}
+                    onOpenHttpsSettings={() => {
+                      setActiveTab('advanced');
+                      setAdvancedSubTab('installer');
+                    }}
+                    onOpenBridgeConfig={() => {
+                      setActiveTab('analog-bridge');
+                    }}
+                  />
+                )}
+
                 {activeTab === 'monitor' && (
                   <AudioMonitorView
                     bridges={snapshot.bridges}
