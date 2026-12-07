@@ -588,6 +588,7 @@ export default function App() {
     allowedNodes: string[];
     allowAllNodes: boolean;
     stationConfigured: boolean;
+    demoMode?: boolean;
   }) => {
     setAuthStatus((prev) => ({
       authenticated: true,
@@ -599,6 +600,7 @@ export default function App() {
       allowAllNodes: result.allowAllNodes,
       stationConfigured: result.stationConfigured,
       clubName: prev?.clubName ?? '',
+      demoMode: result.demoMode ?? prev?.demoMode ?? false,
     }));
     if (result.role === 'announcement_manager') {
       setActiveTab('announcements');
@@ -1664,6 +1666,7 @@ export default function App() {
       <LoginView
         needsSetup={authStatus.needsSetup}
         envManaged={authStatus.envManaged}
+        demoMode={Boolean(authStatus.demoMode)}
         consoleTitle={consoleTitle}
         landingTitle={publicLanding?.landing.siteTitle}
         onBackToLanding={publicLanding?.enabled ? () => setShowLoginView(false) : undefined}
@@ -2843,7 +2846,12 @@ export default function App() {
                   <span>Public Dashboard</span>
                 </button>
               )}
-              {isAdmin && (
+              {isAdmin && (authStatus.demoMode || snapshot?.host.demoMode) ? (
+                <div className="inline-flex items-center gap-2 rounded-md border border-[#F59E0B]/40 bg-[#1F170A] px-3 py-1.5 text-xs font-medium text-[#FCD34D] whitespace-nowrap shrink-0">
+                  <Shield className="h-3.5 w-3.5 text-[#F59E0B]" />
+                  <span>Read-Only Demo</span>
+                </div>
+              ) : isAdmin ? (
                 <button
                   type="button"
                   disabled={deployingConfigs || !snapshot}
@@ -2853,7 +2861,7 @@ export default function App() {
                   <RefreshCw className={`h-3.5 w-3.5 ${deployingConfigs ? 'animate-spin' : ''}`} />
                   <span>{deployingConfigs ? 'Saving...' : 'Save & Reload Configs'}</span>
                 </button>
-              )}
+              ) : null}
               {isAnnouncementManager && (
                 <button
                   type="button"
@@ -2866,6 +2874,18 @@ export default function App() {
               )}
             </div>
           </header>
+          {(authStatus.demoMode || snapshot?.host.demoMode) && (
+            <div className="flex items-center justify-between gap-3 border-b border-[#F59E0B]/30 bg-[#1F170A] px-6 py-2 text-xs text-[#FCD34D]">
+              <div className="flex items-center gap-2 min-w-0">
+                <Shield className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]" />
+                <span className="truncate">
+                  <strong>Live Demo Mode (Read-Only Sandbox):</strong> AllStarLink node connections,
+                  Digital Talkgroup/Reflector tuning, live TX/PTT, File Manager, Backups, and server
+                  changes are disabled.
+                </span>
+              </div>
+            </div>
+          )}
           <SystemHealthBar />
         </div>
 

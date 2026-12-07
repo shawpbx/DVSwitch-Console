@@ -49,6 +49,7 @@ export interface AuthStatusResponse {
   allowAllNodes: boolean;
   stationConfigured: boolean;
   clubName?: string;
+  demoMode?: boolean;
 }
 
 export interface CallsignRadioIdEntry {
@@ -310,6 +311,7 @@ export interface HostEnvironment {
   ysfReflectorInstalled?: boolean;
   nxdnReflectorInstalled?: boolean;
   configWritable: boolean;
+  demoMode?: boolean;
   tls?: TlsStatusInfo;
 }
 
@@ -1708,6 +1710,7 @@ export interface PublicLandingResponse {
   enabled: boolean;
   landing: LandingPageConfig;
   needsSetup: boolean;
+  demoMode?: boolean;
   liveSummary: PublicLandingLiveSummary | null;
 }
 

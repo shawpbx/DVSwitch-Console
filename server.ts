@@ -304,6 +304,8 @@ const PORT = Number(process.env.PORT ?? DEFAULT_PORT);
 const DEFAULT_HTTPS_PORT = 8443;
 const DEFAULT_TLS_CERT_PATH = '/etc/dvswitch-webgui/ssl/cert.pem';
 const DEFAULT_TLS_KEY_PATH = '/etc/dvswitch-webgui/ssl/key.pem';
+const IS_DEMO_MODE =
+  process.env.DEMO_MODE === 'true' || process.env.DVSWITCH_DEMO_MODE === 'true';
 
 const tlsRuntime: {
   active: boolean;
@@ -983,6 +985,25 @@ function detectLocalHostIp(): string {
 }
 
 function detectHostEnvironment(): HostEnvironment {
+  if (IS_DEMO_MODE) {
+    return {
+      mode: 'workbench',
+      hostname: 'demo-hub.local',
+      localIp: '127.0.0.1',
+      osRelease: 'Debian GNU/Linux 13 (trixie) — Live Demo Sandbox',
+      architecture: 'amd64',
+      dvswitchInstalled: true,
+      qx18bInstalled: false,
+      analogReflectorInstalled: true,
+      dvReflectorsInstalled: true,
+      p25ReflectorInstalled: true,
+      ysfReflectorInstalled: true,
+      nxdnReflectorInstalled: true,
+      configWritable: false,
+      demoMode: true,
+    };
+  }
+
   let osRelease = `${os.type()} ${os.release()}`;
   try {
     if (fs.existsSync('/etc/os-release')) {
@@ -1090,17 +1111,41 @@ interface ActiveSession {
   allowedNodes: string[];
   allowAllNodes: boolean;
   passwordHashFingerprint: string;
-  authSource: 'env' | 'store';
+  authSource: 'env' | 'store' | 'demo';
   createdAt: number;
   expiresAt: number;
 }
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const DEMO_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+const MAX_DEMO_SESSIONS = 200;
 const LOGIN_WINDOW_MS = 5 * 60 * 1000;
 const MAX_LOGIN_FAILURES = 15;
+const MAX_DEMO_LOGINS_PER_WINDOW = 25;
 
 const activeSessions = new Map<string, ActiveSession>();
 const loginFailures = new Map<string, { count: number; resetAt: number }>();
+const demoLoginAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function checkAndRecordDemoLoginRateLimit(clientKey: string): boolean {
+  const now = Date.now();
+  // Prune expired buckets to keep map bounded
+  if (demoLoginAttempts.size > 500) {
+    for (const [k, v] of demoLoginAttempts.entries()) {
+      if (v.resetAt <= now) demoLoginAttempts.delete(k);
+    }
+  }
+  const existing = demoLoginAttempts.get(clientKey);
+  if (!existing || existing.resetAt <= now) {
+    demoLoginAttempts.set(clientKey, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+    return false;
+  }
+  if (existing.count >= MAX_DEMO_LOGINS_PER_WINDOW) {
+    return true;
+  }
+  existing.count += 1;
+  return false;
+}
 
 function hashFingerprint(raw: string): string {
   return crypto.createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 24);
@@ -1121,7 +1166,7 @@ function revokeSessionsForUser(username: string): void {
 function createSession(
   username: string,
   role: ConsoleUserRole = 'admin',
-  authSource: 'env' | 'store' = 'store',
+  authSource: 'env' | 'store' | 'demo' = 'store',
   options?: { allowedNodes?: string[]; allowAllNodes?: boolean; passwordHash?: string }
 ): string {
   const now = Date.now();
@@ -1129,6 +1174,12 @@ function createSession(
   for (const [key, sess] of activeSessions.entries()) {
     if (sess.expiresAt <= now) {
       activeSessions.delete(key);
+    }
+  }
+  if (authSource === 'demo' && activeSessions.size >= MAX_DEMO_SESSIONS) {
+    const oldestKey = activeSessions.keys().next().value;
+    if (oldestKey) {
+      activeSessions.delete(oldestKey);
     }
   }
   const token = crypto.randomBytes(32).toString('hex');
@@ -1140,7 +1191,7 @@ function createSession(
     passwordHashFingerprint: options?.passwordHash ? hashFingerprint(options.passwordHash) : '',
     authSource,
     createdAt: now,
-    expiresAt: now + SESSION_TTL_MS,
+    expiresAt: now + (authSource === 'demo' ? DEMO_SESSION_TTL_MS : SESSION_TTL_MS),
   });
   return token;
 }
@@ -1540,8 +1591,353 @@ function createInitialState(): {
   };
 }
 
+function createDemoState(
+  defaults: ReturnType<typeof createInitialState>
+): ReturnType<typeof createInitialState> {
+  const now = Date.now();
+  const fmt = (msAgo: number) => new Date(now - msAgo).toISOString();
+
+  const demoBridges: BridgeConfig[] = [
+    {
+      id: 'demo-dmr-1',
+      instanceSlug: 'dmr-brandmeister',
+      name: 'DMR BrandMeister Bridge',
+      enabled: true,
+      mode: 'DMR',
+      endpointType: 'AllStar USRP',
+      aslTargetMode: 'local',
+      masterAddress: '3104.repeater.net',
+      masterPort: 62031,
+      masterPassword: 'demo-redacted',
+      talkgroup: '3100',
+      talkgroupLabel: 'USA Nationwide (TG 3100)',
+      rxFrequency: 444550000,
+      txFrequency: 444550000,
+      timeslot: 2,
+      colorCode: 1,
+      tlvRxPort: 31100,
+      tlvTxPort: 31103,
+      usrpRxPort: 32001,
+      usrpTxPort: 34001,
+      usrpHost: '127.0.0.1',
+      aslNodeNumber: '1991',
+      linkToLink: true,
+      vocoderEngine: 'md380-emu',
+      vocoderPort: 2470,
+      vocoderDevice: '/dev/ttyUSB0',
+      ambeMode: 'DMR',
+      txAudioGain: 0,
+      rxAudioGain: 0,
+      agcEnabled: true,
+      jitterBufferMs: 40,
+      minTxTimeMs: 250,
+    },
+    {
+      id: 'demo-ysf-1',
+      instanceSlug: 'ysf-americalink',
+      name: 'YSF AmericaLink Bridge',
+      enabled: true,
+      mode: 'YSF',
+      endpointType: 'AllStar USRP',
+      aslTargetMode: 'local',
+      masterAddress: '127.0.0.1',
+      masterPort: 42000,
+      masterPassword: '',
+      talkgroup: '21080',
+      talkgroupLabel: 'US-AmericaLink (21080)',
+      rxFrequency: 444650000,
+      txFrequency: 444650000,
+      timeslot: 2,
+      colorCode: 1,
+      tlvRxPort: 31200,
+      tlvTxPort: 31203,
+      usrpRxPort: 32002,
+      usrpTxPort: 34002,
+      usrpHost: '127.0.0.1',
+      aslNodeNumber: '1992',
+      linkToLink: true,
+      vocoderEngine: 'md380-emu',
+      vocoderPort: 2471,
+      vocoderDevice: '/dev/ttyUSB0',
+      ambeMode: 'YSFN',
+      txAudioGain: 0,
+      rxAudioGain: 0,
+      agcEnabled: true,
+      jitterBufferMs: 40,
+      minTxTimeMs: 250,
+    },
+    {
+      id: 'demo-p25-1',
+      instanceSlug: 'p25-worldwide',
+      name: 'P25 Reflector Bridge',
+      enabled: true,
+      mode: 'P25',
+      endpointType: 'AllStar USRP',
+      aslTargetMode: 'local',
+      masterAddress: '127.0.0.1',
+      masterPort: 42020,
+      masterPassword: '',
+      talkgroup: '10200',
+      talkgroupLabel: 'P25 Worldwide (TG 10200)',
+      rxFrequency: 444750000,
+      txFrequency: 444750000,
+      timeslot: 2,
+      colorCode: 1,
+      tlvRxPort: 31300,
+      tlvTxPort: 31303,
+      usrpRxPort: 32003,
+      usrpTxPort: 34003,
+      usrpHost: '127.0.0.1',
+      aslNodeNumber: '1993',
+      linkToLink: true,
+      vocoderEngine: 'md380-emu',
+      vocoderPort: 2472,
+      vocoderDevice: '/dev/ttyUSB0',
+      ambeMode: 'P25',
+      txAudioGain: 0,
+      rxAudioGain: 0,
+      agcEnabled: true,
+      jitterBufferMs: 40,
+      minTxTimeMs: 250,
+    },
+  ];
+
+  const demoAslNodes: AllStarNodeConfig[] = [
+    {
+      id: 'demo-asl-hub',
+      label: 'N0DEMO Public Hub Node',
+      nodeNumber: '59999',
+      nodePassword: '',
+      registrationServer: 'register.allstarlink.org',
+      enableHttpRegistration: true,
+      rxChannel: 'dahdi-pseudo',
+      duplex: 0,
+      linkToLink: false,
+      idRecording: '|iN0DEMO',
+      idTimeSec: 540,
+      politeIdMs: 30000,
+      hangTimeMs: 100,
+      txTimeoutSec: 180,
+      statpostEnabled: false,
+      statpostUrl: 'http://stats.allstarlink.org/uhandler',
+    },
+    {
+      id: 'demo-asl-1991',
+      label: 'DMR USRP Private Bridge',
+      nodeNumber: '1991',
+      nodePassword: '',
+      registrationServer: 'register.allstarlink.org',
+      enableHttpRegistration: false,
+      rxChannel: 'usrp',
+      usrpTxPort: 34001,
+      usrpRxPort: 32001,
+      duplex: 0,
+      linkToLink: true,
+      idRecording: '',
+      disableId: true,
+      idTimeSec: 540,
+      politeIdMs: 30000,
+      hangTimeMs: 100,
+      txTimeoutSec: 180,
+      statpostEnabled: false,
+      statpostUrl: 'http://stats.allstarlink.org/uhandler',
+      managedByBridgeId: 'demo-dmr-1',
+    },
+    {
+      id: 'demo-asl-1992',
+      label: 'YSF USRP Private Bridge',
+      nodeNumber: '1992',
+      nodePassword: '',
+      registrationServer: 'register.allstarlink.org',
+      enableHttpRegistration: false,
+      rxChannel: 'usrp',
+      usrpTxPort: 34002,
+      usrpRxPort: 32002,
+      duplex: 0,
+      linkToLink: true,
+      idRecording: '',
+      disableId: true,
+      idTimeSec: 540,
+      politeIdMs: 30000,
+      hangTimeMs: 100,
+      txTimeoutSec: 180,
+      statpostEnabled: false,
+      statpostUrl: 'http://stats.allstarlink.org/uhandler',
+      managedByBridgeId: 'demo-ysf-1',
+    },
+    {
+      id: 'demo-asl-1993',
+      label: 'P25 USRP Private Bridge',
+      nodeNumber: '1993',
+      nodePassword: '',
+      registrationServer: 'register.allstarlink.org',
+      enableHttpRegistration: false,
+      rxChannel: 'usrp',
+      usrpTxPort: 34003,
+      usrpRxPort: 32003,
+      duplex: 0,
+      linkToLink: true,
+      idRecording: '',
+      disableId: true,
+      idTimeSec: 540,
+      politeIdMs: 30000,
+      hangTimeMs: 100,
+      txTimeoutSec: 180,
+      statpostEnabled: false,
+      statpostUrl: 'http://stats.allstarlink.org/uhandler',
+      managedByBridgeId: 'demo-p25-1',
+    },
+  ];
+
+  const demoReflectors: ReflectorInstance[] = [
+    {
+      id: 'demo-ref-ysf-1',
+      slug: 'ysf-demo-hub',
+      type: 'YSF',
+      label: 'US-N0DEMO YSF Reflector',
+      enableAtBoot: true,
+      daemon: true,
+      port: 42000,
+      ysfName: 'US-N0DEMO',
+      ysfDescription: 'DVSwitch Demo Hub',
+      blockListFile: '/etc/YSFReflector/deny.db',
+      blockListTime: 5,
+      displayLevel: 0,
+      fileLevel: 1,
+      filePath: '/var/log/YSFReflector',
+      fileRoot: 'YSFReflector',
+      debug: false,
+    },
+    {
+      id: 'demo-ref-p25-1',
+      slug: 'p25-demo-hub',
+      type: 'P25',
+      label: 'P25 Demo Reflector 10999',
+      enableAtBoot: true,
+      daemon: true,
+      port: 41000,
+      localHostNumber: '10999',
+      idLookupName: '/var/lib/mmdvm/DMRIds.dat',
+      idLookupTime: 24,
+      displayLevel: 0,
+      fileLevel: 1,
+      filePath: '/var/log/mmdvm',
+      fileRoot: 'P25Reflector',
+      debug: false,
+    },
+  ];
+
+  return {
+    ...defaults,
+    station: {
+      ...defaults.station,
+      clubName: 'DVSwitch Live Demo Hub',
+      callsign: 'N0DEMO',
+      dmrId: '3100001',
+      nxdnId: '10001',
+      repeaterSuffix: '11',
+      ysfSuffix: 'RPT',
+      location: 'Sandbox Lab, US',
+      gridSquare: 'FN31pr',
+      configured: true,
+    },
+    bridges: demoBridges,
+    allstar: {
+      ...defaults.allstar,
+      nodeNumber: '59999',
+      nodePassword: '',
+      nodes: demoAslNodes,
+    },
+    reflectors: demoReflectors,
+    analogReflector: {
+      ...defaults.analogReflector,
+      nodeName: 'N0DEMO',
+      dmrID: '3100001',
+      enableAtBoot: false,
+    },
+    landingPage: {
+      ...defaults.landingPage,
+      enabled: true,
+      dashboardEnabled: true,
+      showLiveStatus: true,
+      publicAudioMonitorEnabled: false,
+      mode: 'club',
+      siteTitle: 'DVSwitch Live Demo Hub',
+      tagline: 'Interactive Read-Only Sandbox — Explore AllStarLink 3, Digital Bridges & Reflectors',
+      callsign: 'N0DEMO',
+      location: 'Sandbox Lab, US',
+      gridSquare: 'FN31pr',
+      aboutHeading: 'About This Live Demo',
+      aboutText:
+        'This read-only sandbox demonstrates the DVSwitch & AllStarLink 3 WebGUI. Visitors can explore the Public Dashboard and sign into the Live Demo Console with one click. Connecting to live AllStarLink nodes, digital talkgroups/reflectors, RF transmission (PTT), and server changes are disabled.',
+    },
+    services: defaults.services.map((svc) => ({
+      ...svc,
+      status: svc.unit === 'analog_reflector.service' ? 'stopped' : 'running',
+      uptimeSec: svc.unit === 'analog_reflector.service' ? 0 : 14820,
+    })),
+    heard: [
+      {
+        id: 'demo-heard-1',
+        timestamp: fmt(95_000),
+        bridgeId: 'demo-dmr-1',
+        bridgeName: 'DMR BrandMeister Bridge',
+        mode: 'DMR',
+        callsign: 'W1AW',
+        dmrId: '3109001',
+        operator: 'ARRL Demo Station',
+        talkgroup: 'TG 3100',
+        durationSec: 14,
+        berPct: 0.2,
+        lossPct: 0,
+      },
+      {
+        id: 'demo-heard-2',
+        timestamp: fmt(240_000),
+        bridgeId: 'demo-ysf-1',
+        bridgeName: 'YSF AmericaLink Bridge',
+        mode: 'YSF',
+        callsign: 'K0DEMO',
+        dmrId: '3109002',
+        operator: 'Demo Operator',
+        talkgroup: 'US-AmericaLink',
+        durationSec: 22,
+        berPct: 0.1,
+        lossPct: 0,
+      },
+      {
+        id: 'demo-heard-3',
+        timestamp: fmt(410_000),
+        bridgeId: 'demo-p25-1',
+        bridgeName: 'P25 Reflector Bridge',
+        mode: 'P25',
+        callsign: 'N9TEST',
+        dmrId: '3109003',
+        operator: 'Sandbox Station',
+        talkgroup: 'TG 10200',
+        durationSec: 9,
+        berPct: 0.0,
+        lossPct: 0,
+      },
+    ],
+    logs: [
+      {
+        id: 'demo-log-1',
+        timestamp: fmt(2_000),
+        unit: 'dvswitch-webgui.service',
+        level: 'INFO',
+        message:
+          'Live Demo Mode (Read-Only Sandbox) active — AllStarLink linking, Digital Talkgroup/Reflector tuning, TX/PTT, and host writes are disabled.',
+      },
+    ],
+  };
+}
+
 function loadState() {
   const defaults = createInitialState();
+  if (IS_DEMO_MODE) {
+    return createDemoState(defaults);
+  }
   try {
     if (fs.existsSync(STATE_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
@@ -2244,6 +2640,7 @@ function refreshLiveMmdvmLastHeard(): void {
 let backupEngineHandle: BackupEngineHandle | null = null;
 
 function persistState(changeReason?: string) {
+  if (IS_DEMO_MODE) return;
   try {
     fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf8');
     backupEngineHandle?.scheduleAutoBackup(changeReason || 'Console / DVSwitch / AllStarLink settings updated');
@@ -7157,9 +7554,9 @@ async function startServer() {
   // --------------------------------------------------------------------------
   app.get('/api/auth/status', (req, res) => {
     const envPassword = (process.env.DVSWITCH_ADMIN_PASSWORD ?? '').trim();
-    const envManaged = envPassword.length > 0;
-    const storedUsers = loadUsersFile(USERS_FILE);
-    const needsSetup = !envManaged && storedUsers.length === 0;
+    const envManaged = !IS_DEMO_MODE && envPassword.length > 0;
+    const storedUsers = IS_DEMO_MODE ? [] : loadUsersFile(USERS_FILE);
+    const needsSetup = IS_DEMO_MODE ? false : !envManaged && storedUsers.length === 0;
     const session = getSessionFromRequest(req);
     const payload: AuthStatusResponse = {
       authenticated: Boolean(session),
@@ -7171,6 +7568,7 @@ async function startServer() {
       allowAllNodes: session?.allowAllNodes ?? false,
       stationConfigured: session ? isStationConfigured(state.station) : false,
       clubName: state.station.clubName ?? '',
+      demoMode: IS_DEMO_MODE,
     };
     res.json(payload);
   });
@@ -7178,8 +7576,8 @@ async function startServer() {
   // Public Personal / Ham Radio Club Landing Page (unauthenticated — strictly public fields only)
   app.get('/api/public/landing', (_req, res) => {
     const envPassword = (process.env.DVSWITCH_ADMIN_PASSWORD ?? '').trim();
-    const storedUsers = loadUsersFile(USERS_FILE);
-    const needsSetup = envPassword.length === 0 && storedUsers.length === 0;
+    const storedUsers = IS_DEMO_MODE ? [] : loadUsersFile(USERS_FILE);
+    const needsSetup = IS_DEMO_MODE ? false : envPassword.length === 0 && storedUsers.length === 0;
     const payload = buildPublicLandingPayload({
       modules: state.modules,
       landingPage: state.landingPage,
@@ -7188,6 +7586,7 @@ async function startServer() {
       bridges: state.bridges,
       reflectors: state.reflectors,
       needsSetup,
+      demoMode: IS_DEMO_MODE,
     });
     res.json(payload);
   });
@@ -7250,6 +7649,9 @@ async function startServer() {
   };
 
   const loadPublicAudioAdminStore = (): PublicAudioAdminStore => {
+    if (IS_DEMO_MODE) {
+      return { logs: [], blocked: [] };
+    }
     try {
       if (fs.existsSync(PUBLIC_AUDIO_ADMIN_FILE)) {
         const raw = JSON.parse(fs.readFileSync(PUBLIC_AUDIO_ADMIN_FILE, 'utf8')) as Partial<PublicAudioAdminStore>;
@@ -7286,6 +7688,7 @@ async function startServer() {
   const publicAudioAdminStore: PublicAudioAdminStore = loadPublicAudioAdminStore();
 
   const persistPublicAudioAdminStore = () => {
+    if (IS_DEMO_MODE) return;
     try {
       publicAudioAdminStore.logs = prunePublicAudioLogs(publicAudioAdminStore.logs);
       fs.writeFileSync(
@@ -7590,6 +7993,12 @@ async function startServer() {
 
   // Public Dashboard RX-Only Audio Stream (unauthenticated, opt-in allowlisted bridges, shared tap, hard timeout & listener cap)
   app.get('/api/public/audio-stream/:bridgeId', (req, res) => {
+    if (IS_DEMO_MODE) {
+      res.status(403).json({
+        error: 'Live RX audio streams are disabled in Live Demo Mode.',
+      });
+      return;
+    }
     const bridgeId = String(req.params.bridgeId ?? '').trim();
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(bridgeId)) {
       res.status(400).json({ error: 'Invalid bridge identifier.' });
@@ -7884,6 +8293,12 @@ async function startServer() {
   });
 
   app.post('/api/auth/setup', (req, res) => {
+    if (IS_DEMO_MODE) {
+      res.status(403).json({
+        error: 'Account creation is disabled in Live Demo Mode. Use the Live Demo sign-in button instead.',
+      });
+      return;
+    }
     const envPassword = (process.env.DVSWITCH_ADMIN_PASSWORD ?? '').trim();
     const storedUsers = loadUsersFile(USERS_FILE);
     if (envPassword.length > 0 || storedUsers.length > 0) {
@@ -7937,6 +8352,12 @@ async function startServer() {
   });
 
   app.post('/api/auth/login', (req, res) => {
+    if (IS_DEMO_MODE) {
+      res.status(403).json({
+        error: 'Operator credential login is disabled in Live Demo Mode. Use the Enter Live Demo button instead.',
+      });
+      return;
+    }
     const clientKey = req.ip || req.socket.remoteAddress || 'unknown';
     if (isLoginRateLimited(clientKey)) {
       res.status(429).json({
@@ -8013,6 +8434,31 @@ async function startServer() {
     });
   });
 
+  // One-click Demo Login (strictly gated on server-side DEMO_MODE=true)
+  app.post('/api/auth/demo', (req, res) => {
+    if (!IS_DEMO_MODE) {
+      res.status(404).json({ error: 'Live Demo Mode is not enabled on this server.' });
+      return;
+    }
+    const clientKey = extractNormalizedClientIp(req);
+    if (checkAndRecordDemoLoginRateLimit(clientKey)) {
+      res.status(429).json({
+        error: 'Too many demo sessions requested from this address. Wait a few minutes and try again.',
+      });
+      return;
+    }
+    const token = createSession('demo', 'admin', 'demo', { allowAllNodes: true });
+    res.json({
+      token,
+      username: 'demo',
+      role: 'admin',
+      allowedNodes: [],
+      allowAllNodes: true,
+      stationConfigured: true,
+      demoMode: true,
+    });
+  });
+
   app.post('/api/auth/logout', (req, res) => {
     const token = extractBearerToken(req);
     if (token) {
@@ -8030,6 +8476,12 @@ async function startServer() {
       req.path === '/announcements/sync/manifest' ||
       req.path.startsWith('/announcements/sync/audio/')
     ) {
+      if (IS_DEMO_MODE) {
+        res.status(403).json({
+          error: 'Live Demo Mode: Satellite synchronization endpoints are disabled in the public sandbox.',
+        });
+        return;
+      }
       next();
       return;
     }
@@ -8049,13 +8501,92 @@ async function startServer() {
       });
       return;
     }
+
+    // Hard server-side Live Demo Mode read-only sandbox firewall
+    if (IS_DEMO_MODE) {
+      const p = req.path;
+      const m = req.method.toUpperCase();
+
+      // Block host-exposing panels even on GET
+      if (
+        p.startsWith('/file-manager') ||
+        p.startsWith('/backup') ||
+        p.startsWith('/remote-control')
+      ) {
+        res.status(403).json({
+          error: 'Live Demo Mode: File Manager, Backups, and Remote Control tunnels are disabled in the public sandbox.',
+        });
+        return;
+      }
+
+      // Block live UDP/USRP RX audio streams
+      if (
+        (p.startsWith('/bridges/') && p.endsWith('/audio-stream')) ||
+        p === '/analog-reflector/audio-stream'
+      ) {
+        res.status(403).json({
+          error: 'Live Demo Mode: Live RX audio streaming is disabled in the public sandbox.',
+        });
+        return;
+      }
+
+      // Return synthetic user list on GET /api/users without ever reading USERS_FILE
+      if (m === 'GET' && p === '/users') {
+        const demoTs = new Date().toISOString();
+        res.json({
+          users: [
+            {
+              username: 'demo',
+              role: 'admin',
+              status: 'active',
+              allowedNodes: [],
+              allowAllNodes: true,
+              createdAt: demoTs,
+              updatedAt: demoTs,
+            },
+          ],
+        });
+        return;
+      }
+
+      // Block ALL write/action mutations (AllStarLink connect/disconnect, digital TG/reflector tuning, TX/PTT, config/service writes)
+      if (m !== 'GET' && m !== 'HEAD' && m !== 'OPTIONS') {
+        let demoMessage =
+          'Live Demo Mode is a read-only sandbox: configuration, service, and server changes are disabled.';
+        if (p.includes('/allstar') || p.includes('/asl')) {
+          demoMessage =
+            'Live Demo Mode: Connecting to or controlling AllStarLink nodes is disabled in the public sandbox.';
+        } else if (
+          p.includes('/tx') ||
+          p.includes('/ptt') ||
+          p.includes('/usrp-tx') ||
+          p.includes('/audio')
+        ) {
+          demoMessage =
+            'Live Demo Mode: Live radio transmission (PTT) and audio controls are disabled in the public sandbox.';
+        } else if (
+          p.includes('/bridges') ||
+          p.includes('/reflectors') ||
+          p.includes('/analog-reflector') ||
+          p.includes('/hosts') ||
+          p.includes('/private-hosts')
+        ) {
+          demoMessage =
+            'Live Demo Mode: Connecting to digital talkgroups/reflectors and modifying bridges is disabled in the public sandbox.';
+        }
+        res.status(403).json({ error: demoMessage, demoMode: true });
+        return;
+      }
+    }
+
     next();
   });
 
   // Register User Management (/api/users/*) and Announcement Manager (/api/announcements/*) routes
+  const demoSandboxRoot = IS_DEMO_MODE ? path.join(os.tmpdir(), 'dvswitch-demo-sandbox') : __dirname;
   const announcementEngine = registerAnnouncementAndUserRoutes(app, {
-    rootDir: __dirname,
-    usersFile: USERS_FILE,
+    rootDir: demoSandboxRoot,
+    usersFile: IS_DEMO_MODE ? path.join(demoSandboxRoot, 'users.json') : USERS_FILE,
     isLiveMode: () => hostEnv.mode === 'live-debian',
     getLocalAllStarConfig: () => state.allstar,
     getLocalBridgeAslNodes: () =>
@@ -8083,49 +8614,53 @@ async function startServer() {
       applyPrimarySyncedAslSchedules(siteId, siteName, incoming),
   });
 
-  // Register Module 7: Remote Control (Reverse HTTPS Console & SSH Tunnel) routes
-  remoteControlHandle = registerRemoteControlRoutes(app, {
-    rootDir: __dirname,
-    isLiveMode: () => hostEnv.mode === 'live-debian',
-    isModuleEnabled: () => state.modules.remoteControl !== false,
-    getLocalConsoleTarget: () => {
-      const wantsHttpsOnly =
-        process.env.NODE_ENV === 'production' &&
-        isHttpsListenerRequested() &&
-        resolveEffectiveHttpsPort() === PORT &&
-        tlsRuntime.active;
-      return {
-        protocol: wantsHttpsOnly ? 'https' : 'http',
-        port: PORT,
-      };
-    },
-    getSession: (req) => {
-      const sess = getSessionFromRequest(req);
-      if (!sess) return null;
-      return { username: sess.username, role: sess.role };
-    },
-    getSessionToken: (req) => extractBearerToken(req),
-    isSessionActive: (token) => {
-      const sess = activeSessions.get(token);
-      if (!sess) return false;
-      if (sess.expiresAt <= Date.now()) {
-        activeSessions.delete(token);
-        return false;
-      }
-      return sess.role === 'admin';
-    },
-    authenticateSatelliteToken: (token) => announcementEngine.authenticateSatelliteToken(token),
-    getSyncInfo: () => announcementEngine.getRemoteControlSyncInfo(),
-    appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
-  });
+  // Register Module 7: Remote Control (Reverse HTTPS Console & SSH Tunnel) routes (disabled in Demo Mode)
+  remoteControlHandle = IS_DEMO_MODE
+    ? null
+    : registerRemoteControlRoutes(app, {
+        rootDir: __dirname,
+        isLiveMode: () => hostEnv.mode === 'live-debian',
+        isModuleEnabled: () => state.modules.remoteControl !== false,
+        getLocalConsoleTarget: () => {
+          const wantsHttpsOnly =
+            process.env.NODE_ENV === 'production' &&
+            isHttpsListenerRequested() &&
+            resolveEffectiveHttpsPort() === PORT &&
+            tlsRuntime.active;
+          return {
+            protocol: wantsHttpsOnly ? 'https' : 'http',
+            port: PORT,
+          };
+        },
+        getSession: (req) => {
+          const sess = getSessionFromRequest(req);
+          if (!sess) return null;
+          return { username: sess.username, role: sess.role };
+        },
+        getSessionToken: (req) => extractBearerToken(req),
+        isSessionActive: (token) => {
+          const sess = activeSessions.get(token);
+          if (!sess) return false;
+          if (sess.expiresAt <= Date.now()) {
+            activeSessions.delete(token);
+            return false;
+          }
+          return sess.role === 'admin';
+        },
+        authenticateSatelliteToken: (token) => announcementEngine.authenticateSatelliteToken(token),
+        getSyncInfo: () => announcementEngine.getRemoteControlSyncInfo(),
+        appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
+      });
 
-  // Register Backup & Restore (/api/backups/*) routes (Local Disk + Auto-Backup + FAT32 USB)
-  backupEngineHandle = registerBackupRoutes(app, {
-    rootDir: __dirname,
-    stateFile: STATE_FILE,
-    usersFile: USERS_FILE,
-    deployedConfigDir: DEPLOYED_CONFIG_DIR,
-    isLiveMode: () => hostEnv.mode === 'live-debian',
+  // Register Backup & Restore (/api/backups/*) routes (disabled in Demo Mode)
+  backupEngineHandle = IS_DEMO_MODE
+    ? null
+    : registerBackupRoutes(app, {
+        rootDir: __dirname,
+        stateFile: STATE_FILE,
+        usersFile: USERS_FILE,
+        deployedConfigDir: DEPLOYED_CONFIG_DIR,
+        isLiveMode: () => hostEnv.mode === 'live-debian',
     getStationCallsign: () => state.station.callsign,
     getSession: (req) => getSessionFromRequest(req),
     appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
@@ -20198,16 +20733,20 @@ async function startServer() {
     });
   }
 
-  // Start automated 12-hour public host file sync (DMR, YSF, P25, NXDN) with non-destructive private host merge
-  startPublicHostSyncScheduler((status) => {
-    const liveCount = status.results.filter((r) => r.writtenToHost).length;
-    const totalPrivate = status.results.reduce((sum, r) => sum + (r.privateCount || 0), 0);
-    appendLog(
-      'mmdvm_bridge.service',
-      'INFO',
-      `Automated 12h host sync (${status.lastTrigger ?? 'scheduled'}, ${liveCount > 0 ? 'synced to /var/lib/mmdvm/' : 'cached'}, merged ${totalPrivate} private): ${status.results.map((r) => `${r.fileName}(${r.count})`).join(', ')}`
-    );
-  });
+  // Start automated 12-hour public host file sync (disabled in Demo Mode)
+  if (!IS_DEMO_MODE) {
+    startPublicHostSyncScheduler((status) => {
+      const liveCount = status.results.filter((r) => r.writtenToHost).length;
+      const totalPrivate = status.results.reduce((sum, r) => sum + (r.privateCount || 0), 0);
+      appendLog(
+        'mmdvm_bridge.service',
+        'INFO',
+        `Automated 12h host sync (${status.lastTrigger ?? 'scheduled'}, ${liveCount > 0 ? 'synced to /var/lib/mmdvm/' : 'cached'}, merged ${totalPrivate} private): ${status.results.map((r) => `${r.fileName}(${r.count})`).join(', ')}`
+      );
+    });
+  } else {
+    console.log('DVSwitch Console running in DEMO_MODE=true (Read-Only Sandbox — all RF/network/host mutations blocked)');
+  }
 }
 
 startServer();

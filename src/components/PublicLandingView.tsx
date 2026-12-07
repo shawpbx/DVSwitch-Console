@@ -598,6 +598,11 @@ export function PublicLandingView({
             <span className="font-display text-base font-bold tracking-tight whitespace-nowrap truncate">
               {displayTitle}
             </span>
+            {data.demoMode && (
+              <span className="hidden sm:inline-flex items-center rounded border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-[#FCD34D] whitespace-nowrap">
+                Live Demo
+              </span>
+            )}
           </button>
 
           <nav
@@ -658,14 +663,26 @@ export function PublicLandingView({
               <button
                 type="button"
                 onClick={onOpenLogin}
-                className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-medium text-white hover:bg-[#0369A1] transition-colors whitespace-nowrap cursor-pointer"
+                className={`inline-flex items-center gap-2 rounded-md px-4 py-2 text-xs font-medium text-white transition-colors whitespace-nowrap cursor-pointer ${
+                  data.demoMode
+                    ? 'bg-[#D97706] hover:bg-[#B45309]'
+                    : 'bg-[#0284C7] hover:bg-[#0369A1]'
+                }`}
               >
                 <Lock className="h-3.5 w-3.5" />
-                <span>{needsSetup ? 'Initial Setup' : 'Sign In'}</span>
+                <span>
+                  {data.demoMode ? 'Live Demo Console' : needsSetup ? 'Initial Setup' : 'Sign In'}
+                </span>
               </button>
             )}
           </div>
         </div>
+
+        {data.demoMode && (
+          <div className="border-t border-[#F59E0B]/30 bg-[#1F170A] px-6 py-2 text-center text-xs text-[#FCD34D]">
+            Read-Only Live Demo Sandbox — AllStarLink node connections, digital talkgroup/reflector tuning, live audio/TX, and server changes are disabled.
+          </div>
+        )}
 
         {/* Compact Mobile View Switcher */}
         {landing.dashboardEnabled && (

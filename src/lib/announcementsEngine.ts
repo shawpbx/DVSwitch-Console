@@ -56,7 +56,7 @@ export interface AnnouncementAuthSession {
   role: ConsoleUserRole;
   allowedNodes: string[];
   allowAllNodes: boolean;
-  authSource: 'env' | 'store';
+  authSource: 'env' | 'store' | 'demo';
 }
 
 export interface PendingRemoteCommand {

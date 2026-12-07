@@ -829,8 +829,9 @@ export function buildPublicLandingPayload(params: {
   bridges: BridgeConfig[];
   reflectors: ReflectorInstance[];
   needsSetup: boolean;
+  demoMode?: boolean;
 }): PublicLandingResponse {
-  const { modules, landingPage, station, allstar, bridges, reflectors, needsSetup } = params;
+  const { modules, landingPage, station, allstar, bridges, reflectors, needsSetup, demoMode } = params;
   const enabled = Boolean(modules.landingPage && landingPage.enabled);
 
   // Merge safe station fallbacks ONLY for public identity fields (never secrets/passwords)
@@ -889,6 +890,7 @@ export function buildPublicLandingPayload(params: {
     enabled,
     landing: resolvedLanding,
     needsSetup,
+    demoMode: Boolean(demoMode),
     liveSummary,
   };
 }
