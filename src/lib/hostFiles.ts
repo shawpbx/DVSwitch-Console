@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export type HostDirectoryMode = 'DMR' | 'YSF' | 'P25' | 'NXDN';
+export type PrivateHostMode = 'YSF' | 'P25' | 'NXDN';
 
 export interface HostDirectoryEntry {
   id: string;
@@ -11,7 +12,51 @@ export interface HostDirectoryEntry {
   address: string;
   port: number;
   password?: string;
+  count?: string;
+  isPrivate?: boolean;
   mode: HostDirectoryMode;
+}
+
+export interface PrivateYsfHostEntry {
+  id: string; // 5-digit Reflector ID (e.g. "95100")
+  name: string;
+  description: string;
+  address: string;
+  port: number;
+  count: string; // Active count / status (e.g. "001")
+}
+
+export interface PrivateSimpleHostEntry {
+  id: string; // Talkgroup / Reflector ID (e.g. "10100")
+  address: string;
+  port: number;
+  label?: string;
+}
+
+export interface PrivateHostsStore {
+  ysf: PrivateYsfHostEntry[];
+  p25: PrivateSimpleHostEntry[];
+  nxdn: PrivateSimpleHostEntry[];
+}
+
+export interface HostSyncItemSummary {
+  mode: HostDirectoryMode;
+  fileName: string;
+  source: string;
+  updatedAt: string;
+  count: number;
+  privateCount: number;
+  livePath: string;
+  writtenToHost: boolean;
+  writtenPaths: string[];
+}
+
+export interface HostSyncStatus {
+  intervalHours: number;
+  lastSyncAt: string | null;
+  nextSyncAt: string | null;
+  lastTrigger: 'scheduled' | 'manual' | 'startup' | null;
+  results: HostSyncItemSummary[];
 }
 
 export interface HostDirectoryResult {
@@ -20,19 +65,38 @@ export interface HostDirectoryResult {
   source: string;
   updatedAt: string;
   count: number;
+  privateCount: number;
   entries: HostDirectoryEntry[];
   rawText: string;
   livePath: string;
   writtenToHost: boolean;
+  writtenPaths: string[];
 }
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const CACHE_DIR = path.resolve(__dirname, '../../host-cache');
+const PRIVATE_DATA_DIR = path.resolve(__dirname, '../../data');
+const SYNC_META_FILE = path.join(CACHE_DIR, 'host-sync-meta.json');
+
+export const PUBLIC_HOST_SYNC_INTERVAL_HOURS = 12;
+export const PUBLIC_HOST_SYNC_INTERVAL_MS = PUBLIC_HOST_SYNC_INTERVAL_HOURS * 60 * 60 * 1000;
+
+const PRIVATE_JSON_FILES: Record<PrivateHostMode, string> = {
+  YSF: path.join(PRIVATE_DATA_DIR, 'private-ysfhosts.json'),
+  P25: path.join(PRIVATE_DATA_DIR, 'private-p25hosts.json'),
+  NXDN: path.join(PRIVATE_DATA_DIR, 'private-nxdnhosts.json'),
+};
 
 const HOST_SOURCES: Record<
   HostDirectoryMode,
-  { fileName: string; urls: string[]; livePath: string; privatePaths?: string[] }
+  {
+    fileName: string;
+    urls: string[];
+    livePath: string;
+    gatewayMirrorPaths: string[];
+    privatePaths?: string[];
+  }
 > = {
   DMR: {
     fileName: 'DMR_Hosts.txt',
@@ -41,6 +105,7 @@ const HOST_SOURCES: Record<
       'https://raw.githubusercontent.com/DVSwitch/MMDVM_Bridge/master/DMR_Hosts.txt',
     ],
     livePath: '/var/lib/mmdvm/DMR_Hosts.txt',
+    gatewayMirrorPaths: ['/var/lib/dvswitch/DMR_Hosts.txt'],
   },
   YSF: {
     fileName: 'YSFHosts.txt',
@@ -50,9 +115,13 @@ const HOST_SOURCES: Record<
       'https://raw.githubusercontent.com/g4klx/YSFClients/master/YSFGateway/YSFHosts.txt',
     ],
     livePath: '/var/lib/mmdvm/YSFHosts.txt',
+    gatewayMirrorPaths: [
+      '/opt/YSFGateway/YSFHosts.txt',
+      '/var/lib/dvswitch/YSFHosts.txt',
+    ],
     privatePaths: [
-      '/var/lib/mmdvm/private_YSFHost.txt',
       '/var/lib/mmdvm/private_YSFHosts.txt',
+      '/var/lib/mmdvm/private_YSFHost.txt',
     ],
   },
   P25: {
@@ -62,6 +131,10 @@ const HOST_SOURCES: Record<
       'https://raw.githubusercontent.com/g4klx/P25Clients/master/P25Gateway/P25Hosts.txt',
     ],
     livePath: '/var/lib/mmdvm/P25Hosts.txt',
+    gatewayMirrorPaths: [
+      '/opt/P25Gateway/P25Hosts.txt',
+      '/var/lib/dvswitch/P25Hosts.txt',
+    ],
     privatePaths: ['/var/lib/mmdvm/private_P25Hosts.txt'],
   },
   NXDN: {
@@ -71,6 +144,10 @@ const HOST_SOURCES: Record<
       'https://raw.githubusercontent.com/g4klx/NXDNClients/master/NXDNGateway/NXDNHosts.txt',
     ],
     livePath: '/var/lib/mmdvm/NXDNHosts.txt',
+    gatewayMirrorPaths: [
+      '/opt/NXDNGateway/NXDNHosts.txt',
+      '/var/lib/dvswitch/NXDNHosts.txt',
+    ],
     privatePaths: ['/var/lib/mmdvm/private_NXDNHosts.txt'],
   },
 };
@@ -131,6 +208,79 @@ QuadNet_Array\t0000\tdmr.openquad.net\tpassw0rd\t62031
 `,
 };
 
+// ---------------------------------------------------------------------------
+// Input Sanitization & Validation Helpers (Host File Injection Protection)
+// ---------------------------------------------------------------------------
+
+const HOSTNAME_OR_IP_RE = /^[a-zA-Z0-9._:-]{1,253}$/;
+
+export function sanitizeHostFieldText(raw: unknown, maxLen = 64): string {
+  return String(raw ?? '')
+    .replace(/[\r\n\t;\x00-\x1f\x7f#]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function validatePrivateYsfEntry(
+  input: Record<string, unknown>
+): { ok: true; entry: PrivateYsfHostEntry } | { ok: false; error: string } {
+  const rawId = String(input.id ?? '').replace(/\D/g, '').trim();
+  if (!rawId || rawId.length > 5) {
+    return { ok: false, error: 'YSF Reflector ID must be a 1 to 5 digit number (e.g. 95100).' };
+  }
+  const id = rawId.padStart(5, '0');
+  const name = sanitizeHostFieldText(input.name, 24);
+  if (!name) {
+    return { ok: false, error: 'YSF Reflector Name is required.' };
+  }
+  const description = sanitizeHostFieldText(input.description, 64) || name;
+  const address = String(input.address ?? '').trim();
+  if (!address || !HOSTNAME_OR_IP_RE.test(address) || address.startsWith('-')) {
+    return { ok: false, error: 'Enter a valid Hostname or IP address (no spaces or special characters).' };
+  }
+  const port = Number(input.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return { ok: false, error: 'Port must be an integer between 1 and 65535.' };
+  }
+  const rawCount = sanitizeHostFieldText(input.count ?? '001', 12) || '001';
+  const count = /^\d+$/.test(rawCount) ? rawCount.padStart(3, '0') : rawCount;
+  return {
+    ok: true,
+    entry: { id, name, description, address, port, count },
+  };
+}
+
+export function validatePrivateSimpleEntry(
+  mode: 'P25' | 'NXDN',
+  input: Record<string, unknown>
+): { ok: true; entry: PrivateSimpleHostEntry } | { ok: false; error: string } {
+  const id = String(input.id ?? '').replace(/\D/g, '').trim();
+  if (!id || id.length > 7 || Number(id) <= 0) {
+    return {
+      ok: false,
+      error: `${mode} Talkgroup / Reflector ID must be a positive number (e.g. ${mode === 'P25' ? '10100' : '65100'}).`,
+    };
+  }
+  const address = String(input.address ?? '').trim();
+  if (!address || !HOSTNAME_OR_IP_RE.test(address) || address.startsWith('-')) {
+    return { ok: false, error: 'Enter a valid Hostname or IP address (no spaces or special characters).' };
+  }
+  const port = Number(input.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return { ok: false, error: 'Port must be an integer between 1 and 65535.' };
+  }
+  const label = sanitizeHostFieldText(input.label ?? '', 48);
+  return {
+    ok: true,
+    entry: label ? { id, address, port, label } : { id, address, port },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Parsers
+// ---------------------------------------------------------------------------
+
 function parseDmrHosts(raw: string): HostDirectoryEntry[] {
   const entries: HostDirectoryEntry[] = [];
   const seen = new Set<string>();
@@ -173,6 +323,7 @@ function parseDmrHosts(raw: string): HostDirectoryEntry[] {
       port,
       password: password || 'passw0rd',
       mode: 'DMR',
+      isPrivate: false,
     });
   }
   return entries.sort((a, b) => {
@@ -196,14 +347,17 @@ function parseYsfHosts(raw: string, isPrivate = false): HostDirectoryEntry[] {
       const description = cols[2].trim();
       const address = cols[3].trim();
       const port = Number(cols[4].trim());
+      const count = (cols[5] ?? '001').trim() || '001';
       if (!id || !address || !Number.isInteger(port) || port <= 0) continue;
       const baseDesc = description || name || `YSF Reflector ${id}`;
       entries.push({
         id,
         name: name || `YSF ${id}`,
-        description: isPrivate ? `${baseDesc} (Private)` : baseDesc,
+        description: baseDesc,
         address,
         port,
+        count,
+        isPrivate,
         mode: 'YSF',
       });
     } else if (isPrivate) {
@@ -218,9 +372,11 @@ function parseYsfHosts(raw: string, isPrivate = false): HostDirectoryEntry[] {
       entries.push({
         id,
         name: label || `Private YSF ${id}`,
-        description: `${address}:${port} (Private)`,
+        description: `${address}:${port}`,
         address,
         port,
+        count: '001',
+        isPrivate: true,
         mode: 'YSF',
       });
     }
@@ -247,12 +403,11 @@ function parseSimpleTgHosts(
     const commentLabel = (commentPart ?? '').trim();
     entries.push({
       id,
-      name: isPrivate
-        ? commentLabel || `Private ${mode} ${id}`
-        : `${mode} TG ${id}`,
-      description: isPrivate ? `${address}:${port} (Private)` : `${address}:${port}`,
+      name: commentLabel || (isPrivate ? `Private ${mode} ${id}` : `${mode} TG ${id}`),
+      description: commentLabel ? `${commentLabel} · ${address}:${port}` : `${address}:${port}`,
       address,
       port,
+      isPrivate,
       mode,
     });
   }
@@ -269,7 +424,38 @@ function parseHostFile(
   return parseSimpleTgHosts(raw, mode, isPrivate);
 }
 
-export function readPrivateHostEntries(mode: HostDirectoryMode): HostDirectoryEntry[] {
+// ---------------------------------------------------------------------------
+// Persistent JSON Store for Private YSF / P25 / NXDN Hosts
+// ---------------------------------------------------------------------------
+
+function ensurePrivateDataDir(): void {
+  try {
+    fs.mkdirSync(PRIVATE_DATA_DIR, { recursive: true });
+  } catch {
+    // Non-fatal
+  }
+}
+
+function readJsonArray<T>(filePath: string): T[] | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return null;
+  }
+}
+
+function writeJsonArray<T>(filePath: string, items: T[]): void {
+  ensurePrivateDataDir();
+  fs.writeFileSync(filePath, JSON.stringify(items, null, 2) + '\n', 'utf8');
+}
+
+export function getPrivateJsonPaths(): Record<PrivateHostMode, string> {
+  return { ...PRIVATE_JSON_FILES };
+}
+
+function readLegacyPrivateTxtEntries(mode: PrivateHostMode): HostDirectoryEntry[] {
   const paths = HOST_SOURCES[mode].privatePaths ?? [];
   const entries: HostDirectoryEntry[] = [];
   const seenIds = new Set<string>();
@@ -291,36 +477,242 @@ export function readPrivateHostEntries(mode: HostDirectoryMode): HostDirectoryEn
   return entries;
 }
 
-function mergeWithPrivateEntries(result: HostDirectoryResult): HostDirectoryResult {
-  const privateEntries = readPrivateHostEntries(result.mode);
-  if (privateEntries.length === 0) return result;
-  const privateIds = new Set(privateEntries.map((e) => e.id));
-  const merged = [
-    ...privateEntries,
-    ...result.entries.filter((e) => !privateIds.has(e.id)),
-  ];
+export function loadPrivateYsfHosts(): PrivateYsfHostEntry[] {
+  const saved = readJsonArray<PrivateYsfHostEntry>(PRIVATE_JSON_FILES.YSF);
+  if (saved !== null) {
+    return saved
+      .map((item) => validatePrivateYsfEntry(item as unknown as Record<string, unknown>))
+      .filter((r): r is { ok: true; entry: PrivateYsfHostEntry } => r.ok)
+      .map((r) => r.entry);
+  }
+  // One-time import from existing /var/lib/mmdvm/private_YSFHosts.txt if present
+  const legacy = readLegacyPrivateTxtEntries('YSF');
+  if (legacy.length > 0) {
+    const imported: PrivateYsfHostEntry[] = legacy.map((e) => ({
+      id: e.id.replace(/\D/g, '').padStart(5, '0').slice(0, 5),
+      name: sanitizeHostFieldText(e.name, 24) || `YSF-${e.id}`,
+      description: sanitizeHostFieldText(e.description, 64) || e.name,
+      address: e.address,
+      port: e.port,
+      count: e.count || '001',
+    }));
+    try {
+      writeJsonArray(PRIVATE_JSON_FILES.YSF, imported);
+    } catch {
+      // Non-fatal
+    }
+    return imported;
+  }
+  return [];
+}
+
+export function loadPrivateSimpleHosts(mode: 'P25' | 'NXDN'): PrivateSimpleHostEntry[] {
+  const saved = readJsonArray<PrivateSimpleHostEntry>(PRIVATE_JSON_FILES[mode]);
+  if (saved !== null) {
+    return saved
+      .map((item) => validatePrivateSimpleEntry(mode, item as unknown as Record<string, unknown>))
+      .filter((r): r is { ok: true; entry: PrivateSimpleHostEntry } => r.ok)
+      .map((r) => r.entry);
+  }
+  const legacy = readLegacyPrivateTxtEntries(mode);
+  if (legacy.length > 0) {
+    const imported: PrivateSimpleHostEntry[] = legacy.map((e) => ({
+      id: e.id,
+      address: e.address,
+      port: e.port,
+      ...(e.name && !e.name.startsWith(`Private ${mode} `) ? { label: sanitizeHostFieldText(e.name, 48) } : {}),
+    }));
+    try {
+      writeJsonArray(PRIVATE_JSON_FILES[mode], imported);
+    } catch {
+      // Non-fatal
+    }
+    return imported;
+  }
+  return [];
+}
+
+export function loadAllPrivateHosts(): PrivateHostsStore {
   return {
-    ...result,
-    count: merged.length,
-    entries: merged,
+    ysf: loadPrivateYsfHosts(),
+    p25: loadPrivateSimpleHosts('P25'),
+    nxdn: loadPrivateSimpleHosts('NXDN'),
   };
+}
+
+export function savePrivateYsfHosts(entries: PrivateYsfHostEntry[]): PrivateYsfHostEntry[] {
+  const deduped = new Map<string, PrivateYsfHostEntry>();
+  for (const e of entries) {
+    deduped.set(e.id, e);
+  }
+  const sorted = Array.from(deduped.values()).sort((a, b) => Number(a.id) - Number(b.id));
+  writeJsonArray(PRIVATE_JSON_FILES.YSF, sorted);
+  return sorted;
+}
+
+export function savePrivateSimpleHosts(
+  mode: 'P25' | 'NXDN',
+  entries: PrivateSimpleHostEntry[]
+): PrivateSimpleHostEntry[] {
+  const deduped = new Map<string, PrivateSimpleHostEntry>();
+  for (const e of entries) {
+    deduped.set(e.id, e);
+  }
+  const sorted = Array.from(deduped.values()).sort((a, b) => Number(a.id) - Number(b.id));
+  writeJsonArray(PRIVATE_JSON_FILES[mode], sorted);
+  return sorted;
+}
+
+export function formatPrivateHostLines(mode: PrivateHostMode): string[] {
+  if (mode === 'YSF') {
+    return loadPrivateYsfHosts().map(
+      (e) => `${e.id};${e.name};${e.description};${e.address};${e.port};${e.count}`
+    );
+  }
+  return loadPrivateSimpleHosts(mode).map((e) =>
+    e.label ? `${e.id}\t${e.address}\t${e.port}\t# ${e.label}` : `${e.id}\t${e.address}\t${e.port}`
+  );
+}
+
+export function readPrivateHostEntries(mode: HostDirectoryMode): HostDirectoryEntry[] {
+  if (mode === 'DMR') return [];
+
+  const entries: HostDirectoryEntry[] = [];
+  const seenIds = new Set<string>();
+
+  if (mode === 'YSF') {
+    for (const e of loadPrivateYsfHosts()) {
+      seenIds.add(e.id);
+      entries.push({
+        id: e.id,
+        name: e.name,
+        description: e.description,
+        address: e.address,
+        port: e.port,
+        count: e.count,
+        isPrivate: true,
+        mode: 'YSF',
+      });
+    }
+  } else {
+    for (const e of loadPrivateSimpleHosts(mode)) {
+      seenIds.add(e.id);
+      entries.push({
+        id: e.id,
+        name: e.label || `Private ${mode} ${e.id}`,
+        description: e.label ? `${e.label} · ${e.address}:${e.port}` : `${e.address}:${e.port}`,
+        address: e.address,
+        port: e.port,
+        isPrivate: true,
+        mode,
+      });
+    }
+  }
+
+  // Also include any external entries manually placed in /var/lib/mmdvm/private_*.txt not yet in JSON
+  for (const legacy of readLegacyPrivateTxtEntries(mode)) {
+    if (!seenIds.has(legacy.id)) {
+      seenIds.add(legacy.id);
+      entries.push({ ...legacy, isPrivate: true });
+    }
+  }
+
+  return entries;
+}
+
+// ---------------------------------------------------------------------------
+// Non-Destructive Public + Private Merge & Host File Writing
+// ---------------------------------------------------------------------------
+
+function extractLineId(mode: PrivateHostMode, line: string): string | null {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) return null;
+  if (mode === 'YSF') {
+    if (trimmed.includes(';')) {
+      return trimmed.split(';')[0].trim() || null;
+    }
+    return trimmed.split(/\s+/)[0]?.trim() || null;
+  }
+  const [mainPart] = trimmed.split('#');
+  return mainPart.trim().split(/\s+/)[0]?.trim() || null;
+}
+
+export function buildMergedHostFileText(mode: HostDirectoryMode, publicRaw: string): string {
+  if (mode === 'DMR') return publicRaw;
+
+  const privateEntries = readPrivateHostEntries(mode);
+  const privateIds = new Set(privateEntries.map((e) => e.id));
+  const privateLines = privateEntries.map((e) => {
+    if (mode === 'YSF') {
+      return `${e.id};${e.name};${e.description};${e.address};${e.port};${e.count || '001'}`;
+    }
+    const cleanLabel =
+      e.name && !e.name.startsWith(`Private ${mode} `) ? sanitizeHostFieldText(e.name, 48) : '';
+    return cleanLabel
+      ? `${e.id}\t${e.address}\t${e.port}\t# ${cleanLabel}`
+      : `${e.id}\t${e.address}\t${e.port}`;
+  });
+
+  // Strip any previously injected private block and any public line whose ID collides with a private entry
+  const filteredPublicLines: string[] = [];
+  let inInjectedPrivateBlock = false;
+  for (const line of publicRaw.split(/\r?\n/)) {
+    if (line.trim().startsWith('# === DVSwitch Console Private ')) {
+      inInjectedPrivateBlock = true;
+      continue;
+    }
+    if (line.trim().startsWith('# === End DVSwitch Console Private ')) {
+      inInjectedPrivateBlock = false;
+      continue;
+    }
+    if (inInjectedPrivateBlock) continue;
+
+    const lineId = extractLineId(mode, line);
+    if (lineId && privateIds.has(lineId)) {
+      continue; // Private entry takes precedence on ID collision
+    }
+    filteredPublicLines.push(line);
+  }
+
+  const publicBody = filteredPublicLines.join('\n').trimEnd();
+  if (privateLines.length === 0) {
+    return publicBody ? `${publicBody}\n` : '';
+  }
+
+  const privateBlock = [
+    `# === DVSwitch Console Private ${mode}Hosts (Takes precedence over public entries) ===`,
+    ...privateLines,
+    `# === End DVSwitch Console Private ${mode}Hosts ===`,
+  ].join('\n');
+
+  return `${privateBlock}\n\n${publicBody}\n`;
 }
 
 const memoryCache = new Map<HostDirectoryMode, HostDirectoryResult>();
 
-function writeCacheFiles(mode: HostDirectoryMode, rawText: string): boolean {
+function writePrivateTxtCompanion(mode: PrivateHostMode): string[] {
+  const written: string[] = [];
   const meta = HOST_SOURCES[mode];
+  const primaryPrivatePath = meta.privatePaths?.[0];
+  if (!primaryPrivatePath) return written;
+
+  const lines = formatPrivateHostLines(mode);
+  const content = [
+    `# private_${mode}Hosts.txt — Managed by DVSwitch Console`,
+    `# Persistent source: ${PRIVATE_JSON_FILES[mode]}`,
+    ...lines,
+    '',
+  ].join('\n');
+
   try {
     fs.mkdirSync(CACHE_DIR, { recursive: true });
-    fs.writeFileSync(path.join(CACHE_DIR, meta.fileName), rawText, 'utf8');
+    fs.writeFileSync(path.join(CACHE_DIR, `private_${mode}Hosts.txt`), content, 'utf8');
   } catch {
-    // Non-fatal in read-only directories
+    // Non-fatal
   }
 
-  // Also sync directly to /var/lib/mmdvm/ (and /var/lib/dvswitch/ if present) on live Debian hosts
-  let writtenToHost = false;
   try {
-    const dir = path.dirname(meta.livePath);
+    const dir = path.dirname(primaryPrivatePath);
     const shouldWriteLive =
       process.env.DVSWITCH_LIVE_MODE === 'true' ||
       fs.existsSync('/opt/MMDVM_Bridge') ||
@@ -330,31 +722,138 @@ function writeCacheFiles(mode: HostDirectoryMode, rawText: string): boolean {
         fs.mkdirSync(dir, { recursive: true });
       }
       if (fs.existsSync(dir)) {
-        fs.writeFileSync(meta.livePath, rawText, 'utf8');
-        writtenToHost = true;
+        fs.writeFileSync(primaryPrivatePath, content, 'utf8');
+        written.push(primaryPrivatePath);
       }
     }
   } catch {
     // Ignore if non-root or read-only
   }
-  return writtenToHost;
+  return written;
 }
 
-function readDiskCache(mode: HostDirectoryMode): { rawText: string; mtime: string } | null {
+function writeCacheFiles(
+  mode: HostDirectoryMode,
+  publicRawText: string
+): { mergedRawText: string; writtenToHost: boolean; writtenPaths: string[] } {
   const meta = HOST_SOURCES[mode];
-  const filePath = path.join(CACHE_DIR, meta.fileName);
+  const mergedRawText = buildMergedHostFileText(mode, publicRawText);
+
   try {
-    if (fs.existsSync(filePath)) {
-      const stat = fs.statSync(filePath);
-      const rawText = fs.readFileSync(filePath, 'utf8');
-      if (rawText.trim().length > 0) {
-        return { rawText, mtime: stat.mtime.toISOString() };
-      }
-    }
+    fs.mkdirSync(CACHE_DIR, { recursive: true });
+    // Store pure public snapshot separately so future private CRUD can re-merge cleanly without re-fetching
+    fs.writeFileSync(path.join(CACHE_DIR, `public-${meta.fileName}`), publicRawText, 'utf8');
+    fs.writeFileSync(path.join(CACHE_DIR, meta.fileName), mergedRawText, 'utf8');
   } catch {
-    // Ignore
+    // Non-fatal in read-only directories
+  }
+
+  const writtenPaths: string[] = [];
+  if (mode !== 'DMR') {
+    writtenPaths.push(...writePrivateTxtCompanion(mode));
+  }
+
+  // Sync merged file directly to /var/lib/mmdvm/ and any existing gateway host directories on live Debian hosts
+  let writtenToHost = false;
+  const candidateTargets = [meta.livePath, ...meta.gatewayMirrorPaths];
+  for (const targetPath of candidateTargets) {
+    try {
+      const dir = path.dirname(targetPath);
+      const isPrimaryLive = targetPath === meta.livePath;
+      const shouldWrite = isPrimaryLive
+        ? process.env.DVSWITCH_LIVE_MODE === 'true' ||
+          fs.existsSync('/opt/MMDVM_Bridge') ||
+          fs.existsSync(dir)
+        : fs.existsSync(dir);
+      if (shouldWrite) {
+        if (isPrimaryLive && !fs.existsSync(dir) && process.env.DVSWITCH_LIVE_MODE === 'true') {
+          fs.mkdirSync(dir, { recursive: true });
+        }
+        if (fs.existsSync(dir)) {
+          fs.writeFileSync(targetPath, mergedRawText, 'utf8');
+          writtenPaths.push(targetPath);
+          if (isPrimaryLive) writtenToHost = true;
+        }
+      }
+    } catch {
+      // Ignore if non-root or read-only
+    }
+  }
+
+  return { mergedRawText, writtenToHost, writtenPaths };
+}
+
+function readPublicDiskCache(mode: HostDirectoryMode): { rawText: string; mtime: string } | null {
+  const meta = HOST_SOURCES[mode];
+  const candidates = [
+    path.join(CACHE_DIR, `public-${meta.fileName}`),
+    path.join(CACHE_DIR, meta.fileName),
+  ];
+  for (const filePath of candidates) {
+    try {
+      if (fs.existsSync(filePath)) {
+        const stat = fs.statSync(filePath);
+        const rawText = fs.readFileSync(filePath, 'utf8');
+        if (rawText.trim().length > 0) {
+          return { rawText, mtime: stat.mtime.toISOString() };
+        }
+      }
+    } catch {
+      // Ignore
+    }
   }
   return null;
+}
+
+function mergeEntriesWithPrivate(
+  mode: HostDirectoryMode,
+  publicEntries: HostDirectoryEntry[]
+): { entries: HostDirectoryEntry[]; privateCount: number } {
+  const privateEntries = readPrivateHostEntries(mode);
+  if (privateEntries.length === 0) {
+    return { entries: publicEntries, privateCount: 0 };
+  }
+  const privateIds = new Set(privateEntries.map((e) => e.id));
+  const merged = [
+    ...privateEntries,
+    ...publicEntries.filter((e) => !privateIds.has(e.id)),
+  ];
+  return { entries: merged, privateCount: privateEntries.length };
+}
+
+export function rebuildMergedHostFileForMode(mode: PrivateHostMode): {
+  writtenToHost: boolean;
+  writtenPaths: string[];
+  privateCount: number;
+  totalCount: number;
+} {
+  const onDisk = readPublicDiskCache(mode);
+  const publicRaw = onDisk?.rawText ?? FALLBACK_RAW[mode];
+  const { mergedRawText, writtenToHost, writtenPaths } = writeCacheFiles(mode, publicRaw);
+  const publicEntries = parseHostFile(mode, publicRaw, false);
+  const { entries, privateCount } = mergeEntriesWithPrivate(mode, publicEntries);
+  const meta = HOST_SOURCES[mode];
+
+  memoryCache.set(mode, {
+    mode,
+    fileName: meta.fileName,
+    source: memoryCache.get(mode)?.source ?? `Cached ${meta.fileName}`,
+    updatedAt: new Date().toISOString(),
+    count: entries.length,
+    privateCount,
+    entries,
+    rawText: mergedRawText,
+    livePath: meta.livePath,
+    writtenToHost,
+    writtenPaths,
+  });
+
+  return {
+    writtenToHost,
+    writtenPaths,
+    privateCount,
+    totalCount: entries.length,
+  };
 }
 
 export async function getHostDirectory(
@@ -365,25 +864,38 @@ export async function getHostDirectory(
 
   if (!forceRefresh) {
     const cached = memoryCache.get(mode);
-    if (cached) return mergeWithPrivateEntries(cached);
+    if (cached) {
+      const publicOnly = cached.entries.filter((e) => !e.isPrivate);
+      const { entries, privateCount } = mergeEntriesWithPrivate(mode, publicOnly);
+      return {
+        ...cached,
+        count: entries.length,
+        privateCount,
+        entries,
+      };
+    }
 
-    const onDisk = readDiskCache(mode);
+    const onDisk = readPublicDiskCache(mode);
     if (onDisk) {
-      const entries = parseHostFile(mode, onDisk.rawText);
-      if (entries.length > 0) {
+      const publicEntries = parseHostFile(mode, onDisk.rawText, false);
+      if (publicEntries.length > 0) {
+        const { entries, privateCount } = mergeEntriesWithPrivate(mode, publicEntries);
+        const mergedRaw = buildMergedHostFileText(mode, onDisk.rawText);
         const result: HostDirectoryResult = {
           mode,
           fileName: meta.fileName,
           source: `Cached ${meta.fileName}`,
           updatedAt: onDisk.mtime,
           count: entries.length,
+          privateCount,
           entries,
-          rawText: onDisk.rawText,
+          rawText: mergedRaw,
           livePath: meta.livePath,
           writtenToHost: fs.existsSync(meta.livePath),
+          writtenPaths: fs.existsSync(meta.livePath) ? [meta.livePath] : [],
         };
         memoryCache.set(mode, result);
-        return mergeWithPrivateEntries(result);
+        return result;
       }
     }
   }
@@ -393,26 +905,29 @@ export async function getHostDirectory(
     try {
       const response = await fetch(url, {
         headers: { 'User-Agent': 'DVSwitch-Debian13-Console/1.0' },
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(10000),
       });
       if (!response.ok) continue;
-      const rawText = await response.text();
-      const entries = parseHostFile(mode, rawText);
-      if (entries.length > 0) {
-        const writtenToHost = writeCacheFiles(mode, rawText);
+      const publicRawText = await response.text();
+      const publicEntries = parseHostFile(mode, publicRawText, false);
+      if (publicEntries.length > 0) {
+        const { mergedRawText, writtenToHost, writtenPaths } = writeCacheFiles(mode, publicRawText);
+        const { entries, privateCount } = mergeEntriesWithPrivate(mode, publicEntries);
         const result: HostDirectoryResult = {
           mode,
           fileName: meta.fileName,
           source: new URL(url).hostname,
           updatedAt: new Date().toISOString(),
           count: entries.length,
+          privateCount,
           entries,
-          rawText,
+          rawText: mergedRawText,
           livePath: meta.livePath,
           writtenToHost,
+          writtenPaths,
         };
         memoryCache.set(mode, result);
-        return mergeWithPrivateEntries(result);
+        return result;
       }
     } catch {
       // Try next mirror
@@ -421,19 +936,164 @@ export async function getHostDirectory(
 
   // Resilient fallback if offline or upstream mirrors are unreachable
   const fallbackRaw = FALLBACK_RAW[mode];
-  const fallbackEntries = parseHostFile(mode, fallbackRaw);
-  const writtenToHost = writeCacheFiles(mode, fallbackRaw);
+  const fallbackPublicEntries = parseHostFile(mode, fallbackRaw, false);
+  const { mergedRawText, writtenToHost, writtenPaths } = writeCacheFiles(mode, fallbackRaw);
+  const { entries, privateCount } = mergeEntriesWithPrivate(mode, fallbackPublicEntries);
   const fallbackResult: HostDirectoryResult = {
     mode,
     fileName: meta.fileName,
     source: 'Built-in snapshot (upstream unreachable)',
     updatedAt: new Date().toISOString(),
-    count: fallbackEntries.length,
-    entries: fallbackEntries,
-    rawText: fallbackRaw,
+    count: entries.length,
+    privateCount,
+    entries,
+    rawText: mergedRawText,
     livePath: meta.livePath,
     writtenToHost,
+    writtenPaths,
   };
   memoryCache.set(mode, fallbackResult);
-  return mergeWithPrivateEntries(fallbackResult);
+  return fallbackResult;
+}
+
+// ---------------------------------------------------------------------------
+// Automated 12-Hour Public Host Sync Scheduler & Sync Metadata
+// ---------------------------------------------------------------------------
+
+let syncStatusState: HostSyncStatus = {
+  intervalHours: PUBLIC_HOST_SYNC_INTERVAL_HOURS,
+  lastSyncAt: null,
+  nextSyncAt: null,
+  lastTrigger: null,
+  results: [],
+};
+
+let schedulerTimer: NodeJS.Timeout | null = null;
+let syncInFlight: Promise<HostSyncStatus> | null = null;
+
+function loadSyncMetaFromDisk(): void {
+  try {
+    if (!fs.existsSync(SYNC_META_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(SYNC_META_FILE, 'utf8')) as Partial<HostSyncStatus>;
+    if (raw && typeof raw === 'object') {
+      syncStatusState = {
+        intervalHours: PUBLIC_HOST_SYNC_INTERVAL_HOURS,
+        lastSyncAt: typeof raw.lastSyncAt === 'string' ? raw.lastSyncAt : null,
+        nextSyncAt: typeof raw.nextSyncAt === 'string' ? raw.nextSyncAt : null,
+        lastTrigger:
+          raw.lastTrigger === 'scheduled' ||
+          raw.lastTrigger === 'manual' ||
+          raw.lastTrigger === 'startup'
+            ? raw.lastTrigger
+            : null,
+        results: Array.isArray(raw.results) ? raw.results : [],
+      };
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+function persistSyncMetaToDisk(): void {
+  try {
+    fs.mkdirSync(CACHE_DIR, { recursive: true });
+    fs.writeFileSync(SYNC_META_FILE, JSON.stringify(syncStatusState, null, 2) + '\n', 'utf8');
+  } catch {
+    // Non-fatal
+  }
+}
+
+loadSyncMetaFromDisk();
+
+export function getHostSyncStatus(): HostSyncStatus {
+  return {
+    ...syncStatusState,
+    results: [...syncStatusState.results],
+  };
+}
+
+export async function syncAllPublicHostFiles(
+  trigger: 'scheduled' | 'manual' | 'startup' = 'manual'
+): Promise<HostSyncStatus> {
+  if (syncInFlight) return syncInFlight;
+
+  syncInFlight = (async () => {
+    const modes: HostDirectoryMode[] = ['DMR', 'YSF', 'P25', 'NXDN'];
+    const results: HostSyncItemSummary[] = await Promise.all(
+      modes.map(async (mode) => {
+        const dir = await getHostDirectory(mode, true);
+        return {
+          mode: dir.mode,
+          fileName: dir.fileName,
+          source: dir.source,
+          updatedAt: dir.updatedAt,
+          count: dir.count,
+          privateCount: dir.privateCount,
+          livePath: dir.livePath,
+          writtenToHost: dir.writtenToHost,
+          writtenPaths: dir.writtenPaths,
+        };
+      })
+    );
+
+    const now = Date.now();
+    syncStatusState = {
+      intervalHours: PUBLIC_HOST_SYNC_INTERVAL_HOURS,
+      lastSyncAt: new Date(now).toISOString(),
+      nextSyncAt: new Date(now + PUBLIC_HOST_SYNC_INTERVAL_MS).toISOString(),
+      lastTrigger: trigger,
+      results,
+    };
+    persistSyncMetaToDisk();
+    return getHostSyncStatus();
+  })();
+
+  try {
+    return await syncInFlight;
+  } finally {
+    syncInFlight = null;
+  }
+}
+
+export function startPublicHostSyncScheduler(
+  onSyncComplete?: (status: HostSyncStatus) => void
+): void {
+  if (schedulerTimer) return;
+
+  const scheduleNextTimestamp = () => {
+    const now = Date.now();
+    const lastMs = syncStatusState.lastSyncAt ? Date.parse(syncStatusState.lastSyncAt) : 0;
+    const dueMs =
+      Number.isFinite(lastMs) && lastMs > 0
+        ? Math.max(now + 60_000, lastMs + PUBLIC_HOST_SYNC_INTERVAL_MS)
+        : now + PUBLIC_HOST_SYNC_INTERVAL_MS;
+    if (!syncStatusState.nextSyncAt || Date.parse(syncStatusState.nextSyncAt) <= now) {
+      syncStatusState.nextSyncAt = new Date(dueMs).toISOString();
+      persistSyncMetaToDisk();
+    }
+  };
+
+  scheduleNextTimestamp();
+
+  // If never synced or last sync was >= 12 hours ago, kick off a background sync 15s after server startup
+  const lastMs = syncStatusState.lastSyncAt ? Date.parse(syncStatusState.lastSyncAt) : 0;
+  const isStale = !Number.isFinite(lastMs) || lastMs <= 0 || Date.now() - lastMs >= PUBLIC_HOST_SYNC_INTERVAL_MS;
+  if (isStale) {
+    setTimeout(() => {
+      void syncAllPublicHostFiles('startup')
+        .then((status) => onSyncComplete?.(status))
+        .catch(() => {
+          // Non-fatal
+        });
+    }, 15_000).unref();
+  }
+
+  schedulerTimer = setInterval(() => {
+    void syncAllPublicHostFiles('scheduled')
+      .then((status) => onSyncComplete?.(status))
+      .catch(() => {
+        // Non-fatal
+      });
+  }, PUBLIC_HOST_SYNC_INTERVAL_MS);
+  schedulerTimer.unref();
 }

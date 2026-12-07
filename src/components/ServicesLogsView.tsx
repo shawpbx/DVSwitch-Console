@@ -1,7 +1,8 @@
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  Clock,
   Copy,
   Download,
   Pause,
@@ -29,8 +30,17 @@ interface HostSyncItem {
   source: string;
   updatedAt: string;
   count: number;
+  privateCount?: number;
   livePath?: string;
   writtenToHost?: boolean;
+}
+
+interface HostSyncMeta {
+  intervalHours: number;
+  lastSyncAt: string | null;
+  nextSyncAt: string | null;
+  lastTrigger: 'scheduled' | 'manual' | 'startup' | null;
+  results?: HostSyncItem[];
 }
 
 interface AsteriskCoreModuleStatus {
@@ -136,7 +146,27 @@ export function ServicesLogsView({
   const [copiedLogs, setCopiedLogs] = useState(false);
   const [syncingHosts, setSyncingHosts] = useState(false);
   const [hostSyncResults, setHostSyncResults] = useState<HostSyncItem[] | null>(null);
+  const [hostSyncMeta, setHostSyncMeta] = useState<HostSyncMeta | null>(null);
   const [hostSyncError, setHostSyncError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const res = await authFetch('/api/hosts/sync-status');
+        if (!res.ok || !active) return;
+        const meta = (await res.json()) as HostSyncMeta;
+        if (active && meta && typeof meta === 'object') {
+          setHostSyncMeta(meta);
+        }
+      } catch {
+        // Non-fatal
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
   const [loadingModules, setLoadingModules] = useState(false);
   const [asteriskModules, setAsteriskModules] = useState<AsteriskModulesResult | null>(null);
   const [asteriskModulesError, setAsteriskModulesError] = useState<string | null>(null);
@@ -198,6 +228,7 @@ export function ServicesLogsView({
       const res = await authFetch('/api/hosts/sync-all', { method: 'POST' });
       const payload = (await res.json().catch(() => ({}))) as {
         results?: HostSyncItem[];
+        syncStatus?: HostSyncMeta;
         error?: string;
       };
       if (!res.ok || !Array.isArray(payload.results)) {
@@ -205,6 +236,9 @@ export function ServicesLogsView({
         return;
       }
       setHostSyncResults(payload.results);
+      if (payload.syncStatus) {
+        setHostSyncMeta(payload.syncStatus);
+      }
     } catch (err) {
       setHostSyncError(
         err instanceof Error ? err.message : 'Unable to reach DVSwitch backend for host sync.'
@@ -654,12 +688,52 @@ export function ServicesLogsView({
           </div>
         )}
 
+        {hostSyncMeta && !hostSyncResults && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#222B38] bg-[#0D131B] px-5 py-2 text-[11px] text-[#94A3B8]">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="inline-flex items-center gap-1.5 font-mono text-[#CBD5E1]">
+                <Clock className="h-3 w-3 text-[#38BDF8]" />
+                Auto Host Sync: every {hostSyncMeta.intervalHours}h
+              </span>
+              <span className="font-mono">
+                Last Sync:{' '}
+                <span className="text-[#EEF2F6]">
+                  {hostSyncMeta.lastSyncAt
+                    ? new Date(hostSyncMeta.lastSyncAt).toLocaleString()
+                    : 'Pending initial sync'}
+                </span>
+                {hostSyncMeta.lastTrigger ? ` (${hostSyncMeta.lastTrigger})` : ''}
+              </span>
+              {hostSyncMeta.nextSyncAt && (
+                <span className="font-mono">
+                  Next:{' '}
+                  <span className="text-[#CBD5E1]">
+                    {new Date(hostSyncMeta.nextSyncAt).toLocaleString()}
+                  </span>
+                </span>
+              )}
+            </div>
+            <span className="font-mono text-[10px] text-[#64748B]">
+              Private YSF/P25/NXDN hosts auto-merged on every sync
+            </span>
+          </div>
+        )}
+
         {hostSyncResults && (
           <div className="border-b border-[#222B38] bg-[#0D141C] px-5 py-3">
-            <div className="flex items-center justify-between gap-2 mb-2">
-              <div className="flex items-center gap-2 text-xs font-medium text-[#EEF2F6]">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#EEF2F6]">
                 <Check className="h-3.5 w-3.5 text-[#22C55E]" />
                 <span>Host Files Updated (DMR, YSF, P25, NXDN)</span>
+                {hostSyncMeta?.lastSyncAt && (
+                  <span className="font-mono text-[11px] text-[#94A3B8]">
+                    · Synced {new Date(hostSyncMeta.lastSyncAt).toLocaleString()} (Next 12h auto-sync:{' '}
+                    {hostSyncMeta.nextSyncAt
+                      ? new Date(hostSyncMeta.nextSyncAt).toLocaleString()
+                      : 'scheduled'}
+                    )
+                  </span>
+                )}
               </div>
               <button
                 type="button"
@@ -680,12 +754,17 @@ export function ServicesLogsView({
                     <span className="font-semibold text-[#EEF2F6]">{item.fileName}</span>
                     <span className="text-[#38BDF8] tabular-nums">{item.count} hosts</span>
                   </div>
-                  <div className="mt-1 text-[#94A3B8] truncate" title={item.source}>
-                    Source: {item.source}
+                  <div className="mt-1 flex items-center justify-between gap-2 text-[#94A3B8]">
+                    <span className="truncate" title={item.source}>
+                      Source: {item.source}
+                    </span>
+                    {item.privateCount && item.privateCount > 0 ? (
+                      <span className="text-[#F59E0B] shrink-0">* {item.privateCount} private</span>
+                    ) : null}
                   </div>
                   <div className="mt-0.5 text-[10px] text-[#64748B] truncate">
                     {item.writtenToHost
-                      ? `Synced to ${item.livePath}`
+                      ? `Merged & synced to ${item.livePath}`
                       : 'Cached locally (host-cache/)'}
                   </div>
                 </div>

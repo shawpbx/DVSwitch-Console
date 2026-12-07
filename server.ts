@@ -249,7 +249,20 @@ import {
 } from './src/lib/reflectorPortValidator.ts';
 import {
   getHostDirectory,
+  getHostSyncStatus,
+  getPrivateJsonPaths,
+  loadAllPrivateHosts,
+  loadPrivateSimpleHosts,
+  loadPrivateYsfHosts,
+  rebuildMergedHostFileForMode,
+  savePrivateSimpleHosts,
+  savePrivateYsfHosts,
+  startPublicHostSyncScheduler,
+  syncAllPublicHostFiles,
+  validatePrivateSimpleEntry,
+  validatePrivateYsfEntry,
   type HostDirectoryMode,
+  type PrivateHostMode,
 } from './src/lib/hostFiles.ts';
 import {
   parseMmdvmLogDirectory,
@@ -18419,30 +18432,215 @@ async function startServer() {
   });
 
   const VALID_HOST_MODES = new Set<HostDirectoryMode>(['DMR', 'YSF', 'P25', 'NXDN']);
+  const VALID_PRIVATE_HOST_MODES = new Set<PrivateHostMode>(['YSF', 'P25', 'NXDN']);
 
-  app.post('/api/hosts/sync-all', async (_req, res) => {
-    const modes: HostDirectoryMode[] = ['DMR', 'YSF', 'P25', 'NXDN'];
-    const results = await Promise.all(
-      modes.map(async (mode) => {
-        const dir = await getHostDirectory(mode, true);
-        return {
-          mode: dir.mode,
-          fileName: dir.fileName,
-          source: dir.source,
-          updatedAt: dir.updatedAt,
-          count: dir.count,
-          livePath: dir.livePath,
-          writtenToHost: dir.writtenToHost,
-        };
-      })
-    );
+  app.get('/api/hosts/sync-status', (_req, res) => {
+    res.json(getHostSyncStatus());
+  });
+
+  app.post('/api/hosts/sync-all', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const syncStatus = await syncAllPublicHostFiles('manual');
+    const results = syncStatus.results;
     const liveCount = results.filter((r) => r.writtenToHost).length;
+    const totalPrivate = results.reduce((sum, r) => sum + (r.privateCount || 0), 0);
     appendLog(
       'mmdvm_bridge.service',
       'INFO',
-      `Updated host files (${liveCount > 0 ? 'synced to /var/lib/mmdvm/' : 'cached'}): ${results.map((r) => `${r.fileName}(${r.count})`).join(', ')}`
+      `Updated host files (${liveCount > 0 ? 'synced to /var/lib/mmdvm/' : 'cached'}, merged ${totalPrivate} private entr${totalPrivate === 1 ? 'y' : 'ies'}): ${results.map((r) => `${r.fileName}(${r.count})`).join(', ')}`
     );
-    res.json({ results });
+    res.json({ results, syncStatus });
+  });
+
+  // --------------------------------------------------------------------------
+  // Private Host Lists CRUD (YSFHosts, P25Hosts, NXDNHosts)
+  // --------------------------------------------------------------------------
+  app.get('/api/private-hosts', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const store = loadAllPrivateHosts();
+    res.json({
+      ...store,
+      paths: getPrivateJsonPaths(),
+      syncStatus: getHostSyncStatus(),
+    });
+  });
+
+  app.post('/api/private-hosts/:mode', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const mode = String(req.params.mode ?? '').toUpperCase() as PrivateHostMode;
+    if (!VALID_PRIVATE_HOST_MODES.has(mode)) {
+      res.status(400).json({ error: 'Unsupported private host mode (use YSF, P25, or NXDN).' });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+
+    if (mode === 'YSF') {
+      const validated = validatePrivateYsfEntry(body);
+      if (!validated.ok) {
+        res.status(400).json({ error: validated.error });
+        return;
+      }
+      const existing = loadPrivateYsfHosts();
+      if (existing.some((e) => e.id === validated.entry.id)) {
+        res.status(409).json({
+          error: `Private YSFHost ID ${validated.entry.id} already exists. Edit the existing entry instead.`,
+        });
+        return;
+      }
+      const next = savePrivateYsfHosts([...existing, validated.entry]);
+      const merged = rebuildMergedHostFileForMode('YSF');
+      appendLog(
+        'ysfgateway.service',
+        'INFO',
+        `Added Private YSFHost ${validated.entry.id} (${validated.entry.name} · ${validated.entry.address}:${validated.entry.port}) and merged YSFHosts.txt (${merged.totalCount} total)`
+      );
+      res.status(201).json({ ok: true, entry: validated.entry, entries: next, merged });
+      return;
+    }
+
+    const validated = validatePrivateSimpleEntry(mode, body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const existing = loadPrivateSimpleHosts(mode);
+    if (existing.some((e) => e.id === validated.entry.id)) {
+      res.status(409).json({
+        error: `Private ${mode}Host ID ${validated.entry.id} already exists. Edit the existing entry instead.`,
+      });
+      return;
+    }
+    const next = savePrivateSimpleHosts(mode, [...existing, validated.entry]);
+    const merged = rebuildMergedHostFileForMode(mode);
+    appendLog(
+      mode === 'P25' ? 'p25gateway.service' : 'nxdngateway.service',
+      'INFO',
+      `Added Private ${mode}Host ${validated.entry.id} (${validated.entry.address}:${validated.entry.port}) and merged ${mode}Hosts.txt (${merged.totalCount} total)`
+    );
+    res.status(201).json({ ok: true, entry: validated.entry, entries: next, merged });
+  });
+
+  app.put('/api/private-hosts/:mode/:id', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const mode = String(req.params.mode ?? '').toUpperCase() as PrivateHostMode;
+    if (!VALID_PRIVATE_HOST_MODES.has(mode)) {
+      res.status(400).json({ error: 'Unsupported private host mode (use YSF, P25, or NXDN).' });
+      return;
+    }
+    const originalId = String(req.params.id ?? '').replace(/\D/g, '').trim();
+    if (!originalId) {
+      res.status(400).json({ error: 'Invalid host ID.' });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+
+    if (mode === 'YSF') {
+      const normalizedOrigId = originalId.padStart(5, '0');
+      const validated = validatePrivateYsfEntry(body);
+      if (!validated.ok) {
+        res.status(400).json({ error: validated.error });
+        return;
+      }
+      const existing = loadPrivateYsfHosts();
+      const idx = existing.findIndex((e) => e.id === normalizedOrigId || e.id === originalId);
+      if (idx < 0) {
+        res.status(404).json({ error: `Private YSFHost ${originalId} not found.` });
+        return;
+      }
+      if (
+        validated.entry.id !== existing[idx].id &&
+        existing.some((e) => e.id === validated.entry.id)
+      ) {
+        res.status(409).json({
+          error: `Private YSFHost ID ${validated.entry.id} already exists.`,
+        });
+        return;
+      }
+      const updatedList = existing.map((e, i) => (i === idx ? validated.entry : e));
+      const next = savePrivateYsfHosts(updatedList);
+      const merged = rebuildMergedHostFileForMode('YSF');
+      appendLog(
+        'ysfgateway.service',
+        'INFO',
+        `Updated Private YSFHost ${validated.entry.id} (${validated.entry.name} · ${validated.entry.address}:${validated.entry.port}) and merged YSFHosts.txt`
+      );
+      res.json({ ok: true, entry: validated.entry, entries: next, merged });
+      return;
+    }
+
+    const validated = validatePrivateSimpleEntry(mode, body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const existing = loadPrivateSimpleHosts(mode);
+    const idx = existing.findIndex((e) => e.id === originalId);
+    if (idx < 0) {
+      res.status(404).json({ error: `Private ${mode}Host ${originalId} not found.` });
+      return;
+    }
+    if (
+      validated.entry.id !== existing[idx].id &&
+      existing.some((e) => e.id === validated.entry.id)
+    ) {
+      res.status(409).json({
+        error: `Private ${mode}Host ID ${validated.entry.id} already exists.`,
+      });
+      return;
+    }
+    const updatedList = existing.map((e, i) => (i === idx ? validated.entry : e));
+    const next = savePrivateSimpleHosts(mode, updatedList);
+    const merged = rebuildMergedHostFileForMode(mode);
+    appendLog(
+      mode === 'P25' ? 'p25gateway.service' : 'nxdngateway.service',
+      'INFO',
+      `Updated Private ${mode}Host ${validated.entry.id} (${validated.entry.address}:${validated.entry.port}) and merged ${mode}Hosts.txt`
+    );
+    res.json({ ok: true, entry: validated.entry, entries: next, merged });
+  });
+
+  app.delete('/api/private-hosts/:mode/:id', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const mode = String(req.params.mode ?? '').toUpperCase() as PrivateHostMode;
+    if (!VALID_PRIVATE_HOST_MODES.has(mode)) {
+      res.status(400).json({ error: 'Unsupported private host mode (use YSF, P25, or NXDN).' });
+      return;
+    }
+    const targetId = String(req.params.id ?? '').replace(/\D/g, '').trim();
+    if (!targetId) {
+      res.status(400).json({ error: 'Invalid host ID.' });
+      return;
+    }
+
+    if (mode === 'YSF') {
+      const padded = targetId.padStart(5, '0');
+      const existing = loadPrivateYsfHosts();
+      const filtered = existing.filter((e) => e.id !== padded && e.id !== targetId);
+      if (filtered.length === existing.length) {
+        res.status(404).json({ error: `Private YSFHost ${targetId} not found.` });
+        return;
+      }
+      const next = savePrivateYsfHosts(filtered);
+      const merged = rebuildMergedHostFileForMode('YSF');
+      appendLog('ysfgateway.service', 'INFO', `Deleted Private YSFHost ${padded} and re-merged YSFHosts.txt`);
+      res.json({ ok: true, entries: next, merged });
+      return;
+    }
+
+    const existing = loadPrivateSimpleHosts(mode);
+    const filtered = existing.filter((e) => e.id !== targetId);
+    if (filtered.length === existing.length) {
+      res.status(404).json({ error: `Private ${mode}Host ${targetId} not found.` });
+      return;
+    }
+    const next = savePrivateSimpleHosts(mode, filtered);
+    const merged = rebuildMergedHostFileForMode(mode);
+    appendLog(
+      mode === 'P25' ? 'p25gateway.service' : 'nxdngateway.service',
+      'INFO',
+      `Deleted Private ${mode}Host ${targetId} and re-merged ${mode}Hosts.txt`
+    );
+    res.json({ ok: true, entries: next, merged });
   });
 
   app.get('/api/hosts/:mode', async (req, res) => {
@@ -18457,7 +18655,7 @@ async function startServer() {
       appendLog(
         'mmdvm_bridge.service',
         'INFO',
-        `Downloaded ${dir.fileName} (${dir.count} entries from ${dir.source})`
+        `Downloaded ${dir.fileName} (${dir.count} entries incl. ${dir.privateCount} private from ${dir.source})`
       );
     }
     res.json({
@@ -18466,6 +18664,7 @@ async function startServer() {
       source: dir.source,
       updatedAt: dir.updatedAt,
       count: dir.entries.length,
+      privateCount: dir.privateCount,
       entries: dir.entries,
     });
   });
@@ -19300,6 +19499,17 @@ async function startServer() {
       onLog: (level, msg) => appendLog('asterisk.service', level, msg),
     });
   }
+
+  // Start automated 12-hour public host file sync (DMR, YSF, P25, NXDN) with non-destructive private host merge
+  startPublicHostSyncScheduler((status) => {
+    const liveCount = status.results.filter((r) => r.writtenToHost).length;
+    const totalPrivate = status.results.reduce((sum, r) => sum + (r.privateCount || 0), 0);
+    appendLog(
+      'mmdvm_bridge.service',
+      'INFO',
+      `Automated 12h host sync (${status.lastTrigger ?? 'scheduled'}, ${liveCount > 0 ? 'synced to /var/lib/mmdvm/' : 'cached'}, merged ${totalPrivate} private): ${status.results.map((r) => `${r.fileName}(${r.count})`).join(', ')}`
+    );
+  });
 }
 
 startServer();

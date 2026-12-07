@@ -3,6 +3,7 @@ import {
   Activity,
   Archive,
   BadgeCheck,
+  BookMarked,
   ChevronRight,
   Eye,
   FileCode2,
@@ -77,6 +78,7 @@ import { BackupRestoreView } from './components/BackupRestoreView';
 import { UfwFirewallView } from './components/UfwFirewallView';
 import { RemoteControlView } from './components/RemoteControlView';
 import { FileManagerView } from './components/FileManagerView';
+import { PrivateHostsView } from './components/PrivateHostsView';
 import { SystemHealthBar } from './components/SystemHealthBar';
 import {
   DEFAULT_QX18B_CONFIG,
@@ -113,6 +115,7 @@ type AdvancedSubTab =
   | 'services'
   | 'ufw-firewall'
   | 'config-files'
+  | 'private-hosts'
   | 'file-manager'
   | 'installer';
 
@@ -272,6 +275,12 @@ const ADVANCED_SUB_TABS: {
     label: 'Configuration Files',
     breadcrumb: 'Live Generated Configuration Files',
     icon: FileCode2,
+  },
+  {
+    id: 'private-hosts',
+    label: 'Private Hosts',
+    breadcrumb: 'Private YSFHosts, P25Hosts & NXDNHosts (12h Auto-Sync)',
+    icon: BookMarked,
   },
   {
     id: 'file-manager',
@@ -3118,6 +3127,10 @@ export default function App() {
                         selectedBridgeId={selectedBridgeId}
                         onSelectBridge={setSelectedBridgeId}
                       />
+                    )}
+
+                    {advancedSubTab === 'private-hosts' && (
+                      <PrivateHostsView onNotice={showNotice} />
                     )}
 
                     {advancedSubTab === 'file-manager' && (

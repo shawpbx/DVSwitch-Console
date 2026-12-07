@@ -53,6 +53,7 @@ interface HostEntry {
   description: string;
   address: string;
   port: number;
+  isPrivate?: boolean;
 }
 
 interface AnalogReflectorMonitorViewProps {
@@ -635,7 +636,8 @@ export function AnalogReflectorMonitorView({
             e.id.toLowerCase().includes(q) ||
             e.name.toLowerCase().includes(q) ||
             e.description.toLowerCase().includes(q) ||
-            e.address.toLowerCase().includes(q)
+            e.address.toLowerCase().includes(q) ||
+            (e.isPrivate && (q === '*' || q.includes('private')))
         );
     return list.slice(0, 250);
   }, [hostEntries, hostFilter]);
@@ -2425,7 +2427,9 @@ export function AnalogReflectorMonitorView({
                       const desc = entry.description || entry.name || entry.address;
                       return (
                         <option key={key} value={key}>
+                          {entry.isPrivate ? '* ' : ''}
                           {entry.id} — {desc} ({entry.address}:{entry.port})
+                          {entry.isPrivate ? ' [Private]' : ''}
                         </option>
                       );
                     })}

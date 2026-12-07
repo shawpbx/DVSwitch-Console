@@ -72,6 +72,7 @@ interface ReflectorOption {
   address?: string;
   port?: number;
   password?: string;
+  isPrivate?: boolean;
 }
 
 const STATIC_MODE_REFLECTORS: Partial<Record<DigitalMode, ReflectorOption[]>> = {
@@ -425,6 +426,7 @@ export function AnalogBridgeView({
           address?: string;
           port?: number;
           password?: string;
+          isPrivate?: boolean;
         }[];
       };
       const mapped: ReflectorOption[] = data.entries.map((e) => ({
@@ -435,6 +437,7 @@ export function AnalogBridgeView({
         address: e.address,
         port: e.port,
         password: e.password,
+        isPrivate: Boolean(e.isPrivate),
       }));
       setReflectorsByMode((prev) => ({
         ...prev,
@@ -478,7 +481,8 @@ export function AnalogBridgeView({
           r.id.toLowerCase().includes(q) ||
           r.name.toLowerCase().includes(q) ||
           r.description.toLowerCase().includes(q) ||
-          (r.address ?? '').toLowerCase().includes(q)
+          (r.address ?? '').toLowerCase().includes(q) ||
+          (r.isPrivate && (q === '*' || q.includes('private')))
       )
       .slice(0, 400);
   }, [modeReflectorList, reflectorFilter]);
@@ -1651,11 +1655,13 @@ export function AnalogBridgeView({
                     </option>
                     {createHostEntries.map((host) => {
                       const optKey = getCreateHostOptionKey(host);
+                      const privPrefix = host.isPrivate ? '* ' : '';
+                      const privSuffix = host.isPrivate ? ' [Private]' : '';
                       return (
                         <option key={optKey} value={optKey}>
                           {newInstanceMode === 'DMR'
-                            ? `${host.name}${host.address ? ` — ${host.address}${host.port ? `:${host.port}` : ''}` : ''}`
-                            : `${host.id} — ${host.name}${host.address ? ` (${host.address}${host.port ? `:${host.port}` : ''})` : ''}`}
+                            ? `${privPrefix}${host.name}${host.address ? ` — ${host.address}${host.port ? `:${host.port}` : ''}` : ''}${privSuffix}`
+                            : `${privPrefix}${host.id} — ${host.name}${host.address ? ` (${host.address}${host.port ? `:${host.port}` : ''})` : ''}${privSuffix}`}
                         </option>
                       );
                     })}
@@ -2501,8 +2507,10 @@ export function AnalogBridgeView({
                               <option value="">— Select from {hostFileLabel} —</option>
                               {filteredHosts.map((h) => (
                                 <option key={`${mode}-${h.id}-${h.name}`} value={h.id}>
+                                  {h.isPrivate ? '* ' : ''}
                                   {h.id} — {h.name}
                                   {h.address ? ` (${h.address}${h.port ? `:${h.port}` : ''})` : ''}
+                                  {h.isPrivate ? ' [Private]' : ''}
                                 </option>
                               ))}
                             </select>
@@ -3882,9 +3890,11 @@ export function AnalogBridgeView({
                         )}
                         {filteredReflectors.map((r) => (
                           <option key={`${r.id}-${r.name}`} value={r.id}>
+                            {r.isPrivate ? '* ' : ''}
                             {effectiveDraft.mode === 'YSF'
                               ? `${r.id} — ${r.name}${r.description && r.description !== r.name ? ` (${r.description})` : ''}`
                               : `${r.id} — ${r.name}${r.description ? ` (${r.description})` : ''}`}
+                            {r.isPrivate ? ' [Private]' : ''}
                           </option>
                         ))}
                       </select>
@@ -3976,8 +3986,19 @@ export function AnalogBridgeView({
                             }`}
                           >
                             <div className="min-w-0 flex items-center gap-2 font-mono">
-                              <span className="font-semibold text-[#38BDF8] shrink-0">{r.id}</span>
+                              <span
+                                className={`font-semibold shrink-0 ${
+                                  r.isPrivate ? 'text-[#F59E0B]' : 'text-[#38BDF8]'
+                                }`}
+                              >
+                                {r.isPrivate ? `* ${r.id}` : r.id}
+                              </span>
                               <span className="truncate text-[#EEF2F6]">{r.name}</span>
+                              {r.isPrivate && (
+                                <span className="shrink-0 rounded border border-[#F59E0B]/40 bg-[#231A0B] px-1.5 py-0.5 text-[10px] font-semibold text-[#FCD34D]">
+                                  * Private
+                                </span>
+                              )}
                               {r.description && r.description !== r.name && (
                                 <span className="truncate text-[11px] text-[#64748B]">
                                   {r.description}
