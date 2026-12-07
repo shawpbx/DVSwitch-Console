@@ -62,6 +62,7 @@ interface ModulesPortalViewProps {
   onModulesSaved: (modules: EnabledModulesConfig) => void;
   onSslSaved: (sslProxy: SslProxyConfig) => void;
   onLandingSaved: (landingPage: LandingPageConfig, modules: EnabledModulesConfig) => void;
+  onDemoServerChanged?: (demoServer: DemoServerConfig) => void;
   onPreviewPublicPage: () => void;
   onNotice?: (message: string) => void;
 }
@@ -90,6 +91,7 @@ export function ModulesPortalView({
   onModulesSaved,
   onSslSaved,
   onLandingSaved,
+  onDemoServerChanged,
   onPreviewPublicPage,
   onNotice,
 }: ModulesPortalViewProps) {
@@ -360,6 +362,7 @@ export function ModulesPortalView({
       }
       setDemoStatus(body.status);
       setDraftDemo(body.status.config);
+      onDemoServerChanged?.(body.status.config);
       onNotice?.('Live Demo Server settings saved.');
       void fetchStatus();
     } catch (err) {
@@ -387,6 +390,7 @@ export function ModulesPortalView({
       if (body.status) {
         setDemoStatus(body.status);
         setDraftDemo(body.status.config);
+        onDemoServerChanged?.(body.status.config);
       }
       setDemoApplyResult(body);
       if (!res.ok || !body.ok) {
@@ -421,6 +425,7 @@ export function ModulesPortalView({
       if (body.status) {
         setDemoStatus(body.status);
         setDraftDemo(body.status.config);
+        onDemoServerChanged?.(body.status.config);
       }
       onNotice?.(body.message ?? `Demo Server ${action} completed.`);
       void fetchStatus();

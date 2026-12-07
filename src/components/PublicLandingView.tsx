@@ -649,7 +649,38 @@ export function PublicLandingView({
             </button>
           </nav>
 
-          <div className="shrink-0">
+          <div className="shrink-0 flex items-center gap-2.5">
+            {(() => {
+              if (data.demoMode || !data.liveDemoUrl) return null;
+              let href: string | null = null;
+              if (data.liveDemoUrl.startsWith('https://')) {
+                href = data.liveDemoUrl;
+              } else if (data.liveDemoUrl.startsWith('http://')) {
+                if (
+                  data.liveDemoPort &&
+                  !data.liveDemoUrl.startsWith('http://127.0.0.1:') &&
+                  typeof window !== 'undefined' &&
+                  window.location.hostname
+                ) {
+                  href = `http://${window.location.hostname}:${data.liveDemoPort}`;
+                } else {
+                  href = data.liveDemoUrl;
+                }
+              }
+              if (!href) return null;
+              return (
+                <a
+                  href={href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={`Open Live Demo Server (${href})`}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/40 bg-[#1F170A] px-3 py-2 text-xs font-medium text-[#FCD34D] hover:border-[#F59E0B] hover:bg-[#2A1F0D] transition-colors whitespace-nowrap"
+                >
+                  <ExternalLink className="h-3.5 w-3.5 text-[#F59E0B]" />
+                  <span>Live Demo</span>
+                </a>
+              );
+            })()}
             {isPreviewMode && onReturnToConsole ? (
               <button
                 type="button"

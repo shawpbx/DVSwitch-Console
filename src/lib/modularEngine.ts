@@ -1026,8 +1026,21 @@ export function buildPublicLandingPayload(params: {
   reflectors: ReflectorInstance[];
   needsSetup: boolean;
   demoMode?: boolean;
+  demoServer?: DemoServerConfig;
+  localIp?: string;
 }): PublicLandingResponse {
-  const { modules, landingPage, station, allstar, bridges, reflectors, needsSetup, demoMode } = params;
+  const {
+    modules,
+    landingPage,
+    station,
+    allstar,
+    bridges,
+    reflectors,
+    needsSetup,
+    demoMode,
+    demoServer,
+    localIp,
+  } = params;
   const enabled = Boolean(modules.landingPage && landingPage.enabled);
 
   // Merge safe station fallbacks ONLY for public identity fields (never secrets/passwords)
@@ -1082,11 +1095,35 @@ export function buildPublicLandingPayload(params: {
     };
   }
 
+  let liveDemoUrl: string | null = null;
+  let liveDemoPort: number | null = null;
+  if (!demoMode && demoServer?.enabled) {
+    const domainCheck = demoServer.domain ? validateSslHost('fqdn', demoServer.domain) : null;
+    if (domainCheck?.valid) {
+      liveDemoUrl = `https://${domainCheck.host}`;
+    } else if (
+      Number.isInteger(demoServer.port) &&
+      demoServer.port >= 1024 &&
+      demoServer.port <= 65535
+    ) {
+      liveDemoPort = demoServer.port;
+      const safeHost =
+        demoServer.bindHost === '127.0.0.1'
+          ? '127.0.0.1'
+          : localIp && localIp !== '0.0.0.0'
+          ? localIp
+          : '127.0.0.1';
+      liveDemoUrl = `http://${safeHost}:${demoServer.port}`;
+    }
+  }
+
   return {
     enabled,
     landing: resolvedLanding,
     needsSetup,
     demoMode: Boolean(demoMode),
+    liveDemoUrl,
+    liveDemoPort,
     liveSummary,
   };
 }

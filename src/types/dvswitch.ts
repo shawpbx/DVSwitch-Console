@@ -1752,6 +1752,8 @@ export interface PublicLandingResponse {
   landing: LandingPageConfig;
   needsSetup: boolean;
   demoMode?: boolean;
+  liveDemoUrl?: string | null;
+  liveDemoPort?: number | null;
   liveSummary: PublicLandingLiveSummary | null;
 }
 

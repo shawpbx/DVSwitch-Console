@@ -5,6 +5,7 @@ import {
   BadgeCheck,
   BookMarked,
   ChevronRight,
+  ExternalLink,
   Eye,
   FileCode2,
   FolderOpen,
@@ -39,6 +40,7 @@ import type {
   BridgeConfig,
   ConsoleSnapshot,
   ConsoleUserRole,
+  DemoServerConfig,
   DeployConfigResult,
   EnabledModulesConfig,
   HeardEntry,
@@ -2833,6 +2835,41 @@ export default function App() {
                   {notice}
                 </span>
               )}
+              {isAdmin &&
+                !(authStatus.demoMode || snapshot?.host.demoMode) &&
+                snapshot?.demoServer?.enabled &&
+                (() => {
+                  const cfg = snapshot.demoServer;
+                  let demoHref: string | null = null;
+                  if (cfg.domain && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(cfg.domain.trim())) {
+                    demoHref = `https://${cfg.domain.trim().toLowerCase()}`;
+                  } else if (
+                    Number.isInteger(cfg.port) &&
+                    cfg.port >= 1024 &&
+                    cfg.port <= 65535
+                  ) {
+                    const host =
+                      cfg.bindHost === '127.0.0.1'
+                        ? '127.0.0.1'
+                        : typeof window !== 'undefined' && window.location.hostname
+                        ? window.location.hostname
+                        : snapshot.host.localIp || '127.0.0.1';
+                    demoHref = `http://${host}:${cfg.port}`;
+                  }
+                  if (!demoHref) return null;
+                  return (
+                    <a
+                      href={demoHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={`Open Live Demo Server (${demoHref})`}
+                      className="hidden sm:inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/40 bg-[#1F170A] px-3 py-2 text-xs font-medium text-[#FCD34D] hover:border-[#F59E0B] hover:bg-[#2A1F0D] whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5 text-[#F59E0B]" />
+                      <span>Live Demo</span>
+                    </a>
+                  );
+                })()}
               {isAdmin && activeModules.landingPage && snapshot?.landingPage.enabled && (
                 <button
                   type="button"
@@ -3271,6 +3308,12 @@ export default function App() {
                             prev
                               ? { ...prev, landingPage: nextLanding, modules: nextModules }
                               : prev
+                          );
+                          void fetchPublicLanding();
+                        }}
+                        onDemoServerChanged={(nextDemo: DemoServerConfig) => {
+                          setSnapshot((prev) =>
+                            prev ? { ...prev, demoServer: nextDemo } : prev
                           );
                           void fetchPublicLanding();
                         }}

@@ -7602,6 +7602,8 @@ async function startServer() {
       reflectors: state.reflectors,
       needsSetup,
       demoMode: IS_DEMO_MODE,
+      demoServer: state.demoServer,
+      localIp: hostEnv.localIp,
     });
     res.json(payload);
   });
