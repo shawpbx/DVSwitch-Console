@@ -113,6 +113,7 @@ import {
   syncAslSchedulesToCrontab,
 } from './src/lib/aslScheduler.ts';
 import { registerSimpleUsbTuneRoutes } from './src/lib/simpleUsbTuneEngine.ts';
+import { registerFileManagerRoutes } from './src/lib/fileManagerEngine.ts';
 import {
   registerRemoteControlRoutes,
   type RemoteControlHandle,
@@ -7857,6 +7858,15 @@ async function startServer() {
     }
     return true;
   };
+
+  // File & Folder Manager (Advanced Settings) — restricted to authenticated Admins & approved directories
+  registerFileManagerRoutes(app, {
+    rootDir: __dirname,
+    deployedConfigDir: DEPLOYED_CONFIG_DIR,
+    isLiveMode: () => hostEnv.mode === 'live-debian',
+    requireAdmin: requireAdminSession,
+    appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
+  });
 
   app.get('/api/modules/status', async (req, res) => {
     if (!requireAdminSession(req, res)) return;

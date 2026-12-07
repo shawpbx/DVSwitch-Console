@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Eye,
   FileCode2,
+  FolderOpen,
   GitBranch,
   Globe,
   Layers,
@@ -75,6 +76,7 @@ import { UsersRolesView } from './components/UsersRolesView';
 import { BackupRestoreView } from './components/BackupRestoreView';
 import { UfwFirewallView } from './components/UfwFirewallView';
 import { RemoteControlView } from './components/RemoteControlView';
+import { FileManagerView } from './components/FileManagerView';
 import { SystemHealthBar } from './components/SystemHealthBar';
 import {
   DEFAULT_QX18B_CONFIG,
@@ -111,6 +113,7 @@ type AdvancedSubTab =
   | 'services'
   | 'ufw-firewall'
   | 'config-files'
+  | 'file-manager'
   | 'installer';
 
 type WorkspaceTab = PrimaryTab | 'advanced';
@@ -269,6 +272,12 @@ const ADVANCED_SUB_TABS: {
     label: 'Configuration Files',
     breadcrumb: 'Live Generated Configuration Files',
     icon: FileCode2,
+  },
+  {
+    id: 'file-manager',
+    label: 'File Manager',
+    breadcrumb: 'Server File & Folder Manager',
+    icon: FolderOpen,
   },
   {
     id: 'installer',
@@ -3109,6 +3118,10 @@ export default function App() {
                         selectedBridgeId={selectedBridgeId}
                         onSelectBridge={setSelectedBridgeId}
                       />
+                    )}
+
+                    {advancedSubTab === 'file-manager' && (
+                      <FileManagerView onNotice={showNotice} />
                     )}
 
                     {advancedSubTab === 'installer' && (
