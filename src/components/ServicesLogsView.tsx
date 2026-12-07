@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -14,7 +14,8 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import type { HostEnvironment, LogEntry, ServiceUnit } from '../types/dvswitch';
+import type { BridgeConfig, HostEnvironment, LogEntry, ServiceUnit } from '../types/dvswitch';
+import { getBridgeInstanceSlug } from '../lib/generators';
 import { authFetch } from '../lib/auth';
 import {
   GitHubUpdateBanner,
@@ -52,11 +53,40 @@ interface AsteriskModulesResult {
 interface ServicesLogsViewProps {
   host: HostEnvironment;
   services: ServiceUnit[];
+  bridges?: BridgeConfig[];
   logs: LogEntry[];
   githubCheckTrigger?: number;
   onServiceAction: (unit: string, action: 'start' | 'stop' | 'restart') => Promise<void>;
   onRefreshSnapshot?: () => Promise<void> | void;
   onNotice?: (message: string) => void;
+}
+
+const TEMPLATE_DAEMON_ORDER: Record<string, number> = {
+  analog_bridge: 0,
+  mmdvm_bridge: 1,
+  stfu: 2,
+  ysfgateway: 3,
+  p25gateway: 4,
+  nxdngateway: 5,
+  'md380-emu': 6,
+};
+
+function parseTemplateUnit(unit: string): { template: string; slug: string } | null {
+  const match = /^([^@]+)@(.+)\.service$/i.exec(unit.trim());
+  if (!match) return null;
+  return {
+    template: match[1].toLowerCase(),
+    slug: match[2],
+  };
+}
+
+function compareTemplateUnits(a: ServiceUnit, b: ServiceUnit): number {
+  const pa = parseTemplateUnit(a.unit);
+  const pb = parseTemplateUnit(b.unit);
+  const orderA = pa ? TEMPLATE_DAEMON_ORDER[pa.template] ?? 99 : 99;
+  const orderB = pb ? TEMPLATE_DAEMON_ORDER[pb.template] ?? 99 : 99;
+  if (orderA !== orderB) return orderA - orderB;
+  return a.unit.localeCompare(b.unit, undefined, { numeric: true, sensitivity: 'base' });
 }
 
 function formatUptime(seconds: number): string {
@@ -85,6 +115,7 @@ function formatLogTime(iso: string): string {
 export function ServicesLogsView({
   host,
   services,
+  bridges = [],
   logs,
   githubCheckTrigger,
   onServiceAction,
@@ -308,6 +339,146 @@ export function ServicesLogsView({
   };
 
   const runningCount = services.filter((s) => s.status === 'running').length;
+
+  const { slugGroups, coreServices } = useMemo(() => {
+    const bridgeBySlug = new Map<string, BridgeConfig>();
+    for (const b of bridges) {
+      const slug = getBridgeInstanceSlug(b);
+      if (slug) bridgeBySlug.set(slug, b);
+    }
+
+    const bySlug = new Map<string, ServiceUnit[]>();
+    const standalone: ServiceUnit[] = [];
+
+    for (const svc of services) {
+      const parsed = parseTemplateUnit(svc.unit);
+      if (parsed && parsed.slug) {
+        const list = bySlug.get(parsed.slug) ?? [];
+        list.push(svc);
+        bySlug.set(parsed.slug, list);
+      } else {
+        standalone.push(svc);
+      }
+    }
+
+    const groups = Array.from(bySlug.entries())
+      .sort(([slugA], [slugB]) =>
+        slugA.localeCompare(slugB, undefined, { numeric: true, sensitivity: 'base' })
+      )
+      .map(([slug, units]) => {
+        const sortedUnits = [...units].sort(compareTemplateUnits);
+        const bridge = bridgeBySlug.get(slug);
+        return {
+          slug,
+          bridgeName: bridge?.name,
+          bridgeMode: bridge?.mode,
+          bridgeNode: bridge?.aslNodeNumber?.trim() || undefined,
+          units: sortedUnits,
+        };
+      });
+
+    return { slugGroups: groups, coreServices: standalone };
+  }, [services, bridges]);
+
+  const renderServiceRow = (svc: ServiceUnit) => {
+    const isNotInstalled = svc.loadState === 'not-found';
+    const isRunning = !isNotInstalled && svc.status === 'running';
+    const statusClass = isNotInstalled
+      ? 'text-[#64748B]'
+      : svc.status === 'running'
+      ? 'text-[#22C55E]'
+      : svc.status === 'error'
+      ? 'text-[#EF4444]'
+      : 'text-[#94A3B8]';
+    const statusLabel = isNotInstalled
+      ? 'Not Installed'
+      : svc.status === 'running'
+      ? 'Running'
+      : svc.status === 'error'
+      ? 'Fault'
+      : 'Stopped';
+
+    return (
+      <tr
+        key={svc.unit}
+        className={`transition-colors ${
+          isNotInstalled ? 'opacity-50 bg-[#0D1117]' : 'hover:bg-[#151C26]'
+        }`}
+      >
+        <td className="px-5 py-3">
+          <div className="flex flex-wrap items-baseline gap-2">
+            <span
+              className={`font-mono font-semibold ${
+                isNotInstalled ? 'text-[#64748B]' : 'text-[#EEF2F6]'
+              }`}
+            >
+              {svc.label}
+            </span>
+            <span
+              className={`font-mono text-[11px] ${
+                isNotInstalled ? 'text-[#475569]' : 'text-[#38BDF8]'
+              }`}
+            >
+              {svc.unit}
+            </span>
+          </div>
+          <div className="mt-0.5 text-[11px] text-[#94A3B8]">{svc.description}</div>
+        </td>
+        <td className={`px-4 py-3 font-mono font-medium whitespace-nowrap ${statusClass}`}>
+          <div>{statusLabel}</div>
+          {!isNotInstalled &&
+          svc.subState &&
+          svc.subState !== 'running' &&
+          svc.subState !== 'dead' ? (
+            <div className="text-[10px] text-[#94A3B8]">{svc.subState}</div>
+          ) : null}
+        </td>
+        <td className="px-4 py-3 font-mono text-[11px] text-[#CBD5E1] tabular-nums">
+          {svc.ports.join(' · ')}
+        </td>
+        <td className="px-4 py-3 text-right font-mono text-[#CBD5E1] tabular-nums">
+          {svc.pid ?? '—'}
+        </td>
+        <td className="px-4 py-3 text-right font-mono text-[#CBD5E1] tabular-nums">
+          {isRunning ? `${svc.memoryMb.toFixed(1)} MB` : '—'}
+        </td>
+        <td className="px-4 py-3 text-right font-mono text-[#CBD5E1] tabular-nums whitespace-nowrap">
+          {formatUptime(svc.uptimeSec)}
+        </td>
+        <td className="px-5 py-3 text-right whitespace-nowrap">
+          <div className="inline-flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={busyUnit !== null || isRunning || isNotInstalled}
+              onClick={() => handleAction(svc.unit, 'start')}
+              className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#22C55E] hover:border-[#22C55E] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+            >
+              <Play className="h-3 w-3" />
+              <span>Start</span>
+            </button>
+            <button
+              type="button"
+              disabled={busyUnit !== null || isNotInstalled}
+              onClick={() => handleAction(svc.unit, 'restart')}
+              className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+            >
+              <RotateCw className="h-3 w-3" />
+              <span>Restart</span>
+            </button>
+            <button
+              type="button"
+              disabled={busyUnit !== null || !isRunning || isNotInstalled}
+              onClick={() => handleAction(svc.unit, 'stop')}
+              className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#FCA5A5] hover:border-[#EF4444] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+            >
+              <Square className="h-3 w-3" />
+              <span>Stop</span>
+            </button>
+          </div>
+        </td>
+      </tr>
+    );
+  };
 
   return (
     <div className="space-y-6">
@@ -653,105 +824,76 @@ export function ServicesLogsView({
               </tr>
             </thead>
             <tbody className="divide-y divide-[#1A222E]">
-              {services.map((svc) => {
-                const isNotInstalled = svc.loadState === 'not-found';
-                const isRunning = !isNotInstalled && svc.status === 'running';
-                const statusClass = isNotInstalled
-                  ? 'text-[#64748B]'
-                  : svc.status === 'running'
-                  ? 'text-[#22C55E]'
-                  : svc.status === 'error'
-                  ? 'text-[#EF4444]'
-                  : 'text-[#94A3B8]';
-                const statusLabel = isNotInstalled
-                  ? 'Not Installed'
-                  : svc.status === 'running'
-                  ? 'Running'
-                  : svc.status === 'error'
-                  ? 'Fault'
-                  : 'Stopped';
-
+              {slugGroups.map((group) => {
+                const groupRunning = group.units.filter(
+                  (u) => u.loadState !== 'not-found' && u.status === 'running'
+                ).length;
+                const countColor =
+                  groupRunning === group.units.length
+                    ? 'text-[#22C55E]'
+                    : groupRunning > 0
+                    ? 'text-[#F59E0B]'
+                    : 'text-[#64748B]';
                 return (
-                  <tr
-                    key={svc.unit}
-                    className={`transition-colors ${
-                      isNotInstalled ? 'opacity-50 bg-[#0D1117]' : 'hover:bg-[#151C26]'
-                    }`}
-                  >
-                    <td className="px-5 py-3">
-                      <div className="flex flex-wrap items-baseline gap-2">
-                        <span
-                          className={`font-mono font-semibold ${
-                            isNotInstalled ? 'text-[#64748B]' : 'text-[#EEF2F6]'
-                          }`}
-                        >
-                          {svc.label}
-                        </span>
-                        <span
-                          className={`font-mono text-[11px] ${
-                            isNotInstalled ? 'text-[#475569]' : 'text-[#38BDF8]'
-                          }`}
-                        >
-                          {svc.unit}
-                        </span>
-                      </div>
-                      <div className="mt-0.5 text-[11px] text-[#94A3B8]">{svc.description}</div>
-                    </td>
-                    <td className={`px-4 py-3 font-mono font-medium whitespace-nowrap ${statusClass}`}>
-                      <div>{statusLabel}</div>
-                      {!isNotInstalled &&
-                      svc.subState &&
-                      svc.subState !== 'running' &&
-                      svc.subState !== 'dead' ? (
-                        <div className="text-[10px] text-[#94A3B8]">{svc.subState}</div>
-                      ) : null}
-                    </td>
-                    <td className="px-4 py-3 font-mono text-[11px] text-[#CBD5E1] tabular-nums">
-                      {svc.ports.join(' · ')}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono text-[#CBD5E1] tabular-nums">
-                      {svc.pid ?? '—'}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono text-[#CBD5E1] tabular-nums">
-                      {isRunning ? `${svc.memoryMb.toFixed(1)} MB` : '—'}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono text-[#CBD5E1] tabular-nums whitespace-nowrap">
-                      {formatUptime(svc.uptimeSec)}
-                    </td>
-                    <td className="px-5 py-3 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          disabled={busyUnit !== null || isRunning || isNotInstalled}
-                          onClick={() => handleAction(svc.unit, 'start')}
-                          className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#22C55E] hover:border-[#22C55E] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
-                        >
-                          <Play className="h-3 w-3" />
-                          <span>Start</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busyUnit !== null || isNotInstalled}
-                          onClick={() => handleAction(svc.unit, 'restart')}
-                          className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
-                        >
-                          <RotateCw className="h-3 w-3" />
-                          <span>Restart</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busyUnit !== null || !isRunning || isNotInstalled}
-                          onClick={() => handleAction(svc.unit, 'stop')}
-                          className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#FCA5A5] hover:border-[#EF4444] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
-                        >
-                          <Square className="h-3 w-3" />
-                          <span>Stop</span>
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
+                  <Fragment key={`slug-group-${group.slug}`}>
+                    <tr className="bg-[#0D131B] border-t border-[#222B38]">
+                      <td colSpan={7} className="px-5 py-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                            <span className="font-mono font-semibold text-[#38BDF8]">
+                              @{group.slug}
+                            </span>
+                            {group.bridgeName && (
+                              <span className="font-medium text-[#EEF2F6]">
+                                {group.bridgeName}
+                              </span>
+                            )}
+                            {group.bridgeMode && (
+                              <span className="font-mono text-[#94A3B8]">
+                                · {group.bridgeMode}
+                              </span>
+                            )}
+                            {group.bridgeNode && (
+                              <span className="font-mono text-[#94A3B8]">
+                                · Node {group.bridgeNode}
+                              </span>
+                            )}
+                          </div>
+                          <span className={`font-mono text-[11px] tabular-nums ${countColor}`}>
+                            {groupRunning}/{group.units.length} active
+                          </span>
+                        </div>
+                      </td>
+                    </tr>
+                    {group.units.map(renderServiceRow)}
+                  </Fragment>
                 );
               })}
+
+              {coreServices.length > 0 && (
+                <>
+                  {slugGroups.length > 0 && (
+                    <tr className="bg-[#0D131B] border-t border-[#222B38]">
+                      <td colSpan={7} className="px-5 py-2">
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="font-semibold uppercase tracking-wider text-[#94A3B8]">
+                            Core &amp; Host Services
+                          </span>
+                          <span className="font-mono text-[#94A3B8] tabular-nums">
+                            {
+                              coreServices.filter(
+                                (u) => u.loadState !== 'not-found' && u.status === 'running'
+                              ).length
+                            }
+                            /{coreServices.length} active
+                          </span>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                  {coreServices.map(renderServiceRow)}
+                </>
+              )}
             </tbody>
           </table>
         </div>
@@ -774,11 +916,41 @@ export function ServicesLogsView({
               className="rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#CBD5E1] focus:border-[#38BDF8] focus:outline-none"
             >
               <option value="ALL">All Units</option>
-              {services.map((s) => (
-                <option key={s.unit} value={s.unit}>
-                  {s.label}
-                </option>
-              ))}
+              {slugGroups.length > 0 ? (
+                <>
+                  {slugGroups.map((group) => (
+                    <optgroup
+                      key={`opt-${group.slug}`}
+                      label={
+                        group.bridgeName
+                          ? `@${group.slug} — ${group.bridgeName}`
+                          : `@${group.slug}`
+                      }
+                    >
+                      {group.units.map((s) => (
+                        <option key={s.unit} value={s.unit}>
+                          {s.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))}
+                  {coreServices.length > 0 && (
+                    <optgroup label="Core & Host Services">
+                      {coreServices.map((s) => (
+                        <option key={s.unit} value={s.unit}>
+                          {s.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </>
+              ) : (
+                services.map((s) => (
+                  <option key={s.unit} value={s.unit}>
+                    {s.label}
+                  </option>
+                ))
+              )}
             </select>
 
             <select

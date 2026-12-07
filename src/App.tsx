@@ -3085,6 +3085,7 @@ export default function App() {
                       <ServicesLogsView
                         host={snapshot.host}
                         services={snapshot.services}
+                        bridges={snapshot.bridges}
                         logs={snapshot.logs}
                         githubCheckTrigger={githubCheckTrigger}
                         onServiceAction={handleServiceAction}
