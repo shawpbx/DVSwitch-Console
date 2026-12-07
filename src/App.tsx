@@ -3138,6 +3138,7 @@ export default function App() {
                     sslProxy={snapshot.sslProxy}
                     landingPage={snapshot.landingPage}
                     station={snapshot.station}
+                    bridges={snapshot.bridges}
                     initialSubTab="landing"
                     standaloneLandingOnly
                     onModulesSaved={(nextModules: EnabledModulesConfig) => {
@@ -3230,6 +3231,7 @@ export default function App() {
                         sslProxy={snapshot.sslProxy}
                         landingPage={snapshot.landingPage}
                         station={snapshot.station}
+                        bridges={snapshot.bridges}
                         onModulesSaved={(nextModules: EnabledModulesConfig) => {
                           setSnapshot((prev) =>
                             prev ? { ...prev, modules: nextModules } : prev

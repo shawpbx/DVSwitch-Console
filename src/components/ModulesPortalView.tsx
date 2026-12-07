@@ -8,6 +8,7 @@ import {
   Eye,
   FileText,
   Globe,
+  Headphones,
   Layers,
   Lock,
   Megaphone,
@@ -24,6 +25,7 @@ import {
   Waves,
 } from 'lucide-react';
 import type {
+  BridgeConfig,
   EnabledModulesConfig,
   HostModulesDetection,
   LandingInfoBlock,
@@ -44,6 +46,7 @@ interface ModulesPortalViewProps {
   sslProxy: SslProxyConfig;
   landingPage: LandingPageConfig;
   station: StationIdentity;
+  bridges?: BridgeConfig[];
   initialSubTab?: ModulesSubTab;
   standaloneLandingOnly?: boolean;
   onModulesSaved: (modules: EnabledModulesConfig) => void;
@@ -71,6 +74,7 @@ export function ModulesPortalView({
   sslProxy,
   landingPage,
   station,
+  bridges = [],
   initialSubTab = 'modules',
   standaloneLandingOnly = false,
   onModulesSaved,
@@ -1397,6 +1401,150 @@ export function ModulesPortalView({
                   <span>Last Heard Activity Log</span>
                 </label>
               </div>
+            </div>
+
+            {/* Public RX-Only Audio Monitor Settings */}
+            <div className="border-t border-[#1E2734] pt-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Headphones className="h-4 w-4 text-[#38BDF8]" />
+                  <div className="text-xs font-semibold text-[#EEF2F6]">
+                    Public Live Audio Monitor (RX-Only)
+                  </div>
+                </div>
+                <span className="font-mono text-[11px] text-[#64748B]">
+                  Shared passive USRP tap · No TX / No tuning
+                </span>
+              </div>
+
+              <label className="flex items-center gap-2.5 text-xs font-medium text-[#EEF2F6] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(draftLanding.publicAudioMonitorEnabled)}
+                  onChange={(e) =>
+                    setDraftLanding((prev) => ({
+                      ...prev,
+                      publicAudioMonitorEnabled: e.target.checked,
+                    }))
+                  }
+                  className="h-4 w-4 accent-[#0284C7] cursor-pointer"
+                />
+                <span>
+                  Enable RX-only live audio listening on the Public Dashboard (off by default)
+                </span>
+              </label>
+
+              {draftLanding.publicAudioMonitorEnabled && (
+                <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] p-4 space-y-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label htmlFor="pub-audio-timeout" className="block text-xs text-[#94A3B8]">
+                        Session Auto-Disconnect Timer
+                      </label>
+                      <select
+                        id="pub-audio-timeout"
+                        value={draftLanding.publicAudioMonitorTimeoutMin || 10}
+                        onChange={(e) =>
+                          setDraftLanding((prev) => ({
+                            ...prev,
+                            publicAudioMonitorTimeoutMin: Number(e.target.value) || 10,
+                          }))
+                        }
+                        className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      >
+                        <option value={5}>5 minutes</option>
+                        <option value={10}>10 minutes (Recommended)</option>
+                        <option value={15}>15 minutes</option>
+                        <option value={30}>30 minutes</option>
+                      </select>
+                      <p className="mt-1 text-[11px] text-[#64748B]">
+                        Enforced on both the visitor&apos;s browser and server stream cutoff.
+                      </p>
+                    </div>
+
+                    <div>
+                      <label htmlFor="pub-audio-max" className="block text-xs text-[#94A3B8]">
+                        Max Concurrent Public Listeners
+                      </label>
+                      <input
+                        id="pub-audio-max"
+                        type="number"
+                        min={1}
+                        max={25}
+                        value={draftLanding.publicAudioMonitorMaxListeners || 5}
+                        onChange={(e) => {
+                          const parsed = Number.parseInt(e.target.value, 10);
+                          setDraftLanding((prev) => ({
+                            ...prev,
+                            publicAudioMonitorMaxListeners: Number.isFinite(parsed)
+                              ? Math.max(1, Math.min(25, parsed))
+                              : 5,
+                          }));
+                        }}
+                        className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      />
+                      <p className="mt-1 text-[11px] text-[#64748B]">
+                        ~128 kbps per listener (1–25 max, max 2 streams per visitor IP).
+                      </p>
+                    </div>
+                  </div>
+
+                  {bridges.filter((b) => b.enabled !== false).length > 0 && (
+                    <div className="space-y-2 border-t border-[#1E2734] pt-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs text-[#CBD5E1]">
+                          Allowed Bridges for Public Listening
+                        </span>
+                        <span className="font-mono text-[11px] text-[#64748B]">
+                          {(draftLanding.publicAudioMonitorBridgeIds ?? []).length === 0
+                            ? 'All enabled bridges allowed'
+                            : `${draftLanding.publicAudioMonitorBridgeIds.length} selected`}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {bridges
+                          .filter((b) => b.enabled !== false)
+                          .map((bridge) => {
+                            const selectedIds = draftLanding.publicAudioMonitorBridgeIds ?? [];
+                            const isChecked = selectedIds.includes(bridge.id);
+                            return (
+                              <label
+                                key={bridge.id}
+                                className="flex items-center justify-between gap-2 rounded border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs text-[#CBD5E1] cursor-pointer hover:border-[#334155]"
+                              >
+                                <span className="flex items-center gap-2 min-w-0">
+                                  <input
+                                    type="checkbox"
+                                    checked={isChecked}
+                                    onChange={(e) => {
+                                      setDraftLanding((prev) => {
+                                        const current = prev.publicAudioMonitorBridgeIds ?? [];
+                                        const next = e.target.checked
+                                          ? Array.from(new Set([...current, bridge.id]))
+                                          : current.filter((id) => id !== bridge.id);
+                                        return { ...prev, publicAudioMonitorBridgeIds: next };
+                                      });
+                                    }}
+                                    className="h-3.5 w-3.5 accent-[#0284C7] cursor-pointer"
+                                  />
+                                  <span className="truncate font-medium text-[#EEF2F6]">
+                                    {bridge.name || bridge.mode}
+                                  </span>
+                                </span>
+                                <span className="font-mono text-[10px] text-[#64748B] shrink-0">
+                                  {bridge.mode}
+                                </span>
+                              </label>
+                            );
+                          })}
+                      </div>
+                      <p className="text-[11px] text-[#64748B]">
+                        Leave all unchecked to allow listening on every enabled bridge, or check specific bridges to keep private bridges off the public audio stream.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 

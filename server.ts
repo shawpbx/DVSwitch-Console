@@ -7188,12 +7188,101 @@ async function startServer() {
     res.json(payload);
   });
 
+  // Public RX-Only Audio Monitor shared fan-out hub (1 passive USRP tap per bridge, hard session timeout & listener caps)
+  interface PublicAudioSubscriber {
+    id: string;
+    bridgeId: string;
+    clientIp: string;
+    res: express.Response;
+    timeoutSec: number;
+    headersSent: boolean;
+    timeoutHandle: ReturnType<typeof setTimeout> | null;
+    beginStream: () => void;
+    failBeforeStream: (message: string) => void;
+    cleanup: () => void;
+  }
+  interface PublicBridgeAudioChannel {
+    bridgeId: string;
+    child: ChildProcess;
+    ready: boolean;
+    readyTimer: ReturnType<typeof setTimeout>;
+    stderrBuf: string;
+    subscribers: Set<PublicAudioSubscriber>;
+  }
+  const publicAudioChannels = new Map<string, PublicBridgeAudioChannel>();
+  const publicAudioListeners = new Set<PublicAudioSubscriber>();
+  const MAX_PUBLIC_AUDIO_PER_IP = 2;
+
+  const getPublicAudioMonitorPolicy = () => {
+    const landing = state.landingPage;
+    const enabled = Boolean(
+      state.modules.landingPage &&
+        landing.enabled &&
+        landing.dashboardEnabled &&
+        landing.publicAudioMonitorEnabled
+    );
+    const timeoutMin = Math.max(1, Math.min(30, Math.round(landing.publicAudioMonitorTimeoutMin || 10)));
+    const timeoutSec = timeoutMin * 60;
+    const maxListeners = Math.max(1, Math.min(25, Math.round(landing.publicAudioMonitorMaxListeners || 5)));
+    const enabledBridges = state.bridges.filter((b) => b.enabled !== false);
+    const configuredIds = Array.isArray(landing.publicAudioMonitorBridgeIds)
+      ? landing.publicAudioMonitorBridgeIds
+      : [];
+    const allowedBridges = enabled
+      ? (configuredIds.length > 0
+          ? enabledBridges.filter((b) => configuredIds.includes(b.id))
+          : enabledBridges
+        ).map((b) => ({
+          id: b.id,
+          name: b.name || b.mode,
+          mode: b.mode,
+        }))
+      : [];
+    const allowedBridgeIds = allowedBridges.map((b) => b.id);
+    return {
+      enabled,
+      timeoutSec,
+      maxListeners,
+      allowedBridgeIds,
+      allowedBridges,
+    };
+  };
+
+  const teardownPublicAudioChannel = (bridgeId: string) => {
+    const channel = publicAudioChannels.get(bridgeId);
+    if (!channel) return;
+    clearTimeout(channel.readyTimer);
+    publicAudioChannels.delete(bridgeId);
+    if (!channel.child.killed) {
+      channel.child.kill('SIGTERM');
+    }
+  };
+
+  const reconcilePublicAudioListeners = () => {
+    const policy = getPublicAudioMonitorPolicy();
+    const allowedSet = new Set(policy.allowedBridgeIds);
+    for (const sub of Array.from(publicAudioListeners)) {
+      if (!policy.enabled || !allowedSet.has(sub.bridgeId)) {
+        sub.cleanup();
+      }
+    }
+  };
+
   // Public Live Dashboard Telemetry (unauthenticated, 2s cached — strictly sanitized public data, zero IPs/secrets)
   let publicDashboardCache: { expiresAt: number; payload: PublicDashboardResponse } | null = null;
   app.get('/api/public/dashboard', async (_req, res) => {
     const landing = state.landingPage;
     const isEnabled = Boolean(state.modules.landingPage && landing.enabled && landing.dashboardEnabled);
     const refreshIntervalSec = Math.max(3, Math.min(30, landing.refreshIntervalSec || 5));
+    const audioPolicy = getPublicAudioMonitorPolicy();
+    const publicAudioMonitorInfo = {
+      enabled: audioPolicy.enabled,
+      timeoutSec: audioPolicy.timeoutSec,
+      maxListeners: audioPolicy.maxListeners,
+      activeListeners: publicAudioListeners.size,
+      allowedBridgeIds: audioPolicy.allowedBridgeIds,
+      allowedBridges: audioPolicy.allowedBridges,
+    };
 
     if (!isEnabled) {
       const empty: PublicDashboardResponse = {
@@ -7205,6 +7294,13 @@ async function startServer() {
         heard: [],
         aslNodes: [],
         reflectors: [],
+        publicAudioMonitor: {
+          enabled: false,
+          timeoutSec: audioPolicy.timeoutSec,
+          maxListeners: audioPolicy.maxListeners,
+          activeListeners: 0,
+          allowedBridgeIds: [],
+        },
       };
       res.json(empty);
       return;
@@ -7212,13 +7308,17 @@ async function startServer() {
 
     const now = Date.now();
     if (publicDashboardCache && publicDashboardCache.expiresAt > now) {
-      res.json(publicDashboardCache.payload);
+      res.json({
+        ...publicDashboardCache.payload,
+        publicAudioMonitor: publicAudioMonitorInfo,
+      });
       return;
     }
 
     try {
       const telemetry = buildTelemetrySnapshot();
       const telemetryById = new Map(telemetry.map((t) => [t.bridgeId, t]));
+      const allowedAudioSet = new Set(audioPolicy.allowedBridgeIds);
 
       const bridges: PublicDashboardBridge[] = landing.showLiveBridges
         ? state.bridges
@@ -7235,6 +7335,7 @@ async function startServer() {
                 activeDurationSec: st?.streamDurationSec ?? 0,
                 rxLevelDb: st?.rxLevelDb ?? -60,
                 txLevelDb: st?.txLevelDb ?? -60,
+                audioMonitorAllowed: audioPolicy.enabled && allowedAudioSet.has(b.id),
               };
             })
         : [];
@@ -7318,12 +7419,253 @@ async function startServer() {
         heard,
         aslNodes,
         reflectors,
+        publicAudioMonitor: publicAudioMonitorInfo,
       };
       publicDashboardCache = { expiresAt: now + 2000, payload };
       res.json(payload);
     } catch {
       res.status(500).json({ error: 'Unable to poll public dashboard telemetry.' });
     }
+  });
+
+  // Public Dashboard RX-Only Audio Stream (unauthenticated, opt-in allowlisted bridges, shared tap, hard timeout & listener cap)
+  app.get('/api/public/audio-stream/:bridgeId', (req, res) => {
+    const bridgeId = String(req.params.bridgeId ?? '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(bridgeId)) {
+      res.status(400).json({ error: 'Invalid bridge identifier.' });
+      return;
+    }
+
+    const policy = getPublicAudioMonitorPolicy();
+    if (!policy.enabled || !policy.allowedBridgeIds.includes(bridgeId)) {
+      res.status(403).json({ error: 'Public RX audio monitoring is not enabled for this bridge.' });
+      return;
+    }
+
+    const bridge = state.bridges.find((b) => b.id === bridgeId && b.enabled !== false);
+    if (!bridge) {
+      res.status(404).json({ error: 'Bridge is unavailable.' });
+      return;
+    }
+
+    if (process.platform !== 'linux') {
+      res.status(503).json({
+        error: 'Live RX audio monitoring is only available on the Linux Debian host.',
+      });
+      return;
+    }
+
+    if (publicAudioListeners.size >= policy.maxListeners) {
+      res.status(429).json({
+        error: `Public audio monitor listener limit reached (${policy.maxListeners} active). Please try again shortly.`,
+      });
+      return;
+    }
+
+    const clientIp = (req.ip || req.socket.remoteAddress || 'unknown').trim();
+    let activeFromIp = 0;
+    for (const sub of publicAudioListeners) {
+      if (sub.clientIp === clientIp) activeFromIp += 1;
+    }
+    if (activeFromIp >= MAX_PUBLIC_AUDIO_PER_IP) {
+      res.status(429).json({
+        error: 'Maximum concurrent public audio streams reached for this device.',
+      });
+      return;
+    }
+
+    const diskUsrpPorts = readLiveAnalogBridgeUsrpPorts(bridge);
+    const ports = Array.from(new Set([bridge.usrpRxPort, bridge.usrpTxPort, ...diskUsrpPorts]))
+      .filter((p) => Number.isInteger(p) && p > 0 && p <= 65535)
+      .map(String);
+
+    if (ports.length === 0) {
+      res.status(503).json({ error: 'Bridge audio tap is not configured.' });
+      return;
+    }
+
+    req.setTimeout(0);
+    res.setTimeout(0);
+
+    let channel = publicAudioChannels.get(bridge.id);
+    if (!channel) {
+      const child = spawn('python3', ['-u', '-c', USRP_AUDIO_TAP_PYTHON, ...ports], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const markChannelReady = (ch: PublicBridgeAudioChannel) => {
+        if (ch.ready) return;
+        ch.ready = true;
+        clearTimeout(ch.readyTimer);
+        for (const sub of Array.from(ch.subscribers)) {
+          sub.beginStream();
+        }
+      };
+      const createdChannel: PublicBridgeAudioChannel = {
+        bridgeId: bridge.id,
+        child,
+        ready: false,
+        readyTimer: setTimeout(() => {
+          if (!child.killed) {
+            markChannelReady(createdChannel);
+          }
+        }, 1500),
+        stderrBuf: '',
+        subscribers: new Set<PublicAudioSubscriber>(),
+      };
+      publicAudioChannels.set(bridge.id, createdChannel);
+      channel = createdChannel;
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        markChannelReady(createdChannel);
+        updateLiveTapTelemetryFromPcm(bridge.id, chunk);
+        for (const sub of Array.from(createdChannel.subscribers)) {
+          if (sub.res.writableEnded || sub.res.destroyed) {
+            sub.cleanup();
+            continue;
+          }
+          if (!sub.headersSent) {
+            sub.beginStream();
+          }
+          // Skip frame for slow/stalled public clients to bound memory
+          if (sub.res.writableLength > 65536) continue;
+          try {
+            sub.res.write(chunk);
+          } catch {
+            sub.cleanup();
+          }
+        }
+      });
+
+      child.stderr.on('data', (chunk: Buffer) => {
+        const text = chunk.toString('utf8');
+        for (const rawLine of text.split(/\r?\n/)) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          if (line === 'READY') {
+            markChannelReady(createdChannel);
+            continue;
+          }
+          if (line.startsWith('FIRST_PKT ')) continue;
+          createdChannel.stderrBuf = `${createdChannel.stderrBuf}${line}\n`.slice(-600);
+        }
+      });
+
+      child.on('error', (err) => {
+        clearTimeout(createdChannel.readyTimer);
+        appendLog(
+          getAnalogBridgeUnitName(bridge),
+          'WARN',
+          `Public RX audio tap failed to start: ${err.message}`
+        );
+        for (const sub of Array.from(createdChannel.subscribers)) {
+          if (!sub.headersSent) {
+            sub.failBeforeStream('Live audio stream is currently unavailable on this server.');
+          } else {
+            sub.cleanup();
+          }
+        }
+        teardownPublicAudioChannel(bridge.id);
+      });
+
+      child.on('close', (code) => {
+        clearTimeout(createdChannel.readyTimer);
+        const errText = createdChannel.stderrBuf.trim();
+        if (code && code !== 0 && errText) {
+          appendLog(
+            getAnalogBridgeUnitName(bridge),
+            'WARN',
+            `Public RX audio tap exited (${code}): ${errText.slice(0, 180)}`
+          );
+        }
+        for (const sub of Array.from(createdChannel.subscribers)) {
+          if (!sub.headersSent) {
+            sub.failBeforeStream('Live RX audio stream is currently unavailable on this server.');
+          } else {
+            sub.cleanup();
+          }
+        }
+        if (publicAudioChannels.get(bridge.id) === createdChannel) {
+          publicAudioChannels.delete(bridge.id);
+        }
+      });
+    }
+
+    let cleanedUp = false;
+    const activeChannel = channel;
+    const subscriber: PublicAudioSubscriber = {
+      id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      bridgeId: bridge.id,
+      clientIp,
+      res,
+      timeoutSec: policy.timeoutSec,
+      headersSent: false,
+      timeoutHandle: null,
+      beginStream: () => {
+        if (cleanedUp || subscriber.headersSent || res.writableEnded || res.destroyed) return;
+        subscriber.headersSent = true;
+        req.socket?.setNoDelay(true);
+        res.socket?.setNoDelay(true);
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.setHeader('X-Audio-Format', 'pcm_s16le');
+        res.setHeader('X-Audio-Sample-Rate', '8000');
+        res.setHeader('X-Audio-Mode', 'public-rx-only');
+        res.setHeader('X-Audio-Timeout-Sec', String(subscriber.timeoutSec));
+        res.flushHeaders();
+        res.write(Buffer.alloc(320));
+        subscriber.timeoutHandle = setTimeout(() => {
+          subscriber.cleanup();
+        }, subscriber.timeoutSec * 1000);
+      },
+      failBeforeStream: (message: string) => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        if (subscriber.timeoutHandle) clearTimeout(subscriber.timeoutHandle);
+        publicAudioListeners.delete(subscriber);
+        activeChannel.subscribers.delete(subscriber);
+        if (!subscriber.headersSent && !res.writableEnded && !res.destroyed) {
+          res.status(503).json({ error: message });
+        } else if (!res.writableEnded && !res.destroyed) {
+          try {
+            res.end();
+          } catch {
+            // Ignore write errors on closing stream
+          }
+        }
+        if (activeChannel.subscribers.size === 0) {
+          teardownPublicAudioChannel(bridge.id);
+        }
+      },
+      cleanup: () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        if (subscriber.timeoutHandle) clearTimeout(subscriber.timeoutHandle);
+        publicAudioListeners.delete(subscriber);
+        activeChannel.subscribers.delete(subscriber);
+        if (!res.writableEnded && !res.destroyed) {
+          try {
+            res.end();
+          } catch {
+            // Ignore write errors on closing stream
+          }
+        }
+        if (activeChannel.subscribers.size === 0) {
+          teardownPublicAudioChannel(bridge.id);
+        }
+      },
+    };
+
+    publicAudioListeners.add(subscriber);
+    activeChannel.subscribers.add(subscriber);
+
+    if (activeChannel.ready) {
+      subscriber.beginStream();
+    }
+
+    req.on('close', () => subscriber.cleanup());
+    res.on('close', () => subscriber.cleanup());
+    res.on('error', () => subscriber.cleanup());
   });
 
   app.post('/api/auth/setup', (req, res) => {
@@ -7929,6 +8271,7 @@ async function startServer() {
     state.landingPage = nextLanding;
     state.modules.landingPage = nextLanding.enabled;
     publicDashboardCache = null;
+    reconcilePublicAudioListeners();
     persistState('landing-page-updated');
     appendLog(
       'dvswitch-webgui.service',

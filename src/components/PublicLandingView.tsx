@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowLeft,
   CalendarClock,
+  Clock,
   ExternalLink,
   Globe,
+  Headphones,
   Info,
   Link2,
   Lock,
@@ -12,13 +14,17 @@ import {
   MapPin,
   Radio,
   RefreshCw,
+  RotateCcw,
   Server,
+  Volume2,
+  VolumeX,
   Waves,
 } from 'lucide-react';
 import type {
   PublicDashboardResponse,
   PublicLandingResponse,
 } from '../types/dvswitch';
+import { createBoostedPlaybackChain } from '../lib/browserMicCapture';
 import heroSummitImg from '../assets/images/ham_repeater_summit_1796523425723.jpg';
 
 interface PublicLandingViewProps {
@@ -52,6 +58,13 @@ function formatShortTime(iso: string): string {
 function dbToPercent(db: number): number {
   const clamped = Math.max(-60, Math.min(0, Number.isFinite(db) ? db : -60));
   return Math.round(((clamped + 60) / 60) * 100);
+}
+
+function formatCountdownMmSs(totalSec: number): string {
+  const clamped = Math.max(0, Math.floor(totalSec));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 export function PublicLandingView({
@@ -118,6 +131,398 @@ export function PublicLandingView({
     }, intervalMs);
     return () => window.clearInterval(timer);
   }, [landing.dashboardEnabled, landing.refreshIntervalSec, activeView, fetchPublicDashboard]);
+
+  // --------------------------------------------------------------------------
+  // Public RX-Only Audio Monitor with 10-Minute Auto-Disconnect Timer
+  // --------------------------------------------------------------------------
+  const publicAudioInfo = dashData?.publicAudioMonitor;
+  const publicAudioEnabled = Boolean(
+    landing.dashboardEnabled &&
+      (publicAudioInfo ? publicAudioInfo.enabled : landing.publicAudioMonitorEnabled)
+  );
+  const configuredAudioTimeoutSec = Math.max(
+    60,
+    Math.min(
+      30 * 60,
+      publicAudioInfo?.timeoutSec ?? (landing.publicAudioMonitorTimeoutMin || 10) * 60
+    )
+  );
+
+  const allowedAudioBridges = useMemo(() => {
+    if (publicAudioInfo?.allowedBridges && publicAudioInfo.allowedBridges.length > 0) {
+      return publicAudioInfo.allowedBridges;
+    }
+    return (dashData?.bridges ?? [])
+      .filter((b) => b.audioMonitorAllowed)
+      .map((b) => ({ id: b.id, name: b.name, mode: b.mode }));
+  }, [dashData?.bridges, publicAudioInfo?.allowedBridges]);
+
+  const [selectedAudioBridgeId, setSelectedAudioBridgeId] = useState<string>('');
+  const [audioMonitorOn, setAudioMonitorOn] = useState(false);
+  const [audioSessionNonce, setAudioSessionNonce] = useState(0);
+  const [audioStatus, setAudioStatus] = useState<'off' | 'connecting' | 'listening' | 'receiving' | 'error'>('off');
+  const [audioVolume, setAudioVolume] = useState(1.5);
+  const [audioError, setAudioError] = useState<string | null>(null);
+  const [audioNotice, setAudioNotice] = useState<string | null>(null);
+  const [audioRxFrames, setAudioRxFrames] = useState(0);
+  const [audioRemainingSec, setAudioRemainingSec] = useState<number | null>(null);
+
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const gainNodeRef = useRef<GainNode | null>(null);
+  const nextPlayTimeRef = useRef(0);
+  const receivingTimerRef = useRef<number | null>(null);
+  const audioDeadlineRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (allowedAudioBridges.length === 0) {
+      if (audioMonitorOn) {
+        setAudioMonitorOn(false);
+        setAudioStatus('off');
+      }
+      return;
+    }
+    if (!selectedAudioBridgeId || !allowedAudioBridges.some((b) => b.id === selectedAudioBridgeId)) {
+      setSelectedAudioBridgeId(allowedAudioBridges[0].id);
+    }
+  }, [allowedAudioBridges, selectedAudioBridgeId, audioMonitorOn]);
+
+  // Stop public audio cleanly if visitor switches away from the Live Dashboard tab or monitor is disabled
+  useEffect(() => {
+    if (!publicAudioEnabled || activeView !== 'dashboard') {
+      setAudioMonitorOn(false);
+      setAudioStatus('off');
+      setAudioRemainingSec(null);
+      audioDeadlineRef.current = null;
+    }
+  }, [publicAudioEnabled, activeView]);
+
+  useEffect(() => {
+    if (gainNodeRef.current) {
+      gainNodeRef.current.gain.value = audioVolume;
+    }
+  }, [audioVolume]);
+
+  const ensurePublicAudioContext = useCallback((): AudioContext | null => {
+    if (typeof window === 'undefined') return null;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+      const ctx = new AudioCtx();
+      const chain = createBoostedPlaybackChain(ctx, audioVolume);
+      audioCtxRef.current = ctx;
+      gainNodeRef.current = chain.gainNode;
+      nextPlayTimeRef.current = ctx.currentTime + 0.06;
+    }
+    if (audioCtxRef.current.state === 'suspended') {
+      audioCtxRef.current.resume().catch(() => {});
+    }
+    return audioCtxRef.current;
+  }, [audioVolume]);
+
+  const stopPublicAudio = useCallback((noticeMsg?: string) => {
+    setAudioMonitorOn(false);
+    setAudioStatus('off');
+    setAudioRxFrames(0);
+    setAudioRemainingSec(null);
+    audioDeadlineRef.current = null;
+    if (noticeMsg) {
+      setAudioNotice(noticeMsg);
+    }
+  }, []);
+
+  const startOrSwitchPublicAudio = useCallback(
+    (targetBridgeId: string) => {
+      if (!publicAudioEnabled || !targetBridgeId) return;
+      const ctx = ensurePublicAudioContext();
+      if (!ctx) {
+        setAudioStatus('error');
+        setAudioError('Your browser does not support Web Audio playback.');
+        return;
+      }
+      setAudioError(null);
+      setAudioNotice(null);
+      setAudioRxFrames(0);
+      setSelectedAudioBridgeId(targetBridgeId);
+      setAudioMonitorOn(true);
+      setAudioSessionNonce((n) => n + 1);
+    },
+    [ensurePublicAudioContext, publicAudioEnabled]
+  );
+
+  const handleTogglePublicAudio = () => {
+    if (audioMonitorOn) {
+      stopPublicAudio();
+      return;
+    }
+    const targetId = selectedAudioBridgeId || allowedAudioBridges[0]?.id || '';
+    if (!targetId) {
+      setAudioError('No bridge is currently available for public RX listening.');
+      return;
+    }
+    startOrSwitchPublicAudio(targetId);
+  };
+
+  const handleResetAudioTimer = () => {
+    if (!audioMonitorOn || !selectedAudioBridgeId) return;
+    startOrSwitchPublicAudio(selectedAudioBridgeId);
+  };
+
+  // Live 8kHz s16le PCM RX stream + synchronized 10-minute session countdown
+  useEffect(() => {
+    if (!audioMonitorOn || !publicAudioEnabled || !selectedAudioBridgeId || activeView !== 'dashboard') {
+      if (receivingTimerRef.current !== null) {
+        window.clearTimeout(receivingTimerRef.current);
+        receivingTimerRef.current = null;
+      }
+      if (audioCtxRef.current) {
+        audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
+      gainNodeRef.current = null;
+      audioDeadlineRef.current = null;
+      setAudioRemainingSec(null);
+      setAudioStatus('off');
+      return;
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
+    let countdownInterval: number | null = null;
+    let effectiveTimeoutSec = configuredAudioTimeoutSec;
+
+    const startCountdown = (timeoutSec: number) => {
+      effectiveTimeoutSec = timeoutSec;
+      const deadline = Date.now() + timeoutSec * 1000;
+      audioDeadlineRef.current = deadline;
+      setAudioRemainingSec(timeoutSec);
+      if (countdownInterval !== null) {
+        window.clearInterval(countdownInterval);
+      }
+      countdownInterval = window.setInterval(() => {
+        if (cancelled) return;
+        const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+        if (remaining <= 0) {
+          if (countdownInterval !== null) {
+            window.clearInterval(countdownInterval);
+            countdownInterval = null;
+          }
+          controller.abort();
+          const mins = Math.max(1, Math.round(effectiveTimeoutSec / 60));
+          stopPublicAudio(
+            `Listening session paused after ${mins} minute${mins === 1 ? '' : 's'} — click Listen Live to resume.`
+          );
+        } else {
+          setAudioRemainingSec(remaining);
+        }
+      }, 1000);
+    };
+
+    const startStream = async () => {
+      setAudioStatus('connecting');
+      setAudioError(null);
+      const ctx = ensurePublicAudioContext();
+      if (!ctx || !gainNodeRef.current) {
+        setAudioStatus('error');
+        setAudioError('Unable to initialize browser AudioContext.');
+        setAudioMonitorOn(false);
+        return;
+      }
+
+      try {
+        const res = await fetch(
+          `/api/public/audio-stream/${encodeURIComponent(selectedAudioBridgeId)}`,
+          {
+            signal: controller.signal,
+            cache: 'no-store',
+          }
+        );
+
+        if (!res.ok) {
+          const payload = (await res.json().catch(() => ({}))) as { error?: string };
+          if (!cancelled) {
+            setAudioStatus('error');
+            setAudioError(
+              payload.error || `Public RX audio stream unavailable (HTTP ${res.status}).`
+            );
+            setAudioMonitorOn(false);
+          }
+          return;
+        }
+
+        if (!res.body) {
+          if (!cancelled) {
+            setAudioStatus('error');
+            setAudioError('Your browser does not support streaming audio playback.');
+            setAudioMonitorOn(false);
+          }
+          return;
+        }
+
+        const headerTimeout = Number.parseInt(res.headers.get('X-Audio-Timeout-Sec') || '', 10);
+        const sessionTimeoutSec =
+          Number.isFinite(headerTimeout) && headerTimeout >= 60
+            ? headerTimeout
+            : configuredAudioTimeoutSec;
+
+        if (!cancelled) {
+          setAudioStatus('listening');
+          startCountdown(sessionTimeoutSec);
+          void fetchPublicDashboard(true);
+        }
+
+        const reader = res.body.getReader();
+        let carryByte: number | null = null;
+        let pendingChunks: Float32Array[] = [];
+        let pendingSamples = 0;
+        let flushTimer: number | null = null;
+        nextPlayTimeRef.current = ctx.currentTime + 0.05;
+
+        const schedulePcmSamples = (merged: Float32Array) => {
+          if (cancelled || !gainNodeRef.current || merged.length === 0) return;
+          if (ctx.state === 'suspended') {
+            void ctx.resume().catch(() => {});
+          }
+
+          const ratio = ctx.sampleRate / 8000;
+          const outLen = Math.max(1, Math.round(merged.length * ratio));
+          const buffer = ctx.createBuffer(1, outLen, ctx.sampleRate);
+          const channel = buffer.getChannelData(0);
+          const lastIdx = merged.length - 1;
+          for (let i = 0; i < outLen; i++) {
+            const srcPos = i / ratio;
+            const i0 = Math.floor(srcPos);
+            const i1 = i0 < lastIdx ? i0 + 1 : lastIdx;
+            const frac = srcPos - i0;
+            channel[i] = merged[i0] * (1 - frac) + merged[i1] * frac;
+          }
+
+          const src = ctx.createBufferSource();
+          src.buffer = buffer;
+          src.connect(gainNodeRef.current);
+
+          const now = ctx.currentTime;
+          if (nextPlayTimeRef.current < now + 0.02 || nextPlayTimeRef.current > now + 0.45) {
+            nextPlayTimeRef.current = now + 0.05;
+          }
+          src.start(nextPlayTimeRef.current);
+          nextPlayTimeRef.current += buffer.duration;
+        };
+
+        const flushPending = () => {
+          if (pendingSamples === 0) return;
+          const merged = new Float32Array(pendingSamples);
+          let offset = 0;
+          for (const chunk of pendingChunks) {
+            merged.set(chunk, offset);
+            offset += chunk.length;
+          }
+          pendingChunks = [];
+          pendingSamples = 0;
+          schedulePcmSamples(merged);
+        };
+
+        while (!cancelled) {
+          const { done, value } = await reader.read();
+          if (done) {
+            flushPending();
+            if (!cancelled) {
+              const mins = Math.max(1, Math.round(effectiveTimeoutSec / 60));
+              stopPublicAudio(
+                `Listening session ended (${mins}-minute timer reached or stream closed) — click Listen Live to reconnect.`
+              );
+            }
+            break;
+          }
+          if (!value || value.length === 0) continue;
+
+          let bytes: Uint8Array;
+          if (carryByte !== null) {
+            bytes = new Uint8Array(value.length + 1);
+            bytes[0] = carryByte;
+            bytes.set(value, 1);
+            carryByte = null;
+          } else {
+            bytes = value;
+          }
+          if (bytes.length % 2 === 1) {
+            carryByte = bytes[bytes.length - 1];
+            bytes = bytes.subarray(0, bytes.length - 1);
+          }
+          const sampleCount = bytes.length / 2;
+          if (sampleCount === 0) continue;
+
+          const samples = new Float32Array(sampleCount);
+          const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          let sumSq = 0;
+          for (let i = 0; i < sampleCount; i++) {
+            const s = view.getInt16(i * 2, true) / 32768;
+            samples[i] = s;
+            sumSq += s * s;
+          }
+          const rms = Math.sqrt(sumSq / sampleCount);
+          if (rms < 1e-6) continue;
+
+          pendingChunks.push(samples);
+          pendingSamples += sampleCount;
+          if (pendingSamples >= 320) {
+            flushPending();
+          } else if (flushTimer === null) {
+            flushTimer = window.setTimeout(() => {
+              flushTimer = null;
+              flushPending();
+            }, 45);
+          }
+
+          setAudioRxFrames((prev) => prev + 1);
+          setAudioStatus('receiving');
+          if (receivingTimerRef.current !== null) {
+            window.clearTimeout(receivingTimerRef.current);
+          }
+          receivingTimerRef.current = window.setTimeout(() => {
+            if (!cancelled) setAudioStatus('listening');
+          }, 500);
+        }
+
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+      } catch (err) {
+        if (!cancelled && (err as Error).name !== 'AbortError') {
+          setAudioStatus('error');
+          setAudioError((err as Error).message || 'Public RX audio stream disconnected.');
+          setAudioMonitorOn(false);
+        }
+      }
+    };
+
+    void startStream();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (countdownInterval !== null) {
+        window.clearInterval(countdownInterval);
+      }
+      if (receivingTimerRef.current !== null) {
+        window.clearTimeout(receivingTimerRef.current);
+        receivingTimerRef.current = null;
+      }
+      void fetchPublicDashboard(true);
+    };
+  }, [
+    audioMonitorOn,
+    audioSessionNonce,
+    publicAudioEnabled,
+    selectedAudioBridgeId,
+    activeView,
+    configuredAudioTimeoutSec,
+    ensurePublicAudioContext,
+    stopPublicAudio,
+    fetchPublicDashboard,
+  ]);
 
   const isClub = landing.mode === 'club';
   const displayTitle =
@@ -399,6 +804,148 @@ export function PublicLandingView({
               </div>
             </div>
 
+            {/* Live RX-Only Audio Monitor (Opt-In with 10-Minute Timer) */}
+            {publicAudioEnabled && allowedAudioBridges.length > 0 && (
+              <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex items-start gap-3 min-w-0">
+                    <div
+                      className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-md border ${
+                        audioMonitorOn
+                          ? audioStatus === 'receiving'
+                            ? 'border-[#22C55E]/60 bg-[#0D2116] text-[#4ADE80]'
+                            : 'border-[#38BDF8]/60 bg-[#0C2438] text-[#38BDF8]'
+                          : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8]'
+                      }`}
+                    >
+                      <Headphones className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="font-display text-sm font-semibold text-[#EEF2F6]">
+                          Live Audio Monitor
+                        </h2>
+                        <span className="rounded border border-[#222B38] bg-[#0B0F14] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[#94A3B8]">
+                          RX Only
+                        </span>
+                        {audioMonitorOn && audioRemainingSec !== null && (
+                          <span
+                            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] tabular-nums ${
+                              audioRemainingSec <= 60
+                                ? 'border-[#F59E0B]/50 bg-[#1F170A] text-[#FCD34D]'
+                                : 'border-[#38BDF8]/40 bg-[#0C2438] text-[#7DD3FC]'
+                            }`}
+                          >
+                            <Clock className="h-3 w-3" />
+                            <span>{formatCountdownMmSs(audioRemainingSec)} left</span>
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-xs text-[#94A3B8]">
+                        {audioMonitorOn
+                          ? audioStatus === 'receiving'
+                            ? `Receiving live audio (${audioRxFrames} frames) · Auto-stops at ${Math.max(1, Math.round(configuredAudioTimeoutSec / 60))}m`
+                            : audioStatus === 'connecting'
+                            ? 'Connecting to live RX stream...'
+                            : `Listening for incoming transmissions · Auto-stops at ${Math.max(1, Math.round(configuredAudioTimeoutSec / 60))}m`
+                          : `Listen to live receive-only audio with a ${Math.max(1, Math.round(configuredAudioTimeoutSec / 60))}-minute auto-disconnect timer.`}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    {publicAudioInfo && (
+                      <span className="font-mono text-[11px] text-[#64748B] tabular-nums">
+                        {publicAudioInfo.activeListeners} / {publicAudioInfo.maxListeners} listeners
+                      </span>
+                    )}
+
+                    <select
+                      aria-label="Select bridge to listen"
+                      value={selectedAudioBridgeId}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        setSelectedAudioBridgeId(nextId);
+                        if (audioMonitorOn) {
+                          startOrSwitchPublicAudio(nextId);
+                        }
+                      }}
+                      className="rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    >
+                      {allowedAudioBridges.map((bridge) => (
+                        <option key={bridge.id} value={bridge.id}>
+                          {bridge.name} ({bridge.mode})
+                        </option>
+                      ))}
+                    </select>
+
+                    {audioMonitorOn && (
+                      <div className="flex items-center gap-2 rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5">
+                        <Volume2 className="h-3.5 w-3.5 text-[#38BDF8] shrink-0" />
+                        <input
+                          type="range"
+                          min={0}
+                          max={4}
+                          step={0.1}
+                          value={audioVolume}
+                          onChange={(e) => setAudioVolume(Number(e.target.value))}
+                          aria-label="Public Monitor Volume"
+                          className="console-slider w-20"
+                        />
+                        <span className="font-mono text-[11px] text-[#CBD5E1] tabular-nums w-9 text-right">
+                          {Math.round(audioVolume * 100)}%
+                        </span>
+                      </div>
+                    )}
+
+                    {audioMonitorOn && (
+                      <button
+                        type="button"
+                        onClick={handleResetAudioTimer}
+                        title={`Reset timer to ${Math.max(1, Math.round(configuredAudioTimeoutSec / 60))} minutes`}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] whitespace-nowrap cursor-pointer"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        <span>Reset {Math.max(1, Math.round(configuredAudioTimeoutSec / 60))}m</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={handleTogglePublicAudio}
+                      className={`inline-flex items-center gap-2 rounded-md border px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                        audioMonitorOn
+                          ? 'border-[#EF4444]/50 bg-[#261216] text-[#FCA5A5] hover:border-[#EF4444] hover:bg-[#33161C]'
+                          : 'border-[#22C55E]/60 bg-[#0D2116] text-[#4ADE80] hover:border-[#22C55E] hover:bg-[#122D1E]'
+                      }`}
+                    >
+                      {audioMonitorOn ? (
+                        <VolumeX className="h-3.5 w-3.5" />
+                      ) : (
+                        <Volume2 className="h-3.5 w-3.5" />
+                      )}
+                      <span>{audioMonitorOn ? 'Stop Listening' : 'Listen Live (RX)'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {audioError && (
+                  <div
+                    role="alert"
+                    className="rounded-md border border-[#EF4444]/40 bg-[#261216] px-3.5 py-2 text-xs text-[#FCA5A5]"
+                  >
+                    {audioError}
+                  </div>
+                )}
+
+                {!audioError && audioNotice && (
+                  <div className="rounded-md border border-[#F59E0B]/40 bg-[#1F170A] px-3.5 py-2 text-xs text-[#FCD34D]">
+                    {audioNotice}
+                  </div>
+                )}
+              </section>
+            )}
+
             {/* Live Digital Voice Bridges */}
             {landing.showLiveBridges && (
               <section className="space-y-3">
@@ -424,6 +971,8 @@ export function PublicLandingView({
                       const isTx = bridge.state === 'tx';
                       const isRx = bridge.state === 'rx';
                       const isActive = bridge.state !== 'idle';
+                      const isListeningHere =
+                        audioMonitorOn && selectedAudioBridgeId === bridge.id;
                       const stateColor = isTx
                         ? 'text-[#F59E0B]'
                         : isRx
@@ -438,7 +987,9 @@ export function PublicLandingView({
                       return (
                         <article
                           key={bridge.id}
-                          className="rounded-md border border-[#222B38] bg-[#11161D] p-4 space-y-3"
+                          className={`rounded-md border bg-[#11161D] p-4 space-y-3 ${
+                            isListeningHere ? 'border-[#38BDF8]/60' : 'border-[#222B38]'
+                          }`}
                         >
                           <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0">
@@ -478,6 +1029,38 @@ export function PublicLandingView({
                               style={{ width: `${isActive ? Math.max(8, levelPct) : 0}%` }}
                             />
                           </div>
+
+                          {publicAudioEnabled && bridge.audioMonitorAllowed && (
+                            <div className="flex items-center justify-between gap-2 border-t border-[#1E2734] pt-2.5">
+                              <span className="font-mono text-[10px] text-[#64748B]">
+                                {isListeningHere && audioRemainingSec !== null
+                                  ? `Listening · ${formatCountdownMmSs(audioRemainingSec)}`
+                                  : 'Public RX Audio'}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (isListeningHere) {
+                                    stopPublicAudio();
+                                  } else {
+                                    startOrSwitchPublicAudio(bridge.id);
+                                  }
+                                }}
+                                className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                                  isListeningHere
+                                    ? 'border-[#38BDF8] bg-[#0C2438] text-[#7DD3FC]'
+                                    : 'border-[#222B38] bg-[#0B0F14] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6]'
+                                }`}
+                              >
+                                {isListeningHere ? (
+                                  <VolumeX className="h-3 w-3" />
+                                ) : (
+                                  <Volume2 className="h-3 w-3 text-[#38BDF8]" />
+                                )}
+                                <span>{isListeningHere ? 'Stop' : 'Listen'}</span>
+                              </button>
+                            </div>
+                          )}
                         </article>
                       );
                     })}

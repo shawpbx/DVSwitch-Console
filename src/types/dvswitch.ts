@@ -1667,6 +1667,14 @@ export interface LandingPageConfig {
   showLastHeard: boolean;
   showAslConnections: boolean;
   showReflectors: boolean;
+  /** Opt-in RX-only public audio monitor on the Public Dashboard (disabled by default) */
+  publicAudioMonitorEnabled: boolean;
+  /** Specific bridge IDs allowed for public RX listening (empty = all enabled bridges when monitor is enabled) */
+  publicAudioMonitorBridgeIds: string[];
+  /** Hard per-session listening timeout in minutes (default 10) */
+  publicAudioMonitorTimeoutMin: number;
+  /** Maximum concurrent public audio listeners across all bridges (default 5) */
+  publicAudioMonitorMaxListeners: number;
   refreshIntervalSec: number;
   siteTitle: string;
   callsign: string;
@@ -1711,6 +1719,7 @@ export interface PublicDashboardBridge {
   activeDurationSec: number;
   rxLevelDb: number;
   txLevelDb: number;
+  audioMonitorAllowed?: boolean;
 }
 
 export interface PublicDashboardHeard {
@@ -1754,6 +1763,15 @@ export interface PublicDashboardReflector {
   }>;
 }
 
+export interface PublicDashboardAudioMonitorInfo {
+  enabled: boolean;
+  timeoutSec: number;
+  maxListeners: number;
+  activeListeners: number;
+  allowedBridgeIds: string[];
+  allowedBridges?: Array<{ id: string; name: string; mode: string }>;
+}
+
 export interface PublicDashboardResponse {
   enabled: boolean;
   polledAt: string;
@@ -1763,6 +1781,7 @@ export interface PublicDashboardResponse {
   heard: PublicDashboardHeard[];
   aslNodes: PublicDashboardAslNode[];
   reflectors: PublicDashboardReflector[];
+  publicAudioMonitor?: PublicDashboardAudioMonitorInfo;
 }
 
 export type UfwProto = 'tcp' | 'udp';

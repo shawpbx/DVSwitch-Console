@@ -62,6 +62,10 @@ export const DEFAULT_LANDING_PAGE_CONFIG: LandingPageConfig = {
   showLastHeard: true,
   showAslConnections: true,
   showReflectors: true,
+  publicAudioMonitorEnabled: false,
+  publicAudioMonitorBridgeIds: [],
+  publicAudioMonitorTimeoutMin: 10,
+  publicAudioMonitorMaxListeners: 5,
   refreshIntervalSec: 5,
   siteTitle: '',
   callsign: '',
@@ -353,6 +357,30 @@ export function sanitizeLandingPageConfig(
         : fallback.showAslConnections,
     showReflectors:
       typeof obj.showReflectors === 'boolean' ? obj.showReflectors : fallback.showReflectors,
+    publicAudioMonitorEnabled:
+      typeof obj.publicAudioMonitorEnabled === 'boolean'
+        ? obj.publicAudioMonitorEnabled
+        : fallback.publicAudioMonitorEnabled,
+    publicAudioMonitorBridgeIds: Array.isArray(obj.publicAudioMonitorBridgeIds)
+      ? Array.from(
+          new Set(
+            obj.publicAudioMonitorBridgeIds
+              .filter((id): id is string => typeof id === 'string')
+              .map((id) => id.trim())
+              .filter((id) => /^[a-zA-Z0-9_-]{1,64}$/.test(id))
+          )
+        ).slice(0, 32)
+      : fallback.publicAudioMonitorBridgeIds,
+    publicAudioMonitorTimeoutMin:
+      typeof obj.publicAudioMonitorTimeoutMin === 'number' &&
+      Number.isFinite(obj.publicAudioMonitorTimeoutMin)
+        ? Math.max(1, Math.min(30, Math.round(obj.publicAudioMonitorTimeoutMin)))
+        : fallback.publicAudioMonitorTimeoutMin,
+    publicAudioMonitorMaxListeners:
+      typeof obj.publicAudioMonitorMaxListeners === 'number' &&
+      Number.isFinite(obj.publicAudioMonitorMaxListeners)
+        ? Math.max(1, Math.min(25, Math.round(obj.publicAudioMonitorMaxListeners)))
+        : fallback.publicAudioMonitorMaxListeners,
     refreshIntervalSec,
     siteTitle: cleanText(obj.siteTitle, 100, fallback.siteTitle),
     callsign: cleanText(obj.callsign, 24, fallback.callsign).toUpperCase(),
