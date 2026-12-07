@@ -150,6 +150,9 @@ import {
   generateMmdvmBridgeIni,
   generateMmdvmBridgeInstanceIni,
   generateMmdvmBridgeTemplateUnit,
+  generateNxdnGatewayIni,
+  generateNxdnGatewayInstanceIni,
+  generateNxdnGatewayTemplateUnit,
   generateP25GatewayIni,
   generateP25GatewayInstanceIni,
   generateP25GatewayTemplateUnit,
@@ -180,6 +183,10 @@ import {
   getMd380EmuUnitName,
   getMmdvmBridgeFileName,
   getMmdvmBridgeUnitName,
+  getNxdnGatewayFileName,
+  getNxdnGatewayUnitName,
+  getNxdnInstancePorts,
+  getNxdnStartupTalkgroup,
   getP25GatewayFileName,
   getP25GatewayUnitName,
   getP25InstancePorts,
@@ -473,6 +480,13 @@ function resolveP25GatewayBinaryPath(): string {
   return '/opt/P25Gateway/P25Gateway';
 }
 
+function resolveNxdnGatewayBinaryPath(): string {
+  if (fs.existsSync('/opt/NXDNGateway/NXDNGateway')) return '/opt/NXDNGateway/NXDNGateway';
+  if (fs.existsSync('/usr/local/bin/NXDNGateway')) return '/usr/local/bin/NXDNGateway';
+  if (fs.existsSync('/usr/bin/NXDNGateway')) return '/usr/bin/NXDNGateway';
+  return '/opt/NXDNGateway/NXDNGateway';
+}
+
 function resolveStfuBinaryPath(): string | null {
   const candidates = ['/opt/STFU/STFU', '/opt/MMDVM_Bridge/STFU', '/usr/bin/STFU', '/usr/local/bin/STFU'];
   for (const c of candidates) {
@@ -642,7 +656,7 @@ async function ensureModeHostFilesReady(mode: BridgeConfig['mode']): Promise<voi
 function isAllowedSystemdUnit(unit: string): boolean {
   if (ALLOWED_SYSTEMD_UNITS.has(unit)) return true;
   if (/^(?:ysf|p25|nxdn)reflector-[a-z0-9-]{1,28}\.service$/.test(unit)) return true;
-  return /^(?:analog_bridge|mmdvm_bridge|stfu|ysfgateway|p25gateway|md380-emu)@[a-z0-9_-]{1,32}\.service$/.test(unit);
+  return /^(?:analog_bridge|mmdvm_bridge|stfu|ysfgateway|p25gateway|nxdngateway|md380-emu)@[a-z0-9_-]{1,32}\.service$/.test(unit);
 }
 
 function safeUnlinkInDir(baseDir: string, fileName: string): string | null {
@@ -687,7 +701,7 @@ async function stopAndRemoveSingleUnit(unit: string, isLive: boolean): Promise<b
 
 function removeBridgeLogFilesForSlug(
   slug: string,
-  options?: { ysfOnly?: boolean; p25Only?: boolean; md380Only?: boolean }
+  options?: { ysfOnly?: boolean; p25Only?: boolean; nxdnOnly?: boolean; md380Only?: boolean }
 ): string[] {
   const removed: string[] = [];
   if (!isSafeSlug(slug) || options?.md380Only) return removed;
@@ -697,7 +711,9 @@ function removeBridgeLogFilesForSlug(
     ? ['YSFGateway']
     : options?.p25Only
     ? ['P25Gateway']
-    : ['MMDVM_Bridge', 'YSFGateway', 'P25Gateway', 'Analog_Bridge', 'DVSwitch'];
+    : options?.nxdnOnly
+    ? ['NXDNGateway']
+    : ['MMDVM_Bridge', 'YSFGateway', 'P25Gateway', 'NXDNGateway', 'Analog_Bridge', 'DVSwitch'];
   const filePattern = new RegExp(
     `^(?:${prefixes.join('|')})[_-]${escapedSlug}(?:[-.].*)?\\.log(?:\\.\\d+)?(?:\\.gz)?$`,
     'i'
@@ -746,6 +762,7 @@ async function stopAndRemoveBridgeArtifacts(
   options?: {
     ysfOnly?: boolean;
     p25Only?: boolean;
+    nxdnOnly?: boolean;
     md380Only?: boolean;
     stfuOnly?: boolean;
     mmdvmOnly?: boolean;
@@ -764,6 +781,8 @@ async function stopAndRemoveBridgeArtifacts(
     ? [`ysfgateway@${slug}.service`]
     : options?.p25Only
     ? [`p25gateway@${slug}.service`]
+    : options?.nxdnOnly
+    ? [`nxdngateway@${slug}.service`]
     : options?.md380Only
     ? [`md380-emu@${slug}.service`]
     : options?.stfuOnly
@@ -777,6 +796,7 @@ async function stopAndRemoveBridgeArtifacts(
         `stfu@${slug}.service`,
         `ysfgateway@${slug}.service`,
         `p25gateway@${slug}.service`,
+        `nxdngateway@${slug}.service`,
       ];
 
   for (const unit of units) {
@@ -800,6 +820,11 @@ async function stopAndRemoveBridgeArtifacts(
           [slugFolder, `P25Gateway-${slug}.ini`],
           ['/opt/P25Gateway', `P25Gateway-${slug}.ini`],
         ]
+      : options?.nxdnOnly
+      ? [
+          [slugFolder, `NXDNGateway-${slug}.ini`],
+          ['/opt/NXDNGateway', `NXDNGateway-${slug}.ini`],
+        ]
       : options?.md380Only
       ? [
           [slugFolder, `md380-emu-${slug}.env`],
@@ -820,6 +845,7 @@ async function stopAndRemoveBridgeArtifacts(
           ['/opt/MMDVM_Bridge', `${slug}.ini`],
           ['/opt/YSFGateway', `YSFGateway-${slug}.ini`],
           ['/opt/P25Gateway', `P25Gateway-${slug}.ini`],
+          ['/opt/NXDNGateway', `NXDNGateway-${slug}.ini`],
         ];
     for (const [dir, file] of liveTargets) {
       const removedPath = safeUnlinkInDir(dir, file);
@@ -832,7 +858,7 @@ async function stopAndRemoveBridgeArtifacts(
     }
 
     // Delete dedicated /opt/dvswitch/instances/<slug> directory, legacy /opt/MMDVM_Bridge/instances/<slug>, and /tmp/ABInfo_*.json
-    if (!options?.ysfOnly && !options?.p25Only && !options?.md380Only && !options?.stfuOnly && !options?.mmdvmOnly) {
+    if (!options?.ysfOnly && !options?.p25Only && !options?.nxdnOnly && !options?.md380Only && !options?.stfuOnly && !options?.mmdvmOnly) {
       const dedicatedInstanceDir = path.resolve('/opt/dvswitch/instances', slug);
       if (dedicatedInstanceDir.startsWith('/opt/dvswitch/instances' + path.sep) && fs.existsSync(dedicatedInstanceDir)) {
         try {
@@ -877,6 +903,8 @@ async function stopAndRemoveBridgeArtifacts(
     ? [`YSFGateway-${slug}.ini`]
     : options?.p25Only
     ? [`P25Gateway-${slug}.ini`]
+    : options?.nxdnOnly
+    ? [`NXDNGateway-${slug}.ini`]
     : options?.md380Only
     ? [`md380-emu-${slug}`, `md380-emu-${slug}.env`]
     : [
@@ -888,12 +916,13 @@ async function stopAndRemoveBridgeArtifacts(
         `${slug}.ini`,
         `YSFGateway-${slug}.ini`,
         `P25Gateway-${slug}.ini`,
+        `NXDNGateway-${slug}.ini`,
       ];
   for (const file of stagedFiles) {
     const removedPath = safeUnlinkInDir(DEPLOYED_CONFIG_DIR, file);
     if (removedPath) removedFiles.push(removedPath);
   }
-  if (!options?.ysfOnly && !options?.p25Only && !options?.md380Only && !options?.stfuOnly && !options?.mmdvmOnly) {
+  if (!options?.ysfOnly && !options?.p25Only && !options?.nxdnOnly && !options?.md380Only && !options?.stfuOnly && !options?.mmdvmOnly) {
     const stagedInstancesRoot = path.resolve(DEPLOYED_CONFIG_DIR, 'instances');
     const stagedSlugDir = path.resolve(stagedInstancesRoot, slug);
     if (stagedSlugDir.startsWith(stagedInstancesRoot + path.sep) && fs.existsSync(stagedSlugDir)) {
@@ -2242,6 +2271,7 @@ function syncAnalogBridgeServices() {
       !s.unit.startsWith('stfu@') &&
       !s.unit.startsWith('ysfgateway@') &&
       !s.unit.startsWith('p25gateway@') &&
+      !s.unit.startsWith('nxdngateway@') &&
       s.unit !== 'asterisk.service' &&
       s.unit !== 'allmon3.service' &&
       s.unit !== 'analog_reflector.service' &&
@@ -2259,6 +2289,7 @@ function syncAnalogBridgeServices() {
       const prev = existingByUnit.get(unit);
       const ysfPorts = getYsfInstancePorts(bridge, state.bridges);
       const p25Ports = getP25InstancePorts(bridge, state.bridges);
+      const nxdnPorts = getNxdnInstancePorts(bridge, state.bridges);
       const modeNetworkPort =
         bridge.mode === 'DMR'
           ? `UDP ${bridge.masterPort || 62031}`
@@ -2267,7 +2298,7 @@ function syncAnalogBridgeServices() {
           : bridge.mode === 'P25'
           ? `UDP ${p25Ports.rptPort}/${p25Ports.localPort}`
           : bridge.mode === 'NXDN'
-          ? 'UDP 32021/42021'
+          ? `UDP ${nxdnPorts.rptPort}/${nxdnPorts.localPort}`
           : 'UDP 20010/20011';
       return {
         unit,
@@ -2349,6 +2380,29 @@ function syncAnalogBridgeServices() {
         uptimeSec: !bridge.enabled ? 0 : prev ? prev.uptimeSec : 184285,
         ports: [`UDP ${p25Ports.networkPort}`, `Local ${p25Ports.localPort}/${p25Ports.rptPort}`, `Cmd ${p25Ports.remotePort}`],
         configPath: `${getBridgeInstanceDir(slug)}/${p25File}`,
+      };
+    });
+
+  const nxdnGatewayInstanceUnits: ServiceUnit[] = state.bridges
+    .filter((bridge) => bridge.mode === 'NXDN')
+    .map((bridge, idx) => {
+      const slug = getBridgeInstanceSlug(bridge);
+      const unit = getNxdnGatewayUnitName(bridge);
+      const nxdnFile = getNxdnGatewayFileName(bridge);
+      const prev = existingByUnit.get(unit);
+      const nxdnPorts = getNxdnInstancePorts(bridge, state.bridges);
+      const startupTarget = getNxdnStartupTalkgroup(bridge) || 'Manual';
+      return {
+        unit,
+        label: `NXDNGateway (${slug})`,
+        description: `NXDN Reflector Gateway (${nxdnFile} · Startup=${startupTarget})`,
+        status: !bridge.enabled ? 'stopped' : prev ? prev.status : 'running',
+        pid: !bridge.enabled ? null : prev ? prev.pid : 1820 + idx * 17,
+        memoryMb: !bridge.enabled ? 0 : prev ? prev.memoryMb : Number((8.0 + idx * 0.5).toFixed(1)),
+        cpuPct: !bridge.enabled ? 0 : prev ? prev.cpuPct : Number((0.3 + idx * 0.1).toFixed(1)),
+        uptimeSec: !bridge.enabled ? 0 : prev ? prev.uptimeSec : 184280,
+        ports: [`UDP ${nxdnPorts.networkPort}`, `Local ${nxdnPorts.localPort}/${nxdnPorts.rptPort}`, `Cmd ${nxdnPorts.remotePort}`],
+        configPath: `${getBridgeInstanceDir(slug)}/${nxdnFile}`,
       };
     });
 
@@ -2517,7 +2571,7 @@ function syncAnalogBridgeServices() {
     }
   }
 
-  // Place per-mode MMDVM_Bridge instances, Analog_Bridge & md380-emu instances, YSFGateway & P25Gateway instances, AllStarLink, Reflectors, then legacy services
+  // Place per-mode MMDVM_Bridge instances, Analog_Bridge & md380-emu instances, YSFGateway / P25Gateway / NXDNGateway instances, AllStarLink, Reflectors, then legacy services
   const mmdvm = nonManaged.find((s) => s.unit === 'mmdvm_bridge.service');
   const rest = nonManaged.filter((s) => s.unit !== 'mmdvm_bridge.service');
   state.services = [
@@ -2527,6 +2581,7 @@ function syncAnalogBridgeServices() {
     ...md380InstanceUnits,
     ...ysfGatewayInstanceUnits,
     ...p25GatewayInstanceUnits,
+    ...nxdnGatewayInstanceUnits,
     ...aslUnits,
     ...reflectorUnits,
     ...(mmdvm ? [mmdvm] : []),
@@ -2549,6 +2604,8 @@ function getBridgeManagedUnits(bridge: BridgeConfig): string[] {
     units.push(getYsfGatewayUnitName(bridge));
   } else if (bridge.mode === 'P25') {
     units.push(getP25GatewayUnitName(bridge));
+  } else if (bridge.mode === 'NXDN') {
+    units.push(getNxdnGatewayUnitName(bridge));
   }
   units.push(getMmdvmBridgeUnitName(bridge), getAnalogBridgeUnitName(bridge));
   return units;
@@ -2777,6 +2834,31 @@ function provisionBridgeInstanceFiles(
       );
     }
 
+    if (bridge.mode === 'NXDN') {
+      const nxdnIniContent = generateNxdnGatewayInstanceIni(state.station, bridge, state.bridges);
+      const nxdnFileName = getNxdnGatewayFileName(bridge);
+      safeWriteFileInDir(
+        instanceDir,
+        nxdnFileName,
+        nxdnIniContent,
+        writtenFiles,
+        warnings
+      );
+      safeWriteFileInDir(
+        '/opt/NXDNGateway',
+        nxdnFileName,
+        nxdnIniContent,
+        writtenFiles,
+        warnings
+      );
+      writeSystemdUnitIfChanged(
+        'nxdngateway@.service',
+        generateNxdnGatewayTemplateUnit(resolveNxdnGatewayBinaryPath()),
+        writtenFiles,
+        warnings
+      );
+    }
+
     if (writeShared) {
       safeWriteFileInDir(
         '/opt/MMDVM_Bridge',
@@ -2876,6 +2958,22 @@ function provisionBridgeInstanceFiles(
         warnings
       );
     }
+    if (bridge.mode === 'NXDN') {
+      safeWriteFileInDir(
+        stagedDir,
+        getNxdnGatewayFileName(bridge),
+        generateNxdnGatewayInstanceIni(state.station, bridge, state.bridges),
+        writtenFiles,
+        warnings
+      );
+      safeWriteFileInDir(
+        DEPLOYED_CONFIG_DIR,
+        'nxdngateway@.service',
+        generateNxdnGatewayTemplateUnit(resolveNxdnGatewayBinaryPath()),
+        writtenFiles,
+        warnings
+      );
+    }
     if (writeShared) {
       safeWriteFileInDir(
         DEPLOYED_CONFIG_DIR,
@@ -2949,6 +3047,13 @@ async function startBridgeInstanceServices(bridge: BridgeConfig): Promise<string
         bridge.masterPort,
         getP25GatewayUnitName(bridge)
       );
+    } else if (bridge.mode === 'NXDN') {
+      await ensureNxdnReflectorInHostsFiles(
+        getNxdnStartupTalkgroup(bridge),
+        bridge.masterAddress,
+        bridge.masterPort,
+        getNxdnGatewayUnitName(bridge)
+      );
     }
     if (bridge.mode === 'STFU') {
       await ensureStfuBinaryAvailable(getStfuUnitName(bridge));
@@ -2968,6 +3073,8 @@ async function startBridgeInstanceServices(bridge: BridgeConfig): Promise<string
       legacyUnitsToDisable.push('ysfgateway.service');
     } else if (bridge.mode === 'P25') {
       legacyUnitsToDisable.push('p25gateway.service');
+    } else if (bridge.mode === 'NXDN') {
+      legacyUnitsToDisable.push('nxdngateway.service');
     }
     for (const legacyUnit of legacyUnitsToDisable) {
       try {
@@ -3779,6 +3886,116 @@ async function sendP25GatewayLinkCommand(bridge: BridgeConfig, cleanTg: string):
   }
 }
 
+async function ensureNxdnReflectorInHostsFiles(
+  tg: string,
+  masterAddress?: string,
+  masterPort?: number,
+  logUnit = 'nxdngateway.service'
+): Promise<{ found: boolean; source: string }> {
+  const cleanTg = tg.replace(/\D/g, '').trim();
+  if (!cleanTg || hostEnv.mode !== 'live-debian' || !hostEnv.configWritable) {
+    return { found: false, source: 'skipped' };
+  }
+
+  const nxdnHostsPath = '/var/lib/mmdvm/NXDNHosts.txt';
+  const privateNxdnHostsPath = '/var/lib/mmdvm/private_NXDNHosts.txt';
+  const tgRegex = new RegExp(`^\\s*${cleanTg}\\s+(\\S+)\\s+(\\d+)`, 'm');
+
+  const checkFile = (filePath: string): string | null => {
+    try {
+      if (!fs.existsSync(filePath)) return null;
+      const content = fs.readFileSync(filePath, 'utf8');
+      const m = content.match(tgRegex);
+      return m ? `${m[1]}:${m[2]}` : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const existingPrivate = checkFile(privateNxdnHostsPath);
+  if (existingPrivate) {
+    return { found: true, source: `private_NXDNHosts.txt (${existingPrivate})` };
+  }
+  const existingPublic = checkFile(nxdnHostsPath);
+  if (existingPublic) {
+    return { found: true, source: `NXDNHosts.txt (${existingPublic})` };
+  }
+
+  try {
+    await getHostDirectory('NXDN', true);
+  } catch {
+    // Non-fatal
+  }
+
+  const refreshedPublic = checkFile(nxdnHostsPath);
+  if (refreshedPublic) {
+    appendLog(logUnit, 'INFO', `Resolved NXDN reflector TG ${cleanTg} in NXDNHosts.txt (${refreshedPublic})`);
+    return { found: true, source: `NXDNHosts.txt (${refreshedPublic})` };
+  }
+
+  const cleanHost = (masterAddress ?? '').trim().replace(/\s+/g, '');
+  const validPort =
+    Number.isInteger(Number(masterPort)) && Number(masterPort) > 0 && Number(masterPort) <= 65535
+      ? Number(masterPort)
+      : 41400;
+  if (cleanHost && cleanHost !== '127.0.0.1' && cleanHost !== 'localhost') {
+    try {
+      fs.mkdirSync('/var/lib/mmdvm', { recursive: true });
+      const prev = fs.existsSync(privateNxdnHostsPath)
+        ? fs.readFileSync(privateNxdnHostsPath, 'utf8')
+        : '# Private NXDN Hosts\n';
+      const entryLine = `${cleanTg}\t${cleanHost}\t${validPort}`;
+      const next = `${prev.trimEnd()}\n${entryLine}\n`;
+      fs.writeFileSync(privateNxdnHostsPath, next, 'utf8');
+      appendLog(
+        logUnit,
+        'INFO',
+        `Added NXDN reflector TG ${cleanTg} (${cleanHost}:${validPort}) to /var/lib/mmdvm/private_NXDNHosts.txt`
+      );
+      return { found: true, source: `private_NXDNHosts.txt (${cleanHost}:${validPort})` };
+    } catch (err) {
+      appendLog(
+        logUnit,
+        'WARN',
+        `Failed to add TG ${cleanTg} to private_NXDNHosts.txt: ${(err as Error).message}`
+      );
+    }
+  }
+
+  appendLog(
+    logUnit,
+    'WARN',
+    `NXDN reflector TG ${cleanTg} was not found in /var/lib/mmdvm/NXDNHosts.txt or private_NXDNHosts.txt — NXDNGateway cannot connect until an entry exists`
+  );
+  return { found: false, source: 'missing' };
+}
+
+async function sendNxdnGatewayLinkCommand(bridge: BridgeConfig, cleanTg: string): Promise<void> {
+  if (hostEnv.mode !== 'live-debian') return;
+  const nxdnUnit = getNxdnGatewayUnitName(bridge);
+  const ports = getNxdnInstancePorts(bridge, state.bridges);
+  const lower = cleanTg.trim().toLowerCase();
+  const digits = cleanTg.replace(/\D/g, '').trim();
+  const cmd =
+    !digits || lower === 'disconnect' || lower === 'unlink' || digits === '0' || digits === '9999'
+      ? 'Unlink'
+      : `TalkGroup${digits}`;
+  try {
+    await sendUdpCommand(ports.remotePort, cmd);
+    appendLog(
+      nxdnUnit,
+      'INFO',
+      `Sent NXDNGateway remote command "${cmd}" to 127.0.0.1:${ports.remotePort}`
+    );
+  } catch (err) {
+    appendLog(
+      nxdnUnit,
+      'WARN',
+      `Failed to send NXDNGateway remote command "${cmd}" to 127.0.0.1:${ports.remotePort}: ${(err as Error).message}`
+    );
+  }
+}
+
 function scheduleBridgeAutoTune(bridge: BridgeConfig, sinceMs = Date.now() - 4000): void {
   if (hostEnv.mode !== 'live-debian' || !bridge.enabled) return;
   const tg = bridge.talkgroup?.trim();
@@ -3801,6 +4018,14 @@ function scheduleBridgeAutoTune(bridge: BridgeConfig, sinceMs = Date.now() - 400
     setTimeout(() => {
       void (async () => {
         await sendP25GatewayLinkCommand(bridge, tg);
+        await runDvswitchTuneForBridge(bridge, tg, 1);
+      })();
+    }, 1800);
+  } else if (bridge.mode === 'NXDN') {
+    // NXDNGateway links via Startup= plus explicit UDP TalkGroup<id> remote command; sync Analog_Bridge txTg too
+    setTimeout(() => {
+      void (async () => {
+        await sendNxdnGatewayLinkCommand(bridge, tg);
         await runDvswitchTuneForBridge(bridge, tg, 1);
       })();
     }, 1800);
@@ -3904,7 +4129,64 @@ async function tuneLiveBridgeTarget(bridge: BridgeConfig, cleanTg: string): Prom
     return;
   }
 
-  // DMR / NXDN / D-STAR: sync txTg/DVSwitch_<slug>.ini and send live tune via dvswitch.sh with matched ABInfo
+  if (bridge.mode === 'NXDN') {
+    const nxdnUnit = getNxdnGatewayUnitName(bridge);
+    const nxdnFileName = getNxdnGatewayFileName(bridge);
+    const instanceDir = getBridgeInstanceDir(bridge);
+    const nxdnInstanceIniPath = path.join(instanceDir, nxdnFileName);
+    const nxdnLegacyIniPath = `/opt/NXDNGateway/${nxdnFileName}`;
+    await ensureModeHostFilesReady('NXDN');
+    await ensureNxdnReflectorInHostsFiles(cleanTg, bridge.masterAddress, bridge.masterPort, nxdnUnit);
+    if (hostEnv.configWritable) {
+      try {
+        const nxdnContent = generateNxdnGatewayInstanceIni(state.station, bridge, state.bridges);
+        fs.mkdirSync(instanceDir, { recursive: true });
+        fs.mkdirSync('/opt/NXDNGateway', { recursive: true });
+        fs.writeFileSync(nxdnInstanceIniPath, nxdnContent, 'utf8');
+        fs.writeFileSync(nxdnLegacyIniPath, nxdnContent, 'utf8');
+        fs.writeFileSync(
+          '/etc/systemd/system/nxdngateway@.service',
+          generateNxdnGatewayTemplateUnit(resolveNxdnGatewayBinaryPath()),
+          'utf8'
+        );
+        const abContent = generateAnalogBridgeIni(state.station, bridge);
+        const dvsContent = generateDvswitchInstanceIni(state.station, bridge);
+        fs.writeFileSync(path.join(instanceDir, getAnalogBridgeFileName(bridge)), abContent, 'utf8');
+        fs.writeFileSync(`/opt/Analog_Bridge/${getAnalogBridgeFileName(bridge)}`, abContent, 'utf8');
+        fs.writeFileSync(path.join(instanceDir, getDvswitchInstanceFileName(bridge)), dvsContent, 'utf8');
+        fs.writeFileSync(`/opt/MMDVM_Bridge/${getDvswitchInstanceFileName(bridge)}`, dvsContent, 'utf8');
+      } catch (err) {
+        appendLog(nxdnUnit, 'WARN', `Failed to update NXDNGateway config for tune: ${(err as Error).message}`);
+      }
+    }
+
+    const targetUnit =
+      fs.existsSync(nxdnInstanceIniPath) || fs.existsSync(nxdnLegacyIniPath)
+        ? nxdnUnit
+        : 'nxdngateway.service';
+    try {
+      await execFileAsync('systemctl', ['daemon-reload']);
+      if (targetUnit !== 'nxdngateway.service') {
+        try {
+          await execFileAsync('systemctl', ['disable', '--now', 'nxdngateway.service']);
+        } catch {
+          // Legacy unit already stopped
+        }
+      }
+      await execFileAsync('systemctl', ['enable', '--now', targetUnit]);
+      await execFileAsync('systemctl', ['restart', targetUnit]);
+      appendLog(targetUnit, 'INFO', `Reloaded ${targetUnit} for NXDN reflector/TG ${cleanTg} (Startup)`);
+    } catch (err) {
+      appendLog(targetUnit, 'WARN', `Failed to reload ${targetUnit}: ${(err as Error).message}`);
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    await sendNxdnGatewayLinkCommand(bridge, cleanTg);
+    await runDvswitchTuneForBridge(bridge, cleanTg, 1);
+    return;
+  }
+
+  // DMR / D-STAR: sync txTg/DVSwitch_<slug>.ini and send live tune via dvswitch.sh with matched ABInfo
   if (hostEnv.configWritable) {
     try {
       provisionBridgeInstanceFiles(bridge, {
@@ -5099,6 +5381,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
   );
   const ysfTemplateUnitContent = generateYsfGatewayTemplateUnit();
   const p25TemplateUnitContent = generateP25GatewayTemplateUnit(resolveP25GatewayBinaryPath());
+  const nxdnTemplateUnitContent = generateNxdnGatewayTemplateUnit(resolveNxdnGatewayBinaryPath());
   const managedAslNodeNumbers = getAllStarNodes(state.allstar).map((n) => n.nodeNumber);
   const localAslContent = generateLocalAslRptConf(
     state.station,
@@ -5133,6 +5416,9 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
     }
     if (state.bridges.some((b) => b.mode === 'P25')) {
       writeSystemdUnitIfChanged('p25gateway@.service', p25TemplateUnitContent, writtenFiles, warnings);
+    }
+    if (state.bridges.some((b) => b.mode === 'NXDN')) {
+      writeSystemdUnitIfChanged('nxdngateway@.service', nxdnTemplateUnitContent, writtenFiles, warnings);
     }
     if (primaryBridge) {
       writeFileSafe(
@@ -5290,12 +5576,17 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
       path.join(DEPLOYED_CONFIG_DIR, 'P25Gateway.ini'),
       generateP25GatewayIni(state.station, state.bridges)
     );
+    writeFileSafe(
+      path.join(DEPLOYED_CONFIG_DIR, 'NXDNGateway.ini'),
+      generateNxdnGatewayIni(state.station, state.bridges)
+    );
     writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'analog_bridge@.service'), templateUnitContent);
     writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'md380-emu@.service'), md380TemplateUnitContent);
     writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'mmdvm_bridge@.service'), mmdvmTemplateUnitContent);
     writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'stfu@.service'), stfuTemplateUnitContent);
     writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'ysfgateway@.service'), ysfTemplateUnitContent);
     writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'p25gateway@.service'), p25TemplateUnitContent);
+    writeFileSafe(path.join(DEPLOYED_CONFIG_DIR, 'nxdngateway@.service'), nxdnTemplateUnitContent);
     writeFileSafe(
       path.join(DEPLOYED_CONFIG_DIR, 'rpt-all-nodes.conf'),
       generateAllRemoteAslRptConf(state.station, state.bridges)
@@ -5339,6 +5630,13 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
           generateP25GatewayInstanceIni(state.station, bridge, state.bridges)
         );
       }
+      if (bridge.mode === 'NXDN') {
+        const nxdnFile = getNxdnGatewayFileName(bridge);
+        writeFileSafe(
+          path.join(DEPLOYED_CONFIG_DIR, nxdnFile),
+          generateNxdnGatewayInstanceIni(state.station, bridge, state.bridges)
+        );
+      }
     }
   }
 
@@ -5350,6 +5648,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
     const enabledStfuBridges = enabledBridges.filter((b) => b.mode === 'STFU');
     const enabledYsfBridges = enabledBridges.filter((b) => b.mode === 'YSF');
     const enabledP25Bridges = enabledBridges.filter((b) => b.mode === 'P25');
+    const enabledNxdnBridges = enabledBridges.filter((b) => b.mode === 'NXDN');
     const unitsToRestart = [
       ...enabledMd380Bridges.map((b) => getMd380EmuUnitName(b)),
       ...(enabledMmdvmBridges.length > 0
@@ -5361,6 +5660,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
       ...enabledBridges.map((b) => getAnalogBridgeUnitName(b)),
       ...enabledYsfBridges.map((b) => getYsfGatewayUnitName(b)),
       ...enabledP25Bridges.map((b) => getP25GatewayUnitName(b)),
+      ...enabledNxdnBridges.map((b) => getNxdnGatewayUnitName(b)),
       ...(includeLocalAsl || (isLive && fs.existsSync('/etc/asterisk/rpt.d'))
         ? ['asterisk.service']
         : []),
@@ -5428,6 +5728,23 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         // Stop legacy single-instance p25gateway.service so per-instance p25gateway@<slug>.service owns UDP 42010/42020/32010
         try {
           await execFileAsync('systemctl', ['disable', '--now', 'p25gateway.service']);
+        } catch {
+          // Already stopped/disabled
+        }
+      }
+      if (enabledNxdnBridges.length > 0) {
+        await ensureModeHostFilesReady('NXDN');
+        for (const nxdnb of enabledNxdnBridges) {
+          await ensureNxdnReflectorInHostsFiles(
+            getNxdnStartupTalkgroup(nxdnb),
+            nxdnb.masterAddress,
+            nxdnb.masterPort,
+            getNxdnGatewayUnitName(nxdnb)
+          );
+        }
+        // Stop legacy single-instance nxdngateway.service so per-instance nxdngateway@<slug>.service owns its non-colliding UDP ports
+        try {
+          await execFileAsync('systemctl', ['disable', '--now', 'nxdngateway.service']);
         } catch {
           // Already stopped/disabled
         }
@@ -14408,6 +14725,9 @@ async function startServer() {
       if (existing.mode === 'P25' && updated.mode !== 'P25') {
         await stopAndRemoveBridgeArtifacts(oldSlug, { p25Only: true });
       }
+      if (existing.mode === 'NXDN' && updated.mode !== 'NXDN') {
+        await stopAndRemoveBridgeArtifacts(oldSlug, { nxdnOnly: true });
+      }
       if (existing.vocoderEngine === 'md380-emu' && updated.vocoderEngine !== 'md380-emu') {
         await stopAndRemoveBridgeArtifacts(oldSlug, { md380Only: true });
       }
@@ -14592,6 +14912,8 @@ async function startServer() {
           ? `, and ${getYsfGatewayFileName(updated)}`
           : updated.mode === 'P25'
           ? `, and ${getP25GatewayFileName(updated)}`
+          : updated.mode === 'NXDN'
+          ? `, and ${getNxdnGatewayFileName(updated)}`
           : ''
       } (${resolvedTargetMode === 'local' ? 'Local ASL3' : `Remote ${updated.usrpHost}`} USRP ${updated.usrpTxPort}/${updated.usrpRxPort})`
     );
@@ -14693,9 +15015,10 @@ async function startServer() {
       `md380-emu@${removedSlug}.service`,
       `ysfgateway@${removedSlug}.service`,
       `p25gateway@${removedSlug}.service`,
+      `nxdngateway@${removedSlug}.service`,
     ]);
     const slugMarkerRe = new RegExp(
-      `(?:Analog_Bridge|MMDVM_Bridge|STFU|DVSwitch|YSFGateway|P25Gateway|md380-emu)[_-]${removedSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
+      `(?:Analog_Bridge|MMDVM_Bridge|STFU|DVSwitch|YSFGateway|P25Gateway|NXDNGateway|md380-emu)[_-]${removedSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
       'i'
     );
     state.logs = state.logs.filter(
@@ -14799,7 +15122,7 @@ async function startServer() {
       }
     }
 
-    // On Debian 13: sends UDP LinkYSF for YSF, updates/reloads P25Gateway for P25, or runs dvswitch.sh tune
+    // On Debian 13: sends UDP LinkYSF for YSF, updates/reloads P25Gateway/NXDNGateway for P25/NXDN, or runs dvswitch.sh tune
     await tuneLiveBridgeTarget(bridge, cleanTg);
 
     appendLog('mmdvm_bridge.service', 'INFO', `Tuned "${bridge.name}" to ${bridge.talkgroupLabel} (${bridge.talkgroup})`);
@@ -15834,7 +16157,7 @@ async function startServer() {
       let matchedBridgeForUnit: BridgeConfig | undefined;
       if (action === 'start' || action === 'restart') {
         const tmplMatch = unit.match(
-          /^(analog_bridge|mmdvm_bridge|md380-emu|stfu|ysfgateway|p25gateway)@([a-z0-9_-]+)\.service$/
+          /^(analog_bridge|mmdvm_bridge|md380-emu|stfu|ysfgateway|p25gateway|nxdngateway)@([a-z0-9_-]+)\.service$/
         );
         if (tmplMatch) {
           const slug = tmplMatch[2];
@@ -17569,6 +17892,23 @@ async function startServer() {
         res.send(generateP25GatewayInstanceIni(state.station, targetBridge, state.bridges));
         return;
       }
+      case 'nxdngateway@.service': {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="nxdngateway@.service"');
+        res.send(generateNxdnGatewayTemplateUnit(resolveNxdnGatewayBinaryPath()));
+        return;
+      }
+      case 'nxdngateway-instance.ini': {
+        if (!targetBridge) {
+          res.status(404).send('; No bridge configured\n');
+          return;
+        }
+        const fileName = getNxdnGatewayFileName(targetBridge);
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+        res.send(generateNxdnGatewayInstanceIni(state.station, targetBridge, state.bridges));
+        return;
+      }
       case 'mmdvm_bridge-instance.ini': {
         if (!targetBridge) {
           res.status(404).send('; No bridge configured\n');
@@ -17613,6 +17953,12 @@ async function startServer() {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.setHeader('Content-Disposition', 'attachment; filename="P25Gateway.ini"');
         res.send(generateP25GatewayIni(state.station, state.bridges));
+        return;
+      }
+      case 'NXDNGateway.ini': {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="NXDNGateway.ini"');
+        res.send(generateNxdnGatewayIni(state.station, state.bridges));
         return;
       }
       case 'dvswitch-webgui.service': {

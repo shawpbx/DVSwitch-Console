@@ -205,6 +205,29 @@ export function getP25InstancePorts(
   };
 }
 
+export function getNxdnGatewayFileName(bridge: BridgeConfig): string {
+  return `NXDNGateway-${getBridgeInstanceSlug(bridge)}.ini`;
+}
+
+export function getNxdnGatewayUnitName(bridge: BridgeConfig): string {
+  return `nxdngateway@${getBridgeInstanceSlug(bridge)}.service`;
+}
+
+export function getNxdnInstancePorts(
+  bridge: BridgeConfig,
+  allBridges?: BridgeConfig[]
+): { rptPort: number; localPort: number; networkPort: number; remotePort: number } {
+  const nxdnList = (allBridges ?? []).filter((b) => b.mode === 'NXDN');
+  const idx = Math.max(0, nxdnList.findIndex((b) => b.id === bridge.id));
+  const offset = idx * 10;
+  return {
+    rptPort: 32021 + offset,
+    localPort: 42021 + offset,
+    networkPort: 42025 + offset,
+    remotePort: 6075 + offset,
+  };
+}
+
 export function getDmrLocalPort(
   bridge: BridgeConfig,
   allBridges?: BridgeConfig[]
@@ -295,6 +318,31 @@ Type=simple
 WorkingDirectory=/opt/P25Gateway
 ExecStartPre=/bin/mkdir -p /opt/P25Gateway /opt/dvswitch/instances/%i/logs
 ExecStart=/bin/sh -c 'CFG="/opt/dvswitch/instances/%i/P25Gateway-%i.ini"; [ -f "$CFG" ] || CFG="/opt/P25Gateway/P25Gateway-%i.ini"; exec "${safeBin}" "$CFG"'
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+`;
+}
+
+export function generateNxdnGatewayTemplateUnit(
+  binaryPath = '/opt/NXDNGateway/NXDNGateway'
+): string {
+  const safeBin =
+    binaryPath === '/usr/local/bin/NXDNGateway' || binaryPath === '/usr/bin/NXDNGateway'
+      ? binaryPath
+      : '/opt/NXDNGateway/NXDNGateway';
+  return `[Unit]
+Description=DVSwitch NXDNGateway Multi-Instance (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/NXDNGateway
+ExecStartPre=/bin/mkdir -p /opt/NXDNGateway /opt/dvswitch/instances/%i/logs
+ExecStart=/bin/sh -c 'CFG="/opt/dvswitch/instances/%i/NXDNGateway-%i.ini"; [ -f "$CFG" ] || CFG="/opt/NXDNGateway/NXDNGateway-%i.ini"; exec "${safeBin}" "$CFG"'
 Restart=on-failure
 RestartSec=3
 
@@ -889,6 +937,7 @@ export function generateMmdvmBridgeInstanceIni(
   const freqs = resolveBridgeFrequencies(bridge, station);
   const ysfPorts = getYsfInstancePorts(bridge, allBridges);
   const p25Ports = getP25InstancePorts(bridge, allBridges);
+  const nxdnPorts = getNxdnInstancePorts(bridge, allBridges);
   const dmrLocalPort = getDmrLocalPort(bridge, allBridges);
 
   const isDmr = bridge.mode === 'DMR';
@@ -911,6 +960,8 @@ export function generateMmdvmBridgeInstanceIni(
       ? `\n; Paired Gateway : /opt/YSFGateway/${getYsfGatewayFileName(bridge)} (${getYsfGatewayUnitName(bridge)})`
       : isP25
       ? `\n; Paired Gateway : /opt/P25Gateway/${getP25GatewayFileName(bridge)} (${getP25GatewayUnitName(bridge)})`
+      : isNxdn
+      ? `\n; Paired Gateway : /opt/NXDNGateway/${getNxdnGatewayFileName(bridge)} (${getNxdnGatewayUnitName(bridge)})`
       : ''
   }
 ; Systemd Unit   : ${unitName}
@@ -1007,9 +1058,10 @@ RAN=1
 
 [NXDN Network]
 Enable=${isNxdn ? 1 : 0}
+LocalAddress=127.0.0.1
+LocalPort=${isNxdn ? nxdnPorts.rptPort : 32021}
 GatewayAddress=127.0.0.1
-GatewayPort=42021
-LocalPort=32021
+GatewayPort=${isNxdn ? nxdnPorts.localPort : 42021}
 Debug=0
 `;
 }
@@ -1372,6 +1424,130 @@ Debug=0
 [Remote Commands]
 Enable=1
 Port=6074
+`;
+}
+
+export function getNxdnStartupTalkgroup(bridge?: BridgeConfig): string {
+  if (!bridge) return '';
+  const raw = sanitizeIniValue(bridge.talkgroup);
+  const lower = raw.toLowerCase();
+  if (!raw || lower === 'disconnect' || lower === 'unlink' || raw === '0' || raw === '9999') {
+    return '';
+  }
+  const digits = raw.replace(/\D/g, '');
+  return digits;
+}
+
+export function generateNxdnGatewayInstanceIni(
+  station: StationIdentity,
+  bridge: BridgeConfig,
+  allBridges?: BridgeConfig[]
+): string {
+  const slug = getBridgeInstanceSlug(bridge);
+  const fileName = getNxdnGatewayFileName(bridge);
+  const unitName = getNxdnGatewayUnitName(bridge);
+  const resolved = resolveBridgeStation(station, bridge);
+  const ports = getNxdnInstancePorts(bridge, allBridges);
+  const startupTg = getNxdnStartupTalkgroup(bridge);
+  const tgLabel = sanitizeIniValue(bridge.talkgroupLabel);
+
+  return `; ${fileName} — Dedicated Per-Instance NXDNGateway for Debian 13 (Trixie)
+; Bridge Profile : ${bridge.name} (NXDN -> ASL Node ${bridge.aslNodeNumber?.trim() || '1999'})
+; Target Path    : /opt/NXDNGateway/${fileName}
+; Paired MMDVM   : /opt/MMDVM_Bridge/${getMmdvmBridgeFileName(bridge)} (${getMmdvmBridgeUnitName(bridge)})
+; Paired Analog  : /opt/Analog_Bridge/${getAnalogBridgeFileName(bridge)} (${getAnalogBridgeUnitName(bridge)})
+; Systemd Unit   : ${unitName}
+
+[General]
+Callsign=${resolved.callsign}
+Suffix=ND
+RptAddress=127.0.0.1
+RptPort=${ports.rptPort}
+LocalAddress=127.0.0.1
+LocalPort=${ports.localPort}
+Daemon=0
+
+[Id Lookup]
+Name=/var/lib/mmdvm/NXDN.csv
+Time=24
+
+[Voice]
+Enabled=1
+Language=en_GB
+Directory=/opt/NXDNGateway/Audio
+
+[Log]
+DisplayLevel=1
+FileLevel=1
+FilePath=${getBridgeInstanceLogDir(bridge)}
+FileRoot=NXDNGateway_${slug}
+
+[Network]
+Port=${ports.networkPort}
+HostsFile1=/var/lib/mmdvm/NXDNHosts.txt
+HostsFile2=/var/lib/mmdvm/private_NXDNHosts.txt
+ReloadTime=60
+ParrotAddress=127.0.0.1
+ParrotPort=42022
+${tgLabel ? `; Reflector: ${tgLabel}\n` : ''}${startupTg ? `Startup=${startupTg}\nInactivityTimeout=0\nRevert=1` : '# Startup=65000\nInactivityTimeout=0\nRevert=0'}
+Debug=0
+
+[Remote Commands]
+Enable=1
+Port=${ports.remotePort}
+`;
+}
+
+export function generateNxdnGatewayIni(
+  station: StationIdentity,
+  bridges: BridgeConfig[]
+): string {
+  const nxdnBridge =
+    bridges.find((b) => b.mode === 'NXDN' && b.enabled) ??
+    bridges.find((b) => b.mode === 'NXDN');
+  const resolved = resolveBridgeStation(station, nxdnBridge);
+  const startupTg = getNxdnStartupTalkgroup(nxdnBridge);
+
+  return `; NXDNGateway.ini — Generated for Debian 13 (Trixie)
+; Target Path : /opt/NXDNGateway/NXDNGateway.ini
+
+[General]
+Callsign=${resolved.callsign}
+Suffix=ND
+RptAddress=127.0.0.1
+RptPort=32021
+LocalAddress=127.0.0.1
+LocalPort=42021
+Daemon=0
+
+[Id Lookup]
+Name=/var/lib/mmdvm/NXDN.csv
+Time=24
+
+[Voice]
+Enabled=1
+Language=en_GB
+Directory=/opt/NXDNGateway/Audio
+
+[Log]
+DisplayLevel=1
+FileLevel=1
+FilePath=/var/log/mmdvm
+FileRoot=NXDNGateway
+
+[Network]
+Port=42025
+HostsFile1=/var/lib/mmdvm/NXDNHosts.txt
+HostsFile2=/var/lib/mmdvm/private_NXDNHosts.txt
+ReloadTime=60
+ParrotAddress=127.0.0.1
+ParrotPort=42022
+${startupTg ? `Startup=${startupTg}\nInactivityTimeout=0\nRevert=1` : '# Startup=65000\nInactivityTimeout=0\nRevert=0'}
+Debug=0
+
+[Remote Commands]
+Enable=1
+Port=6075
 `;
 }
 
@@ -2601,6 +2777,7 @@ export function generateDebian13InstallerScript(
   const stfuTemplateUnit = generateStfuTemplateUnit();
   const ysfGatewayTemplateUnit = generateYsfGatewayTemplateUnit();
   const p25GatewayTemplateUnit = generateP25GatewayTemplateUnit();
+  const nxdnGatewayTemplateUnit = generateNxdnGatewayTemplateUnit();
   const mmdvmBridgeIni = generateMmdvmBridgeIni(station, bridges);
   const dvswitchIni = generateDvswitchIni(bridges, station);
   const localAslRptConf = generateLocalAslRptConf(station, bridges);
@@ -2678,6 +2855,7 @@ export function generateDebian13InstallerScript(
   const enabledMmdvmBridges = enabledBridges.filter((b) => b.mode !== 'STFU');
   const enabledYsfBridges = enabledBridges.filter((b) => b.mode === 'YSF');
   const enabledP25Bridges = enabledBridges.filter((b) => b.mode === 'P25');
+  const enabledNxdnBridges = enabledBridges.filter((b) => b.mode === 'NXDN');
   const enabledMd380Bridges = enabledBridges.filter((b) => b.vocoderEngine === 'md380-emu');
 
   const enabledUnits: string[] = [];
@@ -2727,7 +2905,15 @@ export function generateDebian13InstallerScript(
       enabledUnits.push('p25gateway.service');
     }
   }
-  if (options.installNxdnGateway) enabledUnits.push('nxdngateway.service');
+  if (options.installNxdnGateway) {
+    if (enabledNxdnBridges.length > 0) {
+      for (const b of enabledNxdnBridges) {
+        enabledUnits.push(getNxdnGatewayUnitName(b));
+      }
+    } else {
+      enabledUnits.push('nxdngateway.service');
+    }
+  }
   if (installDvReflectors) {
     enabledUnits.push('ysfreflector.service', 'p25reflector.service', 'nxdnreflector.service');
   }
@@ -2765,6 +2951,11 @@ export function generateDebian13InstallerScript(
       const p25Content = generateP25GatewayInstanceIni(station, bridge, bridges).trimEnd();
       return `install -d -m 0755 /opt/P25Gateway\ncat > /opt/P25Gateway/${p25File} << 'EOF'\n${p25Content}\nEOF`;
     }),
+    ...enabledNxdnBridges.map((bridge) => {
+      const nxdnFile = getNxdnGatewayFileName(bridge);
+      const nxdnContent = generateNxdnGatewayInstanceIni(station, bridge, bridges).trimEnd();
+      return `install -d -m 0755 /opt/NXDNGateway\ncat > /opt/NXDNGateway/${nxdnFile} << 'EOF'\n${nxdnContent}\nEOF`;
+    }),
   ].join('\n\n');
 
   const multiMd380Blocks = enabledMd380Bridges
@@ -2793,7 +2984,7 @@ export function generateDebian13InstallerScript(
     }
     if (b.mode === 'YSF') udpPorts.add(getYsfInstancePorts(b, bridges).networkPort);
     if (b.mode === 'P25') udpPorts.add(getP25InstancePorts(b, bridges).networkPort);
-    if (b.mode === 'NXDN') udpPorts.add(42021);
+    if (b.mode === 'NXDN') udpPorts.add(getNxdnInstancePorts(b, bridges).networkPort);
   }
   if (options.installMd380Emu) udpPorts.add(2470);
   if (installDvReflectors) {
@@ -3126,6 +3317,10 @@ cat > /etc/systemd/system/p25gateway@.service << 'EOF'
 ${p25GatewayTemplateUnit.trimEnd()}
 EOF
 
+cat > /etc/systemd/system/nxdngateway@.service << 'EOF'
+${nxdnGatewayTemplateUnit.trimEnd()}
+EOF
+
 MD380_BIN="/opt/md380-emu/md380-emu"
 if [[ ! -x "\${MD380_BIN}" && -x /usr/bin/md380-emu ]]; then
   MD380_BIN="/usr/bin/md380-emu"
@@ -3160,7 +3355,7 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
 
-${multiMd380Blocks ? `# Per-instance md380-emu UDP port files\n${multiMd380Blocks}\n\n` : ''}${multiGatewayBlocks ? `# Per-instance YSFGateway & P25Gateway configs\n${multiGatewayBlocks}\n` : ''}# Disable legacy single-instance analog_bridge.service (managed per-profile via analog_bridge@<slug>.service)
+${multiMd380Blocks ? `# Per-instance md380-emu UDP port files\n${multiMd380Blocks}\n\n` : ''}${multiGatewayBlocks ? `# Per-instance YSFGateway, P25Gateway & NXDNGateway configs\n${multiGatewayBlocks}\n` : ''}# Disable legacy single-instance analog_bridge.service (managed per-profile via analog_bridge@<slug>.service)
 systemctl disable --now analog_bridge.service 2>/dev/null || true
 systemctl reset-failed analog_bridge.service 2>/dev/null || true
 if [[ "${enabledBridges.length}" -gt 0 ]]; then
@@ -3174,6 +3369,9 @@ if [[ "${enabledYsfBridges.length}" -gt 0 ]]; then
 fi
 if [[ "${enabledP25Bridges.length}" -gt 0 ]]; then
   systemctl disable --now p25gateway.service 2>/dev/null || true
+fi
+if [[ "${enabledNxdnBridges.length}" -gt 0 ]]; then
+  systemctl disable --now nxdngateway.service 2>/dev/null || true
 fi
 if [[ "${enabledStfuBridges.length}" -gt 0 ]]; then
   systemctl disable --now stfu.service 2>/dev/null || true

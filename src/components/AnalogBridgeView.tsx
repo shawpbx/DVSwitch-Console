@@ -45,6 +45,9 @@ import {
   getBridgeInstanceSlug,
   getMd380EmuEnvFileName,
   getMd380EmuUnitName,
+  getNxdnGatewayFileName,
+  getNxdnGatewayUnitName,
+  getNxdnStartupTalkgroup,
   getP25GatewayFileName,
   getP25GatewayUnitName,
   getP25StartupTalkgroup,
@@ -4012,6 +4015,24 @@ export function AnalogBridgeView({
                   </span>
                   <span className="text-[#64748B]">
                     {getP25GatewayUnitName(effectiveDraft)}
+                  </span>
+                </div>
+              )}
+
+              {effectiveDraft.mode === 'NXDN' && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E2734] pt-2.5 font-mono text-[11px]">
+                  <span className="text-[#94A3B8]">
+                    Writes{' '}
+                    <span className="text-[#38BDF8]">
+                      /opt/NXDNGateway/{getNxdnGatewayFileName(effectiveDraft)}
+                    </span>{' '}
+                    with{' '}
+                    <span className="text-[#22C55E]">
+                      Startup={getNxdnStartupTalkgroup(effectiveDraft) || '<none>'}
+                    </span>
+                  </span>
+                  <span className="text-[#64748B]">
+                    {getNxdnGatewayUnitName(effectiveDraft)}
                   </span>
                 </div>
               )}

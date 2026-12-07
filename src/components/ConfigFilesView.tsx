@@ -34,6 +34,9 @@ import {
   generateMmdvmBridgeIni,
   generateMmdvmBridgeInstanceIni,
   generateMmdvmBridgeTemplateUnit,
+  generateNxdnGatewayIni,
+  generateNxdnGatewayInstanceIni,
+  generateNxdnGatewayTemplateUnit,
   generateP25GatewayIni,
   generateP25GatewayInstanceIni,
   generateP25GatewayTemplateUnit,
@@ -55,6 +58,7 @@ import {
   getDvswitchInstanceFileName,
   getMd380EmuEnvFileName,
   getMmdvmBridgeFileName,
+  getNxdnGatewayFileName,
   getP25GatewayFileName,
   getYsfGatewayFileName,
 } from '../lib/generators';
@@ -131,6 +135,10 @@ export function ConfigFilesView({
     const p25InstanceFileName =
       selectedBridge && selectedBridge.mode === 'P25'
         ? getP25GatewayFileName(selectedBridge)
+        : null;
+    const nxdnInstanceFileName =
+      selectedBridge && selectedBridge.mode === 'NXDN'
+        ? getNxdnGatewayFileName(selectedBridge)
         : null;
     const bridgeSlug = selectedBridge ? getBridgeInstanceSlug(selectedBridge) : 'node';
     const instanceDir = getBridgeInstanceDir(bridgeSlug);
@@ -221,6 +229,21 @@ export function ConfigFilesView({
             },
           ]
         : []),
+      ...(selectedBridge && nxdnInstanceFileName
+        ? [
+            {
+              id: 'nxdngateway-instance-ini',
+              category: 'dvswitch' as const,
+              label: nxdnInstanceFileName,
+              fileName: nxdnInstanceFileName,
+              targetPath: `${instanceDir}/${nxdnInstanceFileName}`,
+              description: `Per-instance NXDNGateway INI inside ${instanceDir}/ with Startup TG and isolated UDP ports`,
+              perBridge: true,
+              downloadHref: `/api/config/nxdngateway-instance.ini${bridgeQuery}`,
+              content: generateNxdnGatewayInstanceIni(station, selectedBridge, bridges),
+            },
+          ]
+        : []),
       {
         id: 'mmdvm-bridge-ini',
         category: 'dvswitch',
@@ -260,6 +283,16 @@ export function ConfigFilesView({
         description: 'P25 callsign, startup talkgroup, public/private P25Hosts, and remote control UDP listener',
         downloadHref: '/api/config/P25Gateway.ini',
         content: generateP25GatewayIni(station, bridges),
+      },
+      {
+        id: 'nxdngateway-ini',
+        category: 'dvswitch',
+        label: 'NXDNGateway.ini',
+        fileName: 'NXDNGateway.ini',
+        targetPath: '/opt/NXDNGateway/NXDNGateway.ini',
+        description: 'NXDN callsign, startup talkgroup, public/private NXDNHosts, and remote control UDP listener',
+        downloadHref: '/api/config/NXDNGateway.ini',
+        content: generateNxdnGatewayIni(station, bridges),
       },
       {
         id: 'analog-reflector-json',
@@ -424,6 +457,16 @@ export function ConfigFilesView({
         description: 'Systemd template unit launching P25Gateway-%i.ini per P25 bridge',
         downloadHref: '/api/config/p25gateway@.service',
         content: generateP25GatewayTemplateUnit(),
+      },
+      {
+        id: 'nxdngateway-unit',
+        category: 'systemd',
+        label: 'nxdngateway@.service',
+        fileName: 'nxdngateway@.service',
+        targetPath: '/etc/systemd/system/nxdngateway@.service',
+        description: 'Systemd template unit launching NXDNGateway-%i.ini per NXDN bridge',
+        downloadHref: '/api/config/nxdngateway@.service',
+        content: generateNxdnGatewayTemplateUnit(),
       },
       {
         id: 'qx18b-pyuc-ini',
