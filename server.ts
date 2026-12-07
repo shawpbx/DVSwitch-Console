@@ -196,9 +196,11 @@ import {
   getYsfCallsignParts,
   getYsfGatewayFileName,
   getYsfGatewayUnitName,
+  collectBridgeGatewayPorts,
   resolveAnalogAudioModes,
   getYsfInstancePorts,
   isLocalAslBridge,
+  isReservedDigitalGatewayPort,
   isSimpleUsbChannel,
   isValidBridgeFrequencyHz,
   normalizeQx18bConfig,
@@ -9751,10 +9753,14 @@ async function startServer() {
       fs.writeFileSync(targetPath, content, 'utf8');
       if (isLive) {
         try {
-          await execFileAsync('asterisk', ['-rx', 'rpt reload'], { timeout: 8000 });
+          try {
+            await execFileAsync('asterisk', ['-rx', 'module reload app_rpt'], { timeout: 8000 });
+          } catch {
+            await execFileAsync('sudo', ['-n', 'asterisk', '-rx', 'module reload app_rpt'], { timeout: 8000 });
+          }
           reloaded = true;
         } catch (err) {
-          warning = `Saved ${targetPath}, but "asterisk -rx rpt reload" failed: ${(err as Error).message}`;
+          warning = `Saved ${targetPath}, but "sudo asterisk -rx \\"module reload app_rpt\\"" failed: ${(err as Error).message}`;
         }
       }
     } catch (err) {
@@ -9776,9 +9782,296 @@ async function startServer() {
       warning,
       message: isLive
         ? reloaded
-          ? `Link Activity Timer saved to ${targetPath} and reloaded in Asterisk (rpt reload).`
+          ? `Link Activity Timer saved to ${targetPath} and reloaded in Asterisk (module reload app_rpt).`
           : warning || `Saved Link Activity Timer to ${targetPath}.`
         : `Workbench preview: saved Link Activity Timer for node ${cleanNode} to ${targetPath}.`,
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // Audit & Repair Cross-Mode Bridging Topology (Hub Duplex, linktolink, USRP Ports, *813 Links)
+  // --------------------------------------------------------------------------
+  app.post('/api/allstar/repair-crossmode-bridging', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    refreshHostEnv();
+    const isLive = hostEnv.mode === 'live-debian';
+
+    const nodes = getAllStarNodes(state.allstar).map((n) => ({ ...n }));
+    const repairs: string[] = [];
+    const warnings: string[] = [];
+    const affectedBridgeIds = new Set<string>();
+    const portChangedBridgeIds = new Set<string>();
+
+    const localBridges = state.bridges.filter(
+      (b) => b.enabled && isLocalAslBridge(b) && b.endpointType !== 'Analog_Reflector'
+    );
+
+    // 1. Identify hub nodes targeted by cross-mode groups, startup_macro links, or DAHDI/pseudo hubs
+    const hubNodeNumbers = new Set<string>();
+    for (const b of localBridges) {
+      const hub = (b.crossModeHubNode ?? '').replace(/\D/g, '').trim();
+      if (hub) hubNodeNumbers.add(hub);
+    }
+    for (const n of nodes) {
+      const macro = (n.startupMacro ?? '').trim();
+      const m = macro.match(/\*(?:813|73|3|2)(\d{3,7})/);
+      if (m?.[1]) hubNodeNumbers.add(m[1]);
+    }
+    if (localBridges.length > 0) {
+      for (const n of nodes) {
+        const num = n.nodeNumber.replace(/\D/g, '').trim();
+        if (n.rxChannel === 'dahdi-pseudo' && num) {
+          hubNodeNumbers.add(num);
+        }
+      }
+    }
+
+    // 2. Repair hub nodes so incoming key-up & audio from any spoke (e.g. P25) passes to all other spokes (YSF, NXDN, etc.)
+    for (const node of nodes) {
+      const num = node.nodeNumber.replace(/\D/g, '').trim();
+      if (!num || !hubNodeNumbers.has(num)) continue;
+      if (node.rxChannel === 'dahdi-pseudo' && node.duplex === 0 && !node.linkToLink) {
+        node.duplex = 2;
+        repairs.push(
+          `Promoted DAHDI/pseudo hub node ${num} from duplex = 0 to duplex = 2 (full-duplex silent hub) so key-up & audio bridge cleanly across all linked digital nodes.`
+        );
+      } else if (node.rxChannel === 'usrp' && !node.linkToLink) {
+        node.linkToLink = true;
+        repairs.push(`Enabled linktolink = yes on USRP hub node ${num}.`);
+      }
+    }
+
+    // 3. Build active reserved/used port set (TLV + gateway ports) and audit every local USRP bridge & paired ASL node
+    const fixedPorts = new Set<number>();
+    for (const b of state.bridges) {
+      if (Number.isFinite(b.tlvRxPort) && b.tlvRxPort > 0) fixedPorts.add(b.tlvRxPort);
+      if (Number.isFinite(b.tlvTxPort) && b.tlvTxPort > 0) fixedPorts.add(b.tlvTxPort);
+    }
+    for (const gwPort of collectBridgeGatewayPorts(state.bridges)) {
+      fixedPorts.add(gwPort);
+    }
+    const claimedUsrpPorts = new Set<number>();
+
+    const allocSafeUsrpPair = (): { tx: number; rx: number } => {
+      let tx = 32001;
+      const isBlocked = (p: number) =>
+        fixedPorts.has(p) || claimedUsrpPorts.has(p) || isReservedDigitalGatewayPort(p);
+      while (isBlocked(tx) || isBlocked(tx + 2000)) {
+        tx += 10;
+        if (tx > 39000) break;
+      }
+      if (isBlocked(tx) || isBlocked(tx + 2000)) {
+        tx = 32101;
+        while (isBlocked(tx) || isBlocked(tx + 2000)) {
+          tx += 1;
+        }
+      }
+      const rx = tx + 2000;
+      claimedUsrpPorts.add(tx);
+      claimedUsrpPorts.add(rx);
+      return { tx, rx };
+    };
+
+    const linkTargetsToVerify: Array<{ spoke: string; hub: string }> = [];
+
+    for (const bridge of localBridges) {
+      const nodeNum = (bridge.aslNodeNumber ?? '').replace(/\D/g, '').trim();
+      const pairedNode = nodeNum
+        ? nodes.find((n) => n.nodeNumber.replace(/\D/g, '').trim() === nodeNum)
+        : undefined;
+
+      // Ensure linkToLink = true on both bridge and paired USRP ASL node
+      if (!bridge.linkToLink) {
+        bridge.linkToLink = true;
+        affectedBridgeIds.add(bridge.id);
+        repairs.push(`Enabled linktolink = yes on ${bridge.mode} bridge "${bridge.name}" (node ${nodeNum || 'unassigned'}).`);
+      }
+
+      // Check USRP port collisions against gateway ports, TLV ports, reserved gateway ranges, or other bridges
+      const txInvalid =
+        !Number.isFinite(bridge.usrpTxPort) ||
+        bridge.usrpTxPort <= 0 ||
+        bridge.usrpTxPort === bridge.usrpRxPort ||
+        fixedPorts.has(bridge.usrpTxPort) ||
+        claimedUsrpPorts.has(bridge.usrpTxPort) ||
+        isReservedDigitalGatewayPort(bridge.usrpTxPort);
+      const rxInvalid =
+        !Number.isFinite(bridge.usrpRxPort) ||
+        bridge.usrpRxPort <= 0 ||
+        fixedPorts.has(bridge.usrpRxPort) ||
+        claimedUsrpPorts.has(bridge.usrpRxPort) ||
+        isReservedDigitalGatewayPort(bridge.usrpRxPort);
+
+      if (txInvalid || rxInvalid) {
+        const oldTx = bridge.usrpTxPort;
+        const oldRx = bridge.usrpRxPort;
+        const nextPair = allocSafeUsrpPair();
+        bridge.usrpTxPort = nextPair.tx;
+        bridge.usrpRxPort = nextPair.rx;
+        affectedBridgeIds.add(bridge.id);
+        portChangedBridgeIds.add(bridge.id);
+        repairs.push(
+          `Reassigned colliding USRP ports on ${bridge.mode} bridge "${bridge.name}" from ${oldTx}/${oldRx} to ${nextPair.tx}/${nextPair.rx} (avoiding P25/NXDN/YSF gateway port collisions).`
+        );
+      } else {
+        claimedUsrpPorts.add(bridge.usrpTxPort);
+        claimedUsrpPorts.add(bridge.usrpRxPort);
+      }
+
+      if (pairedNode) {
+        if (pairedNode.rxChannel !== 'usrp') {
+          pairedNode.rxChannel = 'usrp';
+          repairs.push(`Set ASL node ${nodeNum} channel driver to USRP to match ${bridge.mode} bridge "${bridge.name}".`);
+        }
+        if (pairedNode.duplex !== 0) {
+          pairedNode.duplex = 0;
+          repairs.push(`Set private USRP node ${nodeNum} duplex = 0.`);
+        }
+        if (!pairedNode.linkToLink) {
+          pairedNode.linkToLink = true;
+          repairs.push(`Enabled linktolink = yes on private USRP node ${nodeNum} (${bridge.mode}).`);
+        }
+        // Verify crossed USRP ports (ASL txPort === Analog_Bridge rxPort, ASL rxPort === Analog_Bridge txPort)
+        if (
+          pairedNode.usrpTxPort !== bridge.usrpRxPort ||
+          pairedNode.usrpRxPort !== bridge.usrpTxPort
+        ) {
+          const prevTx = pairedNode.usrpTxPort;
+          const prevRx = pairedNode.usrpRxPort;
+          pairedNode.usrpTxPort = bridge.usrpRxPort;
+          pairedNode.usrpRxPort = bridge.usrpTxPort;
+          portChangedBridgeIds.add(bridge.id);
+          repairs.push(
+            `Aligned crossed USRP ports on ASL node ${nodeNum} (${prevTx ?? 'unset'}/${prevRx ?? 'unset'} → TX ${bridge.usrpRxPort} / RX ${bridge.usrpTxPort}) to match "${bridge.name}".`
+          );
+        }
+        // Upgrade monitor-only *2<hub> startup macro to bidirectional permanent transceive *813<hub>
+        const macro = (pairedNode.startupMacro ?? '').trim();
+        const monitorMatch = macro.match(/^\*2(\d{3,7})$/);
+        if (monitorMatch?.[1]) {
+          pairedNode.startupMacro = `*813${monitorMatch[1]}`;
+          repairs.push(
+            `Upgraded ASL node ${nodeNum} startup_macro from monitor-only *2${monitorMatch[1]} to bidirectional permanent transceive *813${monitorMatch[1]}.`
+          );
+        }
+
+        // Determine hub target for live link verification
+        const updatedMacro = (pairedNode.startupMacro ?? '').trim();
+        const linkMatch = updatedMacro.match(/\*(?:813|73|3)(\d{3,7})/);
+        const targetHub =
+          (bridge.crossModeHubNode ?? '').replace(/\D/g, '').trim() ||
+          linkMatch?.[1] ||
+          (hubNodeNumbers.size === 1 ? Array.from(hubNodeNumbers)[0] : '');
+        if (targetHub && targetHub !== nodeNum) {
+          if (!updatedMacro) {
+            pairedNode.startupMacro = `*813${targetHub}`;
+            repairs.push(
+              `Added startup_macro = *813${targetHub} on ${bridge.mode} node ${nodeNum} for permanent transceive linking to hub ${targetHub}.`
+            );
+          }
+          linkTargetsToVerify.push({ spoke: nodeNum, hub: targetHub });
+        }
+      }
+    }
+
+    // 4. Ensure any remaining local USRP nodes have linktolink = yes
+    for (const node of nodes) {
+      if (node.rxChannel === 'usrp' && node.duplex === 0 && !node.linkToLink) {
+        node.linkToLink = true;
+        repairs.push(`Enabled linktolink = yes on local USRP node ${node.nodeNumber}.`);
+      }
+    }
+
+    state.allstar = {
+      ...state.allstar,
+      nodes,
+    };
+    persistState();
+
+    // 5. Re-provision modified bridges and deploy updated ASL3 rpt.d configs
+    for (const b of state.bridges) {
+      if (affectedBridgeIds.has(b.id) || portChangedBridgeIds.has(b.id)) {
+        const prov = provisionBridgeInstanceFiles(b, {
+          writePrimaryAnalogIni: false,
+          writeSharedConfigs: false,
+        });
+        warnings.push(...prov.warnings);
+      }
+    }
+
+    try {
+      const deployResult = await deployAllStarConfigurations(false);
+      if (deployResult.warnings?.length) {
+        warnings.push(...deployResult.warnings);
+      }
+    } catch (err) {
+      warnings.push(`ASL3 config deployment warning: ${(err as Error).message}`);
+    }
+
+    // 6. On live Debian hosts, restart port-changed bridge daemons, reload/restart Asterisk, and verify *813 links
+    const linkedPairs: Array<{ spoke: string; hub: string; linked: boolean; error?: string }> = [];
+    if (isLive) {
+      for (const b of state.bridges) {
+        if (portChangedBridgeIds.has(b.id) && b.enabled) {
+          try {
+            await startBridgeInstanceServices(b);
+          } catch (err) {
+            warnings.push(`Failed to restart ${b.name}: ${(err as Error).message}`);
+          }
+        }
+      }
+
+      const waitNodes = Array.from(
+        new Set([
+          ...Array.from(hubNodeNumbers),
+          ...linkTargetsToVerify.map((p) => p.spoke),
+        ])
+      );
+      try {
+        await reloadAsteriskForLocalAsl({
+          nodeNumber: waitNodes[0],
+          waitNodes,
+          forceRestart: portChangedBridgeIds.size > 0,
+        });
+      } catch (err) {
+        warnings.push(`Asterisk reload warning: ${(err as Error).message}`);
+      }
+
+      for (const pair of linkTargetsToVerify) {
+        const resLink = await linkAslNodesWithRetry(pair.spoke, pair.hub, 3, 13);
+        linkedPairs.push({
+          spoke: pair.spoke,
+          hub: pair.hub,
+          linked: resLink.linked,
+          error: resLink.error,
+        });
+        if (!resLink.linked && resLink.error) {
+          warnings.push(`Link ${pair.spoke} ↔ ${pair.hub} verification warning: ${resLink.error}`);
+        }
+      }
+    }
+
+    appendLog(
+      'asterisk.service',
+      warnings.length > 0 ? 'WARN' : 'INFO',
+      `Cross-mode bridging audit complete: ${repairs.length} repair(s) applied${
+        linkedPairs.length > 0
+          ? `, ${linkedPairs.filter((p) => p.linked).length}/${linkedPairs.length} *813 links verified`
+          : ''
+      }`
+    );
+
+    res.json({
+      ok: true,
+      repairs,
+      warnings,
+      linkedPairs,
+      allstar: state.allstar,
+      bridges: state.bridges,
+      message:
+        repairs.length > 0
+          ? `Applied ${repairs.length} bridging fix(es) and reloaded Asterisk (module reload app_rpt).`
+          : 'Cross-mode topology verified — hub duplex, linktolink = yes, USRP port crossing, and *813 links are all healthy.',
     });
   });
 
@@ -13629,7 +13922,25 @@ async function startServer() {
       typeof input.aslNodeSetup?.startupMacro === 'string'
         ? input.aslNodeSetup.startupMacro.replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '').trim().slice(0, 64)
         : '';
-    const enableLinkToLink = Boolean(input.linkToLink ?? input.aslNodeSetup?.linkToLink);
+    const explicitLinkToLink = input.linkToLink ?? input.aslNodeSetup?.linkToLink;
+    const enableLinkToLink =
+      explicitLinkToLink !== undefined ? Boolean(explicitLinkToLink) : targetMode === 'local';
+
+    // If connecting this local bridge to an existing local ASL hub node, ensure the hub can bridge key-up & audio bidirectionally
+    if (targetMode === 'local' && connectToAslNode) {
+      const targetHubNode = existingNodes.find(
+        (n) => n.nodeNumber.replace(/\D/g, '').trim() === connectToAslNode
+      );
+      if (targetHubNode) {
+        if (targetHubNode.rxChannel === 'dahdi-pseudo' && targetHubNode.duplex === 0 && !targetHubNode.linkToLink) {
+          targetHubNode.duplex = 2;
+          syncedExistingAslNode = true;
+        } else if (targetHubNode.rxChannel === 'usrp' && !targetHubNode.linkToLink) {
+          targetHubNode.linkToLink = true;
+          syncedExistingAslNode = true;
+        }
+      }
+    }
 
     // Optional IAX2 port configuration during Analog_Bridge creation
     if (input.aslNodeSetup?.iaxPort !== undefined) {
@@ -14262,6 +14573,9 @@ async function startServer() {
         usedBridgeFreqs.add(Math.round(b.rxFrequency));
       }
     }
+    for (const gwPort of collectBridgeGatewayPorts(state.bridges)) {
+      usedUsrpPorts.add(gwPort);
+    }
     for (const n of getAllStarNodes(state.allstar)) {
       if (n.rxChannel === 'usrp') {
         if (n.usrpRxPort) usedUsrpPorts.add(n.usrpRxPort);
@@ -14280,9 +14594,18 @@ async function startServer() {
     };
 
     const allocFreeUsrpPair = (): { usrpTxPort: number; usrpRxPort: number } => {
+      const isBlocked = (p: number) =>
+        usedUsrpPorts.has(p) || usedTlvPorts.has(p) || isReservedDigitalGatewayPort(p);
       let tx = 32001;
-      while (usedUsrpPorts.has(tx) || usedUsrpPorts.has(tx + 2000)) {
-        tx += 1;
+      while (isBlocked(tx) || isBlocked(tx + 2000)) {
+        tx += 10;
+        if (tx > 39000) break;
+      }
+      if (isBlocked(tx) || isBlocked(tx + 2000)) {
+        tx = 32101;
+        while (isBlocked(tx) || isBlocked(tx + 2000)) {
+          tx += 1;
+        }
       }
       const rx = tx + 2000;
       usedUsrpPorts.add(tx);
@@ -14468,6 +14791,28 @@ async function startServer() {
       });
       if (prov.isLive) isLive = true;
       warnings.push(...prov.warnings);
+    }
+
+    if (linkType === 'asl-hub' && hubNodeNumber) {
+      // Ensure existing local hub node (e.g. DAHDI/pseudo node 2060) uses duplex = 2 (or linktolink = yes if USRP)
+      // so incoming key-up & audio from P25/YSF/NXDN/DMR legs pass cleanly across all linked spokes
+      const allNodes = getAllStarNodes(state.allstar);
+      let hubUpdated = false;
+      const updatedNodes: AllStarNodeConfig[] = allNodes.map((n) => {
+        if (n.nodeNumber.replace(/\D/g, '').trim() !== hubNodeNumber) return n;
+        if (n.rxChannel === 'dahdi-pseudo' && n.duplex === 0 && !n.linkToLink) {
+          hubUpdated = true;
+          return { ...n, duplex: 2 as const };
+        }
+        if (n.rxChannel === 'usrp' && !n.linkToLink) {
+          hubUpdated = true;
+          return { ...n, linkToLink: true };
+        }
+        return n;
+      });
+      if (hubUpdated) {
+        state.allstar = { ...state.allstar, nodes: updatedNodes };
+      }
     }
 
     if (linkType === 'asl-hub' && createdNodes.length > 0) {

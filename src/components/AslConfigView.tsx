@@ -88,9 +88,9 @@ function classifyAslNodeNumber(raw: string): {
 }
 
 const DUPLEX_OPTIONS: { value: AslDuplexMode; label: string }[] = [
-  { value: 0, label: '0 — Half duplex, no telemetry / no hang time (DVSwitch / Hub)' },
+  { value: 0, label: '0 — Half duplex, no telemetry / no hang time (USRP / DVSwitch with linktolink = yes)' },
   { value: 1, label: '1 — Half duplex with telemetry & hang time (Simplex radio)' },
-  { value: 2, label: '2 — Full duplex with telemetry & repeater tones' },
+  { value: 2, label: '2 — Full duplex (Repeater / DAHDI Pseudo Hub — bridges linked digital nodes)' },
   { value: 3, label: '3 — Full duplex, no repeated audio' },
   { value: 4, label: '4 — Full duplex, repeated audio only when keyed' },
 ];
@@ -234,6 +234,43 @@ export function AslConfigView({
   const [importManagerSecretOpt, setImportManagerSecretOpt] = useState(true);
   const [importConvertAndDeploy, setImportConvertAndDeploy] = useState(false);
   const [importResultBanner, setImportResultBanner] = useState<AslImportApplyResponse | null>(null);
+  const [repairingBridge, setRepairingBridge] = useState(false);
+  const [repairBanner, setRepairBanner] = useState<{
+    message: string;
+    repairs: string[];
+    warnings: string[];
+    linkedPairs: Array<{ spoke: string; hub: string; linked: boolean; error?: string }>;
+  } | null>(null);
+
+  const handleRepairCrossModeBridging = async () => {
+    setRepairingBridge(true);
+    setSaveError(null);
+    setRepairBanner(null);
+    try {
+      const res = await authFetch('/api/allstar/repair-crossmode-bridging', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `Repair failed (${res.status})`);
+      }
+      if (data.allstar) {
+        setDraft(normalizeDraft(data.allstar));
+      }
+      setRepairBanner({
+        message: data.message || 'Cross-mode bridging audit complete.',
+        repairs: Array.isArray(data.repairs) ? data.repairs : [],
+        warnings: Array.isArray(data.warnings) ? data.warnings : [],
+        linkedPairs: Array.isArray(data.linkedPairs) ? data.linkedPairs : [],
+      });
+      onImportComplete?.();
+    } catch (err) {
+      setSaveError((err as Error).message);
+    } finally {
+      setRepairingBridge(false);
+    }
+  };
 
   useEffect(() => {
     const next = normalizeDraft(allstar);
@@ -651,11 +688,25 @@ export function AslConfigView({
         const free = suggestNextFreeUsrpPorts(bridges, nodes, selectedNode.id);
         updateSelectedNode({
           rxChannel: 'usrp',
+          duplex: 0,
+          linkToLink: true,
           usrpTxPort: free.usrpTxPort,
           usrpRxPort: free.usrpRxPort,
         });
         return;
       }
+      updateSelectedNode({
+        rxChannel: 'usrp',
+        duplex: 0,
+        linkToLink: selectedNode.linkToLink ?? true,
+      });
+      return;
+    } else if (nextChannel === 'dahdi-pseudo') {
+      updateSelectedNode({
+        rxChannel: 'dahdi-pseudo',
+        duplex: selectedNode.duplex === 0 && !selectedNode.linkToLink ? 2 : selectedNode.duplex,
+      });
+      return;
     } else if (isSimpleUsbChannel(nextChannel)) {
       const targetProfile = getSimpleUsbProfile(nextChannel);
       const baseDefaults =
@@ -753,6 +804,7 @@ export function AslConfigView({
       usrpTxPort: freePorts.usrpTxPort,
       usrpRxPort: freePorts.usrpRxPort,
       duplex: 0,
+      linkToLink: true,
       idRecording: station.callsign ? `|i${station.callsign}/R` : '',
       idTimeSec: 540,
       politeIdMs: 30000,
@@ -1105,6 +1157,50 @@ export function AslConfigView({
         </div>
       )}
 
+      {repairBanner && (
+        <div
+          className={`rounded-md border px-4 py-3 text-xs ${
+            repairBanner.warnings.length > 0
+              ? 'border-[#F59E0B]/40 bg-[#1F170A] text-[#FCD34D]'
+              : 'border-[#22C55E]/40 bg-[#0D2115] text-[#86EFAC]'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1.5">
+              <div className="font-semibold">{repairBanner.message}</div>
+              {repairBanner.repairs.length > 0 && (
+                <ul className="list-disc pl-4 space-y-0.5 text-[11px] opacity-95">
+                  {repairBanner.repairs.map((item, idx) => (
+                    <li key={idx}>{item}</li>
+                  ))}
+                </ul>
+              )}
+              {repairBanner.linkedPairs.length > 0 && (
+                <div className="font-mono text-[11px] opacity-90">
+                  *813 Links:{' '}
+                  {repairBanner.linkedPairs
+                    .map((p) => `${p.spoke}↔${p.hub} (${p.linked ? 'OK' : 'pending'})`)
+                    .join(' · ')}
+                </div>
+              )}
+              {repairBanner.warnings.length > 0 && (
+                <div className="font-mono text-[11px] text-[#FCA5A5]">
+                  {repairBanner.warnings.join(' | ')}
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setRepairBanner(null)}
+              className="opacity-70 hover:opacity-100 cursor-pointer"
+              aria-label="Dismiss bridging audit notice"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {activeSection === 'nodes' && (
       <section className="rounded-md border border-[#222B38] bg-[#11161D]">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
@@ -1121,6 +1217,20 @@ export function AslConfigView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleRepairCrossModeBridging()}
+              disabled={repairingBridge || saving || deploying}
+              title="Audits hub duplex mode, linktolink = yes on USRP nodes, crossed USRP ports, gateway port collisions, and *813 links"
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#22C55E]/40 bg-[#0D2115] px-3 py-1.5 text-xs font-medium text-[#86EFAC] hover:border-[#22C55E] hover:text-[#DCFCE7] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {repairingBridge ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ShieldCheck className="h-3.5 w-3.5" />
+              )}
+              <span>{repairingBridge ? 'Auditing...' : 'Audit & Fix Bridging'}</span>
+            </button>
             <button
               type="button"
               onClick={() => void handleOpenImportScan()}

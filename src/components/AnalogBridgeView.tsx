@@ -33,6 +33,7 @@ import type {
   VocoderEngine,
 } from '../types/dvswitch';
 import {
+  collectBridgeGatewayPorts,
   detectPortConflicts,
   findNextFreeVocoderPort,
   getAllStarNodes,
@@ -56,6 +57,7 @@ import {
   getYsfStartupReflector,
   isLocalAslBridge,
   isQx18bManagedNode,
+  isReservedDigitalGatewayPort,
   pickRandomBridgeFrequencyHz,
   resolveBridgeFrequencies,
   suggestNextPrivateAslNode,
@@ -260,7 +262,7 @@ export function AnalogBridgeView({
   const [createConnectLinkMode, setCreateConnectLinkMode] = useState<
     'permanent' | 'transceive' | 'monitor'
   >('permanent');
-  const [createLinkToLink, setCreateLinkToLink] = useState(false);
+  const [createLinkToLink, setCreateLinkToLink] = useState(true);
   const [createName, setCreateName] = useState('');
   const [createNameTouched, setCreateNameTouched] = useState(false);
   const [createSlug, setCreateSlug] = useState('');
@@ -571,6 +573,9 @@ export function AnalogBridgeView({
       if (b.usrpRxPort > 0) used.add(b.usrpRxPort);
       if (b.usrpTxPort > 0) used.add(b.usrpTxPort);
     }
+    for (const gwPort of collectBridgeGatewayPorts(bridges)) {
+      used.add(gwPort);
+    }
     for (const node of localAslNodes) {
       if (excludeAslNodeNum && node.nodeNumber.trim() === excludeAslNodeNum.trim()) continue;
       if (node.rxChannel !== 'usrp') continue;
@@ -589,11 +594,22 @@ export function AnalogBridgeView({
 
   const generateFreeUsrpPorts = (excludeBridgeId?: string, excludeAslNodeNum?: string) => {
     const used = buildUsedPortSet(excludeBridgeId, excludeAslNodeNum);
+    const isBlocked = (p: number) => used.has(p) || isReservedDigitalGatewayPort(p);
     let usrpTxPort = 32001;
     let usrpRxPort = 34001;
-    while (used.has(usrpTxPort) || used.has(usrpRxPort) || usrpTxPort === usrpRxPort) {
+    let attempts = 0;
+    while ((isBlocked(usrpTxPort) || isBlocked(usrpRxPort) || usrpTxPort === usrpRxPort) && attempts < 500) {
       usrpTxPort += 10;
       usrpRxPort += 10;
+      attempts++;
+    }
+    if (isBlocked(usrpTxPort) || isBlocked(usrpRxPort) || usrpTxPort === usrpRxPort) {
+      usrpTxPort = 32101;
+      usrpRxPort = 34101;
+      while (isBlocked(usrpTxPort) || isBlocked(usrpRxPort) || usrpTxPort === usrpRxPort) {
+        usrpTxPort += 1;
+        usrpRxPort += 1;
+      }
     }
     return { usrpTxPort, usrpRxPort };
   };
@@ -790,7 +806,7 @@ export function AnalogBridgeView({
     setCreateConnectTargetMode('');
     setCreateConnectCustomNode('');
     setCreateConnectLinkMode('permanent');
-    setCreateLinkToLink(false);
+    setCreateLinkToLink(true);
     setCreateName(defaultName);
     setCreateNameTouched(false);
     setCreateSlug(defaultSlug);

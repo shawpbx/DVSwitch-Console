@@ -60,6 +60,45 @@ export function resolveAnalogAudioModes(bridge: BridgeConfig): {
   return { usrpAudio, tlvAudio };
 }
 
+export function isReservedDigitalGatewayPort(port: number): boolean {
+  if (!Number.isFinite(port)) return false;
+  return (
+    (port >= 3200 && port <= 3299) ||
+    (port >= 4200 && port <= 4299) ||
+    (port >= 6073 && port <= 6199) ||
+    (port >= 32010 && port <= 32099) ||
+    (port >= 42000 && port <= 42099)
+  );
+}
+
+export function collectBridgeGatewayPorts(bridges: BridgeConfig[]): Set<number> {
+  const ports = new Set<number>();
+  for (const bridge of bridges) {
+    if (bridge.mode === 'YSF') {
+      const p = getYsfInstancePorts(bridge, bridges);
+      ports.add(p.rptPort);
+      ports.add(p.localPort);
+      ports.add(p.networkPort);
+      ports.add(p.remotePort);
+    } else if (bridge.mode === 'P25') {
+      const p = getP25InstancePorts(bridge, bridges);
+      ports.add(p.rptPort);
+      ports.add(p.localPort);
+      ports.add(p.networkPort);
+      ports.add(p.remotePort);
+    } else if (bridge.mode === 'NXDN') {
+      const p = getNxdnInstancePorts(bridge, bridges);
+      ports.add(p.rptPort);
+      ports.add(p.localPort);
+      ports.add(p.networkPort);
+      ports.add(p.remotePort);
+    } else if (bridge.mode === 'DMR') {
+      ports.add(getDmrLocalPort(bridge, bridges));
+    }
+  }
+  return ports;
+}
+
 export function detectPortConflicts(bridges: BridgeConfig[]): PortConflict[] {
   const portMap = new Map<number, { bridgeId: string; bridgeName: string; role: string }[]>();
 
@@ -78,6 +117,25 @@ export function detectPortConflicts(bridges: BridgeConfig[]): PortConflict[] {
     register(bridge.usrpTxPort, bridge, 'USRP TX');
     if (bridge.vocoderEngine === 'md380-emu') {
       register(bridge.vocoderPort, bridge, 'md380-emu UDP');
+    }
+    if (bridge.mode === 'YSF') {
+      const p = getYsfInstancePorts(bridge, bridges);
+      register(p.rptPort, bridge, 'YSFGateway RptPort');
+      register(p.localPort, bridge, 'YSFGateway LocalPort');
+      register(p.networkPort, bridge, 'YSFGateway NetworkPort');
+      register(p.remotePort, bridge, 'YSFGateway RemotePort');
+    } else if (bridge.mode === 'P25') {
+      const p = getP25InstancePorts(bridge, bridges);
+      register(p.rptPort, bridge, 'P25Gateway RptPort');
+      register(p.localPort, bridge, 'P25Gateway LocalPort');
+      register(p.networkPort, bridge, 'P25Gateway NetworkPort');
+      register(p.remotePort, bridge, 'P25Gateway RemotePort');
+    } else if (bridge.mode === 'NXDN') {
+      const p = getNxdnInstancePorts(bridge, bridges);
+      register(p.rptPort, bridge, 'NXDNGateway RptPort');
+      register(p.localPort, bridge, 'NXDNGateway LocalPort');
+      register(p.networkPort, bridge, 'NXDNGateway NetworkPort');
+      register(p.remotePort, bridge, 'NXDNGateway RemotePort');
     }
   }
 
@@ -697,6 +755,7 @@ politeid = 30000
 nounkeyct = 1
 holdofftelem = 1
 telemdefault = 0
+telemdynamic = 0
 unlinkedct =
 
 ${footer}
@@ -753,6 +812,7 @@ politeid = 30000
 nounkeyct = 1
 holdofftelem = 1
 telemdefault = 0
+telemdynamic = 0
 unlinkedct =`;
   });
 
@@ -1797,6 +1857,9 @@ export function getUsedUsrpPorts(
     if (Number.isFinite(b.usrpRxPort) && b.usrpRxPort > 0) used.add(b.usrpRxPort);
     if (Number.isFinite(b.usrpTxPort) && b.usrpTxPort > 0) used.add(b.usrpTxPort);
   }
+  for (const gwPort of collectBridgeGatewayPorts(bridges)) {
+    used.add(gwPort);
+  }
   for (const node of allstarNodes) {
     if (excludeNodeId && node.id === excludeNodeId) continue;
     if (node.rxChannel !== 'usrp') continue;
@@ -1816,18 +1879,19 @@ export function suggestNextFreeUsrpPorts(
   excludeNodeId?: string
 ): { usrpTxPort: number; usrpRxPort: number } {
   const used = getUsedUsrpPorts(bridges, allstarNodes, excludeNodeId);
+  const isBlocked = (p: number) => used.has(p) || isReservedDigitalGatewayPort(p);
   let tx = 34001;
   let rx = 32001;
   let attempts = 0;
-  while ((used.has(tx) || used.has(rx) || tx === rx) && attempts < 500) {
+  while ((isBlocked(tx) || isBlocked(rx) || tx === rx) && attempts < 500) {
     tx += 10;
     rx += 10;
     attempts++;
   }
-  if (used.has(tx) || used.has(rx) || tx === rx) {
-    tx = 34001;
-    rx = 32001;
-    while (used.has(tx) || used.has(rx) || tx === rx) {
+  if (isBlocked(tx) || isBlocked(rx) || tx === rx) {
+    tx = 34101;
+    rx = 32101;
+    while (isBlocked(tx) || isBlocked(rx) || tx === rx) {
       tx += 1;
       rx += 1;
     }
@@ -1916,6 +1980,47 @@ export function detectAslUsrpPortConflicts(
             port,
             reason: `Node ${nodeNum || node.id} ${role} (${port}) is already used by bridge "${bridge.name}"${bridgeNode ? ` (ASL ${bridgeNode})` : ''}`,
           });
+        }
+      }
+      if (bridge.enabled) {
+        const gwPorts: Array<[number, string]> =
+          bridge.mode === 'YSF'
+            ? (() => {
+                const p = getYsfInstancePorts(bridge, bridges);
+                return [
+                  [p.rptPort, 'YSFGateway RptPort'],
+                  [p.localPort, 'YSFGateway LocalPort'],
+                  [p.networkPort, 'YSFGateway NetworkPort'],
+                ];
+              })()
+            : bridge.mode === 'P25'
+            ? (() => {
+                const p = getP25InstancePorts(bridge, bridges);
+                return [
+                  [p.rptPort, 'P25Gateway RptPort'],
+                  [p.localPort, 'P25Gateway LocalPort'],
+                  [p.networkPort, 'P25Gateway NetworkPort'],
+                ];
+              })()
+            : bridge.mode === 'NXDN'
+            ? (() => {
+                const p = getNxdnInstancePorts(bridge, bridges);
+                return [
+                  [p.rptPort, 'NXDNGateway RptPort'],
+                  [p.localPort, 'NXDNGateway LocalPort'],
+                  [p.networkPort, 'NXDNGateway NetworkPort'],
+                ];
+              })()
+            : [];
+        for (const [gwPort, gwRole] of gwPorts) {
+          if (tx === gwPort || rx === gwPort) {
+            conflicts.push({
+              nodeId: node.id,
+              nodeNumber: nodeNum || node.id,
+              port: gwPort,
+              reason: `Node ${nodeNum || node.id} USRP port ${gwPort} collides with ${bridge.name} ${gwRole}`,
+            });
+          }
         }
       }
     }
@@ -2101,17 +2206,33 @@ export function generateSingleAslNodeRptConf(
   const labelSuffix = n.label?.trim() ? ` — ${n.label.trim()}` : '';
 
   const isUsrpNode = n.rxChannel === 'usrp';
+  const isPseudoHub = n.rxChannel === 'dahdi-pseudo';
+  const isReferencedAsHub =
+    isPseudoHub &&
+    (bridges.some((b) => b.enabled && (b.crossModeHubNode?.trim() || '') === node) ||
+      nodes.some((other) => {
+        if (other.id === n.id) return false;
+        const macro = (other.startupMacro ?? '').trim();
+        return new RegExp(`\\*(?:813|73|3|2)${node}(?:\\D|$)`).test(macro);
+      }) ||
+      bridges.some((b) => b.enabled && isLocalAslBridge(b)));
   const idDisabled = Boolean(n.disableId);
-  const effectiveDuplex = isUsrpNode ? 0 : n.duplex;
+  const autoPromotedPseudoHub = isPseudoHub && n.duplex === 0 && !n.linkToLink && isReferencedAsHub;
+  const effectiveDuplex = isUsrpNode ? 0 : autoPromotedPseudoHub ? 2 : n.duplex;
   const effectiveLinkToLink = Boolean(n.linkToLink ?? matchingUsrpBridge?.linkToLink);
+  const isSilentPseudoHub = isPseudoHub && (effectiveDuplex === 2 || isReferencedAsHub);
   const effectiveIdTimeMs = isUsrpNode || idDisabled ? 0 : idTimeMs;
-  const effectiveHangTimeMs = isUsrpNode ? 0 : n.hangTimeMs;
+  const effectiveHangTimeMs = isUsrpNode || isSilentPseudoHub ? 0 : n.hangTimeMs;
   const idLines = idDisabled
     ? `; idrecording = ${idRec}      ; Commented out to disable periodic CW ID\n; idtalkover = ${idRec}       ; Commented out to disable CW ID during active traffic`
     : `idrecording = ${idRec}\nidtalkover = ${idRec}`;
-  const usrpSilentLines = isUsrpNode
-    ? `althangtime = 0\nnounkeyct = 1\nholdofftelem = 1\ntelemdefault = 0\nunlinkedct =`
-    : `nounkeyct = 0\nholdofftelem = 0\ntelemdefault = 1`;
+  const usrpSilentLines =
+    isUsrpNode || isSilentPseudoHub
+      ? `althangtime = 0\nnounkeyct = 1\nholdofftelem = 1\ntelemdefault = 0\ntelemdynamic = 0\nunlinkedct =`
+      : `nounkeyct = 0\nholdofftelem = 0\ntelemdefault = 1`;
+  const hubDuplexComment = autoPromotedPseudoHub
+    ? '; Full-duplex DAHDI/pseudo hub (auto-promoted from duplex = 0 so linked digital nodes pass key-up & audio bidirectionally)\n'
+    : '';
 
   return `; ==============================================================================
 ; /etc/asterisk/rpt.d/${fileName} — AllStarLink 3 (ASL3) Node ${node}${labelSuffix}
@@ -2122,7 +2243,7 @@ export function generateSingleAslNodeRptConf(
 
 [${node}](node-main)
 ${simpleUsbComment}${rxChannelLine}
-duplex = ${effectiveDuplex}${effectiveLinkToLink ? '\nlinktolink = yes' : ''}
+${hubDuplexComment}duplex = ${effectiveDuplex}${effectiveLinkToLink ? '\nlinktolink = yes' : ''}
 ${idLines}
 idtime = ${effectiveIdTimeMs}
 politeid = ${n.politeIdMs}
