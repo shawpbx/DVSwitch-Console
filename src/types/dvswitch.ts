@@ -1118,6 +1118,7 @@ export interface ConsoleSnapshot {
   modules: EnabledModulesConfig;
   sslProxy: SslProxyConfig;
   landingPage: LandingPageConfig;
+  demoServer?: DemoServerConfig;
   services: ServiceUnit[];
   heard: HeardEntry[];
   logs: LogEntry[];
@@ -1615,6 +1616,46 @@ export interface SslCaddyApplyResult {
   recommendedUrl: string;
   message: string;
   steps: string[];
+  error?: string;
+}
+
+export type DemoServerRunUser = 'www-data' | 'nobody';
+export type DemoServerBindHost = '0.0.0.0' | '127.0.0.1';
+
+export interface DemoServerConfig {
+  enabled: boolean;
+  port: number;
+  bindHost: DemoServerBindHost;
+  domain: string;
+  runAsUser: DemoServerRunUser;
+  openFirewallPort: boolean;
+  lastAppliedAt: string | null;
+  lastError: string | null;
+}
+
+export interface DemoServerStatusResponse {
+  config: DemoServerConfig;
+  serviceUnit: string;
+  serviceInstalled: boolean;
+  serviceStatus: 'running' | 'stopped' | 'error' | 'not-installed';
+  subState: string;
+  pid: number | null;
+  uptimeSec: number;
+  mode: 'live-debian' | 'workbench';
+  localIp: string;
+  livePort: number;
+  liveHttpsPort: number;
+  demoUrl: string;
+  unitFilePreview: string;
+  caddyBlockPreview: string;
+  manualCommands: string;
+}
+
+export interface DemoServerApplyResult {
+  ok: boolean;
+  message: string;
+  steps: string[];
+  status: DemoServerStatusResponse;
   error?: string;
 }
 

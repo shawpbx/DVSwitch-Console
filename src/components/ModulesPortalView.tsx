@@ -15,12 +15,15 @@ import {
   Lock,
   Megaphone,
   Network,
+  Play,
   Plus,
   Radio,
   RefreshCw,
+  RotateCw,
   Save,
   Server,
   ShieldCheck,
+  Square,
   Terminal,
   Trash2,
   Users,
@@ -29,6 +32,9 @@ import {
 } from 'lucide-react';
 import type {
   BridgeConfig,
+  DemoServerApplyResult,
+  DemoServerConfig,
+  DemoServerStatusResponse,
   EnabledModulesConfig,
   HostModulesDetection,
   LandingInfoBlock,
@@ -43,7 +49,7 @@ import type {
 } from '../types/dvswitch';
 import { authFetch } from '../lib/auth';
 
-type ModulesSubTab = 'modules' | 'ssl' | 'landing';
+type ModulesSubTab = 'modules' | 'ssl' | 'landing' | 'demo';
 
 interface ModulesPortalViewProps {
   modules: EnabledModulesConfig;
@@ -122,6 +128,25 @@ export function ModulesPortalView({
   const [blockReason, setBlockReason] = useState('');
   const [blockSubmitting, setBlockSubmitting] = useState(false);
   const [publicAudioAdminError, setPublicAudioAdminError] = useState<string | null>(null);
+
+  // Side-by-Side Live Demo Server (Module 1.c) state
+  const [demoStatus, setDemoStatus] = useState<DemoServerStatusResponse | null>(null);
+  const [draftDemo, setDraftDemo] = useState<DemoServerConfig>({
+    enabled: false,
+    port: 8085,
+    bindHost: '0.0.0.0',
+    domain: '',
+    runAsUser: 'www-data',
+    openFirewallPort: false,
+    lastAppliedAt: null,
+    lastError: null,
+  });
+  const [loadingDemoStatus, setLoadingDemoStatus] = useState(false);
+  const [savingDemo, setSavingDemo] = useState(false);
+  const [applyingDemo, setApplyingDemo] = useState(false);
+  const [demoServiceBusy, setDemoServiceBusy] = useState<string | null>(null);
+  const [demoApplyResult, setDemoApplyResult] = useState<DemoServerApplyResult | null>(null);
+  const [copiedDemoKey, setCopiedDemoKey] = useState<'url' | 'unit' | 'caddy' | 'cmds' | null>(null);
 
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
@@ -274,6 +299,23 @@ export function ModulesPortalView({
     }
   };
 
+  const fetchDemoStatus = useCallback(async (syncDraft = false) => {
+    setLoadingDemoStatus(true);
+    try {
+      const res = await authFetch('/api/demo-server/status');
+      if (!res.ok) return;
+      const data = (await res.json()) as DemoServerStatusResponse;
+      setDemoStatus(data);
+      if (syncDraft) {
+        setDraftDemo(data.config);
+      }
+    } catch {
+      // Non-fatal
+    } finally {
+      setLoadingDemoStatus(false);
+    }
+  }, []);
+
   const fetchStatus = useCallback(async () => {
     setLoadingStatus(true);
     setErrorBanner(null);
@@ -296,7 +338,111 @@ export function ModulesPortalView({
 
   useEffect(() => {
     void fetchStatus();
-  }, [fetchStatus]);
+    void fetchDemoStatus(true);
+  }, [fetchStatus, fetchDemoStatus]);
+
+  const handleSaveDemoDraft = async () => {
+    setSavingDemo(true);
+    setErrorBanner(null);
+    try {
+      const res = await authFetch('/api/demo-server/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(draftDemo),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        status?: DemoServerStatusResponse;
+        error?: string;
+      };
+      if (!res.ok || !body.status) {
+        throw new Error(body.error ?? `HTTP ${res.status}`);
+      }
+      setDemoStatus(body.status);
+      setDraftDemo(body.status.config);
+      onNotice?.('Live Demo Server settings saved.');
+      void fetchStatus();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to save Live Demo Server settings.');
+    } finally {
+      setSavingDemo(false);
+    }
+  };
+
+  const handleApplyDemoServer = async (overrideEnabled?: boolean) => {
+    const payload: DemoServerConfig =
+      typeof overrideEnabled === 'boolean'
+        ? { ...draftDemo, enabled: overrideEnabled }
+        : draftDemo;
+    setApplyingDemo(true);
+    setErrorBanner(null);
+    setDemoApplyResult(null);
+    try {
+      const res = await authFetch('/api/demo-server/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const body = (await res.json().catch(() => ({}))) as DemoServerApplyResult;
+      if (body.status) {
+        setDemoStatus(body.status);
+        setDraftDemo(body.status.config);
+      }
+      setDemoApplyResult(body);
+      if (!res.ok || !body.ok) {
+        setErrorBanner(body.error ?? body.message ?? 'Failed to apply Live Demo Server.');
+      } else {
+        onNotice?.(body.message);
+        void fetchStatus();
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to apply Live Demo Server.');
+    } finally {
+      setApplyingDemo(false);
+    }
+  };
+
+  const handleDemoServiceAction = async (action: 'start' | 'stop' | 'restart' | 'uninstall') => {
+    setDemoServiceBusy(action);
+    setErrorBanner(null);
+    try {
+      const res = await authFetch(`/api/demo-server/service/${action}`, {
+        method: 'POST',
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+        status?: DemoServerStatusResponse;
+        error?: string;
+      };
+      if (!res.ok || !body.ok) {
+        throw new Error(body.error ?? `HTTP ${res.status}`);
+      }
+      if (body.status) {
+        setDemoStatus(body.status);
+        setDraftDemo(body.status.config);
+      }
+      onNotice?.(body.message ?? `Demo Server ${action} completed.`);
+      void fetchStatus();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : `Failed to ${action} Live Demo Server.`);
+    } finally {
+      setDemoServiceBusy(null);
+    }
+  };
+
+  const handleCopyDemoText = async (
+    key: 'url' | 'unit' | 'caddy' | 'cmds',
+    value: string
+  ) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedDemoKey(key);
+      window.setTimeout(() => setCopiedDemoKey(null), 1800);
+    } catch {
+      // Clipboard unavailable in restricted context
+    }
+  };
 
   const activeModuleCount = useMemo(() => {
     return [
@@ -662,15 +808,42 @@ export function ModulesPortalView({
               <Globe className={`h-3.5 w-3.5 ${subTab === 'landing' ? 'text-[#38BDF8]' : 'text-[#64748B]'}`} />
               <span>1.b Public Dashboard &amp; Page Info</span>
             </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subTab === 'demo'}
+              onClick={() => {
+                setSubTab('demo');
+                void fetchDemoStatus(false);
+              }}
+              className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer -mb-px ${
+                subTab === 'demo'
+                  ? 'border-[#F59E0B] bg-[#11161D] text-[#EEF2F6]'
+                  : 'border-transparent text-[#94A3B8] hover:border-[#334155] hover:text-[#EEF2F6]'
+              }`}
+            >
+              <Play className={`h-3.5 w-3.5 ${subTab === 'demo' ? 'text-[#F59E0B]' : 'text-[#64748B]'}`} />
+              <span>1.c Live Demo Server</span>
+              {demoStatus?.serviceStatus === 'running' && (
+                <span
+                  aria-label="Running"
+                  className="h-1.5 w-1.5 rounded-full bg-[#10B981]"
+                />
+              )}
+            </button>
           </div>
 
           <button
             type="button"
-            onClick={() => void fetchStatus()}
-            disabled={loadingStatus}
+            onClick={() => {
+              void fetchStatus();
+              void fetchDemoStatus(false);
+            }}
+            disabled={loadingStatus || loadingDemoStatus}
             className="mb-1.5 inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-1.5 text-xs text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] disabled:opacity-50 cursor-pointer"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loadingStatus ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`h-3.5 w-3.5 ${loadingStatus || loadingDemoStatus ? 'animate-spin' : ''}`} />
             <span>Re-scan Host</span>
           </button>
         </div>
@@ -2516,6 +2689,441 @@ export function ModulesPortalView({
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* SUB-TAB 4: 1.c Side-by-Side Live Demo Server                          */}
+      {/* ===================================================================== */}
+      {subTab === 'demo' && !standaloneLandingOnly && (
+        <div className="space-y-6">
+          {/* Status & Service Controls */}
+          <div className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-2.5">
+                  <Play className="h-4 w-4 text-[#F59E0B]" />
+                  <h2 className="text-sm font-semibold text-[#EEF2F6]">
+                    Side-by-Side Live Demo Server
+                  </h2>
+                  <span
+                    className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider ${
+                      demoStatus?.serviceStatus === 'running'
+                        ? 'border-[#10B981]/40 bg-[#10B981]/10 text-[#6EE7B7]'
+                        : demoStatus?.serviceStatus === 'error'
+                        ? 'border-[#DC2626]/40 bg-[#DC2626]/10 text-[#FCA5A5]'
+                        : 'border-[#334155] bg-[#0B0F14] text-[#94A3B8]'
+                    }`}
+                  >
+                    {demoStatus?.serviceStatus === 'running'
+                      ? 'Running'
+                      : demoStatus?.serviceStatus === 'error'
+                      ? 'Error'
+                      : demoStatus?.serviceStatus === 'stopped'
+                      ? 'Stopped'
+                      : 'Not Installed'}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-[#94A3B8]">
+                  Run an isolated, read-only Live Demo sandbox (<span className="font-mono text-[#CBD5E1]">dvswitch-webgui-demo.service</span>)
+                  alongside your live production console on a separate port or subdomain—without touching
+                  your live AllStarLink nodes, digital bridges, users, or configs.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {demoStatus?.serviceInstalled && demoStatus.serviceStatus !== 'running' && (
+                  <button
+                    type="button"
+                    disabled={demoServiceBusy !== null || applyingDemo}
+                    onClick={() => void handleDemoServiceAction('start')}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#10B981]/40 bg-[#10B981]/10 px-3 py-1.5 text-xs font-medium text-[#6EE7B7] hover:bg-[#10B981]/20 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    <span>{demoServiceBusy === 'start' ? 'Starting...' : 'Start'}</span>
+                  </button>
+                )}
+                {demoStatus?.serviceStatus === 'running' && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={demoServiceBusy !== null || applyingDemo}
+                      onClick={() => void handleDemoServiceAction('restart')}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] disabled:opacity-50 cursor-pointer"
+                    >
+                      <RotateCw className={`h-3.5 w-3.5 ${demoServiceBusy === 'restart' ? 'animate-spin' : ''}`} />
+                      <span>Restart</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={demoServiceBusy !== null || applyingDemo}
+                      onClick={() => void handleDemoServiceAction('stop')}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-3 py-1.5 text-xs font-medium text-[#FCD34D] hover:bg-[#F59E0B]/20 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Square className="h-3.5 w-3.5" />
+                      <span>{demoServiceBusy === 'stop' ? 'Stopping...' : 'Stop'}</span>
+                    </button>
+                  </>
+                )}
+                {demoStatus?.serviceInstalled && (
+                  <button
+                    type="button"
+                    disabled={demoServiceBusy !== null || applyingDemo}
+                    onClick={() => void handleDemoServiceAction('uninstall')}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#DC2626]/40 bg-[#261114] px-3 py-1.5 text-xs font-medium text-[#FCA5A5] hover:bg-[#DC2626]/20 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>{demoServiceBusy === 'uninstall' ? 'Removing...' : 'Uninstall'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Side-by-Side Port & URL Strip */}
+            <div className="grid gap-3 md:grid-cols-3">
+              <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] px-3.5 py-3">
+                <div className="text-[11px] text-[#64748B]">Live Production Console</div>
+                <div className="mt-1 font-mono text-xs text-[#EEF2F6]">
+                  HTTP :{demoStatus?.livePort ?? detection?.backendPort ?? 8081} · HTTPS :
+                  {demoStatus?.liveHttpsPort ?? 8443}
+                </div>
+                <div className="mt-0.5 text-[11px] text-[#94A3B8]">
+                  Runs independently from the demo sandbox
+                </div>
+              </div>
+
+              <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] px-3.5 py-3">
+                <div className="text-[11px] text-[#64748B]">Demo Service Process</div>
+                <div className="mt-1 font-mono text-xs text-[#EEF2F6]">
+                  {demoStatus?.serviceUnit ?? 'dvswitch-webgui-demo.service'}
+                </div>
+                <div className="mt-0.5 font-mono text-[11px] text-[#94A3B8]">
+                  {demoStatus?.pid
+                    ? `PID ${demoStatus.pid} · User ${demoStatus.config.runAsUser}`
+                    : `User ${draftDemo.runAsUser} · ${demoStatus?.subState ?? 'not-installed'}`}
+                </div>
+              </div>
+
+              <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] px-3.5 py-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-[#64748B]">Live Demo URL</span>
+                  {demoStatus?.demoUrl && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyDemoText('url', demoStatus.demoUrl)}
+                      className="inline-flex items-center gap-1 text-[11px] text-[#38BDF8] hover:text-[#7DD3FC] cursor-pointer"
+                    >
+                      {copiedDemoKey === 'url' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      <span>{copiedDemoKey === 'url' ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  )}
+                </div>
+                <div className="mt-1 font-mono text-xs text-[#FCD34D] truncate">
+                  {demoStatus?.demoUrl ?? `http://${detection?.localIp ?? '127.0.0.1'}:${draftDemo.port}`}
+                </div>
+                <div className="mt-0.5 text-[11px] text-[#94A3B8]">
+                  {draftDemo.domain
+                    ? 'Routed over port 443 when Caddy SSL (1.a) is active'
+                    : 'Direct port access (set a subdomain below for port 443 HTTPS)'}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Configuration Form */}
+          <div className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1E2734] pb-4">
+              <div>
+                <h3 className="text-sm font-semibold text-[#EEF2F6]">
+                  Live Demo Server Configuration
+                </h3>
+                <p className="mt-0.5 text-xs text-[#94A3B8]">
+                  Choose an unused port, OS isolation user, and optional HTTPS subdomain for your
+                  public read-only demo instance.
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-2.5 text-xs font-medium text-[#EEF2F6] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={draftDemo.enabled}
+                  onChange={(e) =>
+                    setDraftDemo((prev) => ({ ...prev, enabled: e.target.checked }))
+                  }
+                  className="h-4 w-4 accent-[#F59E0B] cursor-pointer"
+                />
+                <span>Enable Side-by-Side Live Demo Server</span>
+              </label>
+            </div>
+
+            <div className="grid gap-4 md:grid-cols-2">
+              <div>
+                <label htmlFor="demo-port" className="block text-xs font-medium text-[#CBD5E1]">
+                  Demo Server TCP Port
+                </label>
+                <input
+                  id="demo-port"
+                  type="number"
+                  min={1024}
+                  max={65535}
+                  value={draftDemo.port}
+                  onChange={(e) => {
+                    const next = Number.parseInt(e.target.value, 10);
+                    setDraftDemo((prev) => ({
+                      ...prev,
+                      port: Number.isFinite(next) ? next : 8085,
+                    }));
+                  }}
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                />
+                <p className="mt-1 text-[11px] text-[#64748B]">
+                  Must differ from live WebGUI ports ({demoStatus?.livePort ?? 8081} /{' '}
+                  {demoStatus?.liveHttpsPort ?? 8443}). Recommended: <span className="font-mono">8085</span>.
+                </p>
+              </div>
+
+              <div>
+                <label htmlFor="demo-bind" className="block text-xs font-medium text-[#CBD5E1]">
+                  Network Bind Address
+                </label>
+                <select
+                  id="demo-bind"
+                  value={draftDemo.bindHost}
+                  onChange={(e) =>
+                    setDraftDemo((prev) => ({
+                      ...prev,
+                      bindHost: e.target.value === '127.0.0.1' ? '127.0.0.1' : '0.0.0.0',
+                      openFirewallPort:
+                        e.target.value === '127.0.0.1' ? false : prev.openFirewallPort,
+                    }))
+                  }
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  <option value="0.0.0.0">0.0.0.0 — Direct LAN / Port Access</option>
+                  <option value="127.0.0.1">127.0.0.1 — Localhost Only (Behind Caddy SSL 443)</option>
+                </select>
+                <p className="mt-1 text-[11px] text-[#64748B]">
+                  Use <span className="font-mono">127.0.0.1</span> when publishing via a Caddy HTTPS
+                  subdomain below.
+                </p>
+              </div>
+
+              <div>
+                <label htmlFor="demo-domain" className="block text-xs font-medium text-[#CBD5E1]">
+                  Dedicated Demo Subdomain (Optional · Port 443 HTTPS)
+                </label>
+                <input
+                  id="demo-domain"
+                  type="text"
+                  value={draftDemo.domain}
+                  onChange={(e) =>
+                    setDraftDemo((prev) => ({ ...prev, domain: e.target.value }))
+                  }
+                  placeholder="demo.k1abc.org"
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                />
+                <p className="mt-1 text-[11px] text-[#64748B]">
+                  Point an A/AAAA DNS record to this server. When Caddy Port-443 SSL (tab 1.a) is
+                  enabled, this subdomain automatically gets Let&apos;s Encrypt HTTPS.
+                </p>
+              </div>
+
+              <div>
+                <label htmlFor="demo-user" className="block text-xs font-medium text-[#CBD5E1]">
+                  OS Isolation User (Non-Root)
+                </label>
+                <select
+                  id="demo-user"
+                  value={draftDemo.runAsUser}
+                  onChange={(e) =>
+                    setDraftDemo((prev) => ({
+                      ...prev,
+                      runAsUser: e.target.value === 'nobody' ? 'nobody' : 'www-data',
+                    }))
+                  }
+                  className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                >
+                  <option value="www-data">www-data (Recommended Debian service user)</option>
+                  <option value="nobody">nobody (Minimal unprivileged account)</option>
+                </select>
+                <p className="mt-1 text-[11px] text-[#64748B]">
+                  Enforces <span className="font-mono">ProtectSystem=strict</span>,{' '}
+                  <span className="font-mono">NoNewPrivileges=true</span>, and zero Linux capabilities.
+                </p>
+              </div>
+            </div>
+
+            {draftDemo.bindHost === '0.0.0.0' && (
+              <label className="flex items-start gap-2.5 rounded-md border border-[#1E2734] bg-[#0B0F14] px-3.5 py-3 text-xs text-[#CBD5E1] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={draftDemo.openFirewallPort}
+                  onChange={(e) =>
+                    setDraftDemo((prev) => ({ ...prev, openFirewallPort: e.target.checked }))
+                  }
+                  className="mt-0.5 h-4 w-4 accent-[#38BDF8] cursor-pointer"
+                />
+                <span>
+                  <span className="font-medium text-[#EEF2F6]">
+                    Open UFW TCP port {draftDemo.port} automatically
+                  </span>
+                  <span className="block text-[11px] text-[#94A3B8] mt-0.5">
+                    Only needed if visitors connect directly to <span className="font-mono">:{draftDemo.port}</span>{' '}
+                    without Caddy port-443 reverse proxy.
+                  </span>
+                </span>
+              </label>
+            )}
+
+            {/* Action Buttons */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#1E2734]">
+              <div className="text-[11px] text-[#94A3B8]">
+                {demoStatus?.config.lastAppliedAt
+                  ? `Last applied: ${new Date(demoStatus.config.lastAppliedAt).toLocaleString()}`
+                  : 'Not yet installed on this host.'}
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={savingDemo || applyingDemo}
+                  onClick={() => void handleSaveDemoDraft()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3.5 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] disabled:opacity-50 cursor-pointer"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  <span>{savingDemo ? 'Saving...' : 'Save Draft'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={applyingDemo || savingDemo}
+                  onClick={() => void handleApplyDemoServer(true)}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[#D97706] px-4 py-2 text-xs font-semibold text-white hover:bg-[#B45309] disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  <span>
+                    {applyingDemo
+                      ? 'Applying Live Demo Server...'
+                      : 'Install & Start Live Demo Server'}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {demoApplyResult && (
+              <div
+                className={`rounded-md border px-4 py-3 text-xs space-y-1.5 ${
+                  demoApplyResult.ok
+                    ? 'border-[#10B981]/40 bg-[#0D1F18] text-[#A7F3D0]'
+                    : 'border-[#DC2626]/40 bg-[#261114] text-[#FCA5A5]'
+                }`}
+              >
+                <div className="font-semibold">{demoApplyResult.message}</div>
+                {demoApplyResult.steps.length > 0 && (
+                  <ul className="list-disc pl-4 space-y-0.5 font-mono text-[11px] opacity-90">
+                    {demoApplyResult.steps.map((step, idx) => (
+                      <li key={idx}>{step}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Sandbox Security Summary */}
+          <div className="rounded-md border border-[#F59E0B]/30 bg-[#11161D] p-5 space-y-3">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#FCD34D]">
+              <ShieldCheck className="h-4 w-4 text-[#F59E0B]" />
+              <span>What Visitors Can &amp; Cannot Do in Live Demo Mode</span>
+            </div>
+            <div className="grid gap-4 md:grid-cols-2 text-xs">
+              <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] p-3.5 space-y-1.5">
+                <div className="font-medium text-[#6EE7B7]">Allowed (Interactive Read-Only)</div>
+                <ul className="list-disc pl-4 space-y-1 text-[#94A3B8]">
+                  <li>Browse the Public Dashboard &amp; Station Info page</li>
+                  <li>One-click entry into the Demo Console (no credentials needed)</li>
+                  <li>Inspect sample N0DEMO bridges, ASL3 nodes, reflectors, &amp; menus</li>
+                </ul>
+              </div>
+              <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] p-3.5 space-y-1.5">
+                <div className="font-medium text-[#FCA5A5]">Hard-Blocked on the Server</div>
+                <ul className="list-disc pl-4 space-y-1 text-[#94A3B8]">
+                  <li>AllStarLink node linking, macros, schedules, and Asterisk commands</li>
+                  <li>Digital Talkgroup / Reflector tuning (DMR, YSF, P25, NXDN, D-STAR)</li>
+                  <li>Live TX/PTT, RX audio streams, File Manager, Backups, &amp; Remote Control</li>
+                  <li>Reading or modifying your live state, users, or listener log files</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+
+          {/* Generated Systemd Unit & Caddyfile Previews */}
+          <div className="grid gap-5 lg:grid-cols-2">
+            <div className="rounded-md border border-[#222B38] bg-[#11161D] p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#EEF2F6]">
+                  <Terminal className="h-3.5 w-3.5 text-[#38BDF8]" />
+                  <span>/etc/systemd/system/dvswitch-webgui-demo.service</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleCopyDemoText('unit', demoStatus?.unitFilePreview ?? '')
+                  }
+                  className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                >
+                  {copiedDemoKey === 'unit' ? <Check className="h-3 w-3 text-[#10B981]" /> : <Copy className="h-3 w-3" />}
+                  <span>{copiedDemoKey === 'unit' ? 'Copied' : 'Copy'}</span>
+                </button>
+              </div>
+              <pre className="overflow-x-auto rounded border border-[#1E2734] bg-[#0B0F14] p-3 font-mono text-[11px] leading-relaxed text-[#CBD5E1]">
+                {demoStatus?.unitFilePreview ?? '# Loading systemd unit preview...'}
+              </pre>
+            </div>
+
+            <div className="space-y-5">
+              <div className="rounded-md border border-[#222B38] bg-[#11161D] p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#EEF2F6]">
+                    <Lock className="h-3.5 w-3.5 text-[#38BDF8]" />
+                    <span>Caddy Reverse Proxy Block (Port 443 HTTPS)</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopyDemoText('caddy', demoStatus?.caddyBlockPreview ?? '')
+                    }
+                    className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                  >
+                    {copiedDemoKey === 'caddy' ? <Check className="h-3 w-3 text-[#10B981]" /> : <Copy className="h-3 w-3" />}
+                    <span>{copiedDemoKey === 'caddy' ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+                <pre className="overflow-x-auto rounded border border-[#1E2734] bg-[#0B0F14] p-3 font-mono text-[11px] leading-relaxed text-[#CBD5E1]">
+                  {demoStatus?.caddyBlockPreview ?? '# Configure a Demo Subdomain above to generate a Caddy block.'}
+                </pre>
+              </div>
+
+              <div className="rounded-md border border-[#222B38] bg-[#11161D] p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#EEF2F6]">
+                    <FileText className="h-3.5 w-3.5 text-[#38BDF8]" />
+                    <span>Manual Debian 13 CLI Commands</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopyDemoText('cmds', demoStatus?.manualCommands ?? '')
+                    }
+                    className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                  >
+                    {copiedDemoKey === 'cmds' ? <Check className="h-3 w-3 text-[#10B981]" /> : <Copy className="h-3 w-3" />}
+                    <span>{copiedDemoKey === 'cmds' ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+                <pre className="overflow-x-auto rounded border border-[#1E2734] bg-[#0B0F14] p-3 font-mono text-[11px] leading-relaxed text-[#CBD5E1]">
+                  {demoStatus?.manualCommands ?? ''}
+                </pre>
+              </div>
+            </div>
           </div>
         </div>
       )}

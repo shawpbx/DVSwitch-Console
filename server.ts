@@ -62,6 +62,9 @@ import type {
   PublicDashboardResponse,
   Qx18bAudioDevice,
   Qx18bConfig,
+  DemoServerApplyResult,
+  DemoServerConfig,
+  DemoServerStatusResponse,
   Qx18bDevicesResponse,
   Qx18bInputDevice,
   ReflectorDashboardItem,
@@ -87,12 +90,18 @@ import type {
 import {
   applyCaddySslConfig,
   buildPublicLandingPayload,
+  DEFAULT_DEMO_SERVER_CONFIG,
   DEFAULT_ENABLED_MODULES,
   DEFAULT_LANDING_PAGE_CONFIG,
   DEFAULT_SSL_PROXY_CONFIG,
   detectHostModules,
+  formatDemoServerUrl,
   formatRecommendedSslUrl,
   generateCaddyfile,
+  generateDemoCaddyBlock,
+  generateDemoManualCommands,
+  generateDemoServerUnit,
+  sanitizeDemoServerConfig,
   sanitizeLandingPageConfig,
   sanitizeModulesConfig,
   sanitizeSslProxyConfig,
@@ -1308,6 +1317,7 @@ function createInitialState(): {
   modules: EnabledModulesConfig;
   sslProxy: SslProxyConfig;
   landingPage: LandingPageConfig;
+  demoServer: DemoServerConfig;
   services: ServiceUnit[];
   heard: HeardEntry[];
   logs: LogEntry[];
@@ -1492,6 +1502,7 @@ function createInitialState(): {
       nets: [],
       links: [],
     },
+    demoServer: { ...DEFAULT_DEMO_SERVER_CONFIG },
     services: [
       {
         unit: 'mmdvm_bridge.service',
@@ -2267,6 +2278,10 @@ function loadState() {
             (parsed as { landingPage?: unknown }).landingPage,
             defaults.landingPage
           ),
+          demoServer: sanitizeDemoServerConfig(
+            (parsed as { demoServer?: unknown }).demoServer,
+            defaults.demoServer
+          ).config,
         } as ReturnType<typeof createInitialState>;
       }
     }
@@ -8947,6 +8962,7 @@ async function startServer() {
       modules: state.modules,
       sslProxy: state.sslProxy,
       landingPage: state.landingPage,
+      demoServer: state.demoServer,
       services: state.services,
       heard: state.heard,
       logs: state.logs,
@@ -8975,6 +8991,11 @@ async function startServer() {
     appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
   });
 
+  const getActiveDemoCaddyTarget = () =>
+    state.demoServer.enabled && state.demoServer.domain
+      ? { domain: state.demoServer.domain, port: state.demoServer.port }
+      : null;
+
   app.get('/api/modules/status', async (req, res) => {
     if (!requireAdminSession(req, res)) return;
     const isLive = hostEnv.mode === 'live-debian';
@@ -8985,8 +9006,14 @@ async function startServer() {
       modules: state.modules,
       sslProxy: state.sslProxy,
       landingPage: state.landingPage,
+      demoServer: state.demoServer,
       detection,
-      caddyfilePreview: generateCaddyfile(state.sslProxy, backendPort, dashFqdn),
+      caddyfilePreview: generateCaddyfile(
+        state.sslProxy,
+        backendPort,
+        dashFqdn,
+        getActiveDemoCaddyTarget()
+      ),
       recommendedUrl: formatRecommendedSslUrl(state.sslProxy, hostEnv.localIp),
     });
   });
@@ -9180,7 +9207,12 @@ async function startServer() {
     res.json({
       config: state.sslProxy,
       detection,
-      caddyfilePreview: generateCaddyfile(state.sslProxy, backendPort, dashFqdn),
+      caddyfilePreview: generateCaddyfile(
+        state.sslProxy,
+        backendPort,
+        dashFqdn,
+        getActiveDemoCaddyTarget()
+      ),
       recommendedUrl: formatRecommendedSslUrl(state.sslProxy, hostEnv.localIp),
     });
   });
@@ -9195,7 +9227,12 @@ async function startServer() {
     res.json({
       ok: true,
       config: state.sslProxy,
-      caddyfilePreview: generateCaddyfile(state.sslProxy, backendPort, dashFqdn),
+      caddyfilePreview: generateCaddyfile(
+        state.sslProxy,
+        backendPort,
+        dashFqdn,
+        getActiveDemoCaddyTarget()
+      ),
       recommendedUrl: formatRecommendedSslUrl(state.sslProxy, hostEnv.localIp),
     });
   });
@@ -9206,12 +9243,14 @@ async function startServer() {
     const isLive = hostEnv.mode === 'live-debian';
     const backendPort = Number(process.env.PORT) || PORT || 3000;
     const dashFqdn = state.landingPage.dashboardDomain || undefined;
+    const demoTarget = getActiveDemoCaddyTarget();
     const result = await applyCaddySslConfig(
       incoming,
       isLive,
       hostEnv.localIp,
       backendPort,
-      dashFqdn
+      dashFqdn,
+      demoTarget
     );
     state.sslProxy = result.config;
     if (result.ok) {
@@ -9224,10 +9263,338 @@ async function startServer() {
       'dvswitch-webgui.service',
       result.ok ? 'INFO' : 'ERROR',
       result.ok
-        ? `Applied Caddy port-443 SSL (${result.config.mode}: ${result.recommendedUrl}${dashFqdn ? ` + https://${dashFqdn}` : ''})`
+        ? `Applied Caddy port-443 SSL (${result.config.mode}: ${result.recommendedUrl}${dashFqdn ? ` + https://${dashFqdn}` : ''}${demoTarget ? ` + https://${demoTarget.domain}` : ''})`
         : `Caddy SSL apply failed: ${result.error ?? result.message}`
     );
     res.status(result.ok ? 200 : 400).json({ ...result, modules: state.modules });
+  });
+
+  // --------------------------------------------------------------------------
+  // Module 1.c: Side-by-Side Live Demo Server (dvswitch-webgui-demo.service)
+  // --------------------------------------------------------------------------
+  const DEMO_SERVICE_UNIT = 'dvswitch-webgui-demo.service';
+  const DEMO_SERVICE_PATH = `/etc/systemd/system/${DEMO_SERVICE_UNIT}`;
+
+  const validateDemoPortCollision = (candidatePort: number): string | null => {
+    const livePort = Number(process.env.PORT) || PORT || 3000;
+    const liveHttpsPort = resolveEffectiveHttpsPort();
+    if (candidatePort === livePort) {
+      return `Demo Server port (${candidatePort}) cannot match the live WebGUI HTTP port (${livePort}). Choose a separate port such as 8085.`;
+    }
+    if (candidatePort === liveHttpsPort) {
+      return `Demo Server port (${candidatePort}) cannot match the live WebGUI HTTPS port (${liveHttpsPort}). Choose a separate port such as 8085.`;
+    }
+    if (candidatePort === 80 || candidatePort === 443) {
+      return `Port ${candidatePort} is reserved for Caddy HTTPS reverse proxy. Use an unprivileged port such as 8085.`;
+    }
+    return null;
+  };
+
+  const inspectDemoServerStatus = async (): Promise<DemoServerStatusResponse> => {
+    const isLive = hostEnv.mode === 'live-debian';
+    const livePort = Number(process.env.PORT) || PORT || 3000;
+    const liveHttpsPort = resolveEffectiveHttpsPort();
+    const cfg = state.demoServer;
+    const appDir = isLive && fs.existsSync('/opt/dvswitch-webgui/server.ts')
+      ? '/opt/dvswitch-webgui'
+      : __dirname;
+
+    let serviceInstalled = false;
+    let serviceStatus: DemoServerStatusResponse['serviceStatus'] = 'not-installed';
+    let subState = 'not-installed';
+    let pid: number | null = null;
+    let uptimeSec = 0;
+
+    if (isLive) {
+      serviceInstalled = fs.existsSync(DEMO_SERVICE_PATH);
+      if (serviceInstalled) {
+        try {
+          const { stdout } = await execFileAsync(
+            'systemctl',
+            [
+              'show',
+              DEMO_SERVICE_UNIT,
+              '--no-pager',
+              '--property=ActiveState,SubState,MainPID,ActiveEnterTimestampMonotonic',
+            ],
+            { timeout: 4000 }
+          );
+          const props = new Map<string, string>();
+          for (const line of stdout.split('\n')) {
+            const idx = line.indexOf('=');
+            if (idx > 0) props.set(line.slice(0, idx).trim(), line.slice(idx + 1).trim());
+          }
+          const activeState = props.get('ActiveState') || 'inactive';
+          subState = props.get('SubState') || activeState;
+          const parsedPid = Number.parseInt(props.get('MainPID') || '0', 10);
+          pid = Number.isFinite(parsedPid) && parsedPid > 0 ? parsedPid : null;
+          if (activeState === 'active') {
+            serviceStatus = 'running';
+            const enterMono = Number.parseInt(props.get('ActiveEnterTimestampMonotonic') || '0', 10);
+            if (Number.isFinite(enterMono) && enterMono > 0) {
+              const bootUptimeSec = Math.floor(os.uptime());
+              const enterSec = Math.floor(enterMono / 1_000_000);
+              uptimeSec = Math.max(0, bootUptimeSec - enterSec);
+            }
+          } else if (activeState === 'failed') {
+            serviceStatus = 'error';
+          } else {
+            serviceStatus = 'stopped';
+          }
+        } catch {
+          serviceStatus = 'stopped';
+          subState = 'unknown';
+        }
+      }
+    } else {
+      serviceInstalled = Boolean(cfg.lastAppliedAt);
+      serviceStatus = cfg.enabled && cfg.lastAppliedAt ? 'running' : serviceInstalled ? 'stopped' : 'not-installed';
+      subState = serviceStatus === 'running' ? 'workbench-preview' : serviceStatus;
+    }
+
+    return {
+      config: cfg,
+      serviceUnit: DEMO_SERVICE_UNIT,
+      serviceInstalled,
+      serviceStatus,
+      subState,
+      pid,
+      uptimeSec,
+      mode: isLive ? 'live-debian' : 'workbench',
+      localIp: hostEnv.localIp,
+      livePort,
+      liveHttpsPort,
+      demoUrl: formatDemoServerUrl(cfg, hostEnv.localIp, Boolean(state.sslProxy.enabled)),
+      unitFilePreview: generateDemoServerUnit(cfg, appDir),
+      caddyBlockPreview: generateDemoCaddyBlock(cfg),
+      manualCommands: generateDemoManualCommands(cfg),
+    };
+  };
+
+  app.get('/api/demo-server/status', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const status = await inspectDemoServerStatus();
+    res.json(status);
+  });
+
+  app.put('/api/demo-server/config', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const { config, error } = sanitizeDemoServerConfig(req.body, state.demoServer);
+    if (error) {
+      res.status(400).json({ error });
+      return;
+    }
+    const portErr = validateDemoPortCollision(config.port);
+    if (portErr) {
+      res.status(400).json({ error: portErr });
+      return;
+    }
+    state.demoServer = config;
+    persistState('demo-server-config-saved');
+    const status = await inspectDemoServerStatus();
+    res.json({ ok: true, status });
+  });
+
+  app.post('/api/demo-server/apply', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const { config, error } = sanitizeDemoServerConfig(req.body ?? state.demoServer, state.demoServer);
+    if (error) {
+      res.status(400).json({ ok: false, error });
+      return;
+    }
+    const portErr = validateDemoPortCollision(config.port);
+    if (portErr) {
+      res.status(400).json({ ok: false, error: portErr });
+      return;
+    }
+
+    const isLive = hostEnv.mode === 'live-debian';
+    const appDir = isLive && fs.existsSync('/opt/dvswitch-webgui/server.ts')
+      ? '/opt/dvswitch-webgui'
+      : __dirname;
+    const unitContent = generateDemoServerUnit(config, appDir);
+    const steps: string[] = [];
+
+    if (!isLive) {
+      try {
+        fs.mkdirSync(DEPLOYED_CONFIG_DIR, { recursive: true });
+        fs.writeFileSync(path.join(DEPLOYED_CONFIG_DIR, DEMO_SERVICE_UNIT), unitContent, 'utf8');
+        steps.push(`Generated ${DEMO_SERVICE_UNIT} preview in deployed-configs/.`);
+      } catch {
+        steps.push(`Generated ${DEMO_SERVICE_UNIT} preview in memory.`);
+      }
+      steps.push(
+        `Configured DEMO_MODE=true on ${config.bindHost}:${config.port} running as non-root user "${config.runAsUser}".`
+      );
+      if (config.domain) {
+        steps.push(`Prepared Caddy reverse-proxy block for https://${config.domain} -> 127.0.0.1:${config.port}.`);
+      }
+      steps.push('Workbench mode: skipped live Debian systemctl/UFW execution.');
+      state.demoServer = {
+        ...config,
+        lastAppliedAt: new Date().toISOString(),
+        lastError: null,
+      };
+      persistState('demo-server-applied');
+      const status = await inspectDemoServerStatus();
+      const payload: DemoServerApplyResult = {
+        ok: true,
+        message: config.enabled
+          ? `Saved Live Demo Server configuration (${status.demoUrl}) and generated systemd unit preview.`
+          : 'Saved Live Demo Server configuration (disabled).',
+        steps,
+        status,
+      };
+      res.json(payload);
+      return;
+    }
+
+    try {
+      fs.writeFileSync(DEMO_SERVICE_PATH, unitContent, { encoding: 'utf8', mode: 0o644 });
+      steps.push(`Wrote hardened systemd unit ${DEMO_SERVICE_PATH} (User=${config.runAsUser}, DEMO_MODE=true, PORT=${config.port}).`);
+
+      await execFileAsync('systemctl', ['daemon-reload'], { timeout: 10000 });
+      steps.push('Reloaded systemd daemon.');
+
+      if (config.enabled) {
+        await execFileAsync('systemctl', ['enable', DEMO_SERVICE_UNIT], { timeout: 10000 });
+        await execFileAsync('systemctl', ['restart', DEMO_SERVICE_UNIT], { timeout: 15000 });
+        steps.push(`Enabled and started ${DEMO_SERVICE_UNIT} on ${config.bindHost}:${config.port}.`);
+
+        if (config.openFirewallPort && config.bindHost === '0.0.0.0' && fs.existsSync('/usr/sbin/ufw')) {
+          try {
+            await execFileAsync(
+              '/usr/sbin/ufw',
+              ['allow', `${config.port}/tcp`, 'comment', 'DVSwitch Live Demo'],
+              { timeout: 10000 }
+            );
+            steps.push(`Opened UFW TCP port ${config.port} for direct Live Demo access.`);
+          } catch {
+            steps.push(`Warning: Could not auto-add UFW rule for TCP ${config.port}; check UFW Firewall tab.`);
+          }
+        }
+      } else {
+        await execFileAsync('systemctl', ['disable', '--now', DEMO_SERVICE_UNIT], { timeout: 15000 }).catch(() => undefined);
+        steps.push(`Stopped and disabled ${DEMO_SERVICE_UNIT}.`);
+      }
+
+      state.demoServer = {
+        ...config,
+        lastAppliedAt: new Date().toISOString(),
+        lastError: null,
+      };
+
+      // If Caddy Port-443 SSL is active, sync Caddyfile so any demo subdomain routes cleanly over HTTPS
+      if (state.sslProxy.enabled && state.sslProxy.host) {
+        const backendPort = Number(process.env.PORT) || PORT || 3000;
+        const dashFqdn = state.landingPage.dashboardDomain || undefined;
+        const caddyRes = await applyCaddySslConfig(
+          state.sslProxy,
+          true,
+          hostEnv.localIp,
+          backendPort,
+          dashFqdn,
+          getActiveDemoCaddyTarget()
+        );
+        if (caddyRes.ok) {
+          steps.push(
+            config.enabled && config.domain
+              ? `Updated Caddy HTTPS reverse proxy for https://${config.domain} -> 127.0.0.1:${config.port}.`
+              : 'Synced Caddy HTTPS reverse proxy configuration.'
+          );
+        } else {
+          steps.push(`Warning: Caddy reverse proxy sync returned: ${caddyRes.error ?? caddyRes.message}`);
+        }
+      }
+
+      persistState('demo-server-applied');
+      appendLog(
+        'dvswitch-webgui.service',
+        'INFO',
+        config.enabled
+          ? `Applied Live Demo Server (${DEMO_SERVICE_UNIT} on ${config.bindHost}:${config.port}, user=${config.runAsUser}${config.domain ? `, domain=${config.domain}` : ''})`
+          : `Stopped and disabled Live Demo Server (${DEMO_SERVICE_UNIT})`
+      );
+
+      const status = await inspectDemoServerStatus();
+      const payload: DemoServerApplyResult = {
+        ok: true,
+        message: config.enabled
+          ? `Live Demo Server is running at ${status.demoUrl}`
+          : 'Live Demo Server stopped and disabled.',
+        steps,
+        status,
+      };
+      res.json(payload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to apply Live Demo Server.';
+      state.demoServer = { ...config, lastError: msg };
+      persistState('demo-server-apply-failed');
+      appendLog('dvswitch-webgui.service', 'ERROR', `Live Demo Server apply failed: ${msg}`);
+      const status = await inspectDemoServerStatus();
+      res.status(500).json({ ok: false, message: msg, error: msg, steps, status });
+    }
+  });
+
+  app.post('/api/demo-server/service/:action', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const action = String(req.params.action ?? '').trim().toLowerCase();
+    if (action !== 'start' && action !== 'stop' && action !== 'restart' && action !== 'uninstall') {
+      res.status(400).json({ ok: false, error: 'Unsupported action. Use start, stop, restart, or uninstall.' });
+      return;
+    }
+
+    const isLive = hostEnv.mode === 'live-debian';
+    if (!isLive) {
+      if (action === 'start' || action === 'restart') {
+        state.demoServer = {
+          ...state.demoServer,
+          enabled: true,
+          lastAppliedAt: state.demoServer.lastAppliedAt || new Date().toISOString(),
+          lastError: null,
+        };
+      } else if (action === 'stop') {
+        state.demoServer = { ...state.demoServer, enabled: false, lastError: null };
+      } else if (action === 'uninstall') {
+        state.demoServer = { ...state.demoServer, enabled: false, lastAppliedAt: null, lastError: null };
+      }
+      persistState(`demo-server-${action}`);
+      const status = await inspectDemoServerStatus();
+      res.json({ ok: true, message: `Demo Server ${action} simulated in workbench mode.`, status });
+      return;
+    }
+
+    try {
+      if (action === 'uninstall') {
+        await execFileAsync('systemctl', ['disable', '--now', DEMO_SERVICE_UNIT], { timeout: 15000 }).catch(() => undefined);
+        if (fs.existsSync(DEMO_SERVICE_PATH)) {
+          fs.unlinkSync(DEMO_SERVICE_PATH);
+        }
+        await execFileAsync('systemctl', ['daemon-reload'], { timeout: 10000 });
+        state.demoServer = { ...state.demoServer, enabled: false, lastAppliedAt: null, lastError: null };
+      } else {
+        if (!fs.existsSync(DEMO_SERVICE_PATH)) {
+          res.status(400).json({
+            ok: false,
+            error: 'Live Demo Server is not installed yet. Click "Install & Apply Live Demo Server" first.',
+          });
+          return;
+        }
+        await execFileAsync('systemctl', [action, DEMO_SERVICE_UNIT], { timeout: 15000 });
+        state.demoServer = {
+          ...state.demoServer,
+          enabled: action !== 'stop',
+          lastError: null,
+        };
+      }
+      persistState(`demo-server-${action}`);
+      appendLog('dvswitch-webgui.service', 'INFO', `Live Demo Server service action "${action}" completed.`);
+      const status = await inspectDemoServerStatus();
+      res.json({ ok: true, message: `Live Demo Server ${action} completed.`, status });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Failed to ${action} Live Demo Server.`;
+      res.status(500).json({ ok: false, error: msg });
+    }
   });
 
   // --------------------------------------------------------------------------
@@ -20668,6 +21035,7 @@ async function startServer() {
     });
   }
 
+  const bindHost = process.env.HOST === '127.0.0.1' ? '127.0.0.1' : '0.0.0.0';
   const wantsHttps = isHttpsListenerRequested();
   const effectiveHttpsPort = resolveEffectiveHttpsPort();
 
@@ -20678,15 +21046,15 @@ async function startServer() {
       // Fallback to HTTP so the operator is never locked out if custom certs fail
       const fallbackServer = http.createServer(app);
       remoteControlHandle?.attachToServer(fallbackServer);
-      fallbackServer.listen(PORT, '0.0.0.0', () => {
-        console.log(`DVSwitch Debian 13 Console fallback listening on http://0.0.0.0:${PORT} (${hostEnv.mode})`);
+      fallbackServer.listen(PORT, bindHost, () => {
+        console.log(`DVSwitch Debian 13 Console fallback listening on http://${bindHost}:${PORT} (${hostEnv.mode})`);
       });
     }
   } else {
     const httpServer = http.createServer(app);
     remoteControlHandle?.attachToServer(httpServer);
-    httpServer.listen(PORT, '0.0.0.0', () => {
-      console.log(`DVSwitch Debian 13 Console listening on http://0.0.0.0:${PORT} (${hostEnv.mode})`);
+    httpServer.listen(PORT, bindHost, () => {
+      console.log(`DVSwitch Debian 13 Console listening on http://${bindHost}:${PORT} (${hostEnv.mode})`);
     });
 
     if (wantsHttps && effectiveHttpsPort !== PORT) {

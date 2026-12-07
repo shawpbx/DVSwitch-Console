@@ -5,6 +5,9 @@ import { promisify } from 'node:util';
 import type {
   AllStarConfig,
   BridgeConfig,
+  DemoServerBindHost,
+  DemoServerConfig,
+  DemoServerRunUser,
   EnabledModulesConfig,
   HostModulesDetection,
   LandingInfoBlock,
@@ -46,6 +49,17 @@ export const DEFAULT_SSL_PROXY_CONFIG: SslProxyConfig = {
   email: '',
   httpRedirect: true,
   autoInstallCaddy: true,
+  lastAppliedAt: null,
+  lastError: null,
+};
+
+export const DEFAULT_DEMO_SERVER_CONFIG: DemoServerConfig = {
+  enabled: false,
+  port: 8085,
+  bindHost: '0.0.0.0',
+  domain: '',
+  runAsUser: 'www-data',
+  openFirewallPort: false,
   lastAppliedAt: null,
   lastError: null,
 };
@@ -424,10 +438,165 @@ export function formatRecommendedSslUrl(config: SslProxyConfig, localIp: string)
   return `https://${host}`;
 }
 
+export function sanitizeDemoServerConfig(
+  raw: unknown,
+  fallback: DemoServerConfig = DEFAULT_DEMO_SERVER_CONFIG
+): { config: DemoServerConfig; error?: string } {
+  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const enabled = typeof src.enabled === 'boolean' ? src.enabled : fallback.enabled;
+
+  const parsedPort =
+    typeof src.port === 'number'
+      ? Math.round(src.port)
+      : typeof src.port === 'string' && /^\d+$/.test(src.port.trim())
+      ? Number.parseInt(src.port.trim(), 10)
+      : fallback.port;
+
+  let error: string | undefined;
+  let port = fallback.port;
+  if (Number.isInteger(parsedPort) && parsedPort >= 1024 && parsedPort <= 65535) {
+    port = parsedPort;
+  } else {
+    error = 'Demo Server port must be an integer between 1024 and 65535.';
+  }
+
+  const bindHost: DemoServerBindHost =
+    src.bindHost === '127.0.0.1' || src.bindHost === '0.0.0.0'
+      ? src.bindHost
+      : fallback.bindHost;
+
+  const runAsUser: DemoServerRunUser =
+    src.runAsUser === 'www-data' || src.runAsUser === 'nobody'
+      ? src.runAsUser
+      : fallback.runAsUser;
+
+  const rawDomain = typeof src.domain === 'string' ? src.domain.trim() : fallback.domain;
+  let domain = '';
+  if (rawDomain) {
+    const check = validateSslHost('fqdn', rawDomain);
+    if (!check.valid) {
+      error = error ?? check.error ?? 'Enter a valid FQDN (for example, demo.k1abc.org) or leave blank.';
+    } else {
+      domain = check.host;
+    }
+  }
+
+  const openFirewallPort =
+    typeof src.openFirewallPort === 'boolean'
+      ? src.openFirewallPort
+      : fallback.openFirewallPort;
+
+  return {
+    config: {
+      enabled,
+      port,
+      bindHost,
+      domain,
+      runAsUser,
+      openFirewallPort,
+      lastAppliedAt: fallback.lastAppliedAt,
+      lastError: fallback.lastError,
+    },
+    error,
+  };
+}
+
+export function formatDemoServerUrl(
+  config: DemoServerConfig,
+  localIp: string,
+  caddyEnabled: boolean
+): string {
+  const domainCheck = config.domain ? validateSslHost('fqdn', config.domain) : null;
+  if (domainCheck?.valid && caddyEnabled) {
+    return `https://${domainCheck.host}`;
+  }
+  const safeIp = localIp && localIp !== '0.0.0.0' ? localIp : '127.0.0.1';
+  const host = config.bindHost === '127.0.0.1' ? '127.0.0.1' : safeIp;
+  return `http://${host}:${config.port}`;
+}
+
+export function generateDemoServerUnit(config: DemoServerConfig, appDir: string): string {
+  const safeDir = appDir
+    .replace(/[\r\n\x00-\x1f\x7f"'`$&;|<>]/g, '')
+    .trim();
+  const resolvedDir = safeDir.startsWith('/') ? safeDir : '/opt/dvswitch-webgui';
+  const safePort =
+    Number.isInteger(config.port) && config.port >= 1024 && config.port <= 65535
+      ? config.port
+      : 8085;
+  const safeBind = config.bindHost === '127.0.0.1' ? '127.0.0.1' : '0.0.0.0';
+  const safeUser: DemoServerRunUser = config.runAsUser === 'nobody' ? 'nobody' : 'www-data';
+
+  return `[Unit]
+Description=DVSwitch Console — Read-Only Live Demo Sandbox
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${safeUser}
+WorkingDirectory=${resolvedDir}
+Environment=NODE_ENV=production
+Environment=DEMO_MODE=true
+Environment=PORT=${safePort}
+Environment=HOST=${safeBind}
+Environment=DVSWITCH_HTTPS_ENABLED=false
+ExecStart=${resolvedDir}/node_modules/.bin/tsx ${resolvedDir}/server.ts
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
+`;
+}
+
+export function generateDemoCaddyBlock(config: DemoServerConfig): string {
+  const safePort =
+    Number.isInteger(config.port) && config.port >= 1024 && config.port <= 65535
+      ? config.port
+      : 8085;
+  const domainCheck = config.domain ? validateSslHost('fqdn', config.domain) : null;
+  const targetDomain = domainCheck?.valid ? domainCheck.host : 'demo.example.org';
+  return [
+    '# Dedicated Read-Only Live Demo Server (automatic Let\'s Encrypt HTTPS on port 443)',
+    `${targetDomain} {`,
+    '  encode zstd gzip',
+    `  reverse_proxy 127.0.0.1:${safePort} {`,
+    '    header_up X-Forwarded-Proto {scheme}',
+    '    flush_interval -1',
+    '  }',
+    '}',
+  ].join('\n');
+}
+
+export function generateDemoManualCommands(config: DemoServerConfig): string {
+  const cmds = [
+    '# 1. Save the unit file above to /etc/systemd/system/dvswitch-webgui-demo.service',
+    'sudo systemctl daemon-reload',
+    'sudo systemctl enable --now dvswitch-webgui-demo.service',
+    'sudo systemctl status dvswitch-webgui-demo.service --no-pager',
+  ];
+  if (config.openFirewallPort && config.bindHost === '0.0.0.0') {
+    cmds.push(`sudo ufw allow ${config.port}/tcp comment "DVSwitch Live Demo"`);
+  }
+  return cmds.join('\n');
+}
+
+export interface DemoCaddyTarget {
+  domain: string;
+  port: number;
+}
+
 export function generateCaddyfile(
   config: SslProxyConfig,
   backendPort: number,
-  extraDashboardFqdn?: string
+  extraDashboardFqdn?: string,
+  demoTarget?: DemoCaddyTarget | null
 ): string {
   const safePort =
     Number.isInteger(backendPort) && backendPort >= 1 && backendPort <= 65535 ? backendPort : 3000;
@@ -447,13 +616,25 @@ export function generateCaddyfile(
       ? extraCheck.host
       : '';
 
+  const demoCheck = demoTarget?.domain ? validateSslHost('fqdn', demoTarget.domain) : null;
+  const demoDomain =
+    demoCheck?.valid &&
+    demoCheck.host.toLowerCase() !== host.toLowerCase() &&
+    demoCheck.host.toLowerCase() !== extraDomain.toLowerCase()
+      ? demoCheck.host
+      : '';
+  const demoPort =
+    demoTarget && Number.isInteger(demoTarget.port) && demoTarget.port >= 1024 && demoTarget.port <= 65535
+      ? demoTarget.port
+      : 8085;
+
   const lines: string[] = [
     '# Managed by Modular Amateur Radio Console — Module 1.a (Standard Port 443 HTTPS)',
     '# Reverse-proxies clean URLs (no port number) to the local WebUI backend.',
   ];
 
   const globalLines: string[] = [];
-  if ((config.mode === 'fqdn' || extraDomain) && safeEmail) {
+  if ((config.mode === 'fqdn' || extraDomain || demoDomain) && safeEmail) {
     globalLines.push(`  email ${safeEmail}`);
   }
   if (!config.httpRedirect) {
@@ -501,6 +682,20 @@ export function generateCaddyfile(
       `${extraDomain} {`,
       '  encode zstd gzip',
       `  reverse_proxy 127.0.0.1:${safePort} {`,
+      '    header_up X-Forwarded-Proto {scheme}',
+      '    flush_interval -1',
+      '  }',
+      '}'
+    );
+  }
+
+  if (demoDomain) {
+    lines.push(
+      '',
+      '# Dedicated Read-Only Live Demo Server (automatic Let\'s Encrypt HTTPS on port 443)',
+      `${demoDomain} {`,
+      '  encode zstd gzip',
+      `  reverse_proxy 127.0.0.1:${demoPort} {`,
       '    header_up X-Forwarded-Proto {scheme}',
       '    flush_interval -1',
       '  }',
@@ -637,7 +832,8 @@ export async function applyCaddySslConfig(
   isLiveMode: boolean,
   localIp: string,
   backendPort: number,
-  extraDashboardFqdn?: string
+  extraDashboardFqdn?: string,
+  demoTarget?: DemoCaddyTarget | null
 ): Promise<SslCaddyApplyResult> {
   const hostValidation = validateSslHost(config.mode, config.host);
   if (!hostValidation.valid) {
@@ -645,7 +841,7 @@ export async function applyCaddySslConfig(
       ok: false,
       mode: isLiveMode ? 'live-debian' : 'workbench',
       config,
-      caddyfile: generateCaddyfile(config, backendPort, extraDashboardFqdn),
+      caddyfile: generateCaddyfile(config, backendPort, extraDashboardFqdn, demoTarget),
       recommendedUrl: formatRecommendedSslUrl(config, localIp),
       message: hostValidation.error ?? 'Invalid host configuration.',
       steps: [],
@@ -660,7 +856,7 @@ export async function applyCaddySslConfig(
     email: sanitizeEmail(config.email),
   };
 
-  const caddyfile = generateCaddyfile(normalizedConfig, backendPort, extraDashboardFqdn);
+  const caddyfile = generateCaddyfile(normalizedConfig, backendPort, extraDashboardFqdn, demoTarget);
   const recommendedUrl = formatRecommendedSslUrl(normalizedConfig, localIp);
   const steps: string[] = [];
 
