@@ -17396,6 +17396,7 @@ async function startServer() {
     if (
       hostEnv.mode === 'live-debian' &&
       !bridge.id.startsWith('analog-reflector-asl-') &&
+      !bridge.id.startsWith('local-asl-usrp-') &&
       txIdentity.idNum > 0
     ) {
       sess.seq = (sess.seq + 1) >>> 0;
@@ -17512,6 +17513,286 @@ async function startServer() {
       res.json({
         ok: true,
         keyed: true,
+        queuedFrames: sess.queue.length,
+        receivedBytes: sess.receivedBytes,
+        peakSample: sess.peakSample,
+        mode: hostEnv.mode,
+      });
+    }
+  );
+
+  // Direct USRP RX audio stream & PTT transmit for standalone/unused local AllStarLink USRP nodes (Web pyUC)
+  const resolveLocalAslUsrpNode = (rawNodeNumber: string) => {
+    const cleanNode = String(rawNodeNumber ?? '').replace(/\D/g, '').slice(0, 7);
+    if (!cleanNode) return null;
+    const node =
+      getAllStarNodes(state.allstar).find(
+        (n) => n.nodeNumber.replace(/\D/g, '') === cleanNode
+      ) ?? null;
+    if (!node) return null;
+
+    let aslListenPort = Number(node.usrpRxPort || 0);
+    let aslEmitPort = Number(node.usrpTxPort || 0);
+
+    // Fallback: inspect live Asterisk rpt.conf / rpt.d/*.conf if ports are not set in state yet
+    if (
+      node.rxChannel === 'usrp' &&
+      (!Number.isInteger(aslListenPort) || aslListenPort <= 0 || !Number.isInteger(aslEmitPort) || aslEmitPort <= 0)
+    ) {
+      const rptFiles = ['/etc/asterisk/rpt.conf'];
+      try {
+        if (fs.existsSync('/etc/asterisk/rpt.d')) {
+          for (const f of fs.readdirSync('/etc/asterisk/rpt.d')) {
+            if (f.endsWith('.conf')) rptFiles.push(path.join('/etc/asterisk/rpt.d', f));
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+      for (const filePath of rptFiles) {
+        try {
+          if (!fs.existsSync(filePath)) continue;
+          const content = fs.readFileSync(filePath, 'utf8');
+          const stanzaMatch = content.match(
+            new RegExp(`\\[${cleanNode}\\](?:\\([^\\]]*\\))?([\\s\\S]*?)(?=\\n\\[|$)`)
+          );
+          if (!stanzaMatch) continue;
+          const rxChMatch = stanzaMatch[1].match(
+            /^\s*rxchannel\s*=\s*USRP\/[^:\s]+:(\d+):(\d+)/im
+          );
+          if (rxChMatch) {
+            // In Asterisk chan_usrp: rxchannel = USRP/<host>:<txPort>:<rxPort>
+            if (!aslEmitPort) aslEmitPort = Number(rxChMatch[1]);
+            if (!aslListenPort) aslListenPort = Number(rxChMatch[2]);
+            break;
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+
+    const hasValidUsrp =
+      node.rxChannel === 'usrp' &&
+      Number.isInteger(aslListenPort) &&
+      aslListenPort > 0 &&
+      aslListenPort <= 65535;
+
+    const syntheticBridge: BridgeConfig = {
+      id: `local-asl-usrp-${cleanNode}`,
+      name: node.label?.trim() ? `ASL ${cleanNode} (${node.label.trim()})` : `AllStarLink Node ${cleanNode}`,
+      instanceSlug: `local_asl_${cleanNode}`,
+      mode: 'DMR',
+      enabled: true,
+      endpointType: 'AllStar USRP',
+      // Use 'remote' so getOrCreateUsrpTxSession sends TX packets strictly to 127.0.0.1:aslListenPort
+      aslTargetMode: 'remote',
+      aslNodeNumber: cleanNode,
+      usrpHost: '127.0.0.1',
+      usrpTxPort: Number.isInteger(aslEmitPort) && aslEmitPort > 0 ? aslEmitPort : aslListenPort,
+      usrpRxPort: aslListenPort,
+      tlvTxPort: 31100,
+      tlvRxPort: 31103,
+      masterAddress: '127.0.0.1',
+      masterPort: 4569,
+      masterPassword: '',
+      talkgroup: cleanNode,
+      talkgroupLabel: node.label?.trim() || `ASL Node ${cleanNode}`,
+      timeslot: 2,
+      colorCode: 1,
+      ambeMode: 'DMR',
+      vocoderEngine: 'md380-emu',
+      vocoderDevice: '/dev/ttyUSB0',
+      vocoderPort: 2470,
+      usrpAudioMode: 'AUDIO_USE_AGC',
+      tlvAudioMode: 'AUDIO_UNITY',
+      rxAudioGain: 0,
+      txAudioGain: 0,
+      agcEnabled: true,
+      jitterBufferMs: 60,
+      minTxTimeMs: 2500,
+    };
+
+    const tapPorts = Array.from(new Set([aslEmitPort, aslListenPort]))
+      .filter((p) => Number.isInteger(p) && p > 0 && p <= 65535)
+      .map(String);
+
+    return { cleanNode, node, hasValidUsrp, aslListenPort, aslEmitPort, syntheticBridge, tapPorts };
+  };
+
+  app.get('/api/allstar/nodes/:nodeNumber/audio-stream', (req, res) => {
+    const resolved = resolveLocalAslUsrpNode(req.params.nodeNumber);
+    if (!resolved) {
+      res.status(404).json({ error: 'Local AllStarLink node not found.' });
+      return;
+    }
+    if (!resolved.hasValidUsrp || resolved.tapPorts.length === 0) {
+      res.status(400).json({
+        error: `Node ${resolved.cleanNode} uses "${resolved.node.rxChannel}" instead of USRP. Configure rxchannel = USRP on this node to stream browser audio.`,
+      });
+      return;
+    }
+    if (process.platform !== 'linux') {
+      res.status(503).json({
+        error:
+          'Live USRP audio monitoring requires running on your Linux Debian 13 host (dvswitch-webgui.service).',
+      });
+      return;
+    }
+
+    req.setTimeout(0);
+    res.setTimeout(0);
+
+    const child = spawn('python3', ['-u', '-c', USRP_AUDIO_TAP_PYTHON, ...resolved.tapPorts], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let headersSent = false;
+    let settled = false;
+    let stderrBuf = '';
+
+    const beginStream = () => {
+      if (headersSent || res.writableEnded) return;
+      headersSent = true;
+      settled = true;
+      req.socket?.setNoDelay(true);
+      res.socket?.setNoDelay(true);
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.setHeader('X-Audio-Format', 'pcm_s16le');
+      res.setHeader('X-Audio-Sample-Rate', '8000');
+      res.setHeader('X-Audio-Source', 'live-usrp-tap');
+      res.setHeader('X-Audio-Ports', resolved.tapPorts.join(','));
+      res.flushHeaders();
+      res.write(Buffer.alloc(320));
+    };
+
+    const failBeforeStream = (message: string) => {
+      if (settled || res.writableEnded) return;
+      settled = true;
+      if (!headersSent) {
+        res.status(503).json({ error: message });
+      } else {
+        res.end();
+      }
+    };
+
+    const readyTimer = setTimeout(() => {
+      if (!settled && !child.killed) beginStream();
+    }, 1500);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (!headersSent) {
+        clearTimeout(readyTimer);
+        beginStream();
+      }
+      if (!res.writableEnded) {
+        res.write(chunk);
+      }
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (line === 'READY') {
+          if (!headersSent) {
+            clearTimeout(readyTimer);
+            beginStream();
+          }
+          continue;
+        }
+        if (line.startsWith('FIRST_PKT ')) {
+          appendLog(
+            'asterisk.service',
+            'INFO',
+            `Web pyUC captured USRP voice stream on ASL Node ${resolved.cleanNode} (${line.slice(10)})`
+          );
+          continue;
+        }
+        stderrBuf += `${line}\n`;
+      }
+    });
+
+    child.on('error', (err) => {
+      clearTimeout(readyTimer);
+      const msg =
+        (err as NodeJS.ErrnoException).code === 'ENOENT'
+          ? 'python3 is not installed on the host. Run: sudo apt-get install -y python3'
+          : `USRP audio tap failed to start: ${err.message}`;
+      appendLog('asterisk.service', 'WARN', msg);
+      failBeforeStream(msg);
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(readyTimer);
+      const errText = stderrBuf.trim();
+      if (!headersSent) {
+        const isPermError = /PermissionError|Operation not permitted/i.test(errText);
+        failBeforeStream(
+          isPermError
+            ? 'Live USRP audio monitoring requires root (CAP_NET_RAW) on Debian 13 (dvswitch-webgui.service).'
+            : errText
+            ? `USRP audio tap exited (${code ?? 1}): ${errText.slice(0, 180)}`
+            : `USRP audio tap exited unexpectedly (code ${code ?? 1}).`
+        );
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    });
+
+    req.on('close', () => {
+      clearTimeout(readyTimer);
+      if (!child.killed) {
+        child.kill('SIGTERM');
+      }
+    });
+  });
+
+  app.post(
+    '/api/allstar/nodes/:nodeNumber/usrp-tx',
+    express.raw({ type: () => true, limit: '256kb' }),
+    (req, res) => {
+      const resolved = resolveLocalAslUsrpNode(req.params.nodeNumber);
+      if (!resolved) {
+        res.status(404).json({ error: 'Local AllStarLink node not found.' });
+        return;
+      }
+      if (!resolved.hasValidUsrp) {
+        res.status(400).json({
+          error: `Node ${resolved.cleanNode} uses "${resolved.node.rxChannel}" instead of USRP. Configure rxchannel = USRP on this node for browser PTT transmit.`,
+        });
+        return;
+      }
+
+      const pttHeader = String(req.headers['x-usrp-ptt'] ?? '1').trim();
+      const sourceHeader =
+        String(req.headers['x-usrp-source'] ?? 'mic').trim().toLowerCase() === 'qx18b'
+          ? 'qx18b'
+          : 'mic';
+
+      if (pttHeader === '0' || pttHeader === 'false') {
+        stopUsrpTxSession(resolved.syntheticBridge.id);
+        res.json({ ok: true, keyed: false });
+        return;
+      }
+
+      const sess = getOrCreateUsrpTxSession(resolved.syntheticBridge, sourceHeader);
+      const rawBuf = Buffer.isBuffer(req.body)
+        ? req.body
+        : req.body instanceof Uint8Array
+        ? Buffer.from(req.body)
+        : Buffer.alloc(0);
+      if (rawBuf.length > 0) {
+        enqueuePcmToUsrpTxSession(sess, rawBuf);
+      }
+      armUsrpTxWatchdog(sess, 1500);
+      res.json({
+        ok: true,
+        keyed: true,
+        nodeNumber: resolved.cleanNode,
         queuedFrames: sess.queue.length,
         receivedBytes: sess.receivedBytes,
         peakSample: sess.peakSample,

@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Headphones,
   Keyboard,
+  Link2,
   Lock,
   Mic,
   MicOff,
@@ -18,6 +19,10 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AllStarConfig,
+  AllStarNodeConfig,
+  AslConnectedPeer,
+  AslConnectionsResponse,
   AudioStreamTelemetry,
   BridgeConfig,
   DigitalMode,
@@ -25,7 +30,12 @@ import type {
   StationIdentity,
   TlsStatusInfo,
 } from '../types/dvswitch';
-import { getBridgeDisplayName, getBridgeInstanceSlug, isLocalAslBridge } from '../lib/generators';
+import {
+  getAllStarNodes,
+  getBridgeDisplayName,
+  getBridgeInstanceSlug,
+  isLocalAslBridge,
+} from '../lib/generators';
 import { authFetch } from '../lib/auth';
 import {
   createBoostedPlaybackChain,
@@ -99,7 +109,7 @@ const DEFAULT_PRESET_BANK: PresetBank = {
     { id: 'asl-2560', target: '2560', label: 'Node 2560 - WIN System', shortName: 'WIN Sys' },
     { id: 'asl-41522', target: '41522', label: 'Node 41522 - East Coast', shortName: 'East Coast' },
     { id: 'asl-27339', target: '27339', label: 'Node 27339 - WAN Repeater', shortName: 'WAN Hub' },
-    { id: 'asl-unlink', target: '4000', label: 'Disconnect Link', shortName: 'Unlink', isUnlink: true },
+    { id: 'asl-unlink', target: '4000', label: 'Disconnect All Links', shortName: 'Unlink', isUnlink: true },
   ],
 };
 
@@ -155,8 +165,32 @@ function formatDurationMmSs(seconds: number): string {
   return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
 }
 
+function formatRxChannelLabel(rxChannel: AllStarNodeConfig['rxChannel']): string {
+  switch (rxChannel) {
+    case 'usrp':
+      return 'Local USRP';
+    case 'dahdi-pseudo':
+      return 'DAHDI Pseudo Hub';
+    case 'simpleusb':
+      return 'SimpleUSB';
+    case 'simpleusb-allscan':
+      return 'SimpleUSB (AllScan)';
+    case 'simpleusb-cmedia':
+      return 'SimpleUSB (C-Media)';
+    case 'simpleusb-hotspotradio-duplex':
+      return 'HotspotRadio Duplex';
+    case 'simpleusb-hotspotradio-pihat':
+      return 'HotspotRadio PiHat';
+    case 'usbradio':
+      return 'USBRadio';
+    default:
+      return rxChannel;
+  }
+}
+
 interface UsrpClientViewProps {
   station: StationIdentity;
+  allstar?: AllStarConfig;
   bridges: BridgeConfig[];
   streams: AudioStreamTelemetry[];
   heard: HeardEntry[];
@@ -169,10 +203,12 @@ interface UsrpClientViewProps {
   onNotice?: (message: string) => void;
   onOpenHttpsSettings?: () => void;
   onOpenBridgeConfig?: () => void;
+  onOpenAslConfig?: () => void;
 }
 
 export function UsrpClientView({
   station,
+  allstar,
   bridges,
   streams,
   heard,
@@ -185,19 +221,89 @@ export function UsrpClientView({
   onNotice,
   onOpenHttpsSettings,
   onOpenBridgeConfig,
+  onOpenAslConfig,
 }: UsrpClientViewProps) {
-  const activeBridge = useMemo(
-    () => bridges.find((b) => b.id === selectedBridgeId) ?? bridges[0] ?? null,
-    [bridges, selectedBridgeId]
+  // Discover local AllStarLink / USRP nodes not bound to any configured Analog_Bridge instance
+  const allLocalAslNodes = useMemo(
+    () => (allstar ? getAllStarNodes(allstar) : []),
+    [allstar]
   );
 
+  const unusedLocalAslNodes = useMemo(() => {
+    const usedNodeNumbers = new Set<string>();
+    const validBridgeIds = new Set(bridges.map((b) => b.id));
+    for (const b of bridges) {
+      const clean = (b.aslNodeNumber ?? '').replace(/\D/g, '');
+      if (clean) usedNodeNumbers.add(clean);
+    }
+    return allLocalAslNodes.filter((node) => {
+      const clean = (node.nodeNumber ?? '').replace(/\D/g, '');
+      if (!clean) return false;
+      if (usedNodeNumbers.has(clean)) return false;
+      if (node.managedByBridgeId && validBridgeIds.has(node.managedByBridgeId)) return false;
+      return true;
+    });
+  }, [allLocalAslNodes, bridges]);
+
+  // Unified selection: null means follow selectedBridgeId; non-null selects an unused local ASL/USRP node by nodeNumber
+  const [selectedLocalAslNodeNum, setSelectedLocalAslNodeNum] = useState<string | null>(() => {
+    if (bridges.length === 0 && unusedLocalAslNodes.length > 0) {
+      return unusedLocalAslNodes[0].nodeNumber.replace(/\D/g, '');
+    }
+    return null;
+  });
+
+  // Keep selection valid if bridges or local ASL nodes change dynamically
+  useEffect(() => {
+    if (selectedLocalAslNodeNum) {
+      const stillExists = unusedLocalAslNodes.some(
+        (n) => n.nodeNumber.replace(/\D/g, '') === selectedLocalAslNodeNum
+      );
+      if (!stillExists) {
+        if (bridges.length > 0) {
+          setSelectedLocalAslNodeNum(null);
+        } else if (unusedLocalAslNodes.length > 0) {
+          setSelectedLocalAslNodeNum(unusedLocalAslNodes[0].nodeNumber.replace(/\D/g, ''));
+        } else {
+          setSelectedLocalAslNodeNum(null);
+        }
+      }
+    } else if (bridges.length === 0 && unusedLocalAslNodes.length > 0) {
+      setSelectedLocalAslNodeNum(unusedLocalAslNodes[0].nodeNumber.replace(/\D/g, ''));
+    }
+  }, [bridges.length, selectedLocalAslNodeNum, unusedLocalAslNodes]);
+
+  const activeLocalAslNode = useMemo<AllStarNodeConfig | null>(() => {
+    if (!selectedLocalAslNodeNum) return null;
+    return (
+      unusedLocalAslNodes.find(
+        (n) => n.nodeNumber.replace(/\D/g, '') === selectedLocalAslNodeNum
+      ) ?? null
+    );
+  }, [selectedLocalAslNodeNum, unusedLocalAslNodes]);
+
+  const activeBridge = useMemo<BridgeConfig | null>(() => {
+    if (activeLocalAslNode) return null;
+    return bridges.find((b) => b.id === selectedBridgeId) ?? bridges[0] ?? null;
+  }, [activeLocalAslNode, bridges, selectedBridgeId]);
+
+  const isLocalAslSelection = Boolean(activeLocalAslNode);
+  const localAslNodeNumber = activeLocalAslNode?.nodeNumber.replace(/\D/g, '') ?? '';
+  const localAslHasUsrp =
+    activeLocalAslNode?.rxChannel === 'usrp' &&
+    Number(activeLocalAslNode.usrpRxPort || 0) > 0;
+
   const [activeMode, setActiveMode] = useState<PyucModeTab>(() =>
-    bridgeModeToPyucTab(activeBridge ?? undefined)
+    activeLocalAslNode ? 'ASL' : bridgeModeToPyucTab(activeBridge ?? undefined)
   );
   const [presetBank, setPresetBank] = useState<PresetBank>(() => loadPresetBank());
   const [tgInput, setTgInput] = useState<string>(activeBridge?.talkgroup ?? '');
   const [tuningTarget, setTuningTarget] = useState<string | null>(null);
   const [tuneError, setTuneError] = useState<string | null>(null);
+
+  // Connected peers for selected standalone local ASL node
+  const [aslConnectedPeers, setAslConnectedPeers] = useState<AslConnectedPeer[]>([]);
+  const [aslNodeKeyed, setAslNodeKeyed] = useState<boolean>(false);
 
   // Preset editor state
   const [editingPresets, setEditingPresets] = useState(false);
@@ -260,13 +366,54 @@ export function UsrpClientView({
     txMicGainRef.current = txMicGain;
   }, [txMicGain]);
 
-  // Sync active mode & TG input when the operator switches Analog_Bridge instance
+  // Sync active mode & TG input when switching between bridge instances and unused local ASL nodes
   useEffect(() => {
+    if (activeLocalAslNode) {
+      setActiveMode('ASL');
+      setTgInput('');
+      setTuneError(null);
+      setMonitorError(null);
+      setPttError(null);
+      return;
+    }
     if (!activeBridge) return;
     setActiveMode(bridgeModeToPyucTab(activeBridge));
     setTgInput(activeBridge.talkgroup || '');
     setTuneError(null);
-  }, [activeBridge?.id, activeBridge?.mode, activeBridge?.talkgroup]);
+    setMonitorError(null);
+    setPttError(null);
+  }, [activeLocalAslNode?.nodeNumber, activeBridge?.id, activeBridge?.mode, activeBridge?.talkgroup]);
+
+  // Poll live ASL connections for the selected unused local AllStarLink node
+  const fetchLocalAslPeers = useCallback(async () => {
+    if (!localAslNodeNumber) return;
+    try {
+      const res = await authFetch('/api/allstar/connections', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as AslConnectionsResponse;
+      const matched = (data.nodes ?? []).find(
+        (n) => !n.isRemoteSite && n.nodeNumber.replace(/\D/g, '') === localAslNodeNumber
+      );
+      const peers = matched?.connectedNodes ?? [];
+      setAslConnectedPeers(peers);
+      setAslNodeKeyed(peers.some((peer) => peer.isKeyed));
+    } catch {
+      // Non-fatal
+    }
+  }, [localAslNodeNumber]);
+
+  useEffect(() => {
+    if (!localAslNodeNumber) {
+      setAslConnectedPeers([]);
+      setAslNodeKeyed(false);
+      return;
+    }
+    void fetchLocalAslPeers();
+    const timer = window.setInterval(() => {
+      void fetchLocalAslPeers();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [fetchLocalAslPeers, localAslNodeNumber]);
 
   // Persist customized pyUC presets to localStorage
   useEffect(() => {
@@ -362,11 +509,38 @@ export function UsrpClientView({
     return audioCtxRef.current;
   };
 
+  // Resolve the active audio stream & PTT TX endpoints for either a bridge or an unused local ASL USRP node
+  const audioStreamUrl = useMemo(() => {
+    if (isLocalAslSelection && localAslNodeNumber) {
+      return `/api/allstar/nodes/${encodeURIComponent(localAslNodeNumber)}/audio-stream`;
+    }
+    if (activeBridge?.id) {
+      return `/api/bridges/${encodeURIComponent(activeBridge.id)}/audio-stream`;
+    }
+    return null;
+  }, [isLocalAslSelection, localAslNodeNumber, activeBridge?.id]);
+
+  const usrpTxUrl = useMemo(() => {
+    if (isLocalAslSelection && localAslNodeNumber) {
+      return `/api/allstar/nodes/${encodeURIComponent(localAslNodeNumber)}/usrp-tx`;
+    }
+    if (activeBridge?.id) {
+      return `/api/bridges/${encodeURIComponent(activeBridge.id)}/usrp-tx`;
+    }
+    return null;
+  }, [isLocalAslSelection, localAslNodeNumber, activeBridge?.id]);
+
   const handleToggleMonitorAudio = () => {
     if (monitorAudioOn) {
       setMonitorAudioOn(false);
       setMonitorStatus('off');
       setMonitorError(null);
+      return;
+    }
+    if (isLocalAslSelection && activeLocalAslNode && !localAslHasUsrp) {
+      setMonitorError(
+        `Node ${localAslNodeNumber} uses ${formatRxChannelLabel(activeLocalAslNode.rxChannel)} instead of USRP. Browser RX audio requires rxchannel = USRP on this node.`
+      );
       return;
     }
     const ctx = ensureAudioContext();
@@ -388,9 +562,9 @@ export function UsrpClientView({
     setMonitorAudioOn(true);
   };
 
-  // Live 8kHz PCM USRP RX stream reader
+  // Live 8kHz PCM USRP RX stream reader (works for both Bridge instances and local USRP ASL nodes)
   useEffect(() => {
-    if (!monitorAudioOn || !activeBridge?.id) {
+    if (!monitorAudioOn || !audioStreamUrl) {
       if (receivingTimerRef.current !== null) {
         window.clearTimeout(receivingTimerRef.current);
         receivingTimerRef.current = null;
@@ -418,10 +592,7 @@ export function UsrpClientView({
       }
 
       try {
-        const res = await authFetch(
-          `/api/bridges/${encodeURIComponent(activeBridge.id)}/audio-stream`,
-          { signal: controller.signal }
-        );
+        const res = await authFetch(audioStreamUrl, { signal: controller.signal });
         if (!res.ok) {
           const payload = (await res.json().catch(() => ({}))) as { error?: string };
           if (!cancelled) {
@@ -505,7 +676,7 @@ export function UsrpClientView({
             flushPending();
             if (!cancelled) {
               setMonitorStatus('error');
-              setMonitorError('USRP audio stream closed. Verify the Analog_Bridge service is running.');
+              setMonitorError('USRP audio stream closed. Verify the service is running.');
               setMonitorAudioOn(false);
             }
             break;
@@ -585,7 +756,7 @@ export function UsrpClientView({
         receivingTimerRef.current = null;
       }
     };
-  }, [monitorAudioOn, activeBridge?.id, pushLocalScope]);
+  }, [monitorAudioOn, audioStreamUrl, pushLocalScope]);
 
   // Browser Microphone TX capture & USRP PTT
   const cleanupBrowserTxNodes = useCallback(() => {
@@ -625,9 +796,9 @@ export function UsrpClientView({
     setPttElapsedSec(0);
     cleanupBrowserTxNodes();
 
-    if (!wasActive || !activeBridge) return;
+    if (!wasActive || !usrpTxUrl) return;
     try {
-      await authFetch(`/api/bridges/${encodeURIComponent(activeBridge.id)}/usrp-tx`, {
+      await authFetch(usrpTxUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/octet-stream',
@@ -639,12 +810,19 @@ export function UsrpClientView({
     } catch {
       // Non-fatal
     }
-  }, [activeBridge, cleanupBrowserTxNodes]);
+  }, [usrpTxUrl, cleanupBrowserTxNodes]);
 
   const startPtt = useCallback(async () => {
-    if (!activeBridge || pttActiveRef.current) return;
-    if (!activeBridge.enabled) {
+    if (!usrpTxUrl || pttActiveRef.current) return;
+
+    if (activeBridge && !activeBridge.enabled) {
       setPttError(`${getBridgeDisplayName(activeBridge)} is disabled. Enable it before transmitting.`);
+      return;
+    }
+    if (isLocalAslSelection && activeLocalAslNode && !localAslHasUsrp) {
+      setPttError(
+        `Node ${localAslNodeNumber} uses ${formatRxChannelLabel(activeLocalAslNode.rxChannel)} instead of USRP. Browser PTT requires rxchannel = USRP on this node.`
+      );
       return;
     }
 
@@ -713,7 +891,7 @@ export function UsrpClientView({
         }
       }, 750);
 
-      void authFetch(`/api/bridges/${encodeURIComponent(activeBridge.id)}/usrp-tx`, {
+      void authFetch(usrpTxUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/octet-stream',
@@ -742,7 +920,7 @@ export function UsrpClientView({
         txPcmSamplesRef.current = 0;
 
         const bytes = new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength);
-        void authFetch(`/api/bridges/${encodeURIComponent(activeBridge.id)}/usrp-tx`, {
+        void authFetch(usrpTxUrl, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/octet-stream',
@@ -764,7 +942,19 @@ export function UsrpClientView({
       );
       void stopPtt();
     }
-  }, [activeBridge, pushLocalScope, refreshBrowserMicrophones, selectedMicId, stopPtt, tls?.httpsPort]);
+  }, [
+    activeBridge,
+    activeLocalAslNode,
+    isLocalAslSelection,
+    localAslHasUsrp,
+    localAslNodeNumber,
+    pushLocalScope,
+    refreshBrowserMicrophones,
+    selectedMicId,
+    stopPtt,
+    tls?.httpsPort,
+    usrpTxUrl,
+  ]);
 
   // Spacebar PTT hotkey (supports both Hold-to-Talk and Latch TX)
   useEffect(() => {
@@ -819,14 +1009,27 @@ export function UsrpClientView({
     };
   }, [startPtt, stopPtt]);
 
-  // Mode button click: switch to matching configured bridge if one exists, otherwise update active mode bank
+  // Mode button click: switch to matching configured bridge or unused local ASL node
   const handleSelectModeTab = async (modeTab: PyucModeTab) => {
     setActiveMode(modeTab);
     setTuneError(null);
 
     if (modeTab === 'ASL') {
+      if (isLocalAslSelection) return;
+      // Prefer an unused local USRP/ASL node first when switching to ASL, or a local ASL-linked bridge
+      const preferredUnusedUsrp =
+        unusedLocalAslNodes.find((n) => n.rxChannel === 'usrp') ?? unusedLocalAslNodes[0] ?? null;
+      if (preferredUnusedUsrp) {
+        if (pttActiveRef.current) void stopPtt();
+        setMonitorAudioOn(false);
+        const cleanNum = preferredUnusedUsrp.nodeNumber.replace(/\D/g, '');
+        setSelectedLocalAslNodeNum(cleanNum);
+        onNotice?.(`Connected USRP Client to local ASL Node ${cleanNum}`);
+        return;
+      }
       const aslBridge = bridges.find((b) => isLocalAslBridge(b));
       if (aslBridge && aslBridge.id !== activeBridge?.id) {
+        setSelectedLocalAslNodeNum(null);
         onSelectBridge(aslBridge.id);
         onNotice?.(`Switched USRP Client to ${getBridgeDisplayName(aslBridge)} (ASL)`);
       }
@@ -837,7 +1040,10 @@ export function UsrpClientView({
       modeTab === 'DMR' ? b.mode === 'DMR' || b.mode === 'STFU' : b.mode === modeTab
     );
     if (matchingBridge) {
-      if (matchingBridge.id !== activeBridge?.id) {
+      if (pttActiveRef.current) void stopPtt();
+      if (isLocalAslSelection || matchingBridge.id !== activeBridge?.id) {
+        setMonitorAudioOn(false);
+        setSelectedLocalAslNodeNum(null);
         onSelectBridge(matchingBridge.id);
         onNotice?.(`Switched USRP Client to ${getBridgeDisplayName(matchingBridge)} (${modeTab})`);
       }
@@ -854,10 +1060,57 @@ export function UsrpClientView({
     }
   };
 
-  // Live talkgroup / reflector tune via POST /api/bridges/:id/tune
-  const handleTuneTarget = async (target: string, label?: string) => {
-    if (!activeBridge) return;
+  // Live talkgroup tune (for bridges) OR AllStarLink node connect (for unused local ASL nodes)
+  const handleTuneTarget = async (target: string, label?: string, isUnlinkPreset = false) => {
     const clean = target.trim();
+
+    // Direct AllStarLink node link / disconnect when an unused local ASL node is selected
+    if (isLocalAslSelection && localAslNodeNumber) {
+      if (isUnlinkPreset) {
+        void handleUnlink();
+        return;
+      }
+      const targetNodeDigits = clean.replace(/\D/g, '');
+      if (!targetNodeDigits) {
+        setTuneError('Enter a numeric AllStarLink node number to link.');
+        return;
+      }
+      setTuneError(null);
+      setTuningTarget(targetNodeDigits);
+      try {
+        const res = await authFetch('/api/allstar/connections/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            siteId: 'local',
+            localNode: localAslNodeNumber,
+            targetNode: targetNodeDigits,
+            action: 'connect',
+          }),
+        });
+        const body = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          message?: string;
+          error?: string;
+        };
+        if (!res.ok || body.ok === false) {
+          setTuneError(body.error || `Unable to link Node ${targetNodeDigits} (HTTP ${res.status})`);
+          return;
+        }
+        setTgInput(targetNodeDigits);
+        onNotice?.(
+          body.message || `Linked ASL Node ${localAslNodeNumber} → ${label || `Node ${targetNodeDigits}`}`
+        );
+        void fetchLocalAslPeers();
+      } catch (err) {
+        setTuneError((err as Error).message || 'Unable to execute ASL connect command.');
+      } finally {
+        setTuningTarget(null);
+      }
+      return;
+    }
+
+    if (!activeBridge) return;
     if (!clean) {
       setTuneError('Enter a talkgroup number or reflector target to tune.');
       return;
@@ -888,7 +1141,51 @@ export function UsrpClientView({
     }
   };
 
+  const handleDisconnectAslPeer = async (peerNode?: string) => {
+    if (!localAslNodeNumber) return;
+    const cleanPeer = (peerNode ?? '').replace(/\D/g, '');
+    setTuneError(null);
+    setTuningTarget(cleanPeer || 'all');
+    try {
+      const res = await authFetch('/api/allstar/connections/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          siteId: 'local',
+          localNode: localAslNodeNumber,
+          targetNode: cleanPeer || undefined,
+          action: cleanPeer ? 'disconnect' : 'disconnect-all',
+        }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok || body.ok === false) {
+        setTuneError(body.error || `Disconnect failed (HTTP ${res.status})`);
+        return;
+      }
+      onNotice?.(
+        body.message ||
+          (cleanPeer
+            ? `Disconnected Node ${cleanPeer} from ASL Node ${localAslNodeNumber}`
+            : `Disconnected all links on ASL Node ${localAslNodeNumber}`)
+      );
+      void fetchLocalAslPeers();
+    } catch (err) {
+      setTuneError((err as Error).message || 'Unable to disconnect ASL node.');
+    } finally {
+      setTuningTarget(null);
+    }
+  };
+
   const handleUnlink = () => {
+    if (isLocalAslSelection && localAslNodeNumber) {
+      const typedTarget = tgInput.trim().replace(/\D/g, '');
+      void handleDisconnectAslPeer(typedTarget || undefined);
+      return;
+    }
     const modePresets = presetBank[activeMode] ?? [];
     const unlinkPreset = modePresets.find((p) => p.isUnlink);
     const unlinkCode =
@@ -912,9 +1209,13 @@ export function UsrpClientView({
     const label = shortName
       ? activeMode === 'DMR' || activeMode === 'P25' || activeMode === 'NXDN'
         ? `TG ${target} - ${shortName}`
+        : activeMode === 'ASL'
+        ? `Node ${target} - ${shortName}`
         : `${shortName} (${target})`
       : activeMode === 'DMR'
       ? `TG ${target}`
+      : activeMode === 'ASL'
+      ? `Node ${target}`
       : target;
     const nextItem: PresetTarget = {
       id: `${activeMode.toLowerCase()}-${Date.now()}`,
@@ -954,7 +1255,7 @@ export function UsrpClientView({
   const effectiveTelemetry = useMemo<AudioStreamTelemetry | undefined>(() => {
     if (!localScope) return bridgeTelemetry;
     const base: AudioStreamTelemetry = bridgeTelemetry ?? {
-      bridgeId: activeBridge?.id ?? '',
+      bridgeId: activeBridge?.id ?? `local-asl-${localAslNodeNumber}`,
       state: 'idle',
       rxLevelDb: -60,
       txLevelDb: -60,
@@ -970,7 +1271,9 @@ export function UsrpClientView({
       activeCallsign: null,
       activeDmrId: null,
       activeOperator: null,
-      activeTalkgroup: activeBridge?.talkgroupLabel ?? '',
+      activeTalkgroup: isLocalAslSelection
+        ? `ASL Node ${localAslNodeNumber}`
+        : activeBridge?.talkgroupLabel ?? '',
       activeSlot: activeBridge?.timeslot ?? 2,
       streamDurationSec: 0,
       codecPipeline: '8 kHz USRP PCM',
@@ -997,7 +1300,7 @@ export function UsrpClientView({
       waveform: localScope.waveform,
       updatedAt: localScope.updatedAt,
     };
-  }, [activeBridge, bridgeTelemetry, localScope]);
+  }, [activeBridge, bridgeTelemetry, isLocalAslSelection, localAslNodeNumber, localScope]);
 
   const currentPresets = presetBank[activeMode] ?? [];
 
@@ -1020,10 +1323,14 @@ export function UsrpClientView({
 
   const isReceiving =
     !pttActive &&
-    (effectiveTelemetry?.state === 'rx' || monitorStatus === 'receiving');
+    (effectiveTelemetry?.state === 'rx' || monitorStatus === 'receiving' || aslNodeKeyed);
   const isTransmitting = pttActive || effectiveTelemetry?.state === 'tx';
 
-  const heroCallsign = isTransmitting
+  const heroCallsign = isLocalAslSelection
+    ? isTransmitting
+      ? station.callsign || `NODE ${localAslNodeNumber}`
+      : `NODE ${localAslNodeNumber}`
+    : isTransmitting
     ? activeBridge?.callsignOverride || station.callsign || 'TX ACTIVE'
     : effectiveTelemetry?.activeCallsign ||
       (filteredHeard[0] && isReceiving ? filteredHeard[0].callsign : null) ||
@@ -1031,34 +1338,39 @@ export function UsrpClientView({
       station.callsign ||
       'STANDBY';
 
-  const heroDmrId = isTransmitting
+  const heroDmrId = isLocalAslSelection
+    ? station.callsign || null
+    : isTransmitting
     ? activeBridge?.dmrIdOverride || station.dmrId
     : effectiveTelemetry?.activeDmrId || activeBridge?.dmrIdOverride || station.dmrId;
 
-  const heroTalkgroup =
-    effectiveTelemetry?.activeTalkgroup ||
-    activeBridge?.talkgroupLabel ||
-    (activeBridge?.talkgroup ? `TG ${activeBridge.talkgroup}` : 'Not Tuned');
+  const heroTalkgroup = isLocalAslSelection
+    ? aslConnectedPeers.length > 0
+      ? `Linked: ${aslConnectedPeers.map((p) => p.nodeNumber).join(', ')}`
+      : activeLocalAslNode?.label?.trim() || 'Local ASL Standby (No Active Links)'
+    : effectiveTelemetry?.activeTalkgroup ||
+      activeBridge?.talkgroupLabel ||
+      (activeBridge?.talkgroup ? `TG ${activeBridge.talkgroup}` : 'Not Tuned');
 
   const heroTimer = isTransmitting
     ? formatDurationMmSs(pttElapsedSec || effectiveTelemetry?.streamDurationSec || 0)
     : formatDurationMmSs(effectiveTelemetry?.streamDurationSec || 0);
 
-  // Empty state when no Analog_Bridge instances exist
-  if (!activeBridge) {
+  // Empty state only when BOTH configured bridges AND unused local ASL nodes are empty
+  if (!activeBridge && !activeLocalAslNode) {
     return (
       <div className="rounded-md border border-[#222B38] bg-[#11161D] p-10 text-center space-y-3">
         <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-md border border-[#222B38] bg-[#0B0F14] text-[#38BDF8]">
           <Radio className="h-5 w-5" />
         </div>
         <div className="text-sm font-semibold text-[#EEF2F6]">
-          No Analog_Bridge USRP Instances Configured
+          No Bridge Instances or Local AllStarLink Nodes Configured
         </div>
         <p className="mx-auto max-w-md text-xs text-[#94A3B8]">
-          Create at least one Analog_Bridge instance to connect the Web pyUC USRP Client for live RX audio, Spacebar PTT transmit, and talkgroup tuning.
+          Create an Analog_Bridge instance or configure a local AllStarLink / USRP node to connect the Web pyUC USRP Client for live RX audio, Spacebar PTT transmit, and talkgroup/node control.
         </p>
-        {onOpenBridgeConfig && (
-          <div className="pt-1">
+        <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+          {onOpenBridgeConfig && (
             <button
               type="button"
               onClick={onOpenBridgeConfig}
@@ -1066,19 +1378,40 @@ export function UsrpClientView({
             >
               <span>Configure Analog_Bridge</span>
             </button>
-          </div>
-        )}
+          )}
+          {onOpenAslConfig && (
+            <button
+              type="button"
+              onClick={onOpenAslConfig}
+              className="inline-flex items-center gap-2 rounded-md border border-[#222B38] bg-[#0B0F14] px-4 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+            >
+              <span>Configure ASL3 Node</span>
+            </button>
+          )}
+        </div>
       </div>
     );
   }
 
-  const slug = getBridgeInstanceSlug(activeBridge);
-  const displayName = getBridgeDisplayName(activeBridge);
+  const dropdownValue = isLocalAslSelection
+    ? `asl:${localAslNodeNumber}`
+    : `bridge:${activeBridge?.id ?? ''}`;
+
+  const slug = activeBridge ? getBridgeInstanceSlug(activeBridge) : `asl_${localAslNodeNumber}`;
+  const displayName = isLocalAslSelection
+    ? activeLocalAslNode?.label?.trim()
+      ? `ASL Node ${localAslNodeNumber} — ${activeLocalAslNode.label.trim()}`
+      : `ASL Node ${localAslNodeNumber}`
+    : activeBridge
+    ? getBridgeDisplayName(activeBridge)
+    : '';
+
+  const isTargetLinked = isLocalAslSelection ? true : Boolean(activeBridge?.enabled);
 
   return (
     <div className="space-y-5">
       {/* ===================================================================== */}
-      {/* TOP BAR: Title + Instance Selector + Speaker Toggle + USRP Link State */}
+      {/* TOP BAR: Title + Bridge/Local Node Selector + Speaker + Link Status   */}
       {/* ===================================================================== */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 rounded-md border border-[#222B38] bg-[#11161D] px-5 py-4">
         <div className="min-w-0 space-y-0.5">
@@ -1086,11 +1419,31 @@ export function UsrpClientView({
             DVSwitch USRP Client (Web pyUC)
           </h2>
           <div className="flex flex-wrap items-center gap-2 text-xs text-[#94A3B8] font-mono tabular-nums">
-            <span className="text-[#CBD5E1]">{activeBridge.callsignOverride || station.callsign}</span>
+            <span className="text-[#CBD5E1]">
+              {activeBridge?.callsignOverride || station.callsign}
+            </span>
             <span aria-hidden="true">·</span>
-            <span>USRP :{activeBridge.usrpRxPort}/{activeBridge.usrpTxPort}</span>
-            <span aria-hidden="true">·</span>
-            <span>{activeBridge.mode} · TS{activeBridge.timeslot}</span>
+            {isLocalAslSelection && activeLocalAslNode ? (
+              <>
+                <span>
+                  {localAslHasUsrp
+                    ? `Local USRP :${activeLocalAslNode.usrpRxPort}/${activeLocalAslNode.usrpTxPort || activeLocalAslNode.usrpRxPort}`
+                    : formatRxChannelLabel(activeLocalAslNode.rxChannel)}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>ASL3 Node {localAslNodeNumber}</span>
+              </>
+            ) : activeBridge ? (
+              <>
+                <span>
+                  USRP :{activeBridge.usrpRxPort}/{activeBridge.usrpTxPort}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {activeBridge.mode} · TS{activeBridge.timeslot}
+                </span>
+              </>
+            ) : null}
             <span aria-hidden="true">·</span>
             <span className="inline-flex items-center gap-1.5">
               <span
@@ -1099,17 +1452,21 @@ export function UsrpClientView({
                     ? 'bg-[#EF4444]'
                     : isReceiving
                     ? 'bg-[#22C55E]'
-                    : activeBridge.enabled
+                    : isTargetLinked
                     ? 'bg-[#22C55E]'
                     : 'bg-[#64748B]'
                 }`}
               />
-              <span className={activeBridge.enabled ? 'text-[#22C55E]' : 'text-[#94A3B8]'}>
+              <span className={isTargetLinked ? 'text-[#22C55E]' : 'text-[#94A3B8]'}>
                 {isTransmitting
                   ? 'TX Keyed'
                   : isReceiving
                   ? 'RX Active'
-                  : activeBridge.enabled
+                  : isLocalAslSelection
+                  ? localAslHasUsrp
+                    ? 'Local USRP Ready'
+                    : 'ASL Control Ready'
+                  : isTargetLinked
                   ? 'USRP Linked'
                   : 'Bridge Disabled'}
               </span>
@@ -1119,25 +1476,57 @@ export function UsrpClientView({
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <select
-            aria-label="Select Analog_Bridge USRP Instance"
-            value={activeBridge.id}
+            aria-label="Select Bridge Instance or Unused Local AllStarLink/USRP Node"
+            value={dropdownValue}
             onChange={(e) => {
+              const val = e.target.value;
               if (pttActiveRef.current) void stopPtt();
               setMonitorAudioOn(false);
-              onSelectBridge(e.target.value);
+              if (val.startsWith('asl:')) {
+                setSelectedLocalAslNodeNum(val.slice(4));
+              } else if (val.startsWith('bridge:')) {
+                setSelectedLocalAslNodeNum(null);
+                onSelectBridge(val.slice(7));
+              }
             }}
-            className="h-9 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 text-xs font-mono text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none cursor-pointer"
+            className="h-9 max-w-[320px] rounded-md border border-[#222B38] bg-[#0B0F14] px-3 text-xs font-mono text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none cursor-pointer"
           >
-            {bridges.map((b) => (
-              <option key={b.id} value={b.id}>
-                {getBridgeDisplayName(b)} ({b.mode} · USRP :{b.usrpRxPort})
-              </option>
-            ))}
+            {bridges.length > 0 && (
+              <optgroup label="Configured Bridge Instances">
+                {bridges.map((b) => (
+                  <option key={`bridge-${b.id}`} value={`bridge:${b.id}`}>
+                    {getBridgeDisplayName(b)} ({b.mode} · USRP :{b.usrpRxPort})
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {unusedLocalAslNodes.length > 0 && (
+              <optgroup label="Unused Local AllStarLink / USRP Nodes">
+                {unusedLocalAslNodes.map((n) => {
+                  const cleanNum = n.nodeNumber.replace(/\D/g, '');
+                  const title = n.label?.trim() ? `Node ${cleanNum} — ${n.label.trim()}` : `Node ${cleanNum}`;
+                  const detail =
+                    n.rxChannel === 'usrp'
+                      ? `USRP :${n.usrpRxPort || 32001}/${n.usrpTxPort || 34001}`
+                      : formatRxChannelLabel(n.rxChannel);
+                  return (
+                    <option key={`asl-${cleanNum}`} value={`asl:${cleanNum}`}>
+                      {title} ({detail})
+                    </option>
+                  );
+                })}
+              </optgroup>
+            )}
           </select>
 
           <button
             type="button"
             onClick={handleToggleMonitorAudio}
+            title={
+              isLocalAslSelection && !localAslHasUsrp
+                ? 'Live browser RX audio requires rxchannel = USRP on this local node'
+                : undefined
+            }
             className={`inline-flex h-9 items-center gap-2 rounded-md border px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               monitorAudioOn
                 ? 'border-[#22C55E]/60 bg-[#0D2118] text-[#86EFAC] hover:bg-[#122D21]'
@@ -1161,7 +1550,7 @@ export function UsrpClientView({
       </div>
 
       {/* ===================================================================== */}
-      {/* MODE SELECTOR & TALKGROUP TUNE BAR                                    */}
+      {/* MODE SELECTOR & TALKGROUP / ASL NODE TUNE BAR                         */}
       {/* ===================================================================== */}
       <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 rounded-md border border-[#222B38] bg-[#11161D] px-4 py-3">
         {/* Digital Mode Selector Buttons */}
@@ -1172,9 +1561,9 @@ export function UsrpClientView({
         >
           {MODE_TABS.map((m) => {
             const isSelected = activeMode === m.id;
-            const hasDedicatedBridge =
+            const hasAvailableTarget =
               m.id === 'ASL'
-                ? bridges.some((b) => isLocalAslBridge(b))
+                ? unusedLocalAslNodes.length > 0 || bridges.some((b) => isLocalAslBridge(b))
                 : bridges.some((b) =>
                     m.id === 'DMR' ? b.mode === 'DMR' || b.mode === 'STFU' : b.mode === m.id
                   );
@@ -1188,7 +1577,7 @@ export function UsrpClientView({
                 className={`h-9 rounded-md border px-3.5 text-xs font-mono font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   isSelected
                     ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
-                    : hasDedicatedBridge
+                    : hasAvailableTarget
                     ? 'border-[#222B38] bg-[#0B0F14] text-[#CBD5E1] hover:border-[#38BDF8]/60 hover:text-[#EEF2F6]'
                     : 'border-[#1E2734] bg-[#0B0F14]/60 text-[#64748B] hover:border-[#334155] hover:text-[#CBD5E1]'
                 }`}
@@ -1199,17 +1588,17 @@ export function UsrpClientView({
           })}
         </div>
 
-        {/* Talkgroup Favorite Dropdown + Direct Dial + Tune / Unlink */}
+        {/* Talkgroup / Node Favorite Dropdown + Direct Dial + Tune/Link / Unlink */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
             const matched = currentPresets.find((p) => p.target === tgInput.trim());
-            void handleTuneTarget(tgInput, matched?.label);
+            void handleTuneTarget(tgInput, matched?.label, matched?.isUnlink);
           }}
           className="flex flex-wrap items-center gap-2 flex-1 xl:justify-end"
         >
           <select
-            aria-label="Favorite Talkgroups"
+            aria-label={isLocalAslSelection ? 'Favorite ASL Nodes' : 'Favorite Talkgroups'}
             value={
               currentPresets.some((p) => p.target === tgInput.trim()) ? tgInput.trim() : ''
             }
@@ -1218,11 +1607,15 @@ export function UsrpClientView({
               if (!val) return;
               const matched = currentPresets.find((p) => p.target === val);
               setTgInput(val);
-              void handleTuneTarget(val, matched?.label);
+              void handleTuneTarget(val, matched?.label, matched?.isUnlink);
             }}
             className="h-9 min-w-[190px] flex-1 sm:flex-none rounded-md border border-[#222B38] bg-[#0B0F14] px-3 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none cursor-pointer"
           >
-            <option value="">Select {activeMode} Talkgroup...</option>
+            <option value="">
+              {isLocalAslSelection
+                ? 'Select Favorite ASL Node...'
+                : `Select ${activeMode} Talkgroup...`}
+            </option>
             {currentPresets.map((p) => (
               <option key={p.id} value={p.target}>
                 {p.label}
@@ -1232,10 +1625,20 @@ export function UsrpClientView({
 
           <input
             type="text"
-            aria-label="Direct Talkgroup or Reflector"
+            aria-label={
+              isLocalAslSelection
+                ? 'Target AllStarLink Node Number'
+                : 'Direct Talkgroup or Reflector'
+            }
             value={tgInput}
             onChange={(e) => setTgInput(e.target.value)}
-            placeholder={activeMode === 'DSTAR' ? 'REF030C' : 'TG / Node'}
+            placeholder={
+              isLocalAslSelection
+                ? 'ASL Node #'
+                : activeMode === 'DSTAR'
+                ? 'REF030C'
+                : 'TG / Node'
+            }
             className="h-9 w-28 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 font-mono text-xs text-[#EEF2F6] placeholder:text-[#64748B] focus:border-[#38BDF8] focus:outline-none tabular-nums"
           />
 
@@ -1244,14 +1647,24 @@ export function UsrpClientView({
             disabled={tuningTarget !== null}
             className="inline-flex h-9 items-center justify-center rounded-md bg-[#0284C7] px-4 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            {tuningTarget !== null ? 'Tuning...' : 'Tune'}
+            {tuningTarget !== null
+              ? isLocalAslSelection
+                ? 'Linking...'
+                : 'Tuning...'
+              : isLocalAslSelection
+              ? 'Link Node'
+              : 'Tune'}
           </button>
 
           <button
             type="button"
             onClick={handleUnlink}
             disabled={tuningTarget !== null}
-            title="Disconnect / Unlink current talkgroup or reflector"
+            title={
+              isLocalAslSelection
+                ? 'Disconnect typed node (or all links if blank)'
+                : 'Disconnect / Unlink current talkgroup or reflector'
+            }
             className="inline-flex h-9 items-center gap-1.5 rounded-md border border-[#DC2626]/60 bg-[#261114]/70 px-3.5 text-xs font-medium text-[#FCA5A5] hover:bg-[#261114] hover:border-[#EF4444] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Unlink className="h-3.5 w-3.5" />
@@ -1291,18 +1704,20 @@ export function UsrpClientView({
         <div className="lg:col-span-7 flex flex-col gap-5">
           {/* Live QSO Transceiver Card */}
           <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
-            {/* Transceiver Header + Hero Callsign */}
+            {/* Transceiver Header + Instance Identifier */}
             <div className="flex items-center justify-between gap-3 border-b border-[#1E2734] pb-3">
               <span className="text-xs font-semibold text-[#94A3B8]">
                 Live QSO Transceiver · {displayName}
               </span>
               <span className="font-mono text-xs text-[#64748B] tabular-nums">
-                {isLiveHost ? 'Live Debian USRP' : 'Workbench Telemetry'} · Analog_Bridge-{slug}
+                {isLocalAslSelection
+                  ? `Local ASL3 · ${formatRxChannelLabel(activeLocalAslNode!.rxChannel)}`
+                  : `${isLiveHost ? 'Live Debian USRP' : 'Workbench Telemetry'} · Analog_Bridge-${slug}`}
               </span>
             </div>
 
-            {/* Active Callsign Display Well */}
-            <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] px-5 py-4 space-y-2">
+            {/* Active Callsign / Local ASL Node Display Well */}
+            <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] px-5 py-4 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-3 min-w-0">
                   <span
@@ -1344,16 +1759,29 @@ export function UsrpClientView({
               <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-[#94A3B8] tabular-nums pt-0.5">
                 {heroDmrId && (
                   <>
-                    <span>ID {heroDmrId}</span>
+                    <span>{isLocalAslSelection ? heroDmrId : `ID ${heroDmrId}`}</span>
                     <span aria-hidden="true">·</span>
                   </>
                 )}
                 <span className="text-[#38BDF8] font-medium">{heroTalkgroup}</span>
-                <span aria-hidden="true">·</span>
-                <span>{activeBridge.mode}</span>
-                <span aria-hidden="true">·</span>
-                <span>TS{effectiveTelemetry?.activeSlot ?? activeBridge.timeslot}</span>
-                {effectiveTelemetry?.activeOperator && !isTransmitting && (
+                {isLocalAslSelection && activeLocalAslNode ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {localAslHasUsrp
+                        ? `USRP :${activeLocalAslNode.usrpRxPort}/${activeLocalAslNode.usrpTxPort || activeLocalAslNode.usrpRxPort}`
+                        : formatRxChannelLabel(activeLocalAslNode.rxChannel)}
+                    </span>
+                  </>
+                ) : activeBridge ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>{activeBridge.mode}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>TS{effectiveTelemetry?.activeSlot ?? activeBridge.timeslot}</span>
+                  </>
+                ) : null}
+                {effectiveTelemetry?.activeOperator && !isTransmitting && !isLocalAslSelection && (
                   <>
                     <span aria-hidden="true">·</span>
                     <span className="text-[#CBD5E1]">{effectiveTelemetry.activeOperator}</span>
@@ -1366,6 +1794,44 @@ export function UsrpClientView({
                   </>
                 )}
               </div>
+
+              {/* Active Connected ASL Peers strip when connected to an unused local ASL node */}
+              {isLocalAslSelection && (
+                <div className="border-t border-[#1A222E] pt-2.5 flex flex-wrap items-center gap-2 text-xs">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#94A3B8]">
+                    <Link2 className="h-3.5 w-3.5 text-[#38BDF8]" />
+                    <span>Connected Peers ({aslConnectedPeers.length}):</span>
+                  </span>
+                  {aslConnectedPeers.length === 0 ? (
+                    <span className="text-[11px] font-mono text-[#64748B]">
+                      None — dial a node above or pick a preset below
+                    </span>
+                  ) : (
+                    aslConnectedPeers.map((peer) => (
+                      <span
+                        key={peer.nodeNumber}
+                        className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#11161D] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1]"
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            peer.isKeyed ? 'bg-[#22C55E]' : 'bg-[#38BDF8]'
+                          }`}
+                        />
+                        <span>{peer.nodeNumber}</span>
+                        <span className="text-[10px] text-[#64748B]">{peer.mode}</span>
+                        <button
+                          type="button"
+                          title={`Disconnect Node ${peer.nodeNumber}`}
+                          onClick={() => void handleDisconnectAslPeer(peer.nodeNumber)}
+                          className="ml-0.5 text-[#94A3B8] hover:text-[#FCA5A5] cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Real-Time Dual RX/TX VU Meter & Oscilloscope */}
@@ -1552,17 +2018,18 @@ export function UsrpClientView({
 
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2.5">
               {currentPresets.map((preset) => {
-                const isTuned =
-                  activeBridge.talkgroup.trim().toLowerCase() ===
-                  preset.target.trim().toLowerCase();
+                const isTuned = isLocalAslSelection
+                  ? aslConnectedPeers.some((p) => p.nodeNumber === preset.target)
+                  : (activeBridge?.talkgroup ?? '').trim().toLowerCase() ===
+                    preset.target.trim().toLowerCase();
                 return (
                   <div key={preset.id} className="relative group">
                     <button
                       type="button"
                       disabled={tuningTarget !== null}
                       onClick={() => {
-                        setTgInput(preset.target);
-                        void handleTuneTarget(preset.target, preset.label);
+                        setTgInput(preset.isUnlink ? '' : preset.target);
+                        void handleTuneTarget(preset.target, preset.label, preset.isUnlink);
                       }}
                       className={`w-full rounded-md border px-2.5 py-2.5 text-center transition-colors cursor-pointer disabled:opacity-50 ${
                         preset.isUnlink
@@ -1575,6 +2042,10 @@ export function UsrpClientView({
                       <div className="font-mono text-xs font-semibold tabular-nums truncate">
                         {activeMode === 'DMR' || activeMode === 'P25' || activeMode === 'NXDN'
                           ? `TG ${preset.target}`
+                          : activeMode === 'ASL' && !preset.isUnlink
+                          ? `Node ${preset.target}`
+                          : preset.isUnlink && activeMode === 'ASL'
+                          ? 'Disconnect'
                           : preset.target}
                       </div>
                       <div
@@ -1611,13 +2082,21 @@ export function UsrpClientView({
                 className="flex flex-wrap items-end gap-2 border-t border-[#1E2734] pt-3"
               >
                 <div className="w-28">
-                  <label className="block text-[11px] text-[#94A3B8]">TG / Target</label>
+                  <label className="block text-[11px] text-[#94A3B8]">
+                    {activeMode === 'ASL' ? 'Node #' : 'TG / Target'}
+                  </label>
                   <input
                     type="text"
                     required
                     value={newPresetTarget}
                     onChange={(e) => setNewPresetTarget(e.target.value)}
-                    placeholder={activeMode === 'DSTAR' ? 'REF030C' : '3106'}
+                    placeholder={
+                      activeMode === 'ASL'
+                        ? '55553'
+                        : activeMode === 'DSTAR'
+                        ? 'REF030C'
+                        : '3106'
+                    }
                     className="mt-1 h-8 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 font-mono text-xs text-[#EEF2F6]"
                   />
                 </div>
@@ -1654,30 +2133,32 @@ export function UsrpClientView({
               </div>
             </div>
 
-            <div className="flex items-center gap-1 rounded-md border border-[#222B38] bg-[#0B0F14] p-0.5">
-              <button
-                type="button"
-                onClick={() => setHeardScope('all')}
-                className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
-                  heardScope === 'all'
-                    ? 'bg-[#17202D] text-[#EEF2F6]'
-                    : 'text-[#94A3B8] hover:text-[#CBD5E1]'
-                }`}
-              >
-                All
-              </button>
-              <button
-                type="button"
-                onClick={() => setHeardScope('bridge')}
-                className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
-                  heardScope === 'bridge'
-                    ? 'bg-[#17202D] text-[#EEF2F6]'
-                    : 'text-[#94A3B8] hover:text-[#CBD5E1]'
-                }`}
-              >
-                This Bridge
-              </button>
-            </div>
+            {activeBridge && (
+              <div className="flex items-center gap-1 rounded-md border border-[#222B38] bg-[#0B0F14] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setHeardScope('all')}
+                  className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                    heardScope === 'all'
+                      ? 'bg-[#17202D] text-[#EEF2F6]'
+                      : 'text-[#94A3B8] hover:text-[#CBD5E1]'
+                  }`}
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHeardScope('bridge')}
+                  className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                    heardScope === 'bridge'
+                      ? 'bg-[#17202D] text-[#EEF2F6]'
+                      : 'text-[#94A3B8] hover:text-[#CBD5E1]'
+                  }`}
+                >
+                  This Bridge
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="border-b border-[#1E2734] px-4 py-2.5 bg-[#0E131A]">

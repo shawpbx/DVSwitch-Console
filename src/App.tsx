@@ -1445,8 +1445,10 @@ export default function App() {
   );
 
   const isPrimaryTabVisibleByModule = (tabId: PrimaryTab): boolean => {
+    if (tabId === 'usrp-client') {
+      return activeModules.dvswitchAnalogBridges || activeModules.asl3;
+    }
     if (
-      tabId === 'usrp-client' ||
       tabId === 'monitor' ||
       tabId === 'analog-reflector' ||
       tabId === 'analog-bridge'
@@ -2982,6 +2984,7 @@ export default function App() {
                 {activeTab === 'usrp-client' && (
                   <UsrpClientView
                     station={snapshot.station}
+                    allstar={snapshot.allstar}
                     bridges={snapshot.bridges}
                     streams={streams}
                     heard={snapshot.heard}
@@ -3009,6 +3012,9 @@ export default function App() {
                     }}
                     onOpenBridgeConfig={() => {
                       setActiveTab('analog-bridge');
+                    }}
+                    onOpenAslConfig={() => {
+                      setActiveTab('asl-config');
                     }}
                   />
                 )}
