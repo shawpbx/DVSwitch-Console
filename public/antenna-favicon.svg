@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect width="64" height="64" rx="14" fill="#0B0F14"/>
+  <rect x="2" y="2" width="60" height="60" rx="12" fill="none" stroke="#1E293B" stroke-width="2"/>
+  <!-- Outer RF waves -->
+  <path d="M16 34 C11 27, 11 19, 16 12" fill="none" stroke="#38BDF8" stroke-width="3.2" stroke-linecap="round" opacity="0.55"/>
+  <path d="M48 34 C53 27, 53 19, 48 12" fill="none" stroke="#38BDF8" stroke-width="3.2" stroke-linecap="round" opacity="0.55"/>
+  <!-- Inner RF waves -->
+  <path d="M22 30 C19 26, 19 20, 22 16" fill="none" stroke="#38BDF8" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M42 30 C45 26, 45 20, 42 16" fill="none" stroke="#38BDF8" stroke-width="3.4" stroke-linecap="round"/>
+  <!-- Antenna tower / mast -->
+  <path d="M32 25 L32 52" stroke="#EEF2F6" stroke-width="3.5" stroke-linecap="round"/>
+  <path d="M22 52 L32 32 L42 52" fill="none" stroke="#EEF2F6" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M25.5 45 L38.5 45" stroke="#94A3B8" stroke-width="2.6" stroke-linecap="round"/>
+  <!-- Active feedpoint tip -->
+  <circle cx="32" cy="23" r="4.5" fill="#22C55E"/>
+  <circle cx="32" cy="23" r="2" fill="#DCFCE7"/>
+</svg>

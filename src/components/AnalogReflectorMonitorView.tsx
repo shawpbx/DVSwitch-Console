@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  Clock,
   ExternalLink,
   Headphones,
   Keyboard,
@@ -9,6 +10,7 @@ import {
   Mic,
   MicOff,
   PhoneOff,
+  Power,
   Radio,
   RefreshCw,
   Search,
@@ -66,6 +68,12 @@ interface AnalogReflectorMonitorViewProps {
   qx18b?: Qx18bConfig;
   isLiveHost?: boolean;
   tls?: TlsStatusInfo;
+  enabled: boolean;
+  togglingEnabled?: boolean;
+  isTabVisible?: boolean;
+  inactivityRemainingSec?: number | null;
+  onToggleEnabled: (nextEnabled: boolean) => Promise<void> | void;
+  onUserActivity?: () => void;
   onUpdateBridge: (id: string, patch: Partial<BridgeConfig>) => Promise<void>;
   onTuned: (updated: AnalogReflectorConfig, message: string) => void;
   onOpenAslConfig?: () => void;
@@ -173,6 +181,12 @@ export function AnalogReflectorMonitorView({
   qx18b,
   isLiveHost = false,
   tls,
+  enabled,
+  togglingEnabled = false,
+  isTabVisible = true,
+  inactivityRemainingSec = null,
+  onToggleEnabled,
+  onUserActivity,
   onUpdateBridge,
   onTuned,
   onOpenAslConfig,
@@ -513,13 +527,13 @@ export function AnalogReflectorMonitorView({
   }, []);
 
   useEffect(() => {
-    if (selectedMode !== 'ASL') return;
+    if (!enabled || selectedMode !== 'ASL') return;
     void fetchAslConnections();
     const timer = window.setInterval(() => {
       void fetchAslConnections();
     }, 8000);
     return () => window.clearInterval(timer);
-  }, [selectedMode, fetchAslConnections]);
+  }, [enabled, selectedMode, fetchAslConnections]);
 
   const runAslConnectionAction = useCallback(
     async (
@@ -799,6 +813,8 @@ export function AnalogReflectorMonitorView({
   };
 
   const handleToggleMonitorAudio = () => {
+    if (!enabled) return;
+    onUserActivity?.();
     if (monitorAudioOn) {
       setMonitorAudioOn(false);
       setMonitorStatus('off');
@@ -962,7 +978,8 @@ export function AnalogReflectorMonitorView({
 
   const startPtt = useCallback(
     async (source: 'mic' | 'qx18b') => {
-      if (pttActiveRef.current) return;
+      if (!enabled || pttActiveRef.current) return;
+      onUserActivity?.();
 
       setPttError(null);
       setTxSource(source);
@@ -1110,11 +1127,36 @@ export function AnalogReflectorMonitorView({
         void stopPtt();
       }
     },
-    [qx18bLocation, qx18bMicId, refreshBrowserMicrophones, stopPtt, tls?.httpsPort, workstationMicId]
+    [enabled, onUserActivity, qx18bLocation, qx18bMicId, refreshBrowserMicrophones, stopPtt, tls?.httpsPort, workstationMicId]
   );
 
-  // Keyboard PTT hotkeys (Spacebar -> Mic, F2 -> QX18B) + safety auto-unkey
+  // Immediately disconnect audio & PTT when Analog_Reflector is disabled
   useEffect(() => {
+    if (!enabled) {
+      setMonitorAudioOn(false);
+      setMonitorStatus('off');
+      setMonitorError(null);
+      setRxVoiceFrames(0);
+      if (pttActiveRef.current) {
+        void stopPtt();
+      }
+    }
+  }, [enabled, stopPtt]);
+
+  // Safety unkey if user navigates away from the Analog_Reflector tab while holding PTT
+  useEffect(() => {
+    if (!isTabVisible && pttActiveRef.current) {
+      void stopPtt();
+    }
+  }, [isTabVisible, stopPtt]);
+
+  // Keyboard PTT hotkeys (Spacebar -> Mic, F2 -> QX18B) + safety auto-unkey
+  // Only active while Analog_Reflector is enabled AND currently visible so background tabs never transmit on Space/F2
+  useEffect(() => {
+    if (!enabled || !isTabVisible) {
+      return;
+    }
+
     const isEditableTarget = (target: EventTarget | null): boolean => {
       if (!(target instanceof HTMLElement)) return false;
       const tag = target.tagName.toLowerCase();
@@ -1185,11 +1227,11 @@ export function AnalogReflectorMonitorView({
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       void stopPtt();
     };
-  }, [startPtt, stopPtt]);
+  }, [enabled, isTabVisible, startPtt, stopPtt]);
 
-  // Live RX PCM stream subscription
+  // Live RX PCM stream subscription (persists in background across WebGUI tabs while enabled)
   useEffect(() => {
-    if (!monitorAudioOn) {
+    if (!enabled || !monitorAudioOn) {
       if (receivingTimerRef.current !== null) {
         window.clearTimeout(receivingTimerRef.current);
         receivingTimerRef.current = null;
@@ -1391,7 +1433,7 @@ export function AnalogReflectorMonitorView({
         receivingTimerRef.current = null;
       }
     };
-  }, [monitorAudioOn, activeMode, activeAslNodeNum, pushLocalScope]);
+  }, [enabled, monitorAudioOn, activeMode, activeAslNodeNum, pushLocalScope]);
 
   // --------------------------------------------------------------------------
   // Last Heard Filter State
@@ -1475,7 +1517,11 @@ export function AnalogReflectorMonitorView({
   const activeModeBadge = isAslStandalone ? 'ASL Standalone' : activeMode;
 
   return (
-    <div className="space-y-6">
+    <div
+      className="space-y-6"
+      onPointerDown={() => onUserActivity?.()}
+      onKeyDown={() => onUserActivity?.()}
+    >
       {/* Monitor Audio Header Controls (Audio Monitor Template) */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222B38] pb-4">
         <div>
@@ -1483,6 +1529,20 @@ export function AnalogReflectorMonitorView({
             <h2 className="font-mono text-base font-semibold text-[#EEF2F6]">
               Analog_Reflector
             </h2>
+            <span
+              className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[11px] font-medium ${
+                enabled
+                  ? 'border-[#22C55E]/40 bg-[#0D2116] text-[#4ADE80]'
+                  : 'border-[#334155] bg-[#131922] text-[#94A3B8]'
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  enabled ? 'bg-[#22C55E]' : 'bg-[#64748B]'
+                }`}
+              />
+              {enabled ? 'Enabled' : 'Disabled'}
+            </span>
             <span className="font-mono text-xs text-[#38BDF8]">{activeModeBadge}</span>
             <span className="text-[#475569]">·</span>
             <span className="font-mono text-xs text-[#CBD5E1]">{activeTalkgroupLabel}</span>
@@ -1496,6 +1556,29 @@ export function AnalogReflectorMonitorView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            disabled={togglingEnabled}
+            onClick={() => void onToggleEnabled(!enabled)}
+            aria-pressed={enabled}
+            className={`inline-flex items-center gap-2 rounded-md border px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 disabled:cursor-wait ${
+              enabled
+                ? 'border-[#EF4444]/50 bg-[#261216] text-[#FCA5A5] hover:border-[#EF4444] hover:bg-[#33161C]'
+                : 'border-[#22C55E]/60 bg-[#0D2116] text-[#4ADE80] hover:border-[#22C55E] hover:bg-[#122D1E]'
+            }`}
+          >
+            <Power className="h-3.5 w-3.5" />
+            <span>
+              {togglingEnabled
+                ? enabled
+                  ? 'Disabling...'
+                  : 'Enabling...'
+                : enabled
+                ? 'Disable Analog_Reflector'
+                : 'Enable Analog_Reflector'}
+            </span>
+          </button>
+
           {onOpenReflectorConfig && (
             <button
               type="button"
@@ -1507,7 +1590,7 @@ export function AnalogReflectorMonitorView({
             </button>
           )}
 
-          {monitorAudioOn && (
+          {enabled && monitorAudioOn && (
             <div className="flex items-center gap-2 rounded-md border border-[#222B38] bg-[#11161D] px-2.5 py-1.5">
               <span className="font-mono text-[11px] text-[#94A3B8]">
                 {monitorStatus === 'receiving' ? (
@@ -1534,24 +1617,85 @@ export function AnalogReflectorMonitorView({
             </div>
           )}
 
-          <button
-            type="button"
-            onClick={handleToggleMonitorAudio}
-            className={`inline-flex items-center gap-2 rounded-md border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              monitorAudioOn
-                ? 'border-[#38BDF8] bg-[#0C2438] text-[#EEF2F6]'
-                : 'border-[#222B38] bg-[#11161D] text-[#CBD5E1] hover:border-[#334155]'
-            }`}
-          >
-            {monitorAudioOn ? (
-              <Volume2 className="h-3.5 w-3.5 text-[#38BDF8]" />
-            ) : (
-              <VolumeX className="h-3.5 w-3.5 text-[#94A3B8]" />
-            )}
-            <span>{monitorAudioOn ? 'Audio Monitor On' : 'Monitor Audio'}</span>
-          </button>
+          {enabled && (
+            <button
+              type="button"
+              onClick={handleToggleMonitorAudio}
+              className={`inline-flex items-center gap-2 rounded-md border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                monitorAudioOn
+                  ? 'border-[#38BDF8] bg-[#0C2438] text-[#EEF2F6]'
+                  : 'border-[#222B38] bg-[#11161D] text-[#CBD5E1] hover:border-[#334155]'
+              }`}
+            >
+              {monitorAudioOn ? (
+                <Volume2 className="h-3.5 w-3.5 text-[#38BDF8]" />
+              ) : (
+                <VolumeX className="h-3.5 w-3.5 text-[#94A3B8]" />
+              )}
+              <span>{monitorAudioOn ? 'Audio Monitor On' : 'Monitor Audio'}</span>
+            </button>
+          )}
         </div>
       </div>
+
+      {!enabled ? (
+        <section className="rounded-md border border-[#222B38] bg-[#11161D] p-8 text-center">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-[#222B38] bg-[#0B0F14]">
+            <Power className="h-5 w-5 text-[#64748B]" />
+          </div>
+          <h3 className="mt-4 font-mono text-sm font-semibold text-[#EEF2F6]">
+            Analog_Reflector is Disabled
+          </h3>
+          <p className="mx-auto mt-2 max-w-xl text-xs leading-relaxed text-[#94A3B8]">
+            Analog_Reflector stays stopped by default on startup to conserve system resources and prevent orphaned streams. Enable it below to start{' '}
+            <span className="font-mono text-[#CBD5E1]">analog_reflector.service</span> and open live USRP audio, PTT, and talkgroup tuning.
+          </p>
+          <div className="mx-auto mt-4 flex max-w-lg items-center justify-center gap-2 rounded-md border border-[#222B38] bg-[#0B0F14] px-3.5 py-2 text-[11px] text-[#94A3B8]">
+            <Clock className="h-3.5 w-3.5 shrink-0 text-[#38BDF8]" />
+            <span>
+              Stays active in the background when you switch tabs and automatically disconnects after 10 minutes away from this tab.
+            </span>
+          </div>
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              disabled={togglingEnabled}
+              onClick={() => void onToggleEnabled(true)}
+              className="inline-flex items-center gap-2 rounded-md border border-[#22C55E]/60 bg-[#0D2116] px-4 py-2 text-xs font-semibold text-[#4ADE80] hover:border-[#22C55E] hover:bg-[#122D1E] transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-wait"
+            >
+              <Power className="h-3.5 w-3.5" />
+              <span>{togglingEnabled ? 'Starting Analog_Reflector...' : 'Enable Analog_Reflector'}</span>
+            </button>
+            {onOpenReflectorConfig && (
+              <button
+                type="button"
+                onClick={onOpenReflectorConfig}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3.5 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+              >
+                <Settings className="h-3.5 w-3.5 text-[#94A3B8]" />
+                <span>Configure Analog_Reflector.json</span>
+              </button>
+            )}
+          </div>
+        </section>
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#222B38] bg-[#0D1219] px-3.5 py-2 text-[11px] text-[#94A3B8]">
+            <div className="flex items-center gap-2">
+              <Clock className="h-3.5 w-3.5 text-[#38BDF8] shrink-0" />
+              <span>
+                Background session active across WebGUI tabs · Auto-disconnects after 10 min outside this tab
+                {inactivityRemainingSec !== null
+                  ? ` (${Math.floor(inactivityRemainingSec / 60)}:${(inactivityRemainingSec % 60)
+                      .toString()
+                      .padStart(2, '0')} remaining)`
+                  : ' (timer reset)'}
+              </span>
+            </div>
+            <span className="font-mono text-[10px] text-[#4ADE80]">
+              analog_reflector.service active
+            </span>
+          </div>
 
       {monitorError && (
         <div
@@ -2862,6 +3006,8 @@ export function AnalogReflectorMonitorView({
           </div>
         </div>
       </section>
+        </>
+      )}
     </div>
   );
 }

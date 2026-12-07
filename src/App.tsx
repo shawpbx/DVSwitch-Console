@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Archive,
@@ -134,16 +134,16 @@ const PRIMARY_NAV_ITEMS: {
     icon: Activity,
   },
   {
-    id: 'analog-reflector',
-    label: 'Analog_Reflector',
-    breadcrumb: 'Analog_Reflector Audio Monitor & Tune',
-    icon: Radio,
-  },
-  {
     id: 'analog-bridge',
     label: 'Analog_Bridge',
     breadcrumb: 'Analog_Bridge & AllStarLink (Local / Remote)',
     icon: SlidersHorizontal,
+  },
+  {
+    id: 'analog-reflector',
+    label: 'Analog_Reflector',
+    breadcrumb: 'Analog_Reflector Audio Monitor & Tune',
+    icon: Radio,
   },
   {
     id: 'reflectors',
@@ -323,6 +323,24 @@ export default function App() {
   const [publicLanding, setPublicLanding] = useState<PublicLandingResponse | null>(null);
   const [showLoginView, setShowLoginView] = useState(false);
   const [previewPublicLanding, setPreviewPublicLanding] = useState(false);
+
+  // Analog_Reflector lifecycle: disabled by default, persists across tabs with 10-min inactivity auto-disconnect
+  const ANALOG_REFLECTOR_INACTIVITY_SEC = 10 * 60;
+  const [analogReflectorEnabled, setAnalogReflectorEnabled] = useState(false);
+  const [analogReflectorToggling, setAnalogReflectorToggling] = useState(false);
+  const [arInactivityRemainingSec, setArInactivityRemainingSec] = useState<number | null>(null);
+  const [browserTabHidden, setBrowserTabHidden] = useState<boolean>(() =>
+    typeof document !== 'undefined' ? document.hidden : false
+  );
+  const arInactivityDeadlineRef = useRef<number | null>(null);
+  const arStartupCheckedRef = useRef(false);
+
+  const formatCountdownMmSs = (totalSec: number): string => {
+    const clamped = Math.max(0, Math.floor(totalSec));
+    const mins = Math.floor(clamped / 60);
+    const secs = clamped % 60;
+    return `${mins}:${secs.toString().padStart(2, '0')}`;
+  };
 
   const fetchPublicLanding = useCallback(async () => {
     try {
@@ -590,11 +608,22 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    if (analogReflectorEnabled) {
+      setAnalogReflectorEnabled(false);
+      setArInactivityRemainingSec(null);
+      arInactivityDeadlineRef.current = null;
+      try {
+        await authFetch('/api/services/analog_reflector.service/stop', { method: 'POST' });
+      } catch {
+        // Ignore service stop errors during sign out
+      }
+    }
     try {
       await authFetch('/api/auth/logout', { method: 'POST' });
     } catch {
       // Ignore network errors on sign out
     }
+    arStartupCheckedRef.current = false;
     clearAuthToken();
     setSnapshot(null);
     setStreams([]);
@@ -1199,10 +1228,11 @@ export default function App() {
     return result;
   };
 
-  const handleServiceAction = async (
+  const runServiceAction = useCallback(async (
     unit: string,
-    action: 'start' | 'stop' | 'restart'
-  ) => {
+    action: 'start' | 'stop' | 'restart',
+    options?: { silent?: boolean }
+  ): Promise<boolean> => {
     const res = await authFetch(
       `/api/services/${encodeURIComponent(unit)}/${encodeURIComponent(action)}`,
       { method: 'POST' }
@@ -1215,9 +1245,11 @@ export default function App() {
       } catch {
         // Use fallback message
       }
-      showNotice(errMsg);
+      if (!options?.silent) {
+        showNotice(errMsg);
+      }
       await fetchSnapshot();
-      return;
+      return false;
     }
     const updated = (await res.json()) as ServiceUnit;
     setSnapshot((prev) =>
@@ -1228,8 +1260,128 @@ export default function App() {
           }
         : prev
     );
-    showNotice(`${updated.label}: ${action} complete`);
-  };
+    if (unit === 'analog_reflector.service' && action === 'stop') {
+      setAnalogReflectorEnabled(false);
+      setArInactivityRemainingSec(null);
+      arInactivityDeadlineRef.current = null;
+    }
+    if (!options?.silent) {
+      showNotice(`${updated.label}: ${action} complete`);
+    }
+    return true;
+  }, [fetchSnapshot, showNotice]);
+
+  const handleServiceAction = useCallback(async (
+    unit: string,
+    action: 'start' | 'stop' | 'restart'
+  ): Promise<void> => {
+    await runServiceAction(unit, action);
+  }, [runServiceAction]);
+
+  // Track browser tab visibility so hiding/unfocusing the browser tab also counts toward 10-min inactivity
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      setBrowserTabHidden(document.hidden);
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, []);
+
+  // Ensure Analog_Reflector starts disabled/stopped on initial load unless explicitly configured for boot
+  useEffect(() => {
+    if (!snapshot || arStartupCheckedRef.current) return;
+    arStartupCheckedRef.current = true;
+    const arService = snapshot.services.find((s) => s.unit === 'analog_reflector.service');
+    if (arService && arService.status === 'running' && !snapshot.analogReflector.enableAtBoot) {
+      void runServiceAction('analog_reflector.service', 'stop', { silent: true });
+    }
+  }, [snapshot, runServiceAction]);
+
+  const handleToggleAnalogReflector = useCallback(async (nextEnabled: boolean) => {
+    setAnalogReflectorToggling(true);
+    try {
+      if (nextEnabled) {
+        const ok = await runServiceAction('analog_reflector.service', 'start', { silent: true });
+        if (ok) {
+          arInactivityDeadlineRef.current = null;
+          setArInactivityRemainingSec(null);
+          setAnalogReflectorEnabled(true);
+          showNotice('Analog_Reflector enabled — stays active in background up to 10 min when switching tabs.');
+        } else {
+          showNotice('Failed to start analog_reflector.service');
+        }
+      } else {
+        setAnalogReflectorEnabled(false);
+        arInactivityDeadlineRef.current = null;
+        setArInactivityRemainingSec(null);
+        await runServiceAction('analog_reflector.service', 'stop', { silent: true });
+        showNotice('Analog_Reflector disabled and disconnected.');
+      }
+    } finally {
+      setAnalogReflectorToggling(false);
+    }
+  }, [runServiceAction, showNotice]);
+
+  const resetAnalogReflectorInactivityTimer = useCallback(() => {
+    if (!analogReflectorEnabled) return;
+    if (activeTab === 'analog-reflector' && !browserTabHidden) {
+      arInactivityDeadlineRef.current = null;
+      setArInactivityRemainingSec(null);
+    } else {
+      arInactivityDeadlineRef.current = Date.now() + ANALOG_REFLECTOR_INACTIVITY_SEC * 1000;
+      setArInactivityRemainingSec(ANALOG_REFLECTOR_INACTIVITY_SEC);
+    }
+  }, [ANALOG_REFLECTOR_INACTIVITY_SEC, activeTab, analogReflectorEnabled, browserTabHidden]);
+
+  // 10-minute inactivity countdown when Analog_Reflector is enabled and user is outside/unfocused from its tab
+  useEffect(() => {
+    if (!analogReflectorEnabled) {
+      arInactivityDeadlineRef.current = null;
+      setArInactivityRemainingSec(null);
+      return;
+    }
+
+    const isActivelyViewingAr = activeTab === 'analog-reflector' && !browserTabHidden;
+    if (isActivelyViewingAr) {
+      arInactivityDeadlineRef.current = null;
+      setArInactivityRemainingSec(null);
+      return;
+    }
+
+    if (arInactivityDeadlineRef.current === null) {
+      arInactivityDeadlineRef.current = Date.now() + ANALOG_REFLECTOR_INACTIVITY_SEC * 1000;
+    }
+
+    const tick = () => {
+      const deadline = arInactivityDeadlineRef.current;
+      if (deadline === null) return;
+      const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      if (remaining <= 0) {
+        arInactivityDeadlineRef.current = null;
+        setArInactivityRemainingSec(null);
+        setAnalogReflectorEnabled(false);
+        void runServiceAction('analog_reflector.service', 'stop', { silent: true });
+        showNotice('Analog_Reflector auto-disconnected after 10 minutes of inactivity.');
+      } else {
+        setArInactivityRemainingSec(remaining);
+      }
+    };
+
+    tick();
+    const intervalId = window.setInterval(tick, 1000);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [
+    ANALOG_REFLECTOR_INACTIVITY_SEC,
+    activeTab,
+    analogReflectorEnabled,
+    browserTabHidden,
+    runServiceAction,
+    showNotice,
+  ]);
 
   const handleDeployConfigs = async (): Promise<DeployConfigResult | null> => {
     setDeployingConfigs(true);
@@ -1637,11 +1789,29 @@ export default function App() {
                       />
                       <span className="truncate">{item.label}</span>
                     </span>
-                    {disabled && (
+                    {disabled ? (
                       <span className="font-mono text-[10px] text-[#64748B] shrink-0">
                         Not installed
                       </span>
-                    )}
+                    ) : item.id === 'analog-reflector' && analogReflectorEnabled ? (
+                      arInactivityRemainingSec !== null ? (
+                        <span
+                          title={`Active in background · Auto-disconnects in ${formatCountdownMmSs(arInactivityRemainingSec)}`}
+                          className="inline-flex items-center gap-1 rounded border border-[#F59E0B]/40 bg-[#1F170A] px-1.5 py-0.5 font-mono text-[10px] text-[#FCD34D] tabular-nums shrink-0"
+                        >
+                          <span className="h-1.5 w-1.5 rounded-full bg-[#F59E0B] animate-pulse" />
+                          {formatCountdownMmSs(arInactivityRemainingSec)}
+                        </span>
+                      ) : (
+                        <span
+                          title="Analog_Reflector Enabled"
+                          className="inline-flex items-center gap-1 rounded border border-[#22C55E]/40 bg-[#0D2116] px-1.5 py-0.5 font-mono text-[10px] text-[#4ADE80] shrink-0"
+                        >
+                          <span className="h-1.5 w-1.5 rounded-full bg-[#22C55E]" />
+                          ON
+                        </span>
+                      )
+                    ) : null}
                   </button>
                   {hasChildren && (
                     <button
@@ -2165,11 +2335,29 @@ export default function App() {
                           />
                           <span className="truncate">{item.label}</span>
                         </span>
-                        {disabled && (
+                        {disabled ? (
                           <span className="font-mono text-[10px] text-[#64748B] shrink-0">
                             Not installed
                           </span>
-                        )}
+                        ) : item.id === 'analog-reflector' && analogReflectorEnabled ? (
+                          arInactivityRemainingSec !== null ? (
+                            <span
+                              title={`Active in background · Auto-disconnects in ${formatCountdownMmSs(arInactivityRemainingSec)}`}
+                              className="inline-flex items-center gap-1 rounded border border-[#F59E0B]/40 bg-[#1F170A] px-1.5 py-0.5 font-mono text-[10px] text-[#FCD34D] tabular-nums shrink-0"
+                            >
+                              <span className="h-1.5 w-1.5 rounded-full bg-[#F59E0B] animate-pulse" />
+                              {formatCountdownMmSs(arInactivityRemainingSec)}
+                            </span>
+                          ) : (
+                            <span
+                              title="Analog_Reflector Enabled"
+                              className="inline-flex items-center gap-1 rounded border border-[#22C55E]/40 bg-[#0D2116] px-1.5 py-0.5 font-mono text-[10px] text-[#4ADE80] shrink-0"
+                            >
+                              <span className="h-1.5 w-1.5 rounded-full bg-[#22C55E]" />
+                              ON
+                            </span>
+                          )
+                        ) : null}
                       </button>
                       {hasChildren && (
                         <button
@@ -2732,37 +2920,45 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'analog-reflector' && (
-                  <AnalogReflectorMonitorView
-                    config={snapshot.analogReflector}
-                    station={snapshot.station}
-                    allstar={snapshot.allstar}
-                    bridges={snapshot.bridges}
-                    streams={streams}
-                    heard={snapshot.heard}
-                    qx18b={snapshot.qx18b ?? DEFAULT_QX18B_CONFIG}
-                    isLiveHost={snapshot.host.mode === 'live-debian'}
-                    tls={snapshot.host.tls}
-                    onUpdateBridge={handleUpdateBridge}
-                    onTuned={(updated, message) => {
-                      setSnapshot((prev) =>
-                        prev ? { ...prev, analogReflector: updated } : prev
-                      );
-                      showNotice(message);
-                      void fetchSnapshot();
-                    }}
-                    onOpenAslConfig={() => {
-                      setActiveTab('asl-config');
-                    }}
-                    onOpenHttpsSettings={() => {
-                      setActiveTab('advanced');
-                      setAdvancedSubTab('installer');
-                    }}
-                    onOpenReflectorConfig={() => {
-                      setActiveTab('advanced');
-                      setAdvancedSubTab('analog-reflector');
-                    }}
-                  />
+                {(activeTab === 'analog-reflector' || analogReflectorEnabled) && (
+                  <div className={activeTab === 'analog-reflector' ? 'block' : 'hidden'}>
+                    <AnalogReflectorMonitorView
+                      config={snapshot.analogReflector}
+                      station={snapshot.station}
+                      allstar={snapshot.allstar}
+                      bridges={snapshot.bridges}
+                      streams={streams}
+                      heard={snapshot.heard}
+                      qx18b={snapshot.qx18b ?? DEFAULT_QX18B_CONFIG}
+                      isLiveHost={snapshot.host.mode === 'live-debian'}
+                      tls={snapshot.host.tls}
+                      enabled={analogReflectorEnabled}
+                      togglingEnabled={analogReflectorToggling}
+                      isTabVisible={activeTab === 'analog-reflector'}
+                      inactivityRemainingSec={arInactivityRemainingSec}
+                      onToggleEnabled={handleToggleAnalogReflector}
+                      onUserActivity={resetAnalogReflectorInactivityTimer}
+                      onUpdateBridge={handleUpdateBridge}
+                      onTuned={(updated, message) => {
+                        setSnapshot((prev) =>
+                          prev ? { ...prev, analogReflector: updated } : prev
+                        );
+                        showNotice(message);
+                        void fetchSnapshot();
+                      }}
+                      onOpenAslConfig={() => {
+                        setActiveTab('asl-config');
+                      }}
+                      onOpenHttpsSettings={() => {
+                        setActiveTab('advanced');
+                        setAdvancedSubTab('installer');
+                      }}
+                      onOpenReflectorConfig={() => {
+                        setActiveTab('advanced');
+                        setAdvancedSubTab('analog-reflector');
+                      }}
+                    />
+                  </div>
                 )}
 
                 {activeTab === 'analog-bridge' && (
