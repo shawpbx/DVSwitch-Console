@@ -1202,8 +1202,8 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
               </p>
               <p className="text-xs text-[#8B98A5] mt-1">
                 {siteFilter === 'all'
-                  ? 'Add a public ASL3 node under ASL Configuration, create an Analog_Bridge instance, or pair a remote Satellite server under Announcements → Multi-Site Sync.'
-                  : 'Once the selected Satellite reports its local Asterisk nodes via heartbeat (or nodes are added manually under Announcements → Multi-Site Sync), they will appear here.'}
+                  ? 'Add a public ASL3 node under ASL Configuration, create an Analog_Bridge instance, or pair a remote Satellite server under Remote Control → Node Sync.'
+                  : 'Once the selected Satellite reports its local Asterisk nodes via heartbeat (or nodes are added manually under Remote Control → Node Sync), they will appear here.'}
               </p>
             </div>
           );
@@ -1282,7 +1282,7 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                     <div className="p-4 text-xs text-[#8B98A5]">
                       No ASL nodes have been reported by <strong className="text-[#E6EDF3]">{site.siteName}</strong> yet.
                       Nodes auto-populate on the Satellite&apos;s next heartbeat (or you can add Manual Nodes under{' '}
-                      <strong className="text-[#CBD5E1]">Announcements → Multi-Site Sync</strong>).
+                      <strong className="text-[#CBD5E1]">Remote Control → Node Sync</strong>).
                     </div>
                   </div>
                 ))}

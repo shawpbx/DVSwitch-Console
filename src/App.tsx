@@ -78,7 +78,7 @@ import { AnnouncementsView } from './components/AnnouncementsView';
 import { UsersRolesView } from './components/UsersRolesView';
 import { BackupRestoreView } from './components/BackupRestoreView';
 import { UfwFirewallView } from './components/UfwFirewallView';
-import { RemoteControlView } from './components/RemoteControlView';
+import { RemoteControlView, type RemoteControlSubTab } from './components/RemoteControlView';
 import { FileManagerView } from './components/FileManagerView';
 import { PrivateHostsView } from './components/PrivateHostsView';
 import { SystemHealthBar } from './components/SystemHealthBar';
@@ -174,7 +174,7 @@ const PRIMARY_NAV_ITEMS: {
   {
     id: 'remote-control',
     label: 'Remote Control',
-    breadcrumb: 'Remote Control (Reverse HTTPS & SSH)',
+    breadcrumb: 'Remote Control & Node Sync',
     icon: Terminal,
   },
   {
@@ -306,6 +306,7 @@ export default function App() {
   const [monitorViewMode, setMonitorViewMode] = useState<'all' | 'single'>('all');
   const [aslConfigSubTab, setAslConfigSubTab] = useState<AslConfigSubTab>('nodes');
   const [advancedSubTab, setAdvancedSubTab] = useState<AdvancedSubTab>('station-id');
+  const [remoteControlSubTab, setRemoteControlSubTab] = useState<RemoteControlSubTab>('remote');
   const [expandedNavSections, setExpandedNavSections] = useState<Partial<Record<PrimaryTab, boolean>>>({
     monitor: true,
   });
@@ -1446,10 +1447,10 @@ export default function App() {
       return activeModules.asl3;
     }
     if (tabId === 'announcements') {
-      return activeModules.ttsAnnouncements || activeModules.masterRemoteSync;
+      return activeModules.ttsAnnouncements;
     }
     if (tabId === 'remote-control') {
-      return activeModules.remoteControl !== false;
+      return activeModules.remoteControl !== false || activeModules.masterRemoteSync;
     }
     if (tabId === 'landing-page') {
       return activeModules.landingPage;
@@ -1476,13 +1477,13 @@ export default function App() {
       ? PRIMARY_NAV_ITEMS.filter((item) => item.id === 'announcements')
       : PRIMARY_NAV_ITEMS.filter((item) => isPrimaryTabVisibleByModule(item.id))
   ).map((item) =>
-    item.id === 'announcements' &&
-    !activeModules.ttsAnnouncements &&
+    item.id === 'remote-control' &&
+    activeModules.remoteControl === false &&
     activeModules.masterRemoteSync
       ? {
           ...item,
-          label: 'Master & Remote Sync',
-          breadcrumb: 'Master & Remote Multi-Site Sync',
+          label: 'Node Sync',
+          breadcrumb: 'Node Sync (Primary / Satellite)',
         }
       : item
   );
@@ -2935,6 +2936,14 @@ export default function App() {
                 role={userRole ?? 'announcement_manager'}
                 ttsEnabled={isAnnouncementManager ? true : activeModules.ttsAnnouncements}
                 syncEnabled={isAnnouncementManager ? true : activeModules.masterRemoteSync}
+                onOpenNodeSync={
+                  !isAnnouncementManager && activeModules.masterRemoteSync
+                    ? () => {
+                        setRemoteControlSubTab('sync');
+                        setActiveTab('remote-control');
+                      }
+                    : undefined
+                }
                 onNotice={showNotice}
               />
             ) : loading ? (
@@ -3184,7 +3193,10 @@ export default function App() {
 
                 {activeTab === 'remote-control' && (
                   <RemoteControlView
-                    onOpenSyncSetup={() => setActiveTab('announcements')}
+                    remoteControlEnabled={activeModules.remoteControl !== false}
+                    syncEnabled={activeModules.masterRemoteSync}
+                    initialSubTab={remoteControlSubTab}
+                    onSubTabChange={setRemoteControlSubTab}
                     onNotice={showNotice}
                   />
                 )}

@@ -29,9 +29,15 @@ import type {
   RemoteControlStatusResponse,
 } from '../types/dvswitch';
 import { authFetch } from '../lib/auth';
+import { NodeSyncPanel } from './NodeSyncPanel';
+
+export type RemoteControlSubTab = 'remote' | 'sync';
 
 interface RemoteControlViewProps {
-  onOpenSyncSetup?: () => void;
+  remoteControlEnabled?: boolean;
+  syncEnabled?: boolean;
+  initialSubTab?: RemoteControlSubTab;
+  onSubTabChange?: (tab: RemoteControlSubTab) => void;
   onNotice?: (message: string) => void;
 }
 
@@ -64,9 +70,22 @@ function formatRelativeTime(iso: string | null): string {
   return `${Math.floor(hr / 24)}d ago`;
 }
 
-export function RemoteControlView({ onOpenSyncSetup, onNotice }: RemoteControlViewProps) {
+export function RemoteControlView({
+  remoteControlEnabled = true,
+  syncEnabled = true,
+  initialSubTab = 'remote',
+  onSubTabChange,
+  onNotice,
+}: RemoteControlViewProps) {
+  const [activeSubTab, setActiveSubTab] = useState<RemoteControlSubTab>(
+    initialSubTab === 'sync' && syncEnabled
+      ? 'sync'
+      : remoteControlEnabled
+      ? 'remote'
+      : 'sync'
+  );
   const [status, setStatus] = useState<RemoteControlStatusResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(remoteControlEnabled);
   const [refreshing, setRefreshing] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -129,12 +148,39 @@ export function RemoteControlView({ onOpenSyncSetup, onNotice }: RemoteControlVi
   }, [satDraftDirty]);
 
   useEffect(() => {
+    if (initialSubTab === 'sync' && syncEnabled) {
+      setActiveSubTab('sync');
+    } else if (initialSubTab === 'remote' && remoteControlEnabled) {
+      setActiveSubTab('remote');
+    } else if (!remoteControlEnabled && syncEnabled) {
+      setActiveSubTab('sync');
+    } else if (remoteControlEnabled && !syncEnabled) {
+      setActiveSubTab('remote');
+    }
+  }, [initialSubTab, remoteControlEnabled, syncEnabled]);
+
+  useEffect(() => {
+    if (!remoteControlEnabled) {
+      setLoading(false);
+      return;
+    }
     void fetchStatus(false);
     const timer = window.setInterval(() => {
       void fetchStatus(false);
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [fetchStatus]);
+  }, [fetchStatus, remoteControlEnabled]);
+
+  const handleSelectSubTab = useCallback(
+    (tab: RemoteControlSubTab) => {
+      setActiveSubTab(tab);
+      onSubTabChange?.(tab);
+      if (tab === 'remote' && remoteControlEnabled) {
+        void fetchStatus(false);
+      }
+    },
+    [fetchStatus, onSubTabChange, remoteControlEnabled]
+  );
 
   const closeSshSocket = useCallback(() => {
     if (sshWsRef.current) {
@@ -498,19 +544,70 @@ export function RemoteControlView({ onOpenSyncSetup, onNotice }: RemoteControlVi
     [status?.sites]
   );
 
-  if (loading && !status) {
-    return (
-      <div className="space-y-4">
-        <div className="h-20 rounded-md border border-[#222B38] bg-[#11161D] animate-pulse" />
-        <div className="h-56 rounded-md border border-[#222B38] bg-[#11161D] animate-pulse" />
-      </div>
-    );
-  }
-
   const isSatelliteMode = status?.mode === 'satellite';
+  const showSubTabBar = remoteControlEnabled && syncEnabled;
 
   return (
     <div className="space-y-6">
+      {showSubTabBar && (
+        <div
+          role="tablist"
+          aria-label="Remote Control & Node Sync Sections"
+          className="flex flex-wrap items-center gap-1 border-b border-[#222B38]"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubTab === 'remote'}
+            onClick={() => handleSelectSubTab('remote')}
+            className={`relative -mb-px inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-medium transition-colors cursor-pointer ${
+              activeSubTab === 'remote'
+                ? 'border-[#38BDF8] text-[#EEF2F6]'
+                : 'border-transparent text-[#94A3B8] hover:text-[#CBD5E1]'
+            }`}
+          >
+            <TerminalIcon className="h-3.5 w-3.5" />
+            <span>Remote Access (HTTPS &amp; SSH)</span>
+            {!isSatelliteMode && (status?.sites.length ?? 0) > 0 && (
+              <span className="rounded bg-[#0F2436] px-1.5 py-0.5 font-mono text-[10px] text-[#38BDF8] tabular-nums">
+                {connectedCount}/{status?.sites.length ?? 0}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubTab === 'sync'}
+            onClick={() => handleSelectSubTab('sync')}
+            className={`relative -mb-px inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-medium transition-colors cursor-pointer ${
+              activeSubTab === 'sync'
+                ? 'border-[#38BDF8] text-[#EEF2F6]'
+                : 'border-transparent text-[#94A3B8] hover:text-[#CBD5E1]'
+            }`}
+          >
+            <Network className="h-3.5 w-3.5" />
+            <span>Node Sync (Primary / Satellite)</span>
+          </button>
+        </div>
+      )}
+
+      {activeSubTab === 'sync' && syncEnabled ? (
+        <NodeSyncPanel
+          onNotice={onNotice}
+          onSyncChanged={() => {
+            if (remoteControlEnabled) {
+              void fetchStatus(false);
+            }
+          }}
+        />
+      ) : loading && !status ? (
+        <div className="space-y-4">
+          <div className="h-20 rounded-md border border-[#222B38] bg-[#11161D] animate-pulse" />
+          <div className="h-56 rounded-md border border-[#222B38] bg-[#11161D] animate-pulse" />
+        </div>
+      ) : (
+        <div className="space-y-6">
       {/* Header Bar */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 rounded-md border border-[#222B38] bg-[#11161D] p-5">
         <div className="space-y-1">
@@ -567,14 +664,14 @@ export function RemoteControlView({ onOpenSyncSetup, onNotice }: RemoteControlVi
             </div>
           )}
 
-          {onOpenSyncSetup && (
+          {syncEnabled && (
             <button
               type="button"
-              onClick={onOpenSyncSetup}
+              onClick={() => handleSelectSubTab('sync')}
               className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] whitespace-nowrap cursor-pointer"
             >
               <Network className="h-3.5 w-3.5 text-[#38BDF8]" />
-              <span>Manage Satellites</span>
+              <span>Configure Node Sync</span>
             </button>
           )}
 
@@ -787,19 +884,19 @@ export function RemoteControlView({ onOpenSyncSetup, onNotice }: RemoteControlVi
                 </div>
                 <p className="mx-auto max-w-md text-xs text-[#94A3B8]">
                   {(status?.sites.length ?? 0) === 0
-                    ? 'Register a Satellite site in Master & Remote Sync and pair it with its token. Once connected, each Satellite automatically opens an outbound reverse tunnel here for one-click HTTPS Web Console and SSH access.'
+                    ? 'Register a Satellite site under Node Sync and pair it with its token. Once connected, each Satellite automatically opens an outbound reverse tunnel here for one-click HTTPS Web Console and SSH access.'
                     : 'Try clearing your search filter to view all registered Satellites.'}
                 </p>
               </div>
-              {(status?.sites.length ?? 0) === 0 && onOpenSyncSetup && (
+              {(status?.sites.length ?? 0) === 0 && syncEnabled && (
                 <div className="pt-1">
                   <button
                     type="button"
-                    onClick={onOpenSyncSetup}
+                    onClick={() => handleSelectSubTab('sync')}
                     className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
                   >
                     <Network className="h-3.5 w-3.5" />
-                    <span>Open Master &amp; Remote Sync</span>
+                    <span>Open Node Sync</span>
                   </button>
                 </div>
               )}
@@ -1251,6 +1348,8 @@ export function RemoteControlView({ onOpenSyncSetup, onNotice }: RemoteControlVi
             ))}
           </div>
         </section>
+      )}
+        </div>
       )}
     </div>
   );
