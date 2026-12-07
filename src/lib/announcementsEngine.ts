@@ -1259,13 +1259,15 @@ export function registerAnnouncementAndUserRoutes(
     return createDefaultStore();
   };
 
-  const persistStore = () => {
+  const persistStore = (options?: { triggerAutoBackup?: boolean; reason?: string }) => {
     try {
       ensureDir(path.dirname(storePath));
       const tmp = `${storePath}.${process.pid}.${Date.now()}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(store, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
       fs.renameSync(tmp, storePath);
-      deps.onStoreChanged?.('Piper Announcements updated');
+      if (options?.triggerAutoBackup !== false) {
+        deps.onStoreChanged?.(options?.reason || 'Piper Announcements updated');
+      }
     } catch {
       // Non-fatal in read-only sandbox
     }
@@ -2829,7 +2831,7 @@ if __name__ == "__main__":
       }
 
       if (storeDirty) {
-        persistStore();
+        persistStore({ triggerAutoBackup: false });
       }
       // Keep seenScheduleMinutes bounded
       if (seenScheduleMinutes.size > 200) {
@@ -3055,7 +3057,7 @@ if __name__ == "__main__":
     const normalizedToken = extractPairingToken(sat.pairingToken || '');
     if (normalizedToken && normalizedToken !== sat.pairingToken) {
       sat.pairingToken = normalizedToken;
-      persistStore();
+      persistStore({ triggerAutoBackup: false });
     }
     if (!sat.primaryUrl || !sat.pairingToken) {
       return { ok: false, error: 'Primary Console URL and Pairing Token are required.' };
@@ -3134,7 +3136,7 @@ if __name__ == "__main__":
         sat.lastError = msg;
         appendSyncLog('ERROR', `Satellite heartbeat failed: ${msg}`);
         setNextSatellitePollTarget();
-        persistStore();
+        persistStore({ triggerAutoBackup: false });
         return { ok: false, error: msg };
       }
 
@@ -3214,6 +3216,7 @@ if __name__ == "__main__":
         allowSelfSignedTls,
       });
 
+      let syncedContentChanged = false;
       if (manifestRes.ok) {
         const manifest = manifestRes.json<{
           siteId: string;
@@ -3318,9 +3321,10 @@ if __name__ == "__main__":
         );
         const schedulesChanged = nextSchedulesSig !== prevSchedulesSig;
         const audioListChanged = nextAudioSig !== prevAudioSig;
+        syncedContentChanged = downloadedCount > 0 || schedulesChanged || audioListChanged || aslSchedulesChanged;
 
         sat.lastManifestSyncAt = new Date().toISOString();
-        if (downloadedCount > 0 || schedulesChanged || audioListChanged || aslSchedulesChanged || wasDisconnected) {
+        if (syncedContentChanged || wasDisconnected) {
           appendSyncLog(
             'INFO',
             `Synced ${downloadedCount} new/updated audio file(s), ${manifest.schedules?.length ?? 0} announcement schedule(s), & ${aslSchedulesCount} ASL connection schedule(s) from Primary (${hbData.siteName}) — local crontab updated.`
@@ -3331,7 +3335,10 @@ if __name__ == "__main__":
       }
 
       setNextSatellitePollTarget();
-      persistStore();
+      persistStore({
+        triggerAutoBackup: syncedContentChanged,
+        reason: syncedContentChanged ? 'Node Sync content updated from Primary' : undefined,
+      });
       return { ok: true };
     } catch (err) {
       const e = err as Error & { cause?: Error };
@@ -3340,7 +3347,7 @@ if __name__ == "__main__":
       sat.lastError = msg;
       appendSyncLog('ERROR', `Satellite sync error: ${msg}`);
       setNextSatellitePollTarget();
-      persistStore();
+      persistStore({ triggerAutoBackup: false });
       return { ok: false, error: msg };
     } finally {
       satelliteBusy = false;
@@ -3561,7 +3568,7 @@ if __name__ == "__main__":
         matchedAslCommands.length > 0 ? `, dispatched ${matchedAslCommands.length} ASL link command(s)` : ''
       }.`
     );
-    persistStore();
+    persistStore({ triggerAutoBackup: false });
 
     res.json({
       ok: true,
@@ -3595,7 +3602,7 @@ if __name__ == "__main__":
 
     site.lastSyncAt = new Date().toISOString();
     site.syncState = 'synced';
-    persistStore();
+    persistStore({ triggerAutoBackup: false });
 
     res.json({
       ok: true,
@@ -3787,7 +3794,7 @@ if __name__ == "__main__":
         : store.schedules.filter((s) => s.targetNodes.some((k) => allowedSet.has(k)));
 
     if (maybeUpgradeLegacyPrimaryPublicUrl(store.sync)) {
-      persistStore();
+      persistStore({ triggerAutoBackup: false });
     }
 
     const engineStatus = await probeTtsEngineStatus();
@@ -4739,7 +4746,7 @@ if __name__ == "__main__":
     if (result.errors.length > 0 && result.executedLocal.length === 0 && result.queuedRemote.length === 0) {
       result.ok = false;
     }
-    persistStore();
+    persistStore({ triggerAutoBackup: false });
     res.json(result);
   });
 
@@ -5850,7 +5857,7 @@ if __name__ == "__main__":
         'INFO',
         `Queued ASL "${cmd.action}" for ${site.siteName} Node ${cmd.localNode}${cmd.targetNode ? ` → ${cmd.targetNode}` : ''} (by ${opts.requestedBy}).`
       );
-      persistStore();
+      persistStore({ triggerAutoBackup: false });
       return {
         ok: true,
         command: cmd,
@@ -5863,7 +5870,7 @@ if __name__ == "__main__":
       const site = store.sync.sites.find((s) => s.siteId === siteId);
       if (site) {
         site.syncState = 'pending';
-        persistStore();
+        persistStore({ triggerAutoBackup: false });
       }
     },
     authenticateSatelliteToken: (token: string) => {
