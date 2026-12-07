@@ -1515,7 +1515,20 @@ export function AslConfigView({
             </div>
 
             <div>
-              <label className="block text-xs text-[#94A3B8]">Duplex Mode</label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-xs text-[#94A3B8]">Duplex Mode</label>
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#CBD5E1] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(selectedNode.linkToLink)}
+                    onChange={(e) => updateSelectedNode({ linkToLink: e.target.checked })}
+                    className="h-3.5 w-3.5 accent-[#0284C7]"
+                  />
+                  <span>
+                    Enable <code className="font-mono text-[#38BDF8]">linktolink = yes</code>
+                  </span>
+                </label>
+              </div>
               <select
                 value={selectedNode.duplex}
                 onChange={(e) =>
@@ -1529,6 +1542,15 @@ export function AslConfigView({
                   </option>
                 ))}
               </select>
+              {selectedNode.linkToLink && (
+                <p className="mt-1 text-[11px] text-[#94A3B8]">
+                  Writes <span className="font-mono text-[#CBD5E1]">linktolink = yes</span> alongside{' '}
+                  <span className="font-mono text-[#CBD5E1]">
+                    duplex = {selectedNode.rxChannel === 'usrp' ? 0 : selectedNode.duplex}
+                  </span>{' '}
+                  so linked private USRP nodes pass telemetry and key-up frames without loop suppression.
+                </p>
+              )}
             </div>
           </div>
 

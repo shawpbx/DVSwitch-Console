@@ -625,7 +625,7 @@ export function generateRemoteAslRptConfSnippet(
 
 [${node}]
 rxchannel = USRP/${dvswitchIp}:${bridge.usrpRxPort}:${bridge.usrpTxPort}
-duplex = 0
+duplex = 0${bridge.linkToLink ? '\nlinktolink = yes' : ''}
 erxgain = -3
 etxgain = 3
 controlstates = controlstates
@@ -681,7 +681,7 @@ export function generateLocalAslRptConf(
     return `; Bridge: ${bridge.name} (${bridge.mode} <-> Local ASL3 via ${getAnalogBridgeFileName(bridge)})
 [${node}]
 rxchannel = USRP/127.0.0.1:${bridge.usrpRxPort}:${bridge.usrpTxPort}
-duplex = 0
+duplex = 0${bridge.linkToLink ? '\nlinktolink = yes' : ''}
 erxgain = -3
 etxgain = 3
 controlstates = controlstates
@@ -1927,6 +1927,7 @@ export function generateSingleAslNodeRptConf(
   const isUsrpNode = n.rxChannel === 'usrp';
   const idDisabled = Boolean(n.disableId);
   const effectiveDuplex = isUsrpNode ? 0 : n.duplex;
+  const effectiveLinkToLink = Boolean(n.linkToLink ?? matchingUsrpBridge?.linkToLink);
   const effectiveIdTimeMs = isUsrpNode || idDisabled ? 0 : idTimeMs;
   const effectiveHangTimeMs = isUsrpNode ? 0 : n.hangTimeMs;
   const idLines = idDisabled
@@ -1945,7 +1946,7 @@ export function generateSingleAslNodeRptConf(
 
 [${node}](node-main)
 ${simpleUsbComment}${rxChannelLine}
-duplex = ${effectiveDuplex}
+duplex = ${effectiveDuplex}${effectiveLinkToLink ? '\nlinktolink = yes' : ''}
 ${idLines}
 idtime = ${effectiveIdTimeMs}
 politeid = ${n.politeIdMs}

@@ -124,6 +124,7 @@ export interface BridgeConfig {
   usrpTxPort: number;
   usrpHost: string;
   aslNodeNumber?: string;
+  linkToLink?: boolean;
   dvswitchPublicIp?: string;
   usrpAudioMode?: AnalogAudioMode;
   tlvAudioMode?: AnalogAudioMode;
@@ -535,6 +536,7 @@ export interface AllStarNodeConfig {
   usrpRxPort?: number;
   simpleusb?: SimpleUsbNodeSettings;
   duplex: AslDuplexMode;
+  linkToLink?: boolean;
   idRecording: string;
   disableId?: boolean;
   idTimeSec: number;

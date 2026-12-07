@@ -615,6 +615,7 @@ export function scanExistingAsl3Configs(opts: {
         : rxChannel === 'usrp' || rxChannel === 'dahdi-pseudo'
         ? 0
         : 1;
+    const linkToLink = kv.linktolink !== undefined ? parseIniBool(kv.linktolink, false) : false;
 
     const rawIdTime = Number(kv.idtime);
     const idTimeSec = Number.isFinite(rawIdTime)
@@ -679,6 +680,7 @@ export function scanExistingAsl3Configs(opts: {
       ...(rxChannel === 'usrp' ? { usrpTxPort, usrpRxPort } : {}),
       ...(simpleusb ? { simpleusb } : {}),
       duplex,
+      ...(linkToLink ? { linkToLink: true } : {}),
       idRecording,
       disableId,
       idTimeSec,

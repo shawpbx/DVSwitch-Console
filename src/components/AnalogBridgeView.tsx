@@ -137,6 +137,7 @@ export type AddBridgePayload = Partial<BridgeConfig> & {
     connectToAslNode?: string;
     connectMode?: 'permanent' | 'transceive' | 'monitor';
     startupMacro?: string;
+    linkToLink?: boolean;
   };
 };
 
@@ -256,6 +257,7 @@ export function AnalogBridgeView({
   const [createConnectLinkMode, setCreateConnectLinkMode] = useState<
     'permanent' | 'transceive' | 'monitor'
   >('permanent');
+  const [createLinkToLink, setCreateLinkToLink] = useState(false);
   const [createName, setCreateName] = useState('');
   const [createNameTouched, setCreateNameTouched] = useState(false);
   const [createSlug, setCreateSlug] = useState('');
@@ -300,6 +302,7 @@ export function AnalogBridgeView({
   const [crossAslNodeSelection, setCrossAslNodeSelection] = useState('');
   const [crossCustomAslNode, setCrossCustomAslNode] = useState('');
   const [crossOutboundPublicNode, setCrossOutboundPublicNode] = useState('');
+  const [crossLinkToLink, setCrossLinkToLink] = useState(true);
   const [crossLegDrafts, setCrossLegDrafts] = useState<Record<DigitalMode, CrossModeLegDraft>>(() => {
     const bmPass = station.brandmeisterPassword?.trim() || 'passw0rd';
     return {
@@ -784,6 +787,7 @@ export function AnalogBridgeView({
     setCreateConnectTargetMode('');
     setCreateConnectCustomNode('');
     setCreateConnectLinkMode('permanent');
+    setCreateLinkToLink(false);
     setCreateName(defaultName);
     setCreateNameTouched(false);
     setCreateSlug(defaultSlug);
@@ -1010,6 +1014,7 @@ export function AnalogBridgeView({
         usrpTxPort: freeUsrp.usrpTxPort,
         usrpRxPort: freeUsrp.usrpRxPort,
         aslNodeNumber: cleanNode,
+        linkToLink: !isAnalogReflector && createLinkToLink,
         dvswitchPublicIp:
           isLocal || isAnalogReflector
             ? ''
@@ -1028,6 +1033,7 @@ export function AnalogBridgeView({
               aslNodeSetup: {
                 nodeNumber: cleanNode,
                 useTemporaryNode: true,
+                linkToLink: createLinkToLink,
                 ...(resolvedConnectTarget
                   ? {
                       connectToAslNode: resolvedConnectTarget,
@@ -1415,6 +1421,30 @@ export function AnalogBridgeView({
                 </div>
               )}
 
+              {!isAnalogReflector && (
+                <label className="flex items-start gap-2.5 rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2.5 cursor-pointer hover:border-[#2E3A4C]">
+                  <input
+                    type="checkbox"
+                    checked={createLinkToLink}
+                    onChange={(e) => setCreateLinkToLink(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-[#334155] bg-[#0B0F14] accent-[#38BDF8]"
+                  />
+                  <span className="min-w-0">
+                    <span className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#EEF2F6]">
+                      <span>
+                        Enable <code className="font-mono text-[#38BDF8]">linktolink = yes</code>
+                      </span>
+                      <span className="font-mono text-[10px] text-[#94A3B8]">
+                        (with <code className="text-[#CBD5E1]">duplex = 0</code> in <code className="text-[#CBD5E1]">rpt.conf</code>)
+                      </span>
+                    </span>
+                    <span className="mt-0.5 block text-[11px] text-[#94A3B8]">
+                      Required by <span className="font-mono text-[#CBD5E1]">app_rpt</span> when bridging two private USRP nodes (e.g. <span className="font-mono text-[#CBD5E1]">1001 ↔ 1002</span>) without physical radio COS/PTT hardware so telemetry and key-up frames pass cleanly without loop suppression.
+                    </span>
+                  </span>
+                </label>
+              )}
+
               {isLocal && (
                 <div className="flex items-start gap-2 rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2 text-[11px] text-[#94A3B8]">
                   <Shield className="h-3.5 w-3.5 shrink-0 text-[#22C55E] mt-0.5" />
@@ -1722,6 +1752,7 @@ export function AnalogBridgeView({
         : ''
     );
     setCrossCustomAslNode('');
+    setCrossLinkToLink(true);
     setCrossModeError(null);
     setCrossLegDrafts((prev) => ({
       ...prev,
@@ -1863,6 +1894,7 @@ export function AnalogBridgeView({
         linkType: effectiveLinkType,
         linkAslNode: resolvedCrossAslNode || undefined,
         outboundPublicAslNode: effectiveOutboundPublicNode || undefined,
+        linkToLink: effectiveLinkType === 'asl-hub' ? crossLinkToLink : false,
         legs: crossSelectedModes.map((mode) => {
           const leg = crossLegDrafts[mode];
           const defaults = MODE_PORT_DEFAULTS[mode];
@@ -2227,6 +2259,30 @@ export function AnalogBridgeView({
                 <div className="rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2 text-[11px] text-[#94A3B8]">
                   Creates one private USRP ASL node per digital mode and automatically connects all spoke modes to the hub leg via permanent transceive (<span className="font-mono text-[#38BDF8]">*813</span>). Toggle <span className="text-[#CBD5E1]">AllStarLink (ASL) Node</span> in Step 1 if you also want to bridge into an ASL node.
                 </div>
+              )}
+
+              {(crossBridgeToAsl || crossLinkType === 'asl-hub') && (
+                <label className="flex items-start gap-2.5 rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2.5 cursor-pointer hover:border-[#2E3A4C]">
+                  <input
+                    type="checkbox"
+                    checked={crossLinkToLink}
+                    onChange={(e) => setCrossLinkToLink(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-[#334155] bg-[#0B0F14] accent-[#38BDF8]"
+                  />
+                  <span className="min-w-0">
+                    <span className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#EEF2F6]">
+                      <span>
+                        Enable <code className="font-mono text-[#38BDF8]">linktolink = yes</code> on all created USRP nodes
+                      </span>
+                      <span className="font-mono text-[10px] text-[#94A3B8]">
+                        (writes <code className="text-[#CBD5E1]">duplex = 0</code> &amp; <code className="text-[#CBD5E1]">linktolink = yes</code> in <code className="text-[#CBD5E1]">rpt.conf</code>)
+                      </span>
+                    </span>
+                    <span className="mt-0.5 block text-[11px] text-[#94A3B8]">
+                      Recommended when bridging two or more private USRP nodes (e.g. <span className="font-mono text-[#CBD5E1]">1001 ↔ 1002</span>) without physical radio COS/PTT hardware so telemetry and key-up frames pass cleanly without loop suppression.
+                    </span>
+                  </span>
+                </label>
               )}
 
               {!crossBridgeToAsl && crossLinkType === 'direct-usrp' && (
@@ -4121,6 +4177,34 @@ export function AnalogBridgeView({
                     Select any configured ASL3 node from the dropdown above to populate the node number and crossed USRP TX/RX ports.
                   </p>
                 )}
+
+                <label className="flex items-start gap-2.5 rounded-md border border-[#1E2734] bg-[#0B0F14]/80 px-3.5 py-2.5 cursor-pointer hover:border-[#2E3A4C]">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(effectiveDraft.linkToLink ?? matchedLocalAslNode?.linkToLink)}
+                    onChange={(e) =>
+                      setDraft({ ...effectiveDraft, linkToLink: e.target.checked })
+                    }
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-[#334155] bg-[#0B0F14] accent-[#38BDF8]"
+                  />
+                  <span className="min-w-0">
+                    <span className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#EEF2F6]">
+                      <span>
+                        Enable <code className="font-mono text-[#38BDF8]">linktolink = yes</code>
+                      </span>
+                      <span className="font-mono text-[11px] text-[#94A3B8]">
+                        ([<span className="text-[#CBD5E1]">{effectiveDraft.aslNodeNumber?.trim() || '1999'}</span>] · <span className="text-[#22C55E]">duplex = 0</span>
+                        {Boolean(effectiveDraft.linkToLink ?? matchedLocalAslNode?.linkToLink)
+                          ? ' · linktolink = yes'
+                          : ''}
+                        )
+                      </span>
+                    </span>
+                    <span className="mt-0.5 block text-[11px] text-[#94A3B8]">
+                      Required in <span className="font-mono text-[#CBD5E1]">rpt.conf</span> when bridging two private USRP nodes (e.g. <span className="font-mono text-[#CBD5E1]">1001 ↔ 1002</span>) without physical radio COS/PTT hardware so telemetry and key-up frames pass cleanly without loop suppression.
+                    </span>
+                  </span>
+                </label>
               </div>
             ) : (
               <>
@@ -4215,6 +4299,30 @@ export function AnalogBridgeView({
                     </button>
                   </div>
                 </div>
+
+                <label className="flex items-start gap-2.5 rounded-md border border-[#1E2734] bg-[#0B0F14]/80 px-3.5 py-2.5 cursor-pointer hover:border-[#2E3A4C]">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(effectiveDraft.linkToLink)}
+                    onChange={(e) =>
+                      setDraft({ ...effectiveDraft, linkToLink: e.target.checked })
+                    }
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-[#334155] bg-[#0B0F14] accent-[#38BDF8]"
+                  />
+                  <span className="min-w-0">
+                    <span className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#EEF2F6]">
+                      <span>
+                        Enable <code className="font-mono text-[#38BDF8]">linktolink = yes</code> in generated <code className="font-mono text-[#CBD5E1]">rpt.conf</code> snippet
+                      </span>
+                      <span className="font-mono text-[11px] text-[#94A3B8]">
+                        (with <span className="text-[#22C55E]">duplex = 0</span>)
+                      </span>
+                    </span>
+                    <span className="mt-0.5 block text-[11px] text-[#94A3B8]">
+                      Required when bridging two private USRP nodes (e.g. <span className="font-mono text-[#CBD5E1]">1001 ↔ 1002</span>) without physical radio COS/PTT hardware so telemetry and key-up frames pass cleanly without loop suppression.
+                    </span>
+                  </span>
+                </label>
               </>
             )}
 

@@ -8103,6 +8103,10 @@ async function startServer() {
               ? normalizeSimpleUsbSettings(fallback.simpleusb, usbProfile)
               : undefined,
           duplex: sanitizeDuplex(raw.duplex, fallback?.duplex ?? 0),
+          linkToLink:
+            typeof raw.linkToLink === 'boolean'
+              ? raw.linkToLink
+              : fallback?.linkToLink ?? false,
           idRecording:
             typeof raw.idRecording === 'string'
               ? raw.idRecording.trim().slice(0, 64)
@@ -13258,6 +13262,7 @@ async function startServer() {
         connectMode?: 'permanent' | 'transceive' | 'monitor';
         startupMacro?: string;
         iaxPort?: number;
+        linkToLink?: boolean;
       };
     };
     const id = `bridge-${Date.now()}`;
@@ -13297,6 +13302,7 @@ async function startServer() {
       typeof input.aslNodeSetup?.startupMacro === 'string'
         ? input.aslNodeSetup.startupMacro.replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '').trim().slice(0, 64)
         : '';
+    const enableLinkToLink = Boolean(input.linkToLink ?? input.aslNodeSetup?.linkToLink);
 
     // Optional IAX2 port configuration during Analog_Bridge creation
     if (input.aslNodeSetup?.iaxPort !== undefined) {
@@ -13391,6 +13397,7 @@ async function startServer() {
           existingLocalMatch.usrpRxPort = resolvedUsrpTxPort;
           existingLocalMatch.enableHttpRegistration = false;
           existingLocalMatch.statpostEnabled = false;
+          existingLocalMatch.linkToLink = enableLinkToLink;
           if (cleanStartupMacro) {
             existingLocalMatch.startupMacro = cleanStartupMacro;
           }
@@ -13415,6 +13422,7 @@ async function startServer() {
             usrpTxPort: resolvedUsrpRxPort,
             usrpRxPort: resolvedUsrpTxPort,
             duplex: 0,
+            linkToLink: enableLinkToLink,
             idRecording: `|i${(state.station.callsign || 'N0CALL').toUpperCase()}`,
             idTimeSec: 540,
             politeIdMs: 30000,
@@ -13449,6 +13457,10 @@ async function startServer() {
           const cleanStartupMacro = resolveStartupMacroForNode(resolvedAslNodeNumber);
           if (cleanStartupMacro && chosenNode.startupMacro !== cleanStartupMacro) {
             chosenNode.startupMacro = cleanStartupMacro;
+            syncedExistingAslNode = true;
+          }
+          if (Boolean(chosenNode.linkToLink) !== enableLinkToLink) {
+            chosenNode.linkToLink = enableLinkToLink;
             syncedExistingAslNode = true;
           }
           if (chosenNode.rxChannel === 'usrp') {
@@ -13492,6 +13504,7 @@ async function startServer() {
             usrpTxPort: resolvedUsrpRxPort,
             usrpRxPort: resolvedUsrpTxPort,
             duplex: 0,
+            linkToLink: enableLinkToLink,
             idRecording: `|i${(state.station.callsign || 'N0CALL').toUpperCase()}`,
             idTimeSec: 540,
             politeIdMs: 30000,
@@ -13631,6 +13644,7 @@ async function startServer() {
       usrpTxPort: resolvedUsrpTxPort,
       usrpHost,
       aslNodeNumber: resolvedAslNodeNumber,
+      linkToLink: enableLinkToLink,
       dvswitchPublicIp: input.dvswitchPublicIp ?? '',
       usrpAudioMode: input.usrpAudioMode ?? 'AUDIO_USE_GAIN',
       tlvAudioMode: input.tlvAudioMode ?? 'AUDIO_USE_GAIN',
@@ -13790,6 +13804,7 @@ async function startServer() {
       linkAslNode?: string;
       linkPublicAslNode?: string;
       outboundPublicAslNode?: string;
+      linkToLink?: boolean;
       legs?: Array<{
         mode?: string;
         talkgroup?: string;
@@ -13825,6 +13840,12 @@ async function startServer() {
       !targetAslNode && body?.linkType === 'direct-usrp' && validLegs.length === 2
         ? 'direct-usrp'
         : 'asl-hub';
+    const crossLinkToLink =
+      linkType === 'asl-hub'
+        ? typeof body?.linkToLink === 'boolean'
+          ? body.linkToLink
+          : true
+        : false;
     const localAslNodeList = getAllStarNodes(state.allstar)
       .map((n) => n.nodeNumber.replace(/\D/g, '').trim())
       .filter(Boolean);
@@ -14051,6 +14072,7 @@ async function startServer() {
         usrpTxPort,
         usrpHost: '127.0.0.1',
         aslNodeNumber,
+        linkToLink: crossLinkToLink,
         dvswitchPublicIp: '',
         usrpAudioMode: 'AUDIO_USE_GAIN',
         tlvAudioMode: 'AUDIO_USE_GAIN',
@@ -14085,6 +14107,7 @@ async function startServer() {
           usrpTxPort: usrpRxPort,
           usrpRxPort: usrpTxPort,
           duplex: 0,
+          linkToLink: crossLinkToLink,
           idRecording: `|i${(state.station.callsign || 'N0CALL').toUpperCase()}`,
           idTimeSec: 540,
           politeIdMs: 30000,
@@ -14235,6 +14258,8 @@ async function startServer() {
       name: sanitizedName || existing.name || `Analog_Bridge-${oldSlug}`,
       aslTargetMode: resolvedTargetMode,
       usrpHost: resolvedUsrpHost,
+      linkToLink:
+        typeof patch.linkToLink === 'boolean' ? patch.linkToLink : existing.linkToLink,
       instanceSlug:
         patch.instanceSlug !== undefined
           ? patch.instanceSlug.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_').slice(0, 32) || undefined
@@ -14334,15 +14359,21 @@ async function startServer() {
         );
         if (nodeIdx !== -1) {
           const targetNode = aslNodes[nodeIdx];
-          if (
+          const portsDiffer =
             targetNode.usrpTxPort !== updated.usrpRxPort ||
-            targetNode.usrpRxPort !== updated.usrpTxPort
-          ) {
+            targetNode.usrpRxPort !== updated.usrpTxPort;
+          const linkToLinkDiffers =
+            patch.linkToLink !== undefined &&
+            Boolean(targetNode.linkToLink) !== Boolean(updated.linkToLink);
+          if (portsDiffer || linkToLinkDiffers) {
             const nextNodes = [...aslNodes];
             nextNodes[nodeIdx] = {
               ...targetNode,
               usrpTxPort: updated.usrpRxPort,
               usrpRxPort: updated.usrpTxPort,
+              ...(patch.linkToLink !== undefined
+                ? { linkToLink: Boolean(updated.linkToLink) }
+                : {}),
             };
             state.allstar = {
               ...state.allstar,
@@ -14352,7 +14383,7 @@ async function startServer() {
             appendLog(
               'asterisk.service',
               'INFO',
-              `Synced local ASL3 USRP node ${cleanNodeNum} crossed ports to TX:${updated.usrpRxPort}/RX:${updated.usrpTxPort} for Analog_Bridge-${newSlug}`
+              `Synced local ASL3 USRP node ${cleanNodeNum} (${portsDiffer ? `TX:${updated.usrpRxPort}/RX:${updated.usrpTxPort}` : 'ports unchanged'}${linkToLinkDiffers ? `${portsDiffer ? ', ' : ''}linktolink=${updated.linkToLink ? 'yes' : 'no'}` : ''}) for Analog_Bridge-${newSlug}`
             );
           }
         }
@@ -14393,7 +14424,8 @@ async function startServer() {
       existing.usrpTxPort !== updated.usrpTxPort ||
       existing.usrpRxPort !== updated.usrpRxPort ||
       existing.aslNodeNumber !== updated.aslNodeNumber ||
-      existing.aslTargetMode !== updated.aslTargetMode;
+      existing.aslTargetMode !== updated.aslTargetMode ||
+      Boolean(existing.linkToLink) !== Boolean(updated.linkToLink);
 
     const nonAudioServiceConfigChanged =
       !existing.enabled ||
