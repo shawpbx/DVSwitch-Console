@@ -11,6 +11,9 @@ export interface StoredUserRecord {
   status: ConsoleUserStatus;
   allowedNodes: string[];
   allowAllNodes: boolean;
+  allowWeatherAlerts: boolean;
+  weatherAllowAllNodes: boolean;
+  weatherAllowedNodes: string[];
   passwordHash: string;
   createdAt: string;
   updatedAt: string;
@@ -22,6 +25,9 @@ export interface SafeUserSummary {
   status: ConsoleUserStatus;
   allowedNodes: string[];
   allowAllNodes: boolean;
+  allowWeatherAlerts: boolean;
+  weatherAllowAllNodes: boolean;
+  weatherAllowedNodes: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -46,6 +52,7 @@ interface UsersCacheEntry {
 
 const USERNAME_RE = /^[a-zA-Z0-9._-]{2,32}$/;
 const COMPOSITE_NODE_RE = /^[a-zA-Z0-9_-]{1,48}:\d{1,7}$/;
+const LOCAL_ASL_NODE_RE = /^\d{4,7}$/;
 
 let usersCache: UsersCacheEntry | null = null;
 
@@ -87,6 +94,22 @@ export function sanitizeAllowedNodes(raw: unknown): string[] {
   return out;
 }
 
+export function sanitizeWeatherAllowedNodes(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' && typeof item !== 'number') continue;
+    const trimmed = String(item).trim();
+    const normalized = trimmed.includes(':') ? trimmed.split(':').pop()!.trim() : trimmed;
+    if (!LOCAL_ASL_NODE_RE.test(normalized)) continue;
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+  }
+  return out;
+}
+
 export function normalizeRole(raw: unknown): ConsoleUserRole {
   if (raw === 'admin') return 'admin';
   if (raw === 'announcement_manager' || raw === 'operator') return 'announcement_manager';
@@ -104,6 +127,9 @@ export function toSafeUserSummary(user: StoredUserRecord): SafeUserSummary {
     status: user.status,
     allowedNodes: user.role === 'admin' ? [] : [...user.allowedNodes],
     allowAllNodes: user.role === 'admin' ? true : Boolean(user.allowAllNodes),
+    allowWeatherAlerts: user.role === 'admin' ? true : Boolean(user.allowWeatherAlerts),
+    weatherAllowAllNodes: user.role === 'admin' ? true : Boolean(user.weatherAllowAllNodes),
+    weatherAllowedNodes: user.role === 'admin' ? [] : [...user.weatherAllowedNodes],
     createdAt: user.createdAt,
     updatedAt: user.updatedAt,
   };
@@ -146,6 +172,10 @@ function normalizeUserRecord(raw: unknown): StoredUserRecord | null {
   const status = normalizeStatus(obj.status);
   const allowedNodes = role === 'admin' ? [] : sanitizeAllowedNodes(obj.allowedNodes);
   const allowAllNodes = role === 'admin' ? true : Boolean(obj.allowAllNodes);
+  const allowWeatherAlerts = role === 'admin' ? true : Boolean(obj.allowWeatherAlerts);
+  const weatherAllowAllNodes = role === 'admin' ? true : Boolean(obj.weatherAllowAllNodes);
+  const weatherAllowedNodes =
+    role === 'admin' ? [] : sanitizeWeatherAllowedNodes(obj.weatherAllowedNodes);
   const nowIso = new Date().toISOString();
   const createdAt = typeof obj.createdAt === 'string' ? obj.createdAt : nowIso;
   const updatedAt = typeof obj.updatedAt === 'string' ? obj.updatedAt : createdAt;
@@ -155,6 +185,9 @@ function normalizeUserRecord(raw: unknown): StoredUserRecord | null {
     status,
     allowedNodes,
     allowAllNodes,
+    allowWeatherAlerts,
+    weatherAllowAllNodes,
+    weatherAllowedNodes,
     passwordHash,
     createdAt,
     updatedAt,
@@ -237,6 +270,9 @@ export function loadUsersFile(
             status: 'active',
             allowedNodes: [],
             allowAllNodes: true,
+            allowWeatherAlerts: true,
+            weatherAllowAllNodes: true,
+            weatherAllowedNodes: [],
             passwordHash: legacyAuth.passwordHash,
             createdAt: legacyAuth.updatedAt || new Date().toISOString(),
             updatedAt: legacyAuth.updatedAt || new Date().toISOString(),
@@ -274,6 +310,9 @@ export function addUser(
     status?: ConsoleUserStatus;
     allowedNodes?: string[];
     allowAllNodes?: boolean;
+    allowWeatherAlerts?: boolean;
+    weatherAllowAllNodes?: boolean;
+    weatherAllowedNodes?: string[];
   }
 ): StoredUserRecord {
   const cleanUser = username.trim();
@@ -289,12 +328,28 @@ export function addUser(
 
   const normalizedRole = normalizeRole(role);
   const nowIso = new Date().toISOString();
+  const allowWeatherAlerts =
+    normalizedRole === 'admin' ? true : Boolean(options?.allowWeatherAlerts);
+  const weatherAllowAllNodes =
+    normalizedRole === 'admin'
+      ? true
+      : allowWeatherAlerts
+      ? Boolean(options?.weatherAllowAllNodes)
+      : false;
+  const weatherAllowedNodes =
+    normalizedRole === 'admin' || !allowWeatherAlerts || weatherAllowAllNodes
+      ? []
+      : sanitizeWeatherAllowedNodes(options?.weatherAllowedNodes);
+
   const record: StoredUserRecord = {
     username: cleanUser,
     role: normalizedRole,
     status: normalizeStatus(options?.status),
     allowedNodes: normalizedRole === 'admin' ? [] : sanitizeAllowedNodes(options?.allowedNodes),
     allowAllNodes: normalizedRole === 'admin' ? true : Boolean(options?.allowAllNodes),
+    allowWeatherAlerts,
+    weatherAllowAllNodes,
+    weatherAllowedNodes,
     passwordHash: hashPassword(password),
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -312,6 +367,9 @@ export function updateUserRecord(
     status?: ConsoleUserStatus;
     allowedNodes?: string[];
     allowAllNodes?: boolean;
+    allowWeatherAlerts?: boolean;
+    weatherAllowAllNodes?: boolean;
+    weatherAllowedNodes?: string[];
     password?: string;
   }
 ): StoredUserRecord {
@@ -346,6 +404,27 @@ export function updateUserRecord(
     nextHash = hashPassword(patch.password);
   }
 
+  const nextAllowWeatherAlerts =
+    nextRole === 'admin'
+      ? true
+      : patch.allowWeatherAlerts !== undefined
+      ? Boolean(patch.allowWeatherAlerts)
+      : Boolean(current.allowWeatherAlerts);
+  const nextWeatherAllowAllNodes =
+    nextRole === 'admin'
+      ? true
+      : !nextAllowWeatherAlerts
+      ? false
+      : patch.weatherAllowAllNodes !== undefined
+      ? Boolean(patch.weatherAllowAllNodes)
+      : Boolean(current.weatherAllowAllNodes);
+  const nextWeatherAllowedNodes =
+    nextRole === 'admin' || !nextAllowWeatherAlerts || nextWeatherAllowAllNodes
+      ? []
+      : patch.weatherAllowedNodes !== undefined
+      ? sanitizeWeatherAllowedNodes(patch.weatherAllowedNodes)
+      : current.weatherAllowedNodes;
+
   const updated: StoredUserRecord = {
     ...current,
     role: nextRole,
@@ -362,6 +441,9 @@ export function updateUserRecord(
         : patch.allowAllNodes !== undefined
         ? Boolean(patch.allowAllNodes)
         : current.allowAllNodes,
+    allowWeatherAlerts: nextAllowWeatherAlerts,
+    weatherAllowAllNodes: nextWeatherAllowAllNodes,
+    weatherAllowedNodes: nextWeatherAllowedNodes,
     passwordHash: nextHash,
     updatedAt: new Date().toISOString(),
   };
@@ -457,6 +539,9 @@ export function resetAdminCredentials(
       status: 'active',
       allowedNodes: [],
       allowAllNodes: true,
+      allowWeatherAlerts: true,
+      weatherAllowAllNodes: true,
+      weatherAllowedNodes: [],
       passwordHash: hashPassword(password),
       updatedAt: nowIso,
     };
@@ -473,6 +558,9 @@ export function resetAdminCredentials(
     status: 'active',
     allowedNodes: [],
     allowAllNodes: true,
+    allowWeatherAlerts: true,
+    weatherAllowAllNodes: true,
+    weatherAllowedNodes: [],
     passwordHash: hashPassword(password),
     createdAt: nowIso,
     updatedAt: nowIso,

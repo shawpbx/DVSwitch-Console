@@ -44,6 +44,7 @@ import {
   normalizeRole,
   normalizeStatus,
   sanitizeAllowedNodes,
+  sanitizeWeatherAllowedNodes,
   toSafeUserSummary,
   updateUserRecord,
   type ConsoleUserRole,
@@ -3723,6 +3724,9 @@ if __name__ == "__main__":
       status?: unknown;
       allowedNodes?: unknown;
       allowAllNodes?: unknown;
+      allowWeatherAlerts?: unknown;
+      weatherAllowAllNodes?: unknown;
+      weatherAllowedNodes?: unknown;
     };
     const username = typeof body?.username === 'string' ? body.username.trim() : '';
     const password = typeof body?.password === 'string' ? body.password : '';
@@ -3730,18 +3734,32 @@ if __name__ == "__main__":
     const status = normalizeStatus(body?.status);
     const allowedNodes = sanitizeAllowedNodes(body?.allowedNodes);
     const allowAllNodes = Boolean(body?.allowAllNodes);
+    const allowWeatherAlerts = Boolean(body?.allowWeatherAlerts);
+    const weatherAllowAllNodes = Boolean(body?.weatherAllowAllNodes);
+    const weatherAllowedNodes = sanitizeWeatherAllowedNodes(body?.weatherAllowedNodes);
 
     try {
       const created = addUser(deps.usersFile, username, password, role, {
         status,
         allowedNodes,
         allowAllNodes,
+        allowWeatherAlerts,
+        weatherAllowAllNodes,
+        weatherAllowedNodes,
       });
       deps.appendConsoleLog(
         'mmdvm_bridge.service',
         'INFO',
         `Admin ${admin.username} created user "${created.username}" (${created.role}, ${
           created.allowAllNodes ? 'all nodes' : `${created.allowedNodes.length} allowed node(s)`
+        }${
+          created.allowWeatherAlerts
+            ? `, Weather Alerts: ${
+                created.weatherAllowAllNodes
+                  ? 'all local ASL3 nodes'
+                  : `${created.weatherAllowedNodes.length} restricted ASL3 node(s)`
+              }`
+            : ''
         })`
       );
       res.status(201).json({ user: toSafeUserSummary(created) });
@@ -3759,6 +3777,9 @@ if __name__ == "__main__":
       status?: unknown;
       allowedNodes?: unknown;
       allowAllNodes?: unknown;
+      allowWeatherAlerts?: unknown;
+      weatherAllowAllNodes?: unknown;
+      weatherAllowedNodes?: unknown;
       password?: unknown;
     };
 
@@ -3770,6 +3791,14 @@ if __name__ == "__main__":
           body?.allowedNodes !== undefined ? sanitizeAllowedNodes(body.allowedNodes) : undefined,
         allowAllNodes:
           body?.allowAllNodes !== undefined ? Boolean(body.allowAllNodes) : undefined,
+        allowWeatherAlerts:
+          body?.allowWeatherAlerts !== undefined ? Boolean(body.allowWeatherAlerts) : undefined,
+        weatherAllowAllNodes:
+          body?.weatherAllowAllNodes !== undefined ? Boolean(body.weatherAllowAllNodes) : undefined,
+        weatherAllowedNodes:
+          body?.weatherAllowedNodes !== undefined
+            ? sanitizeWeatherAllowedNodes(body.weatherAllowedNodes)
+            : undefined,
         password: typeof body?.password === 'string' && body.password.length > 0 ? body.password : undefined,
       });
       // Immediately revoke sessions if disabled or password reset

@@ -459,13 +459,19 @@ export default function App() {
     ? authStatus.role ?? 'admin'
     : null;
   const isAnnouncementManager = userRole === 'announcement_manager';
+  const canAccessWeatherAlerts =
+    !isAnnouncementManager || Boolean(authStatus?.allowWeatherAlerts);
   const isAdmin = userRole === 'admin';
 
   useEffect(() => {
     if (authStatus?.authenticated && isAnnouncementManager) {
-      setActiveTab('announcements');
+      setActiveTab((prev) =>
+        prev === 'weather-alerts' && authStatus.allowWeatherAlerts
+          ? 'weather-alerts'
+          : 'announcements'
+      );
     }
-  }, [authStatus?.authenticated, isAnnouncementManager]);
+  }, [authStatus?.authenticated, authStatus?.allowWeatherAlerts, isAnnouncementManager]);
 
   const fetchSnapshot = useCallback(async () => {
     setLoading(true);
@@ -607,6 +613,9 @@ export default function App() {
     role: ConsoleUserRole;
     allowedNodes: string[];
     allowAllNodes: boolean;
+    allowWeatherAlerts?: boolean;
+    weatherAllowAllNodes?: boolean;
+    weatherAllowedNodes?: string[];
     stationConfigured: boolean;
     demoMode?: boolean;
   }) => {
@@ -618,6 +627,9 @@ export default function App() {
       role: result.role,
       allowedNodes: result.allowedNodes,
       allowAllNodes: result.allowAllNodes,
+      allowWeatherAlerts: result.role === 'admin' ? true : Boolean(result.allowWeatherAlerts),
+      weatherAllowAllNodes: result.role === 'admin' ? true : Boolean(result.weatherAllowAllNodes),
+      weatherAllowedNodes: result.role === 'admin' ? [] : (result.weatherAllowedNodes ?? []),
       stationConfigured: result.stationConfigured,
       clubName: prev?.clubName ?? '',
       demoMode: result.demoMode ?? prev?.demoMode ?? false,
@@ -1502,7 +1514,11 @@ export default function App() {
 
   const visiblePrimaryNavItems = (
     isAnnouncementManager
-      ? PRIMARY_NAV_ITEMS.filter((item) => item.id === 'announcements')
+      ? PRIMARY_NAV_ITEMS.filter(
+          (item) =>
+            item.id === 'announcements' ||
+            (item.id === 'weather-alerts' && canAccessWeatherAlerts)
+        )
       : PRIMARY_NAV_ITEMS.filter((item) => isPrimaryTabVisibleByModule(item.id))
   ).map((item) =>
     item.id === 'remote-control' &&
@@ -2288,11 +2304,23 @@ export default function App() {
               Role: {isAnnouncementManager ? 'Announcement Manager' : 'Admin'}
             </div>
             {isAnnouncementManager && (
-              <div className="font-mono text-[11px] text-[#64748B]">
-                Scope:{' '}
-                {authStatus.allowAllNodes
-                  ? 'All Allowed Nodes'
-                  : `${authStatus.allowedNodes.length} assigned node${authStatus.allowedNodes.length === 1 ? '' : 's'}`}
+              <div className="space-y-0.5 font-mono text-[11px] text-[#64748B]">
+                <div>
+                  Scope:{' '}
+                  {authStatus.allowAllNodes
+                    ? 'All Allowed Nodes'
+                    : `${authStatus.allowedNodes.length} assigned node${authStatus.allowedNodes.length === 1 ? '' : 's'}`}
+                </div>
+                {authStatus.allowWeatherAlerts && (
+                  <div className="text-[#38BDF8]">
+                    WX Alerts:{' '}
+                    {authStatus.weatherAllowAllNodes
+                      ? 'All Local ASL3'
+                      : `${(authStatus.weatherAllowedNodes ?? []).length} ASL3 node${
+                          (authStatus.weatherAllowedNodes ?? []).length === 1 ? '' : 's'
+                        }`}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -2959,7 +2987,9 @@ export default function App() {
         {/* Main Viewport */}
         <main className="flex-1 overflow-y-auto px-6 py-6">
           <div className="mx-auto max-w-[1280px]">
-            {isAnnouncementManager || activeTab === 'announcements' ? (
+            {activeTab === 'weather-alerts' && canAccessWeatherAlerts ? (
+              <WeatherAlertsView onNotice={showNotice} />
+            ) : isAnnouncementManager || activeTab === 'announcements' ? (
               <AnnouncementsView
                 username={authStatus.username}
                 role={userRole ?? 'announcement_manager'}

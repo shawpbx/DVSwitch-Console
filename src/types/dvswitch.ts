@@ -35,6 +35,9 @@ export interface ConsoleUserSummary {
   status: ConsoleUserStatus;
   allowedNodes: string[];
   allowAllNodes: boolean;
+  allowWeatherAlerts: boolean;
+  weatherAllowAllNodes: boolean;
+  weatherAllowedNodes: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -47,6 +50,9 @@ export interface AuthStatusResponse {
   role: ConsoleUserRole | null;
   allowedNodes: string[];
   allowAllNodes: boolean;
+  allowWeatherAlerts?: boolean;
+  weatherAllowAllNodes?: boolean;
+  weatherAllowedNodes?: string[];
   stationConfigured: boolean;
   clubName?: string;
   demoMode?: boolean;
@@ -2162,6 +2168,8 @@ export interface WeatherAlertsStateResponse {
   stationLatitude: number;
   stationLongitude: number;
   localNodes: WeatherAlertLocalNodeOption[];
+  /** Null when caller has unrestricted local ASL3 node access; otherwise strict list of permitted local ASL3 node numbers */
+  restrictedToNodes: string[] | null;
   ttsCapabilities: {
     piperReady: boolean;
     kokoroReady: boolean;

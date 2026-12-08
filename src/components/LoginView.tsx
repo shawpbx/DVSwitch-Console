@@ -15,6 +15,9 @@ interface LoginViewProps {
     role: ConsoleUserRole;
     allowedNodes: string[];
     allowAllNodes: boolean;
+    allowWeatherAlerts?: boolean;
+    weatherAllowAllNodes?: boolean;
+    weatherAllowedNodes?: string[];
     stationConfigured: boolean;
     demoMode?: boolean;
   }) => void;
@@ -61,6 +64,9 @@ export function LoginView({
         role: 'admin',
         allowedNodes: [],
         allowAllNodes: true,
+        allowWeatherAlerts: true,
+        weatherAllowAllNodes: true,
+        weatherAllowedNodes: [],
         stationConfigured: true,
         demoMode: true,
       });
@@ -111,6 +117,9 @@ export function LoginView({
         role?: ConsoleUserRole;
         allowedNodes?: string[];
         allowAllNodes?: boolean;
+        allowWeatherAlerts?: boolean;
+        weatherAllowAllNodes?: boolean;
+        weatherAllowedNodes?: string[];
         stationConfigured?: boolean;
         error?: string;
       };
@@ -128,6 +137,9 @@ export function LoginView({
         role: body.role === 'announcement_manager' ? 'announcement_manager' : 'admin',
         allowedNodes: Array.isArray(body.allowedNodes) ? body.allowedNodes : [],
         allowAllNodes: Boolean(body.allowAllNodes),
+        allowWeatherAlerts: Boolean(body.allowWeatherAlerts),
+        weatherAllowAllNodes: Boolean(body.weatherAllowAllNodes),
+        weatherAllowedNodes: Array.isArray(body.weatherAllowedNodes) ? body.weatherAllowedNodes : [],
         stationConfigured: Boolean(body.stationConfigured),
       });
     } catch {

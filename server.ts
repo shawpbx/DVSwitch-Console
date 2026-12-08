@@ -1135,6 +1135,9 @@ interface ActiveSession {
   role: ConsoleUserRole;
   allowedNodes: string[];
   allowAllNodes: boolean;
+  allowWeatherAlerts: boolean;
+  weatherAllowAllNodes: boolean;
+  weatherAllowedNodes: string[];
   passwordHashFingerprint: string;
   authSource: 'env' | 'store' | 'demo';
   createdAt: number;
@@ -1192,7 +1195,14 @@ function createSession(
   username: string,
   role: ConsoleUserRole = 'admin',
   authSource: 'env' | 'store' | 'demo' = 'store',
-  options?: { allowedNodes?: string[]; allowAllNodes?: boolean; passwordHash?: string }
+  options?: {
+    allowedNodes?: string[];
+    allowAllNodes?: boolean;
+    allowWeatherAlerts?: boolean;
+    weatherAllowAllNodes?: boolean;
+    weatherAllowedNodes?: string[];
+    passwordHash?: string;
+  }
 ): string {
   const now = Date.now();
   // Prune expired sessions
@@ -1213,6 +1223,9 @@ function createSession(
     role,
     allowedNodes: role === 'admin' ? [] : [...(options?.allowedNodes ?? [])],
     allowAllNodes: role === 'admin' ? true : Boolean(options?.allowAllNodes),
+    allowWeatherAlerts: role === 'admin' ? true : Boolean(options?.allowWeatherAlerts),
+    weatherAllowAllNodes: role === 'admin' ? true : Boolean(options?.weatherAllowAllNodes),
+    weatherAllowedNodes: role === 'admin' ? [] : [...(options?.weatherAllowedNodes ?? [])],
     passwordHashFingerprint: options?.passwordHash ? hashFingerprint(options.passwordHash) : '',
     authSource,
     createdAt: now,
@@ -1251,10 +1264,13 @@ function getSessionFromRequest(req: express.Request): ActiveSession | null {
       activeSessions.delete(token);
       return null;
     }
-    // Live-sync role & node permissions if updated by an Admin
+    // Live-sync role, node, and Weather Alerts permissions if updated by an Admin
     session.role = user.role;
     session.allowedNodes = user.role === 'admin' ? [] : [...user.allowedNodes];
     session.allowAllNodes = user.role === 'admin' ? true : Boolean(user.allowAllNodes);
+    session.allowWeatherAlerts = user.role === 'admin' ? true : Boolean(user.allowWeatherAlerts);
+    session.weatherAllowAllNodes = user.role === 'admin' ? true : Boolean(user.weatherAllowAllNodes);
+    session.weatherAllowedNodes = user.role === 'admin' ? [] : [...user.weatherAllowedNodes];
   }
   return session;
 }
@@ -7704,6 +7720,9 @@ async function startServer() {
       role: session?.role ?? null,
       allowedNodes: session?.allowedNodes ?? [],
       allowAllNodes: session?.allowAllNodes ?? false,
+      allowWeatherAlerts: session?.allowWeatherAlerts ?? false,
+      weatherAllowAllNodes: session?.weatherAllowAllNodes ?? false,
+      weatherAllowedNodes: session?.weatherAllowedNodes ?? [],
       stationConfigured: session ? isStationConfigured(state.station) : false,
       clubName: state.station.clubName ?? '',
       demoMode: IS_DEMO_MODE,
@@ -8475,6 +8494,9 @@ async function startServer() {
       const token = createSession(created.username, created.role, 'store', {
         allowedNodes: created.allowedNodes,
         allowAllNodes: created.allowAllNodes,
+        allowWeatherAlerts: created.allowWeatherAlerts,
+        weatherAllowAllNodes: created.weatherAllowAllNodes,
+        weatherAllowedNodes: created.weatherAllowedNodes,
         passwordHash: created.passwordHash,
       });
       appendLog('mmdvm_bridge.service', 'INFO', `Initialized console admin account (${created.username})`);
@@ -8484,6 +8506,9 @@ async function startServer() {
         role: created.role,
         allowedNodes: created.allowedNodes,
         allowAllNodes: created.allowAllNodes,
+        allowWeatherAlerts: created.allowWeatherAlerts,
+        weatherAllowAllNodes: created.weatherAllowAllNodes,
+        weatherAllowedNodes: created.weatherAllowedNodes,
         stationConfigured: isStationConfigured(state.station),
       });
     } catch (err) {
@@ -8526,13 +8551,20 @@ async function startServer() {
         return;
       }
       clearLoginFailures(clientKey);
-      const token = createSession(envUser, 'admin', 'env', { allowAllNodes: true });
+      const token = createSession(envUser, 'admin', 'env', {
+        allowAllNodes: true,
+        allowWeatherAlerts: true,
+        weatherAllowAllNodes: true,
+      });
       res.json({
         token,
         username: envUser,
         role: 'admin',
         allowedNodes: [],
         allowAllNodes: true,
+        allowWeatherAlerts: true,
+        weatherAllowAllNodes: true,
+        weatherAllowedNodes: [],
         stationConfigured: isStationConfigured(state.station),
       });
       return;
@@ -8562,6 +8594,9 @@ async function startServer() {
     const token = createSession(matchedUser.username, matchedUser.role, 'store', {
       allowedNodes: matchedUser.allowedNodes,
       allowAllNodes: matchedUser.allowAllNodes,
+      allowWeatherAlerts: matchedUser.allowWeatherAlerts,
+      weatherAllowAllNodes: matchedUser.weatherAllowAllNodes,
+      weatherAllowedNodes: matchedUser.weatherAllowedNodes,
       passwordHash: matchedUser.passwordHash,
     });
     res.json({
@@ -8570,6 +8605,9 @@ async function startServer() {
       role: matchedUser.role,
       allowedNodes: matchedUser.allowedNodes,
       allowAllNodes: matchedUser.allowAllNodes,
+      allowWeatherAlerts: matchedUser.allowWeatherAlerts,
+      weatherAllowAllNodes: matchedUser.weatherAllowAllNodes,
+      weatherAllowedNodes: matchedUser.weatherAllowedNodes,
       stationConfigured: isStationConfigured(state.station),
     });
   });
@@ -8587,13 +8625,20 @@ async function startServer() {
       });
       return;
     }
-    const token = createSession('demo', 'admin', 'demo', { allowAllNodes: true });
+    const token = createSession('demo', 'admin', 'demo', {
+      allowAllNodes: true,
+      allowWeatherAlerts: true,
+      weatherAllowAllNodes: true,
+    });
     res.json({
       token,
       username: 'demo',
       role: 'admin',
       allowedNodes: [],
       allowAllNodes: true,
+      allowWeatherAlerts: true,
+      weatherAllowAllNodes: true,
+      weatherAllowedNodes: [],
       stationConfigured: true,
       demoMode: true,
     });
@@ -8633,11 +8678,15 @@ async function startServer() {
     if (
       session.role === 'announcement_manager' &&
       !req.path.startsWith('/announcements/') &&
+      !(req.path.startsWith('/weather-alerts/') && session.allowWeatherAlerts) &&
       !req.path.startsWith('/auth/') &&
       req.path !== '/system/health'
     ) {
       res.status(403).json({
-        error: 'Forbidden: Announcement Manager users can only access the Announcement Manager module.',
+        error:
+          'Forbidden: Your account is restricted to permitted Announcement Manager' +
+          (session.allowWeatherAlerts ? ' and Weather Alerts' : '') +
+          ' endpoints.',
       });
       return;
     }
@@ -8682,6 +8731,9 @@ async function startServer() {
               status: 'active',
               allowedNodes: [],
               allowAllNodes: true,
+              allowWeatherAlerts: true,
+              weatherAllowAllNodes: true,
+              weatherAllowedNodes: [],
               createdAt: demoTs,
               updatedAt: demoTs,
             },
@@ -8775,7 +8827,13 @@ async function startServer() {
     getSession: (req) => {
       const sess = getSessionFromRequest(req);
       if (!sess) return null;
-      return { username: sess.username, role: sess.role };
+      return {
+        username: sess.username,
+        role: sess.role,
+        allowWeatherAlerts: sess.allowWeatherAlerts,
+        weatherAllowAllNodes: sess.weatherAllowAllNodes,
+        weatherAllowedNodes: sess.weatherAllowedNodes,
+      };
     },
     appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
     onConfigChanged: (reason) => backupEngineHandle?.scheduleAutoBackup(reason),

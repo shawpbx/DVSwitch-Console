@@ -139,7 +139,13 @@ export interface WeatherAlertsEngineDeps {
     espeakReady: boolean;
     voices: WeatherAlertTtsVoiceOption[];
   }>;
-  getSession: (req: Request) => { username: string; role: ConsoleUserRole } | null;
+  getSession: (req: Request) => {
+    username: string;
+    role: ConsoleUserRole;
+    allowWeatherAlerts: boolean;
+    weatherAllowAllNodes: boolean;
+    weatherAllowedNodes: string[];
+  } | null;
   appendConsoleLog: (unit: string, level: 'INFO' | 'WARN' | 'ERROR', message: string) => void;
   onConfigChanged?: (reason: string) => void;
 }
@@ -770,6 +776,7 @@ export function registerWeatherAlertsRoutes(
   const pollNwsAlerts = async (opts?: {
     manual?: boolean;
     suppressBroadcast?: boolean;
+    allowedNodesFilter?: Set<string> | null;
   }): Promise<void> => {
     if (pollInFlight) return;
     pollInFlight = true;
@@ -887,13 +894,17 @@ export function registerWeatherAlertsRoutes(
 
         if (canTransmitAlertNow(newlyArrived)) {
           const script = buildAlertSpeechScript(newlyArrived, store.config, 'sayalert');
+          const manualNodes = opts?.allowedNodesFilter
+            ? store.config.targetNodes.filter((n) => opts.allowedNodesFilter!.has(n))
+            : store.config.targetNodes;
           try {
             await synthesizeAndOptionallyPlay({
               text: script,
               outputBaseName: `wx_sayalert_${Date.now().toString(36)}`,
               kind: 'sayalert',
               eventLabel: newlyArrived.map((a) => a.event).slice(0, 2).join(', '),
-              playOnNodes: store.config.targetNodes.length > 0,
+              playOnNodes: manualNodes.length > 0,
+              overrideNodes: manualNodes,
             });
           } catch (err) {
             addLog('ERROR', 'sayalert', `SayAlert synthesis failed: ${(err as Error).message}`);
@@ -927,13 +938,17 @@ export function registerWeatherAlertsRoutes(
         store.config.sayAllClear
       ) {
         if (!isInQuietHoursNow(store.config)) {
+          const allClearNodes = opts?.allowedNodesFilter
+            ? store.config.targetNodes.filter((n) => opts.allowedNodesFilter!.has(n))
+            : store.config.targetNodes;
           try {
             await synthesizeAndOptionallyPlay({
               text: normalizeSpokenTextForRadio(store.config.allClearText),
               outputBaseName: `wx_allclear_${Date.now().toString(36)}`,
               kind: 'allclear',
               eventLabel: 'All Clear',
-              playOnNodes: store.config.targetNodes.length > 0,
+              playOnNodes: allClearNodes.length > 0,
+              overrideNodes: allClearNodes,
             });
           } catch (err) {
             addLog('ERROR', 'allclear', `SayAllClear synthesis failed: ${(err as Error).message}`);
@@ -992,25 +1007,48 @@ export function registerWeatherAlertsRoutes(
     }
   };
 
-  const requireAdminSession = (req: Request, res: Response): boolean => {
+  type WeatherAuthSession = NonNullable<ReturnType<WeatherAlertsEngineDeps['getSession']>>;
+
+  const requireWeatherAccess = (req: Request, res: Response): WeatherAuthSession | null => {
     const sess = deps.getSession(req);
     if (!sess) {
       res.status(401).json({ error: 'Authentication required.' });
-      return false;
+      return null;
     }
-    if (sess.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator privileges required for Weather Alerts.' });
-      return false;
+    if (sess.role !== 'admin' && !sess.allowWeatherAlerts) {
+      res.status(403).json({
+        error: 'Weather Alerts configuration access is not enabled for this user account.',
+      });
+      return null;
     }
-    return true;
+    return sess;
   };
 
-  const buildStatePayload = async (): Promise<WeatherAlertsStateResponse> => {
+  const getAllowedNodesSet = (sess: WeatherAuthSession): Set<string> | null => {
+    if (sess.role === 'admin' || sess.weatherAllowAllNodes) return null;
+    return new Set(sess.weatherAllowedNodes.filter((n) => SAFE_NODE_RE.test(n)));
+  };
+
+  const buildStatePayload = async (
+    sess?: WeatherAuthSession | null
+  ): Promise<WeatherAlertsStateResponse> => {
     const station = deps.getStationIdentity();
     const ttsCapabilities = await deps.getTtsCapabilities();
     const activeAlerts = getMergedActiveAlerts();
+    const allLocalNodes = getAvailableLocalNodes();
+    const allowedSet = sess ? getAllowedNodesSet(sess) : null;
+    const visibleLocalNodes = allowedSet
+      ? allLocalNodes.filter((n) => allowedSet.has(n.nodeNumber))
+      : allLocalNodes;
+    const visibleConfig: WeatherAlertsConfig = allowedSet
+      ? {
+          ...store.config,
+          targetNodes: store.config.targetNodes.filter((n) => allowedSet.has(n)),
+        }
+      : store.config;
+
     return {
-      config: store.config,
+      config: visibleConfig,
       activeAlerts,
       injectedCount: store.injectedAlerts.length,
       lastPollAt,
@@ -1027,7 +1065,8 @@ export function registerWeatherAlertsRoutes(
       stationLocation: station.location || '',
       stationLatitude: Number.isFinite(station.latitude) ? station.latitude : 0,
       stationLongitude: Number.isFinite(station.longitude) ? station.longitude : 0,
-      localNodes: getAvailableLocalNodes(),
+      localNodes: visibleLocalNodes,
+      restrictedToNodes: allowedSet ? Array.from(allowedSet) : null,
       ttsCapabilities,
       logs: store.logs.slice(0, 80),
     };
@@ -1038,23 +1077,45 @@ export function registerWeatherAlertsRoutes(
   // ============================================================================
 
   app.get('/api/weather-alerts/state', async (req: Request, res: Response) => {
-    if (!requireAdminSession(req, res)) return;
+    const sess = requireWeatherAccess(req, res);
+    if (!sess) return;
     try {
-      res.json(await buildStatePayload());
+      res.json(await buildStatePayload(sess));
     } catch (err) {
       res.status(500).json({ error: (err as Error).message || 'Failed to load Weather Alerts state.' });
     }
   });
 
   app.put('/api/weather-alerts/config', async (req: Request, res: Response) => {
-    if (!requireAdminSession(req, res)) return;
+    const sess = requireWeatherAccess(req, res);
+    if (!sess) return;
     const prevEnabled = store.config.enabled;
     const nextConfig = sanitizeWeatherAlertsConfig(req.body, store.config);
+    const allowedSet = getAllowedNodesSet(sess);
+
+    if (allowedSet) {
+      // Strictly reject any attempt by a node-restricted user to add an unauthorized ASL3 node
+      const existingNodeSet = new Set(store.config.targetNodes);
+      const unauthorizedAdded = nextConfig.targetNodes.filter(
+        (n) => !allowedSet.has(n) && !existingNodeSet.has(n)
+      );
+      if (unauthorizedAdded.length > 0) {
+        res.status(403).json({
+          error: `Forbidden: Your account is not permitted to target ASL3 node(s): ${unauthorizedAdded.join(', ')}.`,
+        });
+        return;
+      }
+      // Preserve admin-assigned out-of-scope targetNodes untouched while applying user's changes to their permitted nodes
+      const preservedOutOfScope = store.config.targetNodes.filter((n) => !allowedSet.has(n));
+      const permittedSelected = nextConfig.targetNodes.filter((n) => allowedSet.has(n));
+      nextConfig.targetNodes = Array.from(new Set([...preservedOutOfScope, ...permittedSelected]));
+    }
+
     store.config = nextConfig;
     addLog(
       'INFO',
       'system',
-      `Weather Alerts settings saved (${nextConfig.enabled ? 'Enabled' : 'Paused'}, ${nextConfig.zones.filter((z) => z.enabled).length} zone(s), ${nextConfig.targetNodes.length} ASL3 node(s)).`
+      `Weather Alerts settings saved by ${sess.username} (${nextConfig.enabled ? 'Enabled' : 'Paused'}, ${nextConfig.zones.filter((z) => z.enabled).length} zone(s), ${nextConfig.targetNodes.length} ASL3 node(s)).`
     );
     // Explicitly trigger auto-backup ONLY when operator saves configuration
     persistStore({ triggerAutoBackup: true, reason: 'Weather Alerts (SkywarnPlus-NG) settings updated' });
@@ -1067,23 +1128,29 @@ export function registerWeatherAlertsRoutes(
 
     res.json({
       ok: true,
-      state: await buildStatePayload(),
+      state: await buildStatePayload(sess),
     });
   });
 
   app.post('/api/weather-alerts/poll', async (req: Request, res: Response) => {
-    if (!requireAdminSession(req, res)) return;
+    const sess = requireWeatherAccess(req, res);
+    if (!sess) return;
     const suppressBroadcast = Boolean((req.body as { suppressBroadcast?: unknown })?.suppressBroadcast);
-    await pollNwsAlerts({ manual: true, suppressBroadcast });
+    await pollNwsAlerts({
+      manual: true,
+      suppressBroadcast,
+      allowedNodesFilter: getAllowedNodesSet(sess),
+    });
     res.json({
       ok: lastPollStatus !== 'error',
       error: lastPollError,
-      state: await buildStatePayload(),
+      state: await buildStatePayload(sess),
     });
   });
 
   app.get('/api/weather-alerts/zones/search', async (req: Request, res: Response) => {
-    if (!requireAdminSession(req, res)) return;
+    const sess = requireWeatherAccess(req, res);
+    if (!sess) return;
     const stateCode = String(req.query.state ?? '').trim().toUpperCase();
     const query = cleanText(req.query.q, 64).toLowerCase();
     if (!US_STATE_RE.test(stateCode)) {
@@ -1152,7 +1219,8 @@ export function registerWeatherAlertsRoutes(
   });
 
   app.post('/api/weather-alerts/zones/detect', async (req: Request, res: Response) => {
-    if (!requireAdminSession(req, res)) return;
+    const sess = requireWeatherAccess(req, res);
+    if (!sess) return;
     const station = deps.getStationIdentity();
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const rawLat = typeof body.latitude === 'number' ? body.latitude : station.latitude;
@@ -1257,7 +1325,8 @@ export function registerWeatherAlertsRoutes(
   });
 
   app.post('/api/weather-alerts/inject', async (req: Request, res: Response) => {
-    if (!requireAdminSession(req, res)) return;
+    const sess = requireWeatherAccess(req, res);
+    if (!sess) return;
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const event = cleanText(body.event, 96, 'Tornado Warning') || 'Tornado Warning';
     const severity = normalizeSeverity(body.severity ?? 'Extreme');
@@ -1281,6 +1350,21 @@ export function registerWeatherAlertsRoutes(
       cleanText(body.instruction, 600) ||
       'This is only a test. No emergency action is required.';
     const broadcastNow = Boolean(body.broadcastNow);
+
+    const allowedSet = getAllowedNodesSet(sess);
+    const permittedBroadcastNodes = allowedSet
+      ? store.config.targetNodes.filter((n) => allowedSet.has(n))
+      : store.config.targetNodes;
+
+    if (broadcastNow && allowedSet && permittedBroadcastNodes.length === 0) {
+      res.status(403).json({
+        error:
+          allowedSet.size === 0
+            ? 'Your account does not have any permitted ASL3 nodes assigned for Weather Alerts playback.'
+            : `None of your permitted ASL3 node(s) (${Array.from(allowedSet).join(', ')}) are enabled as target nodes.`,
+      });
+      return;
+    }
 
     const nowIso = new Date().toISOString();
     const expiresIso = new Date(Date.now() + durationMin * 60_000).toISOString();
@@ -1313,7 +1397,7 @@ export function registerWeatherAlertsRoutes(
     ).slice(-200);
     previousTotalAlertCount = getMergedActiveAlerts().length;
 
-    addLog('WARN', 'inject', `Injected test alert: ${injectedItem.event} (${injectedItem.severity}) for ${areaDesc}.`, {
+    addLog('WARN', 'inject', `Injected test alert (${sess.username}): ${injectedItem.event} (${injectedItem.severity}) for ${areaDesc}.`, {
       event: injectedItem.event,
     });
 
@@ -1332,7 +1416,8 @@ export function registerWeatherAlertsRoutes(
         outputBaseName: `wx_test_${Date.now().toString(36)}`,
         kind: 'inject',
         eventLabel: `TEST ${injectedItem.event}`,
-        playOnNodes: broadcastNow && store.config.targetNodes.length > 0,
+        playOnNodes: broadcastNow && permittedBroadcastNodes.length > 0,
+        overrideNodes: permittedBroadcastNodes,
       });
       if (store.config.tailmessageEnabled) {
         await refreshTailmessageAudio(getMergedActiveAlerts(), false);
@@ -1348,28 +1433,35 @@ export function registerWeatherAlertsRoutes(
       ok: true,
       alert: injectedItem,
       playback: playbackResult,
-      state: await buildStatePayload(),
+      state: await buildStatePayload(sess),
     });
   });
 
   app.delete('/api/weather-alerts/inject', async (req: Request, res: Response) => {
-    if (!requireAdminSession(req, res)) return;
+    const sess = requireWeatherAccess(req, res);
+    if (!sess) return;
     const count = store.injectedAlerts.length;
     const playAllClear = req.query.allClear === 'true';
     store.injectedAlerts = [];
     const remaining = getMergedActiveAlerts();
     previousTotalAlertCount = remaining.length;
 
-    addLog('INFO', 'inject', `Cleared ${count} injected test alert(s).`);
+    addLog('INFO', 'inject', `Cleared ${count} injected test alert(s) (${sess.username}).`);
 
-    if (playAllClear && remaining.length === 0 && store.config.sayAllClear) {
+    const allowedSet = getAllowedNodesSet(sess);
+    const permittedNodes = allowedSet
+      ? store.config.targetNodes.filter((n) => allowedSet.has(n))
+      : store.config.targetNodes;
+
+    if (playAllClear && remaining.length === 0 && store.config.sayAllClear && permittedNodes.length > 0) {
       try {
         await synthesizeAndOptionallyPlay({
           text: normalizeSpokenTextForRadio(store.config.allClearText),
           outputBaseName: `wx_allclear_${Date.now().toString(36)}`,
           kind: 'allclear',
           eventLabel: 'All Clear (Test)',
-          playOnNodes: store.config.targetNodes.length > 0,
+          playOnNodes: true,
+          overrideNodes: permittedNodes,
         });
       } catch (err) {
         addLog('ERROR', 'allclear', `All Clear playback failed: ${(err as Error).message}`);
@@ -1381,12 +1473,13 @@ export function registerWeatherAlertsRoutes(
     res.json({
       ok: true,
       cleared: count,
-      state: await buildStatePayload(),
+      state: await buildStatePayload(sess),
     });
   });
 
   app.post('/api/weather-alerts/broadcast-now', async (req: Request, res: Response) => {
-    if (!requireAdminSession(req, res)) return;
+    const sess = requireWeatherAccess(req, res);
+    if (!sess) return;
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const alertId = typeof body.alertId === 'string' ? body.alertId.trim() : '';
     const previewOnly = Boolean(body.previewOnly);
@@ -1394,6 +1487,21 @@ export function registerWeatherAlertsRoutes(
     const overrideNodes = Array.isArray(body.nodes)
       ? body.nodes.map((n) => String(n).trim()).filter((n) => SAFE_NODE_RE.test(n))
       : undefined;
+
+    const allowedSet = getAllowedNodesSet(sess);
+    if (!previewOnly && allowedSet && overrideNodes) {
+      const forbidden = overrideNodes.filter((n) => !allowedSet.has(n));
+      if (forbidden.length > 0) {
+        res.status(403).json({
+          error: `Forbidden: Your account is not permitted to broadcast on ASL3 node(s): ${forbidden.join(', ')}.`,
+        });
+        return;
+      }
+    }
+
+    const effectiveNodes = allowedSet
+      ? (overrideNodes ?? store.config.targetNodes).filter((n) => allowedSet.has(n))
+      : (overrideNodes ?? store.config.targetNodes);
 
     const merged = getMergedActiveAlerts();
     const targetAlerts = alertId
@@ -1446,9 +1554,13 @@ export function registerWeatherAlertsRoutes(
       return;
     }
 
-    if (!previewOnly && (overrideNodes ?? store.config.targetNodes).length === 0) {
-      res.status(400).json({
-        error: 'Select at least one target ASL3 node in Voice & ASL3 Nodes before broadcasting on air.',
+    if (!previewOnly && effectiveNodes.length === 0) {
+      res.status(allowedSet ? 403 : 400).json({
+        error: allowedSet
+          ? allowedSet.size === 0
+            ? 'Your account does not have any permitted ASL3 nodes assigned for Weather Alerts playback.'
+            : `Select at least one of your permitted ASL3 node(s) (${Array.from(allowedSet).join(', ')}) in Voice & ASL3 Nodes before broadcasting.`
+          : 'Select at least one target ASL3 node in Voice & ASL3 Nodes before broadcasting on air.',
       });
       return;
     }
@@ -1464,7 +1576,7 @@ export function registerWeatherAlertsRoutes(
         kind: kindParam === 'allclear' ? 'allclear' : kindParam === 'tailmessage' ? 'tailmessage' : 'broadcast',
         eventLabel,
         playOnNodes: !previewOnly,
-        overrideNodes,
+        overrideNodes: effectiveNodes,
       });
       if (!previewOnly) {
         const nowIso = new Date().toISOString();
@@ -1478,7 +1590,7 @@ export function registerWeatherAlertsRoutes(
         script,
         audioUrl: `/api/weather-alerts/audio/${encodeURIComponent(result.audioFilename)}`,
         ...result,
-        state: await buildStatePayload(),
+        state: await buildStatePayload(sess),
       });
     } catch (err) {
       res.status(500).json({
@@ -1488,7 +1600,8 @@ export function registerWeatherAlertsRoutes(
   });
 
   app.get('/api/weather-alerts/audio/:filename', (req: Request, res: Response) => {
-    if (!requireAdminSession(req, res)) return;
+    const sess = requireWeatherAccess(req, res);
+    if (!sess) return;
     const rawName = String(req.params.filename ?? '').replace(/\.(wav|ulaw)$/i, '');
     if (!SAFE_WX_AUDIO_RE.test(rawName)) {
       res.status(400).json({ error: 'Invalid weather alert audio filename.' });

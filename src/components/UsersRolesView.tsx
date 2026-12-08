@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Check,
+  CloudLightning,
   Edit3,
   Eye,
   EyeOff,
@@ -44,6 +45,9 @@ export function UsersRolesView({ currentUsername, onNotice }: UsersRolesViewProp
   const [formStatus, setFormStatus] = useState<ConsoleUserStatus>('active');
   const [formAllowAllNodes, setFormAllowAllNodes] = useState(false);
   const [formAllowedNodes, setFormAllowedNodes] = useState<string[]>([]);
+  const [formAllowWeatherAlerts, setFormAllowWeatherAlerts] = useState(false);
+  const [formWeatherAllowAllNodes, setFormWeatherAllowAllNodes] = useState(false);
+  const [formWeatherAllowedNodes, setFormWeatherAllowedNodes] = useState<string[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -119,6 +123,11 @@ export function UsersRolesView({ currentUsername, onNotice }: UsersRolesViewProp
     return key;
   };
 
+  const localAslNodes = useMemo(
+    () => availableNodes.filter((n) => n.isLocal),
+    [availableNodes]
+  );
+
   const openCreateModal = () => {
     setModalMode('create');
     setFormUsername('');
@@ -128,6 +137,9 @@ export function UsersRolesView({ currentUsername, onNotice }: UsersRolesViewProp
     setFormStatus('active');
     setFormAllowAllNodes(false);
     setFormAllowedNodes([]);
+    setFormAllowWeatherAlerts(false);
+    setFormWeatherAllowAllNodes(false);
+    setFormWeatherAllowedNodes([]);
     setFormError(null);
   };
 
@@ -140,6 +152,9 @@ export function UsersRolesView({ currentUsername, onNotice }: UsersRolesViewProp
     setFormStatus(user.status);
     setFormAllowAllNodes(Boolean(user.allowAllNodes));
     setFormAllowedNodes([...user.allowedNodes]);
+    setFormAllowWeatherAlerts(Boolean(user.allowWeatherAlerts));
+    setFormWeatherAllowAllNodes(Boolean(user.weatherAllowAllNodes));
+    setFormWeatherAllowedNodes([...(user.weatherAllowedNodes ?? [])]);
     setFormError(null);
   };
 
@@ -147,6 +162,27 @@ export function UsersRolesView({ currentUsername, onNotice }: UsersRolesViewProp
     setFormAllowedNodes((prev) =>
       prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
     );
+  };
+
+  const toggleWeatherNodeNumber = (nodeNumber: string) => {
+    setFormWeatherAllowedNodes((prev) =>
+      prev.includes(nodeNumber)
+        ? prev.filter((n) => n !== nodeNumber)
+        : [...prev, nodeNumber]
+    );
+  };
+
+  const copyLocalAnnouncementNodesToWeather = () => {
+    if (formAllowAllNodes) {
+      setFormWeatherAllowAllNodes(true);
+      setFormWeatherAllowedNodes([]);
+      return;
+    }
+    const localNums = formAllowedNodes
+      .filter((k) => k.startsWith('local:'))
+      .map((k) => k.slice('local:'.length));
+    setFormWeatherAllowAllNodes(false);
+    setFormWeatherAllowedNodes(Array.from(new Set(localNums)));
   };
 
   const toggleSiteNodes = (siteNodes: CompositeNodeTarget[]) => {
@@ -186,6 +222,17 @@ export function UsersRolesView({ currentUsername, onNotice }: UsersRolesViewProp
         status: formStatus,
         allowAllNodes: formRole === 'admin' ? true : formAllowAllNodes,
         allowedNodes: formRole === 'admin' || formAllowAllNodes ? [] : formAllowedNodes,
+        allowWeatherAlerts: formRole === 'admin' ? true : formAllowWeatherAlerts,
+        weatherAllowAllNodes:
+          formRole === 'admin'
+            ? true
+            : formAllowWeatherAlerts
+            ? formWeatherAllowAllNodes
+            : false,
+        weatherAllowedNodes:
+          formRole === 'admin' || !formAllowWeatherAlerts || formWeatherAllowAllNodes
+            ? []
+            : formWeatherAllowedNodes,
       };
       if (modalMode === 'create') {
         body.username = cleanUser;
@@ -343,7 +390,7 @@ export function UsersRolesView({ currentUsername, onNotice }: UsersRolesViewProp
             <span>Announcement Manager Role</span>
           </div>
           <p className="mt-1 text-xs text-[#94A3B8]">
-            Automatically routed into the Announcement Manager upon sign-in. Strictly scoped to assigned <span className="font-mono text-[#CBD5E1]">siteId:nodeNumber</span> targets; all other console settings and APIs return 403 Forbidden.
+            Scoped to Announcement Manager and optionally Weather Alerts (SkywarnPlus-NG) configuration. Strictly restricted to assigned <span className="font-mono text-[#CBD5E1]">siteId:nodeNumber</span> and local ASL3 nodes; all other console APIs return 403 Forbidden.
           </p>
         </div>
       </div>
@@ -420,14 +467,14 @@ export function UsersRolesView({ currentUsername, onNotice }: UsersRolesViewProp
                           </span>
                         )}
                       </td>
-                      <td className="px-4 py-3">
+                      <td className="px-4 py-3 space-y-1.5">
                         {user.role === 'admin' || user.allowAllNodes ? (
                           <span className="font-mono text-[11px] text-[#CBD5E1]">
                             All Primary &amp; Satellite Nodes
                           </span>
                         ) : user.allowedNodes.length === 0 ? (
                           <span className="text-[11px] text-[#F59E0B]">
-                            No nodes assigned
+                            No announcement nodes assigned
                           </span>
                         ) : (
                           <div className="flex flex-wrap gap-1">
@@ -439,6 +486,19 @@ export function UsersRolesView({ currentUsername, onNotice }: UsersRolesViewProp
                                 {formatNodeLabel(key)}
                               </span>
                             ))}
+                          </div>
+                        )}
+                        {user.role !== 'admin' && user.allowWeatherAlerts && (
+                          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-[#38BDF8]">
+                            <CloudLightning className="h-3 w-3 shrink-0" />
+                            <span>
+                              Weather Alerts:{' '}
+                              {user.weatherAllowAllNodes
+                                ? 'All Local ASL3 Nodes'
+                                : user.weatherAllowedNodes && user.weatherAllowedNodes.length > 0
+                                ? `ASL3 ${user.weatherAllowedNodes.join(', ')}`
+                                : 'No ASL3 nodes assigned (preview only)'}
+                            </span>
                           </div>
                         )}
                       </td>
@@ -700,6 +760,121 @@ export function UsersRolesView({ currentUsername, onNotice }: UsersRolesViewProp
                           </div>
                         );
                       })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Weather Alerts (SkywarnPlus-NG) Access & Strict ASL3 Node Restrictions */}
+              {formRole === 'announcement_manager' && (
+                <div className="rounded-md border border-[#222B38] bg-[#0B0F14] p-4 space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2 text-xs font-semibold text-[#EEF2F6]">
+                        <CloudLightning className="h-3.5 w-3.5 text-[#38BDF8]" />
+                        <span>Weather Alerts (SkywarnPlus-NG) Configuration Access</span>
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-[#94A3B8]">
+                        Allow this operator to configure NWS zones, alert filters, test injections, and weather broadcasts, with strict per-node ASL3 restrictions.
+                      </div>
+                    </div>
+                    <label className="inline-flex items-center gap-2 rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 text-xs text-[#EEF2F6] cursor-pointer shrink-0">
+                      <input
+                        type="checkbox"
+                        checked={formAllowWeatherAlerts}
+                        onChange={(e) => {
+                          const enabled = e.target.checked;
+                          setFormAllowWeatherAlerts(enabled);
+                          if (
+                            enabled &&
+                            !formWeatherAllowAllNodes &&
+                            formWeatherAllowedNodes.length === 0
+                          ) {
+                            const localFromAnn = formAllowedNodes
+                              .filter((k) => k.startsWith('local:'))
+                              .map((k) => k.slice('local:'.length));
+                            if (localFromAnn.length > 0) {
+                              setFormWeatherAllowedNodes(Array.from(new Set(localFromAnn)));
+                            }
+                          }
+                        }}
+                        className="h-3.5 w-3.5 accent-[#0284C7]"
+                      />
+                      <span>Allow Weather Alerts</span>
+                    </label>
+                  </div>
+
+                  {formAllowWeatherAlerts && (
+                    <div className="border-t border-[#1E2734] pt-3 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-[11px] text-[#CBD5E1]">
+                          Strict Local ASL3 Node Scope for Weather Alerts
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={copyLocalAnnouncementNodesToWeather}
+                            className="text-[11px] font-medium text-[#38BDF8] hover:underline cursor-pointer"
+                          >
+                            Copy Local Nodes Above
+                          </button>
+                          <label className="inline-flex items-center gap-2 rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1 text-[11px] text-[#EEF2F6] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={formWeatherAllowAllNodes}
+                              onChange={(e) => setFormWeatherAllowAllNodes(e.target.checked)}
+                              className="h-3.5 w-3.5 accent-[#0284C7]"
+                            />
+                            <span>All Local ASL3 Nodes</span>
+                          </label>
+                        </div>
+                      </div>
+
+                      {formWeatherAllowAllNodes ? (
+                        <div className="rounded border border-[#22C55E]/30 bg-[#0D2118] px-3 py-2 text-[11px] text-[#86EFAC]">
+                          This user can target and broadcast Weather Alerts on all local ASL3 nodes configured on this host.
+                        </div>
+                      ) : localAslNodes.length === 0 ? (
+                        <div className="rounded border border-[#222B38] bg-[#11161D] px-3 py-2 text-[11px] text-[#94A3B8]">
+                          No local ASL3 nodes found on this host yet.
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                          {localAslNodes.map((node) => {
+                            const checked = formWeatherAllowedNodes.includes(node.nodeNumber);
+                            return (
+                              <button
+                                key={`wx-${node.nodeNumber}`}
+                                type="button"
+                                onClick={() => toggleWeatherNodeNumber(node.nodeNumber)}
+                                className={`flex items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+                                  checked
+                                    ? 'border-[#38BDF8] bg-[#0F2436] text-[#EEF2F6]'
+                                    : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:border-[#334155]'
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-mono text-xs font-semibold truncate">
+                                    ASL3 Node {node.nodeNumber}
+                                  </div>
+                                  <div className="font-mono text-[10px] text-[#64748B] truncate">
+                                    {node.slug} · {node.siteName}
+                                  </div>
+                                </div>
+                                <span
+                                  className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                                    checked
+                                      ? 'border-[#38BDF8] bg-[#38BDF8] text-[#0B0F14]'
+                                      : 'border-[#334155] bg-[#0B0F14]'
+                                  }`}
+                                >
+                                  {checked && <Check className="h-3 w-3 stroke-[3]" />}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

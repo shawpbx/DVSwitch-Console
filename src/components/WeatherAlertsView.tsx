@@ -1653,10 +1653,22 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
             </div>
 
             <div className="space-y-2">
-              <div className="font-medium text-[#CBD5E1]">Target Local ASL3 Nodes</div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-medium text-[#CBD5E1]">Target Local ASL3 Nodes</div>
+                {data?.restrictedToNodes !== null && data?.restrictedToNodes !== undefined && (
+                  <span className="font-mono text-[11px] text-[#38BDF8]">
+                    Restricted to ASL3:{' '}
+                    {data.restrictedToNodes.length > 0
+                      ? data.restrictedToNodes.join(', ')
+                      : 'None assigned'}
+                  </span>
+                )}
+              </div>
               {(data?.localNodes ?? []).length === 0 ? (
                 <div className="rounded border border-[#222B38] bg-[#0B0F14] px-3 py-2.5 text-[11px] text-[#94A3B8]">
-                  No local ASL3 nodes detected in ASL Configuration. Audio previews will still work in the browser.
+                  {data?.restrictedToNodes !== null && data?.restrictedToNodes !== undefined
+                    ? 'No local ASL3 nodes are currently assigned to your account for Weather Alerts. Audio previews remain available in the browser.'
+                    : 'No local ASL3 nodes detected in ASL Configuration. Audio previews will still work in the browser.'}
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
