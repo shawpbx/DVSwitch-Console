@@ -2051,6 +2051,8 @@ export interface WebPyucServiceGroupStatus {
 
 export type WeatherAlertSeverity = 'Extreme' | 'Severe' | 'Moderate' | 'Minor' | 'Unknown';
 
+export type WeatherAlertSource = 'nws' | 'usgs' | 'nifc';
+
 export type WeatherAlertZoneType = 'county' | 'forecast' | 'fire';
 
 export interface WeatherAlertZone {
@@ -2063,6 +2065,7 @@ export interface WeatherAlertZone {
 
 export interface WeatherAlertItem {
   id: string;
+  source?: WeatherAlertSource;
   event: string;
   severity: WeatherAlertSeverity;
   urgency: string;
@@ -2082,6 +2085,14 @@ export interface WeatherAlertItem {
   injected: boolean;
   firstSeenAt: string;
   lastAnnouncedAt: string | null;
+  broadcastCount?: number;
+  // USGS Earthquake & NIFC WFIGS Wildfire incident telemetry
+  magnitude?: number | null;
+  depthKm?: number | null;
+  distanceMiles?: number | null;
+  acres?: number | null;
+  percentContained?: number | null;
+  detailUrl?: string | null;
 }
 
 export type WeatherAlertLogKind =
@@ -2108,9 +2119,22 @@ export interface WeatherAlertsConfig {
   enabled: boolean;
   pollIntervalSec: number;
   zones: WeatherAlertZone[];
+  // USGS Earthquakes (above magnitude & within distance radius of Station Lat/Lon)
+  earthquakesEnabled: boolean;
+  earthquakeMinMagnitude: number;
+  earthquakeMaxRadiusMiles: number;
+  earthquakeLookbackHours: number;
+  // NIFC WFIGS Wildfire Incidents (active fire perimeters, not NWS Red Flag warnings)
+  wildfiresEnabled: boolean;
+  wildfireMaxRadiusMiles: number;
+  wildfireMinAcres: number;
+  wildfireMaxContainmentPct: number;
+  wildfireIncludePrescribed: boolean;
   targetNodes: string[];
   playbackMode: AnnouncementPlaybackMode;
   sayAlert: boolean;
+  alertRepeatIntervalMin: number;
+  maxBroadcastsPerAlert: number;
   sayAllClear: boolean;
   allClearText: string;
   alertPrefixText: string;
@@ -2152,6 +2176,16 @@ export interface WeatherAlertTtsVoiceOption {
 export interface WeatherAlertsStateResponse {
   config: WeatherAlertsConfig;
   activeAlerts: WeatherAlertItem[];
+  sourceCounts?: {
+    nws: number;
+    usgs: number;
+    nifc: number;
+  };
+  feedErrors?: {
+    nws: string | null;
+    usgs: string | null;
+    nifc: string | null;
+  };
   injectedCount: number;
   lastPollAt: string | null;
   nextPollAt: string | null;

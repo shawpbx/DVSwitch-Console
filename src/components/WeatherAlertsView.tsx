@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   CloudLightning,
   Compass,
+  Flame,
   FlaskConical,
   Headphones,
   History,
@@ -31,6 +33,7 @@ import type {
   WeatherAlertItem,
   WeatherAlertLogKind,
   WeatherAlertSeverity,
+  WeatherAlertSource,
   WeatherAlertZone,
   WeatherAlertsConfig,
   WeatherAlertsStateResponse,
@@ -53,36 +56,70 @@ const US_STATES = [
 ];
 
 const TEST_ALERT_PRESETS: Array<{
+  source: WeatherAlertSource;
   event: string;
   severity: WeatherAlertSeverity;
   headline: string;
+  magnitude?: number;
+  depthKm?: number;
+  distanceMiles?: number;
+  acres?: number;
+  percentContained?: number;
 }> = [
   {
+    source: 'nws',
     event: 'Tornado Warning',
     severity: 'Extreme',
     headline: 'TEST Tornado Warning — Doppler radar indicated rotation moving northeast at 35 MPH.',
   },
   {
+    source: 'nws',
     event: 'Severe Thunderstorm Warning',
     severity: 'Severe',
     headline: 'TEST Severe Thunderstorm Warning — 65 MPH wind gusts and quarter-size hail.',
   },
   {
+    source: 'nws',
     event: 'Flash Flood Warning',
     severity: 'Severe',
     headline: 'TEST Flash Flood Warning — Heavy rainfall causing rapid creek and roadway flooding.',
   },
   {
-    event: 'Red Flag Warning',
-    severity: 'Moderate',
-    headline: 'TEST Red Flag Warning — Critical fire weather conditions with gusty winds and low humidity.',
+    source: 'usgs',
+    event: 'Earthquake M5.2',
+    severity: 'Severe',
+    headline: 'TEST Magnitude 5.2 Earthquake — 14 miles from station, depth 9.4 km.',
+    magnitude: 5.2,
+    depthKm: 9.4,
+    distanceMiles: 14,
   },
   {
+    source: 'nifc',
+    event: 'Wildfire Incident — Canyon Fire',
+    severity: 'Severe',
+    headline: 'TEST Canyon Fire (Active Fire Perimeter) — 420 acres, 15% contained (12 mi from station).',
+    acres: 420,
+    percentContained: 15,
+    distanceMiles: 12,
+  },
+  {
+    source: 'nws',
     event: 'Winter Storm Warning',
     severity: 'Severe',
     headline: 'TEST Winter Storm Warning — Heavy snow accumulations and hazardous travel conditions.',
   },
 ];
+
+function sourceTagLabel(source?: WeatherAlertSource): { label: string; colorClass: string } {
+  switch (source) {
+    case 'usgs':
+      return { label: 'USGS QUAKE', colorClass: 'text-[#FACC15]' };
+    case 'nifc':
+      return { label: 'NIFC FIRE', colorClass: 'text-[#FB923C]' };
+    default:
+      return { label: 'NWS', colorClass: 'text-[#38BDF8]' };
+  }
+}
 
 function severityColorClass(severity: WeatherAlertSeverity): string {
   switch (severity) {
@@ -147,6 +184,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
 
   // Test injector state
   const [showInjector, setShowInjector] = useState(false);
+  const [injectSource, setInjectSource] = useState<WeatherAlertSource>('nws');
   const [injectEvent, setInjectEvent] = useState('Tornado Warning');
   const [injectSeverity, setInjectSeverity] = useState<WeatherAlertSeverity>('Extreme');
   const [injectArea, setInjectArea] = useState('');
@@ -154,6 +192,9 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
   const [injectDurationMin, setInjectDurationMin] = useState(30);
   const [injectBroadcastNow, setInjectBroadcastNow] = useState(false);
   const [injectBusy, setInjectBusy] = useState(false);
+
+  // Active alerts source filter
+  const [sourceFilter, setSourceFilter] = useState<'all' | WeatherAlertSource>('all');
 
   // Zone search & detect state
   const [detectingZones, setDetectingZones] = useState(false);
@@ -328,11 +369,11 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
         setErrorBanner(body.error);
       } else {
         onNotice?.(
-          `Polled NOAA/NWS: ${body.state?.activeAlerts.length ?? 0} active alert(s).`
+          `Polled hazard feeds: ${body.state?.activeAlerts.length ?? 0} active alert(s).`
         );
       }
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'NWS poll failed.');
+      setErrorBanner(err instanceof Error ? err.message : 'Hazard feed poll failed.');
     } finally {
       setPolling(false);
     }
@@ -395,16 +436,27 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
     setInjectBusy(true);
     setErrorBanner(null);
     try {
+      const matchingPreset = TEST_ALERT_PRESETS.find((p) => p.event === injectEvent);
       const res = await authFetch('/api/weather-alerts/inject', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          source: injectSource,
           event: injectEvent,
           severity: injectSeverity,
           areaDesc: injectArea.trim() || undefined,
           headline: injectHeadline.trim() || undefined,
           durationMin: injectDurationMin,
           broadcastNow: injectBroadcastNow,
+          ...(matchingPreset?.magnitude != null ? { magnitude: matchingPreset.magnitude } : {}),
+          ...(matchingPreset?.depthKm != null ? { depthKm: matchingPreset.depthKm } : {}),
+          ...(matchingPreset?.distanceMiles != null
+            ? { distanceMiles: matchingPreset.distanceMiles }
+            : {}),
+          ...(matchingPreset?.acres != null ? { acres: matchingPreset.acres } : {}),
+          ...(matchingPreset?.percentContained != null
+            ? { percentContained: matchingPreset.percentContained }
+            : {}),
         }),
       });
       const body = (await res.json().catch(() => ({}))) as {
@@ -574,7 +626,24 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
   }
 
   const activeAlerts = data?.activeAlerts ?? [];
+  const filteredActiveAlerts =
+    sourceFilter === 'all'
+      ? activeAlerts
+      : activeAlerts.filter((a) => (a.source ?? 'nws') === sourceFilter);
   const enabledZonesCount = (draft?.zones ?? []).filter((z) => z.enabled).length;
+  const activeFeedLabels = [
+    enabledZonesCount > 0 ? `${enabledZonesCount} NWS` : null,
+    draft?.earthquakesEnabled ? 'USGS' : null,
+    draft?.wildfiresEnabled ? 'NIFC' : null,
+  ].filter((x): x is string => Boolean(x));
+  const configuredFeedsCount =
+    enabledZonesCount + (draft?.earthquakesEnabled ? 1 : 0) + (draft?.wildfiresEnabled ? 1 : 0);
+  const stationHasCoords = Boolean(
+    data &&
+      Number.isFinite(data.stationLatitude) &&
+      Number.isFinite(data.stationLongitude) &&
+      !(data.stationLatitude === 0 && data.stationLongitude === 0)
+  );
   const targetNodesCount = draft?.targetNodes.length ?? 0;
 
   return (
@@ -586,7 +655,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
             <div className="flex items-center gap-2.5">
               <CloudLightning className="h-4 w-4 text-[#38BDF8]" />
               <h2 className="text-sm font-semibold text-[#EEF2F6]">
-                Weather Alerts (SkywarnPlus-NG)
+                Weather &amp; Hazard Alerts (SkywarnPlus-NG)
               </h2>
               <span className="font-mono text-xs text-[#64748B]">·</span>
               <span
@@ -604,7 +673,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
               )}
             </div>
             <p className="text-xs text-[#94A3B8]">
-              Live NOAA/NWS alert polling via api.weather.gov with automated SayAlert, SayAllClear, and Tailmessage TTS playback on AllStarLink 3.
+              Live NOAA/NWS weather alerts, USGS earthquakes, and NIFC WFIGS active wildfire perimeters with automated SayAlert, SayAllClear, and Tailmessage TTS playback on AllStarLink 3.
             </p>
           </div>
 
@@ -630,7 +699,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
               className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#171F2A] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8]/50 hover:text-[#EEF2F6] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${polling ? 'animate-spin' : ''}`} />
-              <span>{polling ? 'Polling NWS...' : 'Poll NWS Now'}</span>
+              <span>{polling ? 'Polling Feeds...' : 'Poll Feeds Now'}</span>
             </button>
 
             <button
@@ -670,17 +739,11 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
           </div>
 
           <div className="px-5 py-3">
-            <div className="text-[11px] text-[#64748B] uppercase tracking-wider">Monitored Zones</div>
+            <div className="text-[11px] text-[#64748B] uppercase tracking-wider">Monitored Feeds</div>
             <div className="mt-1 flex items-baseline gap-2 font-mono tabular-nums">
-              <span className="text-lg font-semibold text-[#EEF2F6]">{enabledZonesCount}</span>
+              <span className="text-lg font-semibold text-[#EEF2F6]">{activeFeedLabels.length}</span>
               <span className="text-[11px] text-[#94A3B8] truncate">
-                {enabledZonesCount > 0
-                  ? draft?.zones
-                      .filter((z) => z.enabled)
-                      .slice(0, 2)
-                      .map((z) => z.code)
-                      .join(', ')
-                  : 'None configured'}
+                {activeFeedLabels.length > 0 ? activeFeedLabels.join(' · ') : 'None configured'}
               </span>
             </div>
           </div>
@@ -698,7 +761,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
           </div>
 
           <div className="px-5 py-3">
-            <div className="text-[11px] text-[#64748B] uppercase tracking-wider">Last NWS Poll</div>
+            <div className="text-[11px] text-[#64748B] uppercase tracking-wider">Last Feed Poll</div>
             <div className="mt-1 flex items-baseline gap-2 font-mono tabular-nums">
               <span className="text-sm font-semibold text-[#EEF2F6]">
                 {formatTimeShort(data?.lastPollAt ?? null)}
@@ -828,6 +891,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                 key={preset.event}
                 type="button"
                 onClick={() => {
+                  setInjectSource(preset.source);
                   setInjectEvent(preset.event);
                   setInjectSeverity(preset.severity);
                   setInjectHeadline(preset.headline);
@@ -843,7 +907,19 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
             ))}
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+            <label className="space-y-1">
+              <span className="text-[#94A3B8]">Feed Source</span>
+              <select
+                value={injectSource}
+                onChange={(e) => setInjectSource(e.target.value as WeatherAlertSource)}
+                className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              >
+                <option value="nws">NWS Weather</option>
+                <option value="usgs">USGS Earthquake</option>
+                <option value="nifc">NIFC Wildfire Perimeter</option>
+              </select>
+            </label>
             <label className="space-y-1">
               <span className="text-[#94A3B8]">Alert Event</span>
               <input
@@ -932,7 +1008,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
         <div role="tablist" aria-label="Weather Alerts Sections" className="flex flex-wrap items-center gap-1">
           {[
             { id: 'alerts' as WeatherSubTab, label: `Active Alerts (${activeAlerts.length})`, icon: CloudLightning },
-            { id: 'zones' as WeatherSubTab, label: `Zones & Filters (${enabledZonesCount})`, icon: MapPin },
+            { id: 'zones' as WeatherSubTab, label: `Feeds, Zones & Filters (${configuredFeedsCount})`, icon: MapPin },
             { id: 'audio' as WeatherSubTab, label: 'Voice, Tailmessage & ASL3', icon: Megaphone },
             { id: 'logs' as WeatherSubTab, label: 'Broadcast Log', icon: History },
           ].map((tab) => {
@@ -977,7 +1053,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                 void handleBroadcastOrPreview({
                   kind: 'sayalert',
                   previewOnly: false,
-                  label: `${activeAlerts.length} Active Weather Alert(s)`,
+                  label: `${activeAlerts.length} Active Alert(s)`,
                 })
               }
               disabled={broadcasting || data?.demoMode || targetNodesCount === 0}
@@ -991,33 +1067,59 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
       </div>
 
       {/* ==================================================================== */}
-      {/* TAB 1: ACTIVE WEATHER ALERTS                                         */}
+      {/* TAB 1: ACTIVE WEATHER & HAZARD ALERTS                                */}
       {/* ==================================================================== */}
       {subTab === 'alerts' && (
         <div className="space-y-4">
+          {/* Feed Filter Strip when alerts exist */}
+          {activeAlerts.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                {(
+                  [
+                    { id: 'all', label: `All (${activeAlerts.length})` },
+                    { id: 'nws', label: `NWS (${data?.sourceCounts?.nws ?? 0})` },
+                    { id: 'usgs', label: `USGS Quakes (${data?.sourceCounts?.usgs ?? 0})` },
+                    { id: 'nifc', label: `NIFC Fires (${data?.sourceCounts?.nifc ?? 0})` },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setSourceFilter(item.id)}
+                    className={`rounded border px-2.5 py-1 transition-colors cursor-pointer ${
+                      sourceFilter === item.id
+                        ? 'border-[#38BDF8] bg-[#0C2133] text-[#EEF2F6]'
+                        : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:text-[#EEF2F6]'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {activeAlerts.length === 0 ? (
             <div className="rounded-md border border-[#222B38] bg-[#11161D] px-6 py-10 text-center space-y-3">
               <CheckCircle2 className="mx-auto h-7 w-7 text-[#22C55E]" />
               <div className="text-sm font-semibold text-[#EEF2F6]">
-                All Clear — No Active NOAA/NWS Weather Alerts
+                All Clear — No Active Weather, Earthquake, or Wildfire Alerts
               </div>
               <p className="mx-auto max-w-lg text-xs text-[#94A3B8]">
-                {enabledZonesCount === 0
-                  ? 'No NWS county or forecast zones are configured yet. Open Zones & Filters to auto-detect your local zones from your Station ID coordinates or search by state.'
-                  : `Monitoring ${enabledZonesCount} NWS zone(s) (${draft?.zones
-                      .filter((z) => z.enabled)
-                      .map((z) => z.code)
-                      .join(', ')}). New alerts matching your severity filters will appear here and trigger automatic SayAlert playback.`}
+                {activeFeedLabels.length === 0
+                  ? 'No hazard feeds are enabled yet. Open Feeds, Zones & Filters to configure NOAA/NWS zones, USGS Earthquake magnitude/distance limits, or NIFC WFIGS active wildfire perimeters.'
+                  : `Monitoring ${activeFeedLabels.join(' · ')}. Matching alerts will appear here and trigger automatic SayAlert playback on your selected ASL3 nodes.`}
               </p>
               <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
-                {enabledZonesCount === 0 ? (
+                {activeFeedLabels.length === 0 ? (
                   <button
                     type="button"
                     onClick={() => setSubTab('zones')}
                     className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
                   >
                     <MapPin className="h-3.5 w-3.5" />
-                    <span>Configure NWS Zones</span>
+                    <span>Configure Hazard Feeds</span>
                   </button>
                 ) : (
                   <button
@@ -1027,7 +1129,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                     className="inline-flex items-center gap-1.5 rounded-md border border-[#334155] bg-[#171F2A] px-3.5 py-1.5 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8]/50 cursor-pointer disabled:opacity-50"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${polling ? 'animate-spin' : ''}`} />
-                    <span>Poll NWS Now</span>
+                    <span>Poll Feeds Now</span>
                   </button>
                 )}
                 <button
@@ -1058,8 +1160,9 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
             </div>
           ) : (
             <div className="space-y-3">
-              {activeAlerts.map((alert) => {
+              {filteredActiveAlerts.map((alert) => {
                 const expanded = Boolean(expandedAlertIds[alert.id]);
+                const srcTag = sourceTagLabel(alert.source);
                 return (
                   <div
                     key={alert.id}
@@ -1070,6 +1173,10 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="space-y-1 min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className={`font-mono text-[11px] font-semibold ${srcTag.colorClass}`}>
+                            {srcTag.label}
+                          </span>
+                          <span className="text-[#475569]">·</span>
                           <span
                             className={`font-mono font-semibold uppercase tracking-wide ${severityColorClass(
                               alert.severity
@@ -1097,18 +1204,95 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
 
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-[#94A3B8] tabular-nums">
                           <span>{alert.areaDesc}</span>
-                          <span>·</span>
-                          <span>{formatExpiryRemaining(alert.expires)}</span>
-                          <span>·</span>
-                          <span>{alert.senderName}</span>
-                          {alert.lastAnnouncedAt && (
+                          {alert.source === 'usgs' && (
                             <>
-                              <span>·</span>
-                              <span className="text-[#86EFAC]">
-                                Announced {formatTimeShort(alert.lastAnnouncedAt)}
-                              </span>
+                              {typeof alert.magnitude === 'number' && (
+                                <>
+                                  <span>·</span>
+                                  <span className="text-[#FACC15]">M{alert.magnitude.toFixed(1)}</span>
+                                </>
+                              )}
+                              {typeof alert.distanceMiles === 'number' && (
+                                <>
+                                  <span>·</span>
+                                  <span>{alert.distanceMiles.toFixed(1)} mi away</span>
+                                </>
+                              )}
+                              {typeof alert.depthKm === 'number' && (
+                                <>
+                                  <span>·</span>
+                                  <span>Depth {alert.depthKm.toFixed(1)} km</span>
+                                </>
+                              )}
                             </>
                           )}
+                          {alert.source === 'nifc' && (
+                            <>
+                              {typeof alert.acres === 'number' && (
+                                <>
+                                  <span>·</span>
+                                  <span className="text-[#FB923C]">
+                                    {Math.round(alert.acres).toLocaleString()} acres
+                                  </span>
+                                </>
+                              )}
+                              {typeof alert.percentContained === 'number' && (
+                                <>
+                                  <span>·</span>
+                                  <span>{alert.percentContained}% contained</span>
+                                </>
+                              )}
+                              {typeof alert.distanceMiles === 'number' && (
+                                <>
+                                  <span>·</span>
+                                  <span>{alert.distanceMiles.toFixed(1)} mi away</span>
+                                </>
+                              )}
+                            </>
+                          )}
+                          <span>·</span>
+                          <span>
+                            {alert.source === 'nifc' && !alert.expires
+                              ? 'Active perimeter'
+                              : formatExpiryRemaining(alert.expires)}
+                          </span>
+                          <span>·</span>
+                          <span>{alert.senderName}</span>
+                          {(() => {
+                            const sent = alert.broadcastCount ?? 0;
+                            const maxSend = draft?.maxBroadcastsPerAlert ?? 5;
+                            const limitReached = maxSend > 0 && sent >= maxSend;
+                            if (sent > 0) {
+                              return (
+                                <>
+                                  <span>·</span>
+                                  <span className={limitReached ? 'text-[#94A3B8]' : 'text-[#86EFAC]'}>
+                                    Sent {maxSend > 0 ? `${sent}/${maxSend}` : sent}
+                                    {limitReached ? ' (limit reached)' : ''}
+                                  </span>
+                                  {alert.lastAnnouncedAt && (
+                                    <>
+                                      <span>·</span>
+                                      <span className="text-[#86EFAC]">
+                                        Last {formatTimeShort(alert.lastAnnouncedAt)}
+                                      </span>
+                                    </>
+                                  )}
+                                </>
+                              );
+                            }
+                            if (alert.lastAnnouncedAt) {
+                              return (
+                                <>
+                                  <span>·</span>
+                                  <span className="text-[#86EFAC]">
+                                    Announced {formatTimeShort(alert.lastAnnouncedAt)}
+                                  </span>
+                                </>
+                              );
+                            }
+                            return null;
+                          })()}
                         </div>
                       </div>
 
@@ -1399,6 +1583,281 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                     <span>Add UGC</span>
                   </button>
                 </div>
+              </div>
+            </div>
+
+            {/* USGS Earthquakes Configuration Card */}
+            <div className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4 text-xs">
+              <div className="flex items-start justify-between gap-3 border-b border-[#1E2734] pb-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <Activity className="h-3.5 w-3.5 text-[#FACC15]" />
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-[#EEF2F6]">
+                      USGS Earthquakes (Magnitude &amp; Distance Limits)
+                    </h3>
+                  </div>
+                  <p className="text-[11px] text-[#94A3B8]">
+                    Alerts on live USGS seismic events above your magnitude threshold and within radius of your Station ID coordinates.
+                  </p>
+                </div>
+                <label className="inline-flex items-center gap-2 shrink-0 cursor-pointer">
+                  <span className="font-mono text-[11px] text-[#94A3B8]">
+                    {draft.earthquakesEnabled ? 'ON' : 'OFF'}
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={draft.earthquakesEnabled}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({ ...prev, earthquakesEnabled: e.target.checked }))
+                    }
+                    className="h-4 w-4 accent-[#0284C7]"
+                  />
+                </label>
+              </div>
+
+              {!stationHasCoords && (
+                <div className="rounded border border-[#CA8A04]/40 bg-[#18160F] px-3 py-2 text-[11px] text-[#FDE047]">
+                  Station Latitude &amp; Longitude are currently unset (0.000, 0.000). Set your coordinates under Advanced → Station ID so USGS radius filtering can locate nearby quakes.
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <label className="space-y-1">
+                  <span className="text-[#94A3B8]">Min Magnitude (1.0–9.0)</span>
+                  <input
+                    type="number"
+                    min={1.0}
+                    max={9.0}
+                    step={0.1}
+                    value={draft.earthquakeMinMagnitude}
+                    onChange={(e) => {
+                      const val = Number.parseFloat(e.target.value);
+                      updateDraft((prev) => ({
+                        ...prev,
+                        earthquakeMinMagnitude: Number.isNaN(val)
+                          ? 3.5
+                          : Math.round(Math.max(1.0, Math.min(9.0, val)) * 10) / 10,
+                      }));
+                    }}
+                    className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono tabular-nums text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[#94A3B8]">Max Distance (miles)</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={500}
+                    step={5}
+                    value={draft.earthquakeMaxRadiusMiles}
+                    onChange={(e) => {
+                      const val = Number.parseInt(e.target.value, 10);
+                      updateDraft((prev) => ({
+                        ...prev,
+                        earthquakeMaxRadiusMiles: Number.isNaN(val)
+                          ? 100
+                          : Math.max(5, Math.min(500, val)),
+                      }));
+                    }}
+                    className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono tabular-nums text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[#94A3B8]">Lookback Window (hrs)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={72}
+                    value={draft.earthquakeLookbackHours}
+                    onChange={(e) => {
+                      const val = Number.parseInt(e.target.value, 10);
+                      updateDraft((prev) => ({
+                        ...prev,
+                        earthquakeLookbackHours: Number.isNaN(val)
+                          ? 6
+                          : Math.max(1, Math.min(72, val)),
+                      }));
+                    }}
+                    className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono tabular-nums text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    { label: 'M3.5+ · 100 mi', mag: 3.5, mi: 100 },
+                    { label: 'M4.5+ · 150 mi', mag: 4.5, mi: 150 },
+                    { label: 'M5.0+ · 250 mi', mag: 5.0, mi: 250 },
+                  ].map((p) => (
+                    <button
+                      key={p.label}
+                      type="button"
+                      onClick={() =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          earthquakesEnabled: true,
+                          earthquakeMinMagnitude: p.mag,
+                          earthquakeMaxRadiusMiles: p.mi,
+                        }))
+                      }
+                      className={`rounded border px-2 py-0.5 font-mono text-[11px] cursor-pointer ${
+                        draft.earthquakeMinMagnitude === p.mag &&
+                        draft.earthquakeMaxRadiusMiles === p.mi
+                          ? 'border-[#FACC15]/70 bg-[#18160F] text-[#FDE047]'
+                          : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8] hover:text-[#EEF2F6]'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+                <span className="font-mono text-[11px] text-[#64748B] tabular-nums">
+                  Anchor: {data?.stationLatitude?.toFixed(3) ?? '0.000'},{' '}
+                  {data?.stationLongitude?.toFixed(3) ?? '0.000'}
+                </span>
+              </div>
+            </div>
+
+            {/* NIFC WFIGS Active Wildfire Perimeters Configuration Card */}
+            <div className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4 text-xs">
+              <div className="flex items-start justify-between gap-3 border-b border-[#1E2734] pb-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <Flame className="h-3.5 w-3.5 text-[#FB923C]" />
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-[#EEF2F6]">
+                      NIFC WFIGS Wildfire Incidents (Active Fire Perimeters)
+                    </h3>
+                  </div>
+                  <p className="text-[11px] text-[#94A3B8]">
+                    Tracks verified active wildland fire perimeters from NIFC WFIGS — distinct from NWS Red Flag weather warnings.
+                  </p>
+                </div>
+                <label className="inline-flex items-center gap-2 shrink-0 cursor-pointer">
+                  <span className="font-mono text-[11px] text-[#94A3B8]">
+                    {draft.wildfiresEnabled ? 'ON' : 'OFF'}
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={draft.wildfiresEnabled}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({ ...prev, wildfiresEnabled: e.target.checked }))
+                    }
+                    className="h-4 w-4 accent-[#0284C7]"
+                  />
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <label className="space-y-1">
+                  <span className="text-[#94A3B8]">Max Distance (miles)</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={500}
+                    step={5}
+                    value={draft.wildfireMaxRadiusMiles}
+                    onChange={(e) => {
+                      const val = Number.parseInt(e.target.value, 10);
+                      updateDraft((prev) => ({
+                        ...prev,
+                        wildfireMaxRadiusMiles: Number.isNaN(val)
+                          ? 50
+                          : Math.max(5, Math.min(500, val)),
+                      }));
+                    }}
+                    className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono tabular-nums text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[#94A3B8]">Min Fire Size (acres)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={50000}
+                    step={10}
+                    value={draft.wildfireMinAcres}
+                    onChange={(e) => {
+                      const val = Number.parseInt(e.target.value, 10);
+                      updateDraft((prev) => ({
+                        ...prev,
+                        wildfireMinAcres: Number.isNaN(val)
+                          ? 0
+                          : Math.max(0, Math.min(50000, val)),
+                      }));
+                    }}
+                    className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono tabular-nums text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[#94A3B8]">Max Containment (%)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={draft.wildfireMaxContainmentPct}
+                    onChange={(e) => {
+                      const val = Number.parseInt(e.target.value, 10);
+                      updateDraft((prev) => ({
+                        ...prev,
+                        wildfireMaxContainmentPct: Number.isNaN(val)
+                          ? 95
+                          : Math.max(0, Math.min(100, val)),
+                      }));
+                    }}
+                    className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono tabular-nums text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    { label: '25 mi · 10+ ac', mi: 25, ac: 10 },
+                    { label: '50 mi · 10+ ac', mi: 50, ac: 10 },
+                    { label: '100 mi · 100+ ac', mi: 100, ac: 100 },
+                  ].map((p) => (
+                    <button
+                      key={p.label}
+                      type="button"
+                      onClick={() =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          wildfiresEnabled: true,
+                          wildfireMaxRadiusMiles: p.mi,
+                          wildfireMinAcres: p.ac,
+                        }))
+                      }
+                      className={`rounded border px-2 py-0.5 font-mono text-[11px] cursor-pointer ${
+                        draft.wildfireMaxRadiusMiles === p.mi && draft.wildfireMinAcres === p.ac
+                          ? 'border-[#FB923C]/70 bg-[#1A130F] text-[#FDBA74]'
+                          : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8] hover:text-[#EEF2F6]'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+
+                <label className="inline-flex items-center gap-2 text-[11px] text-[#CBD5E1] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={draft.wildfireIncludePrescribed}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        wildfireIncludePrescribed: e.target.checked,
+                      }))
+                    }
+                    className="h-3.5 w-3.5 accent-[#0284C7]"
+                  />
+                  <span>Include Prescribed Burns (RX)</span>
+                </label>
               </div>
             </div>
           </div>
@@ -1729,14 +2188,14 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                 <span className="text-[#94A3B8]">Tailmessage Interval (min)</span>
                 <input
                   type="number"
-                  min={5}
+                  min={1}
                   max={60}
                   value={draft.tailmessageIntervalMin}
                   onChange={(e) =>
                     updateDraft((prev) => ({
                       ...prev,
                       tailmessageIntervalMin: Math.max(
-                        5,
+                        1,
                         Math.min(60, Number(e.target.value) || 15)
                       ),
                     }))
@@ -1746,12 +2205,111 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
               </label>
             </div>
 
+            {/* Alert Repeat Schedule & Send Limit */}
+            <div className="rounded border border-[#1E2734] bg-[#0B0F14]/70 p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-medium text-[#EEF2F6]">
+                    Alert Repeat Schedule &amp; Send Limit
+                  </div>
+                  <div className="text-[11px] text-[#64748B]">
+                    Control how often an active alert repeats on air and the maximum number of times it is sent.
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <label className="space-y-1">
+                  <span className="text-[#94A3B8]">Send Alert Every (min)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={60}
+                    value={draft.alertRepeatIntervalMin}
+                    onChange={(e) => {
+                      const parsed = Number.parseInt(e.target.value, 10);
+                      updateDraft((prev) => ({
+                        ...prev,
+                        alertRepeatIntervalMin: Number.isNaN(parsed)
+                          ? 1
+                          : Math.max(1, Math.min(60, parsed)),
+                      }));
+                    }}
+                    className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono tabular-nums text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[#94A3B8]">Max Alerts to Send (0 = unlimited)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    value={draft.maxBroadcastsPerAlert}
+                    onChange={(e) => {
+                      const parsed = Number.parseInt(e.target.value, 10);
+                      updateDraft((prev) => ({
+                        ...prev,
+                        maxBroadcastsPerAlert: Number.isNaN(parsed)
+                          ? 0
+                          : Math.max(0, Math.min(50, parsed)),
+                      }));
+                    }}
+                    className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono tabular-nums text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[
+                  { label: 'Every 5m · Max 5', interval: 5, max: 5 },
+                  { label: 'Every 10m · Max 3', interval: 10, max: 3 },
+                  { label: 'Once Only', interval: draft.alertRepeatIntervalMin, max: 1 },
+                  { label: 'Unlimited', interval: draft.alertRepeatIntervalMin, max: 0 },
+                ].map((preset) => {
+                  const isActive =
+                    draft.alertRepeatIntervalMin === preset.interval &&
+                    draft.maxBroadcastsPerAlert === preset.max;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          alertRepeatIntervalMin: preset.interval,
+                          maxBroadcastsPerAlert: preset.max,
+                        }))
+                      }
+                      className={`rounded border px-2 py-0.5 font-mono text-[11px] transition-colors cursor-pointer ${
+                        isActive
+                          ? 'border-[#38BDF8] bg-[#0C2133] text-[#EEF2F6]'
+                          : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:border-[#334155] hover:text-[#EEF2F6]'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="font-mono text-[11px] text-[#7DD3FC] tabular-nums">
+                {draft.maxBroadcastsPerAlert === 1
+                  ? 'Sends 1 alert on initial detection only (no automatic repeats).'
+                  : draft.maxBroadcastsPerAlert === 0
+                  ? `Repeats every ${draft.alertRepeatIntervalMin} min while active until the alert expires.`
+                  : `Sends up to ${draft.maxBroadcastsPerAlert} alerts per active warning, spaced ${draft.alertRepeatIntervalMin} min apart (~${
+                      (draft.maxBroadcastsPerAlert - 1) * draft.alertRepeatIntervalMin
+                    } min total span).`}
+              </div>
+            </div>
+
             <div className="space-y-2.5 pt-2 border-t border-[#1E2734]">
               {[
                 {
                   key: 'sayAlert' as const,
                   title: 'SayAlert — Announce new alerts immediately on arrival',
-                  desc: 'Speaks newly issued NWS alerts once upon detection.',
+                  desc: 'Speaks newly issued NWS alerts upon detection and repeats per the schedule above.',
                 },
                 {
                   key: 'sayAllClear' as const,

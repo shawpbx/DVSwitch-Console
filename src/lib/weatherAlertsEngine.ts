@@ -15,6 +15,7 @@ import type {
   WeatherAlertLogEntry,
   WeatherAlertLogKind,
   WeatherAlertSeverity,
+  WeatherAlertSource,
   WeatherAlertTtsVoiceOption,
   WeatherAlertZone,
   WeatherAlertZoneType,
@@ -23,6 +24,10 @@ import type {
 } from '../types/dvswitch.ts';
 
 const NWS_API_ORIGIN = 'https://api.weather.gov';
+const USGS_API_ORIGIN = 'https://earthquake.usgs.gov';
+const NIFC_API_ORIGIN = 'https://services3.arcgis.com';
+const NIFC_WFIGS_QUERY_PATH =
+  '/T4QMspbfLg3qTGWY/arcgis/rest/services/WFIGS_Interagency_Perimeters_Current/FeatureServer/0/query';
 const UGC_CODE_RE = /^[A-Z]{2}[CZ]\d{3}$/;
 const US_STATE_RE = /^[A-Z]{2}$/;
 const SAFE_NODE_RE = /^\d{4,7}$/;
@@ -52,9 +57,20 @@ export const DEFAULT_WEATHER_ALERTS_CONFIG: WeatherAlertsConfig = {
   enabled: false,
   pollIntervalSec: 120,
   zones: [],
+  earthquakesEnabled: false,
+  earthquakeMinMagnitude: 3.5,
+  earthquakeMaxRadiusMiles: 100,
+  earthquakeLookbackHours: 6,
+  wildfiresEnabled: false,
+  wildfireMaxRadiusMiles: 50,
+  wildfireMinAcres: 10,
+  wildfireMaxContainmentPct: 95,
+  wildfireIncludePrescribed: false,
   targetNodes: [],
   playbackMode: 'localplay',
   sayAlert: true,
+  alertRepeatIntervalMin: 5,
+  maxBroadcastsPerAlert: 5,
   sayAllClear: true,
   allClearText:
     'Attention all stations. All National Weather Service alerts for our area have expired. Normal operations resumed.',
@@ -94,10 +110,16 @@ export const DEFAULT_WEATHER_ALERTS_CONFIG: WeatherAlertsConfig = {
   exportStatusJson: true,
 };
 
+interface AlertBroadcastTracker {
+  count: number;
+  lastSentAt: string;
+}
+
 interface PersistedWeatherAlertsStore {
   config: WeatherAlertsConfig;
   injectedAlerts: WeatherAlertItem[];
   announcedAlertIds: string[];
+  alertBroadcastState: Record<string, AlertBroadcastTracker>;
   logs: WeatherAlertLogEntry[];
 }
 
@@ -224,6 +246,40 @@ function sanitizeWeatherAlertsConfig(
     typeof obj.pollIntervalSec === 'number' && Number.isFinite(obj.pollIntervalSec)
       ? Math.round(obj.pollIntervalSec)
       : fallback.pollIntervalSec;
+  const eqMagRaw =
+    typeof obj.earthquakeMinMagnitude === 'number' && Number.isFinite(obj.earthquakeMinMagnitude)
+      ? obj.earthquakeMinMagnitude
+      : (fallback.earthquakeMinMagnitude ?? DEFAULT_WEATHER_ALERTS_CONFIG.earthquakeMinMagnitude);
+  const eqRadiusRaw =
+    typeof obj.earthquakeMaxRadiusMiles === 'number' && Number.isFinite(obj.earthquakeMaxRadiusMiles)
+      ? Math.round(obj.earthquakeMaxRadiusMiles)
+      : (fallback.earthquakeMaxRadiusMiles ?? DEFAULT_WEATHER_ALERTS_CONFIG.earthquakeMaxRadiusMiles);
+  const eqLookbackRaw =
+    typeof obj.earthquakeLookbackHours === 'number' && Number.isFinite(obj.earthquakeLookbackHours)
+      ? Math.round(obj.earthquakeLookbackHours)
+      : (fallback.earthquakeLookbackHours ?? DEFAULT_WEATHER_ALERTS_CONFIG.earthquakeLookbackHours);
+  const wfRadiusRaw =
+    typeof obj.wildfireMaxRadiusMiles === 'number' && Number.isFinite(obj.wildfireMaxRadiusMiles)
+      ? Math.round(obj.wildfireMaxRadiusMiles)
+      : (fallback.wildfireMaxRadiusMiles ?? DEFAULT_WEATHER_ALERTS_CONFIG.wildfireMaxRadiusMiles);
+  const wfMinAcresRaw =
+    typeof obj.wildfireMinAcres === 'number' && Number.isFinite(obj.wildfireMinAcres)
+      ? Math.round(obj.wildfireMinAcres)
+      : (fallback.wildfireMinAcres ?? DEFAULT_WEATHER_ALERTS_CONFIG.wildfireMinAcres);
+  const wfMaxContainRaw =
+    typeof obj.wildfireMaxContainmentPct === 'number' &&
+    Number.isFinite(obj.wildfireMaxContainmentPct)
+      ? Math.round(obj.wildfireMaxContainmentPct)
+      : (fallback.wildfireMaxContainmentPct ??
+        DEFAULT_WEATHER_ALERTS_CONFIG.wildfireMaxContainmentPct);
+  const repeatIntervalRaw =
+    typeof obj.alertRepeatIntervalMin === 'number' && Number.isFinite(obj.alertRepeatIntervalMin)
+      ? Math.round(obj.alertRepeatIntervalMin)
+      : (fallback.alertRepeatIntervalMin ?? DEFAULT_WEATHER_ALERTS_CONFIG.alertRepeatIntervalMin);
+  const maxBroadcastsRaw =
+    typeof obj.maxBroadcastsPerAlert === 'number' && Number.isFinite(obj.maxBroadcastsPerAlert)
+      ? Math.round(obj.maxBroadcastsPerAlert)
+      : (fallback.maxBroadcastsPerAlert ?? DEFAULT_WEATHER_ALERTS_CONFIG.maxBroadcastsPerAlert);
   const tailRaw =
     typeof obj.tailmessageIntervalMin === 'number' && Number.isFinite(obj.tailmessageIntervalMin)
       ? Math.round(obj.tailmessageIntervalMin)
@@ -279,12 +335,32 @@ function sanitizeWeatherAlertsConfig(
     enabled: typeof obj.enabled === 'boolean' ? obj.enabled : fallback.enabled,
     pollIntervalSec: Math.max(60, Math.min(600, pollRaw)),
     zones: sanitizeZones(obj.zones, fallback.zones),
+    earthquakesEnabled:
+      typeof obj.earthquakesEnabled === 'boolean'
+        ? obj.earthquakesEnabled
+        : (fallback.earthquakesEnabled ?? false),
+    earthquakeMinMagnitude: Math.round(Math.max(1.0, Math.min(9.0, eqMagRaw)) * 10) / 10,
+    earthquakeMaxRadiusMiles: Math.max(5, Math.min(500, eqRadiusRaw)),
+    earthquakeLookbackHours: Math.max(1, Math.min(72, eqLookbackRaw)),
+    wildfiresEnabled:
+      typeof obj.wildfiresEnabled === 'boolean'
+        ? obj.wildfiresEnabled
+        : (fallback.wildfiresEnabled ?? false),
+    wildfireMaxRadiusMiles: Math.max(5, Math.min(500, wfRadiusRaw)),
+    wildfireMinAcres: Math.max(0, Math.min(50000, wfMinAcresRaw)),
+    wildfireMaxContainmentPct: Math.max(0, Math.min(100, wfMaxContainRaw)),
+    wildfireIncludePrescribed:
+      typeof obj.wildfireIncludePrescribed === 'boolean'
+        ? obj.wildfireIncludePrescribed
+        : (fallback.wildfireIncludePrescribed ?? false),
     targetNodes,
     playbackMode:
       obj.playbackMode === 'playback' || obj.playbackMode === 'localplay'
         ? obj.playbackMode
         : fallback.playbackMode,
     sayAlert: typeof obj.sayAlert === 'boolean' ? obj.sayAlert : fallback.sayAlert,
+    alertRepeatIntervalMin: Math.max(1, Math.min(60, repeatIntervalRaw)),
+    maxBroadcastsPerAlert: Math.max(0, Math.min(50, maxBroadcastsRaw)),
     sayAllClear: typeof obj.sayAllClear === 'boolean' ? obj.sayAllClear : fallback.sayAllClear,
     allClearText: cleanText(obj.allClearText, 400, fallback.allClearText) || fallback.allClearText,
     alertPrefixText: cleanText(obj.alertPrefixText, 120, fallback.alertPrefixText),
@@ -297,7 +373,7 @@ function sanitizeWeatherAlertsConfig(
       typeof obj.tailmessageEnabled === 'boolean'
         ? obj.tailmessageEnabled
         : fallback.tailmessageEnabled,
-    tailmessageIntervalMin: Math.max(5, Math.min(60, tailRaw)),
+    tailmessageIntervalMin: Math.max(1, Math.min(60, tailRaw)),
     minSeverity: safeMinSeverity,
     maxAlerts: Math.max(1, Math.min(15, maxAlertsRaw)),
     blockedEvents: sanitizeStringList(obj.blockedEvents, fallback.blockedEvents, 50),
@@ -358,6 +434,8 @@ function formatSpokenArea(areaDesc: string): string {
 function normalizeSpokenTextForRadio(raw: string): string {
   return raw
     .replace(/\bNWS\b/g, 'National Weather Service')
+    .replace(/\bUSGS\b/g, 'United States Geological Survey')
+    .replace(/\bNIFC\b/g, 'National Interagency Fire Center')
     .replace(/\bMPH\b/gi, 'miles per hour')
     .replace(/\bEDT\b/g, 'Eastern Daylight Time')
     .replace(/\bEST\b/g, 'Eastern Standard Time')
@@ -369,6 +447,53 @@ function normalizeSpokenTextForRadio(raw: string): string {
     .replace(/\bPST\b/g, 'Pacific Standard Time')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function describeSingleAlertForSpeech(
+  alert: WeatherAlertItem,
+  config: WeatherAlertsConfig
+): string {
+  const src = alert.source ?? 'nws';
+  if (src === 'usgs') {
+    const magStr =
+      typeof alert.magnitude === 'number' && Number.isFinite(alert.magnitude)
+        ? `magnitude ${alert.magnitude.toFixed(1)}`
+        : alert.event;
+    const distStr =
+      typeof alert.distanceMiles === 'number' && Number.isFinite(alert.distanceMiles)
+        ? `, ${Math.round(alert.distanceMiles)} miles from station`
+        : '';
+    const areaStr = alert.areaDesc ? `, ${alert.areaDesc}` : '';
+    const depthStr =
+      typeof alert.depthKm === 'number' && Number.isFinite(alert.depthKm)
+        ? `, depth ${Math.round(alert.depthKm)} kilometers`
+        : '';
+    return `The United States Geological Survey reports a ${magStr} earthquake${distStr}${areaStr}${depthStr}.`;
+  }
+  if (src === 'nifc') {
+    const areaStr = config.sayCountyNames && alert.areaDesc ? ` in ${alert.areaDesc}` : '';
+    const distStr =
+      typeof alert.distanceMiles === 'number' && Number.isFinite(alert.distanceMiles)
+        ? `, ${Math.round(alert.distanceMiles)} miles from station`
+        : '';
+    const sizeParts: string[] = [];
+    if (typeof alert.acres === 'number' && Number.isFinite(alert.acres) && alert.acres > 0) {
+      sizeParts.push(`${Math.round(alert.acres).toLocaleString()} acres`);
+    }
+    if (
+      typeof alert.percentContained === 'number' &&
+      Number.isFinite(alert.percentContained)
+    ) {
+      sizeParts.push(`${Math.round(alert.percentContained)} percent contained`);
+    }
+    const sizeSuffix = sizeParts.length > 0 ? `. Current perimeter size is ${sizeParts.join(', ')}` : '';
+    return `Active wildfire perimeter reported for ${alert.event.replace(/^Wildfire Incident\s*[—-]\s*/i, '')}${areaStr}${distStr}${sizeSuffix}.`;
+  }
+  const areaPart =
+    config.sayCountyNames && alert.areaDesc
+      ? ` for ${formatSpokenArea(alert.areaDesc)}`
+      : '';
+  return `The National Weather Service has issued a ${alert.event}${areaPart}.`;
 }
 
 function buildAlertSpeechScript(
@@ -387,14 +512,12 @@ function buildAlertSpeechScript(
     const lead = alerts[0];
     if (alerts.length === 1) {
       const testTag = lead.injected ? 'This is a test. ' : '';
-      const areaPart =
-        config.sayCountyNames && lead.areaDesc
-          ? ` for ${formatSpokenArea(lead.areaDesc)}`
-          : '';
-      segments.push(
-        `${testTag}The National Weather Service has issued a ${lead.event}${areaPart}.`
-      );
-      if (lead.headline && !lead.headline.toLowerCase().includes(lead.event.toLowerCase())) {
+      segments.push(`${testTag}${describeSingleAlertForSpeech(lead, config)}`);
+      if (
+        (lead.source ?? 'nws') === 'nws' &&
+        lead.headline &&
+        !lead.headline.toLowerCase().includes(lead.event.toLowerCase())
+      ) {
         segments.push(lead.headline);
       }
     } else {
@@ -403,6 +526,17 @@ function buildAlertSpeechScript(
       const listText = alerts
         .slice(0, 4)
         .map((a) => {
+          const src = a.source ?? 'nws';
+          if (src === 'usgs') {
+            const dist =
+              typeof a.distanceMiles === 'number' ? `, ${Math.round(a.distanceMiles)} miles away` : '';
+            return `${a.event}${dist}${a.areaDesc ? `, ${a.areaDesc}` : ''}`;
+          }
+          if (src === 'nifc') {
+            const acres =
+              typeof a.acres === 'number' && a.acres > 0 ? `, ${Math.round(a.acres)} acres` : '';
+            return `${a.event}${acres}`;
+          }
           const areaPart =
             config.sayCountyNames && a.areaDesc
               ? ` for ${formatSpokenArea(a.areaDesc)}`
@@ -411,7 +545,7 @@ function buildAlertSpeechScript(
         })
         .join('. ');
       segments.push(
-        `${testTag}There are ${alerts.length} active National Weather Service alerts. ${listText}.`
+        `${testTag}There are ${alerts.length} active emergency alerts. ${listText}.`
       );
     }
     if (config.sayAlertSuffix && config.alertSuffixText.trim()) {
@@ -425,20 +559,55 @@ function buildAlertSpeechScript(
       .join(', ');
     const anyTest = alerts.some((a) => a.injected);
     segments.push(
-      `${anyTest ? 'Test weather alert active. ' : 'Skywarn active weather alert. '}${eventList}.`
+      `${anyTest ? 'Test hazard alert active. ' : 'Skywarn active alert. '}${eventList}.`
     );
   }
 
   return normalizeSpokenTextForRadio(segments.join(' ')).slice(0, 900);
 }
 
-async function fetchNwsJson(apiPath: string, userAgent: string): Promise<unknown> {
+function distanceMilesBetween(
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number
+): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return 3958.7613 * c;
+}
+
+function hasValidStationCoords(station: StationIdentity): boolean {
+  const lat = station.latitude;
+  const lon = station.longitude;
+  return (
+    Number.isFinite(lat) &&
+    Number.isFinite(lon) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lon >= -180 &&
+    lon <= 180 &&
+    !(lat === 0 && lon === 0)
+  );
+}
+
+async function fetchAllowedJson(
+  expectedOrigin: string,
+  apiPath: string,
+  userAgent: string,
+  acceptHeader = 'application/geo+json, application/json'
+): Promise<unknown> {
   if (!apiPath.startsWith('/')) {
-    throw new Error('Invalid NWS API path.');
+    throw new Error('Invalid outbound API path.');
   }
-  const url = new URL(apiPath, NWS_API_ORIGIN);
-  if (url.origin !== NWS_API_ORIGIN) {
-    throw new Error('Blocked outbound request outside api.weather.gov.');
+  const url = new URL(apiPath, expectedOrigin);
+  if (url.origin !== expectedOrigin) {
+    throw new Error(`Blocked outbound request outside ${expectedOrigin}.`);
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12_000);
@@ -447,17 +616,29 @@ async function fetchNwsJson(apiPath: string, userAgent: string): Promise<unknown
       method: 'GET',
       headers: {
         'User-Agent': userAgent,
-        Accept: 'application/geo+json, application/json',
+        Accept: acceptHeader,
       },
       signal: controller.signal,
     });
     if (!res.ok) {
-      throw new Error(`NWS API returned HTTP ${res.status} ${res.statusText}`);
+      throw new Error(`HTTP ${res.status} ${res.statusText}`);
     }
     return await res.json();
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchNwsJson(apiPath: string, userAgent: string): Promise<unknown> {
+  return fetchAllowedJson(NWS_API_ORIGIN, apiPath, userAgent);
+}
+
+async function fetchUsgsJson(apiPath: string, userAgent: string): Promise<unknown> {
+  return fetchAllowedJson(USGS_API_ORIGIN, apiPath, userAgent, 'application/json');
+}
+
+async function fetchNifcJson(apiPath: string, userAgent: string): Promise<unknown> {
+  return fetchAllowedJson(NIFC_API_ORIGIN, apiPath, userAgent, 'application/json');
 }
 
 export function registerWeatherAlertsRoutes(
@@ -470,6 +651,7 @@ export function registerWeatherAlertsRoutes(
     config: { ...DEFAULT_WEATHER_ALERTS_CONFIG },
     injectedAlerts: [],
     announcedAlertIds: [],
+    alertBroadcastState: {},
     logs: [],
   });
 
@@ -484,8 +666,27 @@ export function registerWeatherAlertsRoutes(
       const announcedAlertIds = Array.isArray(raw.announcedAlertIds)
         ? raw.announcedAlertIds.filter((id): id is string => typeof id === 'string').slice(-200)
         : [];
+      const alertBroadcastState: Record<string, AlertBroadcastTracker> = {};
+      if (raw.alertBroadcastState && typeof raw.alertBroadcastState === 'object') {
+        for (const [id, entry] of Object.entries(raw.alertBroadcastState)) {
+          if (
+            typeof id === 'string' &&
+            entry &&
+            typeof entry === 'object' &&
+            typeof entry.count === 'number' &&
+            Number.isFinite(entry.count) &&
+            entry.count >= 0 &&
+            typeof entry.lastSentAt === 'string'
+          ) {
+            alertBroadcastState[id] = {
+              count: Math.round(entry.count),
+              lastSentAt: entry.lastSentAt,
+            };
+          }
+        }
+      }
       const logs = Array.isArray(raw.logs) ? raw.logs.slice(0, 120) : [];
-      return { config, injectedAlerts, announcedAlertIds, logs };
+      return { config, injectedAlerts, announcedAlertIds, alertBroadcastState, logs };
     } catch {
       return createDefaultStore();
     }
@@ -495,6 +696,13 @@ export function registerWeatherAlertsRoutes(
 
   // Live runtime state (kept in memory; persisted logs/config saved separately)
   let liveNwsAlerts: WeatherAlertItem[] = [];
+  let liveUsgsAlerts: WeatherAlertItem[] = [];
+  let liveNifcAlerts: WeatherAlertItem[] = [];
+  let feedErrors: { nws: string | null; usgs: string | null; nifc: string | null } = {
+    nws: null,
+    usgs: null,
+    nifc: null,
+  };
   let lastPollAt: string | null = null;
   let nextPollAt: string | null = null;
   let lastPollStatus: 'idle' | 'ok' | 'error' = 'idle';
@@ -503,8 +711,10 @@ export function registerWeatherAlertsRoutes(
   let tailmessageAudioFilename: string | null = null;
   let lastBroadcastAudioFilename: string | null = null;
   let pollInFlight = false;
+  let repeatInFlight = false;
   let previousTotalAlertCount = store.injectedAlerts.length;
   let pollTimer: NodeJS.Timeout | null = null;
+  let repeatTimer: NodeJS.Timeout | null = null;
   let tailTimer: NodeJS.Timeout | null = null;
 
   // In-memory 15-min cache for NWS zones by 2-letter US state code
@@ -581,6 +791,33 @@ export function registerWeatherAlertsRoutes(
     return list;
   };
 
+  const recordAlertBroadcasts = (alerts: WeatherAlertItem[], nowIso: string) => {
+    for (const alert of alerts) {
+      const prev = store.alertBroadcastState[alert.id];
+      const nextCount = (prev?.count ?? 0) + 1;
+      store.alertBroadcastState[alert.id] = {
+        count: nextCount,
+        lastSentAt: nowIso,
+      };
+      alert.lastAnnouncedAt = nowIso;
+      alert.broadcastCount = nextCount;
+    }
+  };
+
+  const pruneAlertBroadcastState = () => {
+    const activeIds = new Set<string>([
+      ...store.injectedAlerts.map((a) => a.id),
+      ...liveNwsAlerts.map((a) => a.id),
+      ...liveUsgsAlerts.map((a) => a.id),
+      ...liveNifcAlerts.map((a) => a.id),
+    ]);
+    for (const id of Object.keys(store.alertBroadcastState)) {
+      if (!activeIds.has(id)) {
+        delete store.alertBroadcastState[id];
+      }
+    }
+  };
+
   const getMergedActiveAlerts = (): WeatherAlertItem[] => {
     const nowMs = Date.now();
     // Prune expired injected alerts automatically
@@ -591,16 +828,29 @@ export function registerWeatherAlertsRoutes(
     });
     if (validInjected.length !== store.injectedAlerts.length) {
       store.injectedAlerts = validInjected;
+      pruneAlertBroadcastState();
       persistStore({ triggerAutoBackup: false });
     }
 
-    const combined = [...validInjected, ...liveNwsAlerts];
+    const activeUsgs = store.config.earthquakesEnabled
+      ? liveUsgsAlerts.filter((a) => {
+          if (!a.expires) return true;
+          const exp = Date.parse(a.expires);
+          return Number.isNaN(exp) || exp > nowMs;
+        })
+      : [];
+    const activeNifc = store.config.wildfiresEnabled ? liveNifcAlerts : [];
+
+    const combined = [...validInjected, ...liveNwsAlerts, ...activeUsgs, ...activeNifc];
     const blockedLower = new Set(store.config.blockedEvents.map((e) => e.toLowerCase()));
     const minRank = SEVERITY_RANK[store.config.minSeverity] ?? 0;
 
     const filtered = combined.filter((alert) => {
       if (alert.injected) return true; // Always show manually injected test alerts
       if (blockedLower.has(alert.event.toLowerCase())) return false;
+      const src = alert.source ?? 'nws';
+      // USGS & NIFC items already passed dedicated magnitude/radius/acres/containment filters
+      if (src === 'usgs' || src === 'nifc') return true;
       const rank = SEVERITY_RANK[alert.severity] ?? 0;
       const isPriority = store.config.priorityEvents.some(
         (p) => p.toLowerCase() === alert.event.toLowerCase()
@@ -615,7 +865,15 @@ export function registerWeatherAlertsRoutes(
       return (Date.parse(b.effective || b.firstSeenAt) || 0) - (Date.parse(a.effective || a.firstSeenAt) || 0);
     });
 
-    return filtered.slice(0, store.config.maxAlerts);
+    return filtered.slice(0, store.config.maxAlerts).map((alert) => {
+      const tracked = store.alertBroadcastState[alert.id];
+      return {
+        ...alert,
+        source: alert.source ?? 'nws',
+        lastAnnouncedAt: tracked?.lastSentAt ?? alert.lastAnnouncedAt ?? null,
+        broadcastCount: tracked?.count ?? 0,
+      };
+    });
   };
 
   const writeStatusJsonFile = (alerts: WeatherAlertItem[]) => {
@@ -627,15 +885,23 @@ export function registerWeatherAlertsRoutes(
         activeCount: alerts.length,
         highestSeverity: alerts[0]?.severity ?? null,
         hasAlerts: alerts.length > 0,
+        alertRepeatIntervalMin: store.config.alertRepeatIntervalMin,
+        maxBroadcastsPerAlert: store.config.maxBroadcastsPerAlert,
         tailmessageAudio: tailmessageAudioFilename,
         alerts: alerts.map((a) => ({
           id: a.id,
+          source: a.source ?? 'nws',
           event: a.event,
           severity: a.severity,
           areaDesc: a.areaDesc,
           headline: a.headline,
           expires: a.expires,
           injected: a.injected,
+          broadcastCount: a.broadcastCount ?? 0,
+          magnitude: a.magnitude ?? null,
+          distanceMiles: a.distanceMiles ?? null,
+          acres: a.acres ?? null,
+          percentContained: a.percentContained ?? null,
         })),
       };
       fs.writeFileSync(STATUS_JSON_PATH, JSON.stringify(payload, null, 2), {
@@ -773,6 +1039,312 @@ export function registerWeatherAlertsRoutes(
     }
   };
 
+  const fetchUsgsEarthquakes = async (station: StationIdentity): Promise<WeatherAlertItem[]> => {
+    const radiusKm = Math.round(store.config.earthquakeMaxRadiusMiles * 1.60934);
+    const lookbackMs = store.config.earthquakeLookbackHours * 3600_000;
+    const startIso = new Date(Date.now() - lookbackMs).toISOString();
+    const params = new URLSearchParams({
+      format: 'geojson',
+      latitude: station.latitude.toFixed(4),
+      longitude: station.longitude.toFixed(4),
+      maxradiuskm: String(radiusKm),
+      minmagnitude: store.config.earthquakeMinMagnitude.toFixed(1),
+      starttime: startIso,
+      orderby: 'time',
+      limit: '25',
+    });
+
+    const data = (await fetchUsgsJson(
+      `/fdsnws/event/1/query?${params.toString()}`,
+      getUserAgent()
+    )) as {
+      features?: Array<{
+        id?: string;
+        properties?: Record<string, unknown>;
+        geometry?: { coordinates?: unknown[] };
+      }>;
+    };
+
+    const existingMap = new Map(liveUsgsAlerts.map((a) => [a.id, a]));
+    const results: WeatherAlertItem[] = [];
+
+    for (const feature of Array.isArray(data.features) ? data.features : []) {
+      const props = feature.properties;
+      if (!props || typeof props !== 'object') continue;
+      const rawId = cleanText(feature.id, 96);
+      if (!rawId) continue;
+      const id = `usgs:${rawId}`;
+
+      const mag =
+        typeof props.mag === 'number' && Number.isFinite(props.mag) ? props.mag : null;
+      if (mag === null || mag < store.config.earthquakeMinMagnitude) continue;
+
+      const coords = Array.isArray(feature.geometry?.coordinates)
+        ? feature.geometry.coordinates
+        : [];
+      const eqLon = typeof coords[0] === 'number' && Number.isFinite(coords[0]) ? coords[0] : null;
+      const eqLat = typeof coords[1] === 'number' && Number.isFinite(coords[1]) ? coords[1] : null;
+      const depthKm = typeof coords[2] === 'number' && Number.isFinite(coords[2]) ? coords[2] : null;
+
+      const distMiles =
+        eqLat !== null && eqLon !== null
+          ? Math.round(distanceMilesBetween(station.latitude, station.longitude, eqLat, eqLon) * 10) /
+            10
+          : null;
+      if (distMiles !== null && distMiles > store.config.earthquakeMaxRadiusMiles + 0.5) continue;
+
+      const eventTimeMs =
+        typeof props.time === 'number' && Number.isFinite(props.time) ? props.time : Date.now();
+      const effectiveIso = new Date(eventTimeMs).toISOString();
+      const expiresIso = new Date(eventTimeMs + lookbackMs).toISOString();
+      const place = cleanText(props.place, 180, 'Near station');
+      const severity: WeatherAlertSeverity =
+        mag >= 6.0 ? 'Extreme' : mag >= 5.0 ? 'Severe' : mag >= 4.0 ? 'Moderate' : 'Minor';
+      const rawUrl = typeof props.url === 'string' ? props.url.trim() : '';
+      const safeDetailUrl = rawUrl.startsWith('https://earthquake.usgs.gov/') ? rawUrl : null;
+      const tsunamiNote = props.tsunami === 1 ? ' Tsunami advisory flag set by USGS.' : '';
+
+      const prev = existingMap.get(id);
+      results.push({
+        id,
+        source: 'usgs',
+        event: `Earthquake M${mag.toFixed(1)}`,
+        severity,
+        urgency: 'Immediate',
+        certainty: 'Observed',
+        headline: `Magnitude ${mag.toFixed(1)} Earthquake — ${place}${
+          distMiles !== null ? ` (${distMiles.toFixed(1)} mi from station)` : ''
+        }`,
+        description: `USGS reported a magnitude ${mag.toFixed(1)} earthquake ${place}.${
+          distMiles !== null ? ` Distance from station: ${distMiles.toFixed(1)} miles.` : ''
+        }${depthKm !== null ? ` Depth: ${depthKm.toFixed(1)} km.` : ''}${
+          eqLat !== null && eqLon !== null
+            ? ` Epicenter: ${eqLat.toFixed(3)}, ${eqLon.toFixed(3)}.`
+            : ''
+        }${tsunamiNote}`,
+        instruction:
+          mag >= 5.0
+            ? 'Expect possible aftershocks. Check emergency nets, local repeaters, and infrastructure.'
+            : 'Monitor local ARES/RACES and USGS updates for aftershocks.',
+        areaDesc: place,
+        affectedZones: [],
+        senderName: 'USGS Earthquake Hazards Program',
+        onset: effectiveIso,
+        effective: effectiveIso,
+        expires: expiresIso,
+        ends: expiresIso,
+        status: cleanText(props.status, 32, 'Reviewed'),
+        messageType: 'Alert',
+        injected: false,
+        firstSeenAt: prev?.firstSeenAt ?? new Date().toISOString(),
+        lastAnnouncedAt: prev?.lastAnnouncedAt ?? null,
+        magnitude: Math.round(mag * 10) / 10,
+        depthKm: depthKm !== null ? Math.round(depthKm * 10) / 10 : null,
+        distanceMiles: distMiles,
+        detailUrl: safeDetailUrl,
+      });
+    }
+
+    return results;
+  };
+
+  const fetchNifcWildfires = async (station: StationIdentity): Promise<WeatherAlertItem[]> => {
+    const whereClause = store.config.wildfireIncludePrescribed
+      ? "attr_IncidentTypeCategory IN ('WF','RX')"
+      : "attr_IncidentTypeCategory='WF'";
+    const outFields = [
+      'OBJECTID',
+      'poly_IncidentName',
+      'poly_GISAcres',
+      'poly_DateCurrent',
+      'attr_UniqueFireIdentifier',
+      'attr_IncidentName',
+      'attr_IncidentTypeCategory',
+      'attr_IncidentSize',
+      'attr_PercentContained',
+      'attr_POOState',
+      'attr_POOCounty',
+      'attr_POOCity',
+      'attr_InitialLatitude',
+      'attr_InitialLongitude',
+      'attr_FireDiscoveryDateTime',
+      'attr_FireCause',
+      'attr_IncidentShortDescription',
+    ].join(',');
+
+    const params = new URLSearchParams({
+      where: whereClause,
+      geometry: `${station.longitude.toFixed(5)},${station.latitude.toFixed(5)}`,
+      geometryType: 'esriGeometryPoint',
+      inSR: '4326',
+      spatialRel: 'esriSpatialRelIntersects',
+      distance: String(store.config.wildfireMaxRadiusMiles),
+      units: 'esriSRUnit_StatuteMile',
+      returnGeometry: 'false',
+      outFields,
+      orderByFields: 'poly_GISAcres DESC',
+      resultRecordCount: '25',
+      f: 'json',
+    });
+
+    const data = (await fetchNifcJson(
+      `${NIFC_WFIGS_QUERY_PATH}?${params.toString()}`,
+      getUserAgent()
+    )) as {
+      error?: { message?: string };
+      features?: Array<{ attributes?: Record<string, unknown> }>;
+    };
+
+    if (data.error?.message) {
+      throw new Error(`NIFC WFIGS API error: ${data.error.message}`);
+    }
+
+    const existingMap = new Map(liveNifcAlerts.map((a) => [a.id, a]));
+    const seenIds = new Set<string>();
+    const results: WeatherAlertItem[] = [];
+
+    for (const feature of Array.isArray(data.features) ? data.features : []) {
+      const attr = feature.attributes;
+      if (!attr || typeof attr !== 'object') continue;
+
+      const uniqueId = cleanText(
+        attr.attr_UniqueFireIdentifier || (attr.OBJECTID != null ? String(attr.OBJECTID) : ''),
+        120
+      );
+      if (!uniqueId) continue;
+      const id = `nifc:${uniqueId}`;
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+
+      const gisAcres =
+        typeof attr.poly_GISAcres === 'number' && Number.isFinite(attr.poly_GISAcres)
+          ? attr.poly_GISAcres
+          : null;
+      const reportedAcres =
+        typeof attr.attr_IncidentSize === 'number' && Number.isFinite(attr.attr_IncidentSize)
+          ? attr.attr_IncidentSize
+          : null;
+      const acres = gisAcres ?? reportedAcres ?? 0;
+      if (acres < store.config.wildfireMinAcres) continue;
+
+      const percentContained =
+        typeof attr.attr_PercentContained === 'number' &&
+        Number.isFinite(attr.attr_PercentContained)
+          ? Math.max(0, Math.min(100, Math.round(attr.attr_PercentContained)))
+          : null;
+      if (
+        percentContained !== null &&
+        store.config.wildfireMaxContainmentPct < 100 &&
+        percentContained > store.config.wildfireMaxContainmentPct
+      ) {
+        continue;
+      }
+
+      const fireLat =
+        typeof attr.attr_InitialLatitude === 'number' && Number.isFinite(attr.attr_InitialLatitude)
+          ? attr.attr_InitialLatitude
+          : null;
+      const fireLon =
+        typeof attr.attr_InitialLongitude === 'number' &&
+        Number.isFinite(attr.attr_InitialLongitude)
+          ? attr.attr_InitialLongitude
+          : null;
+      const distMiles =
+        fireLat !== null && fireLon !== null
+          ? Math.round(
+              distanceMilesBetween(station.latitude, station.longitude, fireLat, fireLon) * 10
+            ) / 10
+          : null;
+
+      const fireName =
+        cleanText(attr.poly_IncidentName || attr.attr_IncidentName, 96, 'Unnamed Wildfire') ||
+        'Unnamed Wildfire';
+      const category = cleanText(attr.attr_IncidentTypeCategory, 16, 'WF').toUpperCase();
+      const county = cleanText(attr.attr_POOCounty, 64);
+      const city = cleanText(attr.attr_POOCity, 64);
+      const stateRaw = cleanText(attr.attr_POOState, 16).replace(/^US-/i, '');
+      const areaParts = [
+        county ? `${county} County` : city ? `Near ${city}` : '',
+        stateRaw,
+      ].filter(Boolean);
+      const areaDesc = areaParts.join(', ') || 'Active Fire Perimeter Area';
+
+      const containVal = percentContained ?? 0;
+      let severity: WeatherAlertSeverity = 'Moderate';
+      if (category === 'RX') {
+        severity = 'Minor';
+      } else if (
+        (distMiles !== null && distMiles <= 10 && acres >= 100 && containVal < 50) ||
+        (distMiles !== null && distMiles <= 5 && containVal < 75) ||
+        acres >= 10_000
+      ) {
+        severity = 'Extreme';
+      } else if (
+        (distMiles !== null && distMiles <= 25 && acres >= 50) ||
+        acres >= 1000
+      ) {
+        severity = 'Severe';
+      } else if (acres >= 10 || (distMiles !== null && distMiles <= 35)) {
+        severity = 'Moderate';
+      } else {
+        severity = 'Minor';
+      }
+
+      const discMs =
+        typeof attr.attr_FireDiscoveryDateTime === 'number' &&
+        Number.isFinite(attr.attr_FireDiscoveryDateTime)
+          ? attr.attr_FireDiscoveryDateTime
+          : null;
+      const updatedMs =
+        typeof attr.poly_DateCurrent === 'number' && Number.isFinite(attr.poly_DateCurrent)
+          ? attr.poly_DateCurrent
+          : discMs;
+      const effectiveIso = updatedMs ? new Date(updatedMs).toISOString() : new Date().toISOString();
+      const cause = cleanText(attr.attr_FireCause, 64);
+      const shortDesc = cleanText(attr.attr_IncidentShortDescription, 400);
+      const containText =
+        percentContained !== null ? `${percentContained}% contained` : 'containment unreported';
+
+      const prev = existingMap.get(id);
+      results.push({
+        id,
+        source: 'nifc',
+        event:
+          category === 'RX'
+            ? `Prescribed Fire — ${fireName}`
+            : `Wildfire Incident — ${fireName}`,
+        severity,
+        urgency: severity === 'Extreme' || severity === 'Severe' ? 'Immediate' : 'Expected',
+        certainty: 'Observed',
+        headline: `${fireName} (${category === 'RX' ? 'Prescribed Burn' : 'Active Fire Perimeter'}) — ${Math.round(acres).toLocaleString()} acres, ${containText}${
+          distMiles !== null ? ` (${distMiles.toFixed(1)} mi from station)` : ''
+        }`,
+        description: `NIFC WFIGS active fire perimeter for ${fireName} in ${areaDesc}. Perimeter area: ${Math.round(acres).toLocaleString()} acres (${containText}).${
+          distMiles !== null ? ` Distance from station: ${distMiles.toFixed(1)} miles.` : ''
+        }${cause ? ` Cause: ${cause}.` : ''}${shortDesc ? ` ${shortDesc}` : ''}`,
+        instruction:
+          'Monitor local fire department, evacuation orders, and regional emergency radio nets.',
+        areaDesc,
+        affectedZones: [],
+        senderName: 'NIFC WFIGS Active Fire Perimeters',
+        onset: discMs ? new Date(discMs).toISOString() : effectiveIso,
+        effective: effectiveIso,
+        expires: null,
+        ends: null,
+        status: 'Active',
+        messageType: 'Alert',
+        injected: false,
+        firstSeenAt: prev?.firstSeenAt ?? new Date().toISOString(),
+        lastAnnouncedAt: prev?.lastAnnouncedAt ?? null,
+        acres: Math.round(acres * 10) / 10,
+        percentContained,
+        distanceMiles: distMiles,
+      });
+    }
+
+    return results;
+  };
+
   const pollNwsAlerts = async (opts?: {
     manual?: boolean;
     suppressBroadcast?: boolean;
@@ -784,87 +1356,182 @@ export function registerWeatherAlertsRoutes(
       const enabledZones = store.config.zones.filter(
         (z) => z.enabled && UGC_CODE_RE.test(z.code)
       );
+      const eqEnabled = store.config.earthquakesEnabled;
+      const wfEnabled = store.config.wildfiresEnabled;
+      const station = deps.getStationIdentity();
+      const hasCoords = hasValidStationCoords(station);
+
       lastPollAt = new Date().toISOString();
       nextPollAt = store.config.enabled
         ? new Date(Date.now() + store.config.pollIntervalSec * 1000).toISOString()
         : null;
 
-      if (enabledZones.length === 0) {
+      if (enabledZones.length === 0 && !eqEnabled && !wfEnabled) {
         liveNwsAlerts = [];
+        liveUsgsAlerts = [];
+        liveNifcAlerts = [];
+        feedErrors = { nws: null, usgs: null, nifc: null };
         lastPollStatus = 'ok';
         lastPollError = null;
         if (opts?.manual) {
-          addLog('INFO', 'poll', 'Manual poll skipped NWS fetch — no monitored UGC zones configured yet.');
+          addLog(
+            'INFO',
+            'poll',
+            'Manual poll skipped — no NWS zones, USGS Earthquakes, or NIFC Wildfires configured yet.'
+          );
         }
         writeStatusJsonFile(getMergedActiveAlerts());
         return;
       }
 
-      const zoneParam = enabledZones.map((z) => z.code).join(',');
-      const data = (await fetchNwsJson(
-        `/alerts/active?zone=${encodeURIComponent(zoneParam)}`,
-        getUserAgent()
-      )) as {
-        features?: Array<{
-          id?: string;
-          properties?: Record<string, unknown>;
-        }>;
+      const nextErrors: { nws: string | null; usgs: string | null; nifc: string | null } = {
+        nws: null,
+        usgs: null,
+        nifc: null,
       };
+      const feedSummaryParts: string[] = [];
 
-      const existingMap = new Map(liveNwsAlerts.map((a) => [a.id, a]));
-      const seenIds = new Set<string>();
-      const parsed: WeatherAlertItem[] = [];
+      // 1. Poll NOAA/NWS zones
+      const nwsPromise = (async () => {
+        if (enabledZones.length === 0) {
+          liveNwsAlerts = [];
+          return;
+        }
+        const zoneParam = enabledZones.map((z) => z.code).join(',');
+        try {
+          const data = (await fetchNwsJson(
+            `/alerts/active?zone=${encodeURIComponent(zoneParam)}`,
+            getUserAgent()
+          )) as {
+            features?: Array<{
+              id?: string;
+              properties?: Record<string, unknown>;
+            }>;
+          };
 
-      for (const feature of Array.isArray(data.features) ? data.features : []) {
-        const props = feature.properties;
-        if (!props || typeof props !== 'object') continue;
-        const id = cleanText(props.id || feature.id, 180);
-        if (!id || seenIds.has(id)) continue;
-        seenIds.add(id);
+          const existingMap = new Map(liveNwsAlerts.map((a) => [a.id, a]));
+          const seenIds = new Set<string>();
+          const parsed: WeatherAlertItem[] = [];
 
-        const prev = existingMap.get(id);
-        const rawZones = Array.isArray(props.affectedZones)
-          ? props.affectedZones
-              .filter((z): z is string => typeof z === 'string')
-              .map((z) => {
-                const match = z.match(/([A-Z]{2}[CZ]\d{3})$/);
-                return match ? match[1] : z;
-              })
-          : [];
+          for (const feature of Array.isArray(data.features) ? data.features : []) {
+            const props = feature.properties;
+            if (!props || typeof props !== 'object') continue;
+            const id = cleanText(props.id || feature.id, 180);
+            if (!id || seenIds.has(id)) continue;
+            seenIds.add(id);
 
-        parsed.push({
-          id,
-          event: cleanText(props.event, 120, 'Weather Alert'),
-          severity: normalizeSeverity(props.severity),
-          urgency: cleanText(props.urgency, 40, 'Unknown'),
-          certainty: cleanText(props.certainty, 40, 'Unknown'),
-          headline: cleanText(props.headline, 280),
-          description:
-            typeof props.description === 'string'
-              ? props.description.replace(/\0/g, '').trim().slice(0, 3200)
-              : '',
-          instruction:
-            typeof props.instruction === 'string'
-              ? props.instruction.replace(/\0/g, '').trim().slice(0, 1600)
-              : '',
-          areaDesc: cleanText(props.areaDesc, 320),
-          affectedZones: rawZones.slice(0, 24),
-          senderName: cleanText(props.senderName, 120, 'National Weather Service'),
-          onset: typeof props.onset === 'string' ? props.onset : null,
-          effective: typeof props.effective === 'string' ? props.effective : null,
-          expires: typeof props.expires === 'string' ? props.expires : null,
-          ends: typeof props.ends === 'string' ? props.ends : null,
-          status: cleanText(props.status, 32, 'Actual'),
-          messageType: cleanText(props.messageType, 32, 'Alert'),
-          injected: false,
-          firstSeenAt: prev?.firstSeenAt ?? new Date().toISOString(),
-          lastAnnouncedAt: prev?.lastAnnouncedAt ?? null,
-        });
-      }
+            const prev = existingMap.get(id);
+            const rawZones = Array.isArray(props.affectedZones)
+              ? props.affectedZones
+                  .filter((z): z is string => typeof z === 'string')
+                  .map((z) => {
+                    const match = z.match(/([A-Z]{2}[CZ]\d{3})$/);
+                    return match ? match[1] : z;
+                  })
+              : [];
 
-      liveNwsAlerts = parsed;
-      lastPollStatus = 'ok';
-      lastPollError = null;
+            parsed.push({
+              id,
+              source: 'nws',
+              event: cleanText(props.event, 120, 'Weather Alert'),
+              severity: normalizeSeverity(props.severity),
+              urgency: cleanText(props.urgency, 40, 'Unknown'),
+              certainty: cleanText(props.certainty, 40, 'Unknown'),
+              headline: cleanText(props.headline, 280),
+              description:
+                typeof props.description === 'string'
+                  ? props.description.replace(/\0/g, '').trim().slice(0, 3200)
+                  : '',
+              instruction:
+                typeof props.instruction === 'string'
+                  ? props.instruction.replace(/\0/g, '').trim().slice(0, 1600)
+                  : '',
+              areaDesc: cleanText(props.areaDesc, 320),
+              affectedZones: rawZones.slice(0, 24),
+              senderName: cleanText(props.senderName, 120, 'National Weather Service'),
+              onset: typeof props.onset === 'string' ? props.onset : null,
+              effective: typeof props.effective === 'string' ? props.effective : null,
+              expires: typeof props.expires === 'string' ? props.expires : null,
+              ends: typeof props.ends === 'string' ? props.ends : null,
+              status: cleanText(props.status, 32, 'Actual'),
+              messageType: cleanText(props.messageType, 32, 'Alert'),
+              injected: false,
+              firstSeenAt: prev?.firstSeenAt ?? new Date().toISOString(),
+              lastAnnouncedAt: prev?.lastAnnouncedAt ?? null,
+            });
+          }
+
+          liveNwsAlerts = parsed;
+          feedSummaryParts.push(`NWS(${enabledZones.length}z): ${parsed.length}`);
+        } catch (err) {
+          nextErrors.nws = err instanceof Error ? err.message : 'NWS fetch failed';
+          addLog('ERROR', 'poll', `NWS poll failed: ${nextErrors.nws}`);
+        }
+      })();
+
+      // 2. Poll USGS Earthquakes
+      const usgsPromise = (async () => {
+        if (!eqEnabled) {
+          liveUsgsAlerts = [];
+          return;
+        }
+        if (!hasCoords) {
+          liveUsgsAlerts = [];
+          nextErrors.usgs =
+            'Set Station Latitude & Longitude in Advanced → Station ID to enable USGS Earthquake radius monitoring.';
+          if (opts?.manual) addLog('WARN', 'poll', nextErrors.usgs);
+          return;
+        }
+        try {
+          const parsed = await fetchUsgsEarthquakes(station);
+          liveUsgsAlerts = parsed;
+          feedSummaryParts.push(
+            `USGS(M${store.config.earthquakeMinMagnitude.toFixed(1)}+/${store.config.earthquakeMaxRadiusMiles}mi): ${parsed.length}`
+          );
+        } catch (err) {
+          nextErrors.usgs = err instanceof Error ? err.message : 'USGS Earthquake fetch failed';
+          addLog('ERROR', 'poll', `USGS Earthquake poll failed: ${nextErrors.usgs}`);
+        }
+      })();
+
+      // 3. Poll NIFC WFIGS Active Fire Perimeters
+      const nifcPromise = (async () => {
+        if (!wfEnabled) {
+          liveNifcAlerts = [];
+          return;
+        }
+        if (!hasCoords) {
+          liveNifcAlerts = [];
+          nextErrors.nifc =
+            'Set Station Latitude & Longitude in Advanced → Station ID to enable NIFC WFIGS Wildfire perimeter monitoring.';
+          if (opts?.manual) addLog('WARN', 'poll', nextErrors.nifc);
+          return;
+        }
+        try {
+          const parsed = await fetchNifcWildfires(station);
+          liveNifcAlerts = parsed;
+          feedSummaryParts.push(
+            `NIFC(${store.config.wildfireMaxRadiusMiles}mi/${store.config.wildfireMinAcres}ac+): ${parsed.length}`
+          );
+        } catch (err) {
+          nextErrors.nifc = err instanceof Error ? err.message : 'NIFC WFIGS Wildfire fetch failed';
+          addLog('ERROR', 'poll', `NIFC WFIGS Wildfire poll failed: ${nextErrors.nifc}`);
+        }
+      })();
+
+      await Promise.all([nwsPromise, usgsPromise, nifcPromise]);
+
+      feedErrors = nextErrors;
+      pruneAlertBroadcastState();
+
+      const errorMessages = [
+        nextErrors.nws ? `NWS: ${nextErrors.nws}` : null,
+        nextErrors.usgs ? `USGS: ${nextErrors.usgs}` : null,
+        nextErrors.nifc ? `NIFC: ${nextErrors.nifc}` : null,
+      ].filter((e): e is string => Boolean(e));
+
+      lastPollStatus = errorMessages.length > 0 && feedSummaryParts.length === 0 ? 'error' : 'ok';
+      lastPollError = errorMessages.length > 0 ? errorMessages.join(' | ') : null;
 
       const merged = getMergedActiveAlerts();
       const announcedSet = new Set(store.announcedAlertIds);
@@ -874,7 +1541,7 @@ export function registerWeatherAlertsRoutes(
         addLog(
           'INFO',
           'poll',
-          `Polled NWS for ${enabledZones.length} zone(s) (${zoneParam}): ${merged.length} active alert(s), ${newlyArrived.length} new.`
+          `Polled hazard feeds (${feedSummaryParts.join(', ') || 'none'}): ${merged.length} active alert(s), ${newlyArrived.length} new.`
         );
       }
 
@@ -885,10 +1552,8 @@ export function registerWeatherAlertsRoutes(
         newlyArrived.length > 0 &&
         store.config.sayAlert
       ) {
-        const nowIso = new Date().toISOString();
         for (const alert of newlyArrived) {
           announcedSet.add(alert.id);
-          alert.lastAnnouncedAt = nowIso;
         }
         store.announcedAlertIds = Array.from(announcedSet).slice(-200);
 
@@ -897,15 +1562,21 @@ export function registerWeatherAlertsRoutes(
           const manualNodes = opts?.allowedNodesFilter
             ? store.config.targetNodes.filter((n) => opts.allowedNodesFilter!.has(n))
             : store.config.targetNodes;
+          const maxCap = store.config.maxBroadcastsPerAlert;
+          const baseLabel = newlyArrived.map((a) => a.event).slice(0, 2).join(', ');
+          const countTag = maxCap > 0 ? ` (alert 1 of ${maxCap})` : ' (alert 1)';
           try {
-            await synthesizeAndOptionallyPlay({
+            const synthResult = await synthesizeAndOptionallyPlay({
               text: script,
               outputBaseName: `wx_sayalert_${Date.now().toString(36)}`,
               kind: 'sayalert',
-              eventLabel: newlyArrived.map((a) => a.event).slice(0, 2).join(', '),
+              eventLabel: `${baseLabel}${countTag}`,
               playOnNodes: manualNodes.length > 0,
               overrideNodes: manualNodes,
             });
+            if (synthResult.playedNodes.length > 0) {
+              recordAlertBroadcasts(newlyArrived, new Date().toISOString());
+            }
           } catch (err) {
             addLog('ERROR', 'sayalert', `SayAlert synthesis failed: ${(err as Error).message}`);
           }
@@ -957,17 +1628,80 @@ export function registerWeatherAlertsRoutes(
       }
 
       previousTotalAlertCount = merged.length;
-      writeStatusJsonFile(merged);
+      writeStatusJsonFile(getMergedActiveAlerts());
       // Persist logs/announced IDs silently WITHOUT triggering auto-backup
       persistStore({ triggerAutoBackup: false });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to reach api.weather.gov';
+      const msg = err instanceof Error ? err.message : 'Hazard feed poll failed';
       lastPollStatus = 'error';
       lastPollError = msg;
-      addLog('ERROR', 'poll', `NWS poll failed: ${msg}`);
+      addLog('ERROR', 'poll', `Hazard poll failed: ${msg}`);
       persistStore({ triggerAutoBackup: false });
     } finally {
       pollInFlight = false;
+    }
+  };
+
+  const runScheduledAlertRepeats = async (): Promise<void> => {
+    if (
+      repeatInFlight ||
+      pollInFlight ||
+      !deps.isModuleEnabled() ||
+      !store.config.enabled ||
+      deps.isDemoMode() ||
+      !store.config.sayAlert ||
+      store.config.targetNodes.length === 0
+    ) {
+      return;
+    }
+
+    const maxLimit = store.config.maxBroadcastsPerAlert; // 0 = unlimited, 1 = once only
+    const intervalMs = Math.max(1, store.config.alertRepeatIntervalMin) * 60 * 1000;
+    const nowMs = Date.now();
+    const active = getMergedActiveAlerts();
+    if (active.length === 0) return;
+
+    const dueAlerts = active.filter((alert) => {
+      const tracked = store.alertBroadcastState[alert.id];
+      const sentCount = tracked?.count ?? 0;
+      if (maxLimit > 0 && sentCount >= maxLimit) return false;
+      const refIso = tracked?.lastSentAt ?? alert.firstSeenAt;
+      const refMs = Date.parse(refIso);
+      if (!Number.isFinite(refMs)) return false;
+      return nowMs - refMs >= intervalMs;
+    });
+
+    if (dueAlerts.length === 0) return;
+    if (!canTransmitAlertNow(dueAlerts)) return;
+
+    repeatInFlight = true;
+    try {
+      const script = buildAlertSpeechScript(dueAlerts, store.config, 'sayalert');
+      const lead = dueAlerts[0];
+      const nextCount = (store.alertBroadcastState[lead.id]?.count ?? 0) + 1;
+      const eventLabel =
+        dueAlerts.length === 1
+          ? `${lead.event} (alert ${nextCount}${maxLimit > 0 ? ` of ${maxLimit}` : ''})`
+          : `${dueAlerts.length} Active Weather Alerts (scheduled repeat)`;
+
+      const result = await synthesizeAndOptionallyPlay({
+        text: script,
+        outputBaseName: `wx_repeat_${Date.now().toString(36)}`,
+        kind: 'sayalert',
+        eventLabel,
+        playOnNodes: true,
+      });
+
+      if (result.playedNodes.length > 0) {
+        recordAlertBroadcasts(dueAlerts, new Date().toISOString());
+        writeStatusJsonFile(getMergedActiveAlerts());
+        persistStore({ triggerAutoBackup: false });
+      }
+    } catch (err) {
+      addLog('ERROR', 'sayalert', `Scheduled repeat broadcast failed: ${(err as Error).message}`);
+      persistStore({ triggerAutoBackup: false });
+    } finally {
+      repeatInFlight = false;
     }
   };
 
@@ -975,6 +1709,10 @@ export function registerWeatherAlertsRoutes(
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
+    }
+    if (repeatTimer) {
+      clearInterval(repeatTimer);
+      repeatTimer = null;
     }
     if (tailTimer) {
       clearInterval(tailTimer);
@@ -993,8 +1731,15 @@ export function registerWeatherAlertsRoutes(
       void pollNwsAlerts({ manual: false });
     }, pollMs);
 
+    if (store.config.sayAlert) {
+      repeatTimer = setInterval(() => {
+        if (!deps.isModuleEnabled() || !store.config.enabled || !store.config.sayAlert) return;
+        void runScheduledAlertRepeats();
+      }, 30_000);
+    }
+
     if (store.config.tailmessageEnabled) {
-      const tailMs = Math.max(5, store.config.tailmessageIntervalMin) * 60 * 1000;
+      const tailMs = Math.max(1, store.config.tailmessageIntervalMin) * 60 * 1000;
       tailTimer = setInterval(() => {
         if (!deps.isModuleEnabled() || !store.config.enabled || !store.config.tailmessageEnabled) {
           return;
@@ -1047,9 +1792,17 @@ export function registerWeatherAlertsRoutes(
         }
       : store.config;
 
+    const sourceCounts = {
+      nws: activeAlerts.filter((a) => (a.source ?? 'nws') === 'nws').length,
+      usgs: activeAlerts.filter((a) => a.source === 'usgs').length,
+      nifc: activeAlerts.filter((a) => a.source === 'nifc').length,
+    };
+
     return {
       config: visibleConfig,
       activeAlerts,
+      sourceCounts,
+      feedErrors: { ...feedErrors },
       injectedCount: store.injectedAlerts.length,
       lastPollAt,
       nextPollAt,
@@ -1090,6 +1843,8 @@ export function registerWeatherAlertsRoutes(
     const sess = requireWeatherAccess(req, res);
     if (!sess) return;
     const prevEnabled = store.config.enabled;
+    const prevEq = store.config.earthquakesEnabled;
+    const prevWf = store.config.wildfiresEnabled;
     const nextConfig = sanitizeWeatherAlertsConfig(req.body, store.config);
     const allowedSet = getAllowedNodesSet(sess);
 
@@ -1112,17 +1867,41 @@ export function registerWeatherAlertsRoutes(
     }
 
     store.config = nextConfig;
+    if (!nextConfig.earthquakesEnabled) {
+      liveUsgsAlerts = [];
+      feedErrors.usgs = null;
+    }
+    if (!nextConfig.wildfiresEnabled) {
+      liveNifcAlerts = [];
+      feedErrors.nifc = null;
+    }
+    const feedTags = [
+      `${nextConfig.zones.filter((z) => z.enabled).length} NWS zone(s)`,
+      nextConfig.earthquakesEnabled
+        ? `USGS M${nextConfig.earthquakeMinMagnitude.toFixed(1)}+/${nextConfig.earthquakeMaxRadiusMiles}mi`
+        : null,
+      nextConfig.wildfiresEnabled
+        ? `NIFC ${nextConfig.wildfireMaxRadiusMiles}mi/${nextConfig.wildfireMinAcres}ac+`
+        : null,
+    ].filter(Boolean);
     addLog(
       'INFO',
       'system',
-      `Weather Alerts settings saved by ${sess.username} (${nextConfig.enabled ? 'Enabled' : 'Paused'}, ${nextConfig.zones.filter((z) => z.enabled).length} zone(s), ${nextConfig.targetNodes.length} ASL3 node(s)).`
+      `Weather Alerts settings saved by ${sess.username} (${nextConfig.enabled ? 'Enabled' : 'Paused'}, ${feedTags.join(', ')}, ${nextConfig.targetNodes.length} ASL3 node(s)).`
     );
     // Explicitly trigger auto-backup ONLY when operator saves configuration
     persistStore({ triggerAutoBackup: true, reason: 'Weather Alerts (SkywarnPlus-NG) settings updated' });
     reconcileSchedulers();
 
-    // If newly enabled with zones, run an immediate background poll
-    if (!prevEnabled && nextConfig.enabled && nextConfig.zones.some((z) => z.enabled)) {
+    const hasAnyFeed =
+      nextConfig.zones.some((z) => z.enabled) ||
+      nextConfig.earthquakesEnabled ||
+      nextConfig.wildfiresEnabled;
+    if (
+      nextConfig.enabled &&
+      hasAnyFeed &&
+      (!prevEnabled || (!prevEq && nextConfig.earthquakesEnabled) || (!prevWf && nextConfig.wildfiresEnabled))
+    ) {
       void pollNwsAlerts({ manual: false });
     }
 
@@ -1328,6 +2107,9 @@ export function registerWeatherAlertsRoutes(
     const sess = requireWeatherAccess(req, res);
     if (!sess) return;
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const rawSource = body.source;
+    const source: WeatherAlertSource =
+      rawSource === 'usgs' || rawSource === 'nifc' ? rawSource : 'nws';
     const event = cleanText(body.event, 96, 'Tornado Warning') || 'Tornado Warning';
     const severity = normalizeSeverity(body.severity ?? 'Extreme');
     const areaDesc =
@@ -1340,12 +2122,43 @@ export function registerWeatherAlertsRoutes(
         ? Math.round(body.durationMin)
         : 30;
     const durationMin = Math.max(2, Math.min(240, durationMinRaw));
+    const magnitude =
+      typeof body.magnitude === 'number' && Number.isFinite(body.magnitude)
+        ? Math.round(Math.max(1, Math.min(9.9, body.magnitude)) * 10) / 10
+        : source === 'usgs'
+        ? 5.2
+        : null;
+    const depthKm =
+      typeof body.depthKm === 'number' && Number.isFinite(body.depthKm)
+        ? Math.round(Math.max(0, Math.min(700, body.depthKm)) * 10) / 10
+        : source === 'usgs'
+        ? 9.4
+        : null;
+    const distanceMiles =
+      typeof body.distanceMiles === 'number' && Number.isFinite(body.distanceMiles)
+        ? Math.round(Math.max(0, Math.min(500, body.distanceMiles)) * 10) / 10
+        : source === 'usgs' || source === 'nifc'
+        ? 14
+        : null;
+    const acres =
+      typeof body.acres === 'number' && Number.isFinite(body.acres)
+        ? Math.round(Math.max(0, Math.min(500000, body.acres)) * 10) / 10
+        : source === 'nifc'
+        ? 420
+        : null;
+    const percentContained =
+      typeof body.percentContained === 'number' && Number.isFinite(body.percentContained)
+        ? Math.round(Math.max(0, Math.min(100, body.percentContained)))
+        : source === 'nifc'
+        ? 15
+        : null;
+
     const headline =
       cleanText(body.headline, 240) ||
       `TEST ${event} issued for ${areaDesc} until ${new Date(Date.now() + durationMin * 60_000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
     const description =
       cleanText(body.description, 1200) ||
-      `This is a SkywarnPlus-NG test alert injected from DVSwitch Console to verify NWS alert filtering, TTS synthesis, tailmessage generation, and AllStarLink 3 node playback.`;
+      `This is a SkywarnPlus-NG test alert injected from DVSwitch Console to verify alert filtering, TTS synthesis, tailmessage generation, and AllStarLink 3 node playback.`;
     const instruction =
       cleanText(body.instruction, 600) ||
       'This is only a test. No emergency action is required.';
@@ -1368,8 +2181,15 @@ export function registerWeatherAlertsRoutes(
 
     const nowIso = new Date().toISOString();
     const expiresIso = new Date(Date.now() + durationMin * 60_000).toISOString();
+    const senderLabel =
+      source === 'usgs'
+        ? 'USGS Test Injector'
+        : source === 'nifc'
+        ? 'NIFC WFIGS Test Injector'
+        : 'SkywarnPlus-NG Test Injector';
     const injectedItem: WeatherAlertItem = {
       id: `urn:dvswitch:skywarn:test:${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
+      source,
       event,
       severity: severity === 'Unknown' ? 'Severe' : severity,
       urgency: 'Immediate',
@@ -1378,8 +2198,11 @@ export function registerWeatherAlertsRoutes(
       description,
       instruction,
       areaDesc,
-      affectedZones: store.config.zones.filter((z) => z.enabled).map((z) => z.code).slice(0, 5),
-      senderName: 'SkywarnPlus-NG Test Injector',
+      affectedZones:
+        source === 'nws'
+          ? store.config.zones.filter((z) => z.enabled).map((z) => z.code).slice(0, 5)
+          : [],
+      senderName: senderLabel,
       onset: nowIso,
       effective: nowIso,
       expires: expiresIso,
@@ -1388,7 +2211,13 @@ export function registerWeatherAlertsRoutes(
       messageType: 'Alert',
       injected: true,
       firstSeenAt: nowIso,
-      lastAnnouncedAt: broadcastNow ? nowIso : null,
+      lastAnnouncedAt: null,
+      broadcastCount: 0,
+      magnitude,
+      depthKm,
+      distanceMiles,
+      acres,
+      percentContained,
     };
 
     store.injectedAlerts = [injectedItem, ...store.injectedAlerts].slice(0, 10);
@@ -1411,14 +2240,23 @@ export function registerWeatherAlertsRoutes(
 
     try {
       const script = buildAlertSpeechScript([injectedItem], store.config, 'sayalert');
+      const maxCap = store.config.maxBroadcastsPerAlert;
+      const countSuffix = broadcastNow
+        ? maxCap > 0
+          ? ` (alert 1 of ${maxCap})`
+          : ' (alert 1)'
+        : '';
       playbackResult = await synthesizeAndOptionallyPlay({
         text: script,
         outputBaseName: `wx_test_${Date.now().toString(36)}`,
         kind: 'inject',
-        eventLabel: `TEST ${injectedItem.event}`,
+        eventLabel: `TEST ${injectedItem.event}${countSuffix}`,
         playOnNodes: broadcastNow && permittedBroadcastNodes.length > 0,
         overrideNodes: permittedBroadcastNodes,
       });
+      if (playbackResult.playedNodes.length > 0) {
+        recordAlertBroadcasts([injectedItem], new Date().toISOString());
+      }
       if (store.config.tailmessageEnabled) {
         await refreshTailmessageAudio(getMergedActiveAlerts(), false);
       }
@@ -1443,6 +2281,7 @@ export function registerWeatherAlertsRoutes(
     const count = store.injectedAlerts.length;
     const playAllClear = req.query.allClear === 'true';
     store.injectedAlerts = [];
+    pruneAlertBroadcastState();
     const remaining = getMergedActiveAlerts();
     previousTotalAlertCount = remaining.length;
 
@@ -1578,11 +2417,9 @@ export function registerWeatherAlertsRoutes(
         playOnNodes: !previewOnly,
         overrideNodes: effectiveNodes,
       });
-      if (!previewOnly) {
-        const nowIso = new Date().toISOString();
-        for (const a of targetAlerts) {
-          a.lastAnnouncedAt = nowIso;
-        }
+      if (!previewOnly && result.playedNodes.length > 0 && kindParam !== 'allclear') {
+        recordAlertBroadcasts(targetAlerts, new Date().toISOString());
+        writeStatusJsonFile(getMergedActiveAlerts());
       }
       persistStore({ triggerAutoBackup: false });
       res.json({
@@ -1620,7 +2457,11 @@ export function registerWeatherAlertsRoutes(
 
   // Start background scheduler if enabled
   reconcileSchedulers();
-  if (store.config.enabled && deps.isModuleEnabled() && !deps.isDemoMode() && store.config.zones.some((z) => z.enabled)) {
+  const hasAnyConfiguredFeed =
+    store.config.zones.some((z) => z.enabled) ||
+    store.config.earthquakesEnabled ||
+    store.config.wildfiresEnabled;
+  if (store.config.enabled && deps.isModuleEnabled() && !deps.isDemoMode() && hasAnyConfiguredFeed) {
     setTimeout(() => {
       void pollNwsAlerts({ manual: false });
     }, 3000);
