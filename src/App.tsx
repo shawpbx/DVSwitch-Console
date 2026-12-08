@@ -3016,6 +3016,7 @@ export default function App() {
                     onOpenAslConfig={() => {
                       setActiveTab('asl-config');
                     }}
+                    onRefreshSnapshot={fetchSnapshot}
                   />
                 )}
 

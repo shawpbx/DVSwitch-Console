@@ -5274,7 +5274,7 @@ export function buildSa818CliArgs(config: Sa818Config): Sa818CliPlan {
 // QX18b (Python USRP Client / pyUC) Configuration & Runtime Generators
 // ============================================================================
 
-export const DEFAULT_QX18B_ASL_NODE = '1801';
+export const DEFAULT_QX18B_ASL_NODE = '1802';
 export const QX18B_MANAGED_NODE_ID = 'asl-node-qx18b';
 export const QX18B_MANAGED_BRIDGE_ID = 'qx18b-usrp';
 
@@ -5292,8 +5292,8 @@ export const DEFAULT_QX18B_CONFIG: Qx18bConfig = {
   targetNodeNumber: DEFAULT_QX18B_ASL_NODE,
   targetBridgeId: '',
   usrpHost: '127.0.0.1',
-  usrpTxPort: 34801,
-  usrpRxPort: 32801,
+  usrpTxPort: 34802,
+  usrpRxPort: 32802,
   callsign: 'N0CALL',
   dmrId: '1234567',
   alsaInputDevice: 'default',
@@ -5871,6 +5871,94 @@ RestartSec=3
 WantedBy=multi-user.target
 `;
 }
+
+// ============================================================================
+// Dedicated Service Group for DVSwitch USRP Client (Web pyUC) + ASL3 Node 1801
+// ============================================================================
+
+export const WEB_PYUC_TARGET_UNIT = 'dvswitch-web-pyuc.target';
+export const WEB_PYUC_ASL_NODE_NUMBER = '1801';
+export const WEB_PYUC_USRP_TX_PORT = 34801;
+export const WEB_PYUC_USRP_RX_PORT = 32801;
+export const WEB_PYUC_MANAGED_NODE_ID = 'asl-node-web-pyuc-1801';
+export const WEB_PYUC_MANAGED_BRIDGE_ID = 'web-pyuc-service-group';
+export const WEB_PYUC_INACTIVITY_TIMEOUT_SEC = 600; // 10 minutes
+
+export const WEB_PYUC_SERVICE_GROUP_UNITS = [
+  'analog_reflector.service',
+  'mmdvm_bridge.service',
+  'ysfgateway.service',
+  'p25gateway.service',
+  'nxdngateway.service',
+] as const;
+
+export const WEB_PYUC_SERVICE_GROUP_META: Record<
+  (typeof WEB_PYUC_SERVICE_GROUP_UNITS)[number],
+  { label: string; shortLabel: string; description: string }
+> = {
+  'analog_reflector.service': {
+    label: 'Analog_Reflector',
+    shortLabel: 'AR',
+    description: 'Web pyUC / HTML5 USRP client reflector frontend',
+  },
+  'mmdvm_bridge.service': {
+    label: 'MMDVM_Bridge',
+    shortLabel: 'MMDVM',
+    description: 'Multi-mode digital voice bridge for Web pyUC',
+  },
+  'ysfgateway.service': {
+    label: 'YSFGateway',
+    shortLabel: 'YSF',
+    description: 'Yaesu System Fusion reflector gateway for Web pyUC',
+  },
+  'p25gateway.service': {
+    label: 'P25Gateway',
+    shortLabel: 'P25',
+    description: 'APCO Project 25 reflector gateway for Web pyUC',
+  },
+  'nxdngateway.service': {
+    label: 'NXDNGateway',
+    shortLabel: 'NXDN',
+    description: 'NXDN reflector gateway for Web pyUC',
+  },
+};
+
+export function isWebPyucManagedNode(
+  node: Pick<AllStarNodeConfig, 'id' | 'managedByBridgeId' | 'nodeNumber'> | null | undefined
+): boolean {
+  if (!node) return false;
+  return (
+    node.id === WEB_PYUC_MANAGED_NODE_ID ||
+    node.managedByBridgeId === WEB_PYUC_MANAGED_BRIDGE_ID ||
+    (node.nodeNumber ?? '').replace(/\D/g, '').trim() === WEB_PYUC_ASL_NODE_NUMBER
+  );
+}
+
+export function generateWebPyucTargetUnit(): string {
+  return `# /etc/systemd/system/${WEB_PYUC_TARGET_UNIT}
+# Dedicated on-demand systemd service group for DVSwitch USRP Client (Web pyUC)
+# Exclusive ASL3 USRP Audio Node: ${WEB_PYUC_ASL_NODE_NUMBER} (USRP TX ${WEB_PYUC_USRP_TX_PORT} / RX ${WEB_PYUC_USRP_RX_PORT})
+# Intentionally NOT enabled at boot; started on demand from Web pyUC and auto-stopped after 10 min of inactivity.
+
+[Unit]
+Description=DVSwitch USRP Client (Web pyUC) Dedicated Service Group (ASL3 Node ${WEB_PYUC_ASL_NODE_NUMBER})
+After=network-online.target asterisk.service
+Wants=mmdvm_bridge.service ysfgateway.service p25gateway.service nxdngateway.service analog_reflector.service
+StopWhenUnneeded=no
+
+[Install]
+# Managed on demand by DVSwitch Console — leave disabled at boot
+`;
+}
+
+export function generateWebPyucMemberDropIn(unit: string): string {
+  return `# /etc/systemd/system/${unit}.d/10-dvswitch-web-pyuc.conf
+# Binds ${unit} into the on-demand DVSwitch USRP Client (Web pyUC) service group
+[Unit]
+PartOf=${WEB_PYUC_TARGET_UNIT}
+`;
+}
+
 
 
 

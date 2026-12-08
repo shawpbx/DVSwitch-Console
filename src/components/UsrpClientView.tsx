@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Clock,
   Headphones,
   Keyboard,
   Link2,
@@ -8,10 +9,14 @@ import {
   Mic,
   MicOff,
   Pencil,
+  Play,
   Plus,
+  Power,
   Radio,
   RotateCcw,
   Search,
+  Server,
+  Square,
   Trash2,
   Unlink,
   Volume2,
@@ -29,12 +34,15 @@ import type {
   HeardEntry,
   StationIdentity,
   TlsStatusInfo,
+  WebPyucServiceGroupStatus,
 } from '../types/dvswitch';
 import {
   getAllStarNodes,
   getBridgeDisplayName,
   getBridgeInstanceSlug,
   isLocalAslBridge,
+  isWebPyucManagedNode,
+  WEB_PYUC_ASL_NODE_NUMBER,
 } from '../lib/generators';
 import { authFetch } from '../lib/auth';
 import {
@@ -204,6 +212,7 @@ interface UsrpClientViewProps {
   onOpenHttpsSettings?: () => void;
   onOpenBridgeConfig?: () => void;
   onOpenAslConfig?: () => void;
+  onRefreshSnapshot?: () => Promise<void> | void;
 }
 
 export function UsrpClientView({
@@ -222,6 +231,7 @@ export function UsrpClientView({
   onOpenHttpsSettings,
   onOpenBridgeConfig,
   onOpenAslConfig,
+  onRefreshSnapshot,
 }: UsrpClientViewProps) {
   // Discover local AllStarLink / USRP nodes not bound to any configured Analog_Bridge instance
   const allLocalAslNodes = useMemo(
@@ -245,8 +255,27 @@ export function UsrpClientView({
     });
   }, [allLocalAslNodes, bridges]);
 
-  // Unified selection: null means follow selectedBridgeId; non-null selects an unused local ASL/USRP node by nodeNumber
+  const dedicatedWebPyucNode = useMemo(
+    () =>
+      unusedLocalAslNodes.find((n) => isWebPyucManagedNode(n)) ??
+      allLocalAslNodes.find((n) => isWebPyucManagedNode(n)) ??
+      null,
+    [allLocalAslNodes, unusedLocalAslNodes]
+  );
+
+  const otherUnusedLocalAslNodes = useMemo(
+    () =>
+      unusedLocalAslNodes.filter(
+        (n) => !dedicatedWebPyucNode || n.nodeNumber.replace(/\D/g, '') !== dedicatedWebPyucNode.nodeNumber.replace(/\D/g, '')
+      ),
+    [dedicatedWebPyucNode, unusedLocalAslNodes]
+  );
+
+  // Unified selection: null means follow selectedBridgeId; non-null selects a local ASL/USRP node by nodeNumber
   const [selectedLocalAslNodeNum, setSelectedLocalAslNodeNum] = useState<string | null>(() => {
+    if (bridges.length === 0 && dedicatedWebPyucNode) {
+      return dedicatedWebPyucNode.nodeNumber.replace(/\D/g, '');
+    }
     if (bridges.length === 0 && unusedLocalAslNodes.length > 0) {
       return unusedLocalAslNodes[0].nodeNumber.replace(/\D/g, '');
     }
@@ -304,6 +333,133 @@ export function UsrpClientView({
   // Connected peers for selected standalone local ASL node
   const [aslConnectedPeers, setAslConnectedPeers] = useState<AslConnectedPeer[]>([]);
   const [aslNodeKeyed, setAslNodeKeyed] = useState<boolean>(false);
+
+  // Dedicated Web pyUC Service Group (5 grouped systemd services + ASL3 Node 1801 + 10m inactivity timer)
+  const [serviceGroup, setServiceGroup] = useState<WebPyucServiceGroupStatus | null>(null);
+  const [serviceGroupBusy, setServiceGroupBusy] = useState<'starting' | 'stopping' | null>(null);
+  const [serviceGroupError, setServiceGroupError] = useState<string | null>(null);
+  const [localRemainingSec, setLocalRemainingSec] = useState<number | null>(null);
+  const prevGroupActiveRef = useRef<boolean>(false);
+  const lastActivityPingAtRef = useRef<number>(0);
+
+  const fetchServiceGroup = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/usrp-client/service-group', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as WebPyucServiceGroupStatus;
+      if (prevGroupActiveRef.current && !data.active && data.lastAutoStoppedAt) {
+        onNotice?.('Web pyUC service group auto-stopped after 10 minutes of inactivity.');
+      }
+      prevGroupActiveRef.current = data.active;
+      setServiceGroup(data);
+      setLocalRemainingSec(data.active ? data.remainingSec : null);
+    } catch {
+      // Non-fatal
+    }
+  }, [onNotice]);
+
+  useEffect(() => {
+    void fetchServiceGroup();
+    const pollId = window.setInterval(() => {
+      void fetchServiceGroup();
+    }, 5000);
+    return () => window.clearInterval(pollId);
+  }, [fetchServiceGroup]);
+
+  // Smooth 1-second local countdown synced to server remainingSec
+  useEffect(() => {
+    if (!serviceGroup?.active) {
+      setLocalRemainingSec(null);
+      return;
+    }
+    const tickId = window.setInterval(() => {
+      setLocalRemainingSec((prev) => (prev === null ? null : Math.max(0, prev - 1)));
+    }, 1000);
+    return () => window.clearInterval(tickId);
+  }, [serviceGroup?.active]);
+
+  const reportServiceGroupActivity = useCallback(
+    async (reason: string, force = false) => {
+      if (!serviceGroup?.active) return;
+      const now = Date.now();
+      if (!force && now - lastActivityPingAtRef.current < 15_000) return;
+      lastActivityPingAtRef.current = now;
+      try {
+        const res = await authFetch('/api/usrp-client/service-group/activity', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason }),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as WebPyucServiceGroupStatus;
+        setServiceGroup(data);
+        setLocalRemainingSec(data.active ? data.remainingSec : null);
+        if (force) {
+          onNotice?.('Reset Web pyUC 10-minute inactivity timer.');
+        }
+      } catch {
+        // Non-fatal
+      }
+    },
+    [onNotice, serviceGroup?.active]
+  );
+
+  const handleToggleServiceGroup = async () => {
+    const currentlyActive = Boolean(serviceGroup?.active);
+    setServiceGroupBusy(currentlyActive ? 'stopping' : 'starting');
+    setServiceGroupError(null);
+    try {
+      if (currentlyActive && pttActiveRef.current) {
+        await stopPtt();
+      }
+      if (currentlyActive) {
+        setMonitorAudioOn(false);
+      }
+      const endpoint = currentlyActive
+        ? '/api/usrp-client/service-group/stop'
+        : '/api/usrp-client/service-group/start';
+      const res = await authFetch(endpoint, { method: 'POST' });
+      const payload = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        status?: WebPyucServiceGroupStatus;
+        startedUnits?: string[];
+        stoppedUnits?: string[];
+        warnings?: string[];
+        error?: string;
+      };
+      if (!res.ok) {
+        setServiceGroupError(
+          payload.error || `Failed to ${currentlyActive ? 'stop' : 'start'} service group (HTTP ${res.status})`
+        );
+        return;
+      }
+      if (payload.status) {
+        prevGroupActiveRef.current = payload.status.active;
+        setServiceGroup(payload.status);
+        setLocalRemainingSec(payload.status.active ? payload.status.remainingSec : null);
+      } else {
+        await fetchServiceGroup();
+      }
+      if (currentlyActive) {
+        onNotice?.('Stopped Web pyUC service group (5 services) — ports and resources freed.');
+      } else {
+        const warnSuffix =
+          payload.warnings && payload.warnings.length > 0
+            ? ` (${payload.warnings.length} warning${payload.warnings.length === 1 ? '' : 's'})`
+            : '';
+        onNotice?.(
+          `Started Web pyUC service group on ASL3 Node ${
+            payload.status?.aslNodeNumber || WEB_PYUC_ASL_NODE_NUMBER
+          } — auto-stops after 10 min of inactivity${warnSuffix}.`
+        );
+      }
+      await onRefreshSnapshot?.();
+    } catch (err) {
+      setServiceGroupError((err as Error).message || 'Unable to toggle Web pyUC service group.');
+    } finally {
+      setServiceGroupBusy(null);
+    }
+  };
 
   // Preset editor state
   const [editingPresets, setEditingPresets] = useState(false);
@@ -1013,12 +1169,16 @@ export function UsrpClientView({
   const handleSelectModeTab = async (modeTab: PyucModeTab) => {
     setActiveMode(modeTab);
     setTuneError(null);
+    void reportServiceGroupActivity(`Switched mode to ${modeTab}`);
 
     if (modeTab === 'ASL') {
       if (isLocalAslSelection) return;
-      // Prefer an unused local USRP/ASL node first when switching to ASL, or a local ASL-linked bridge
+      // Prefer the dedicated Web pyUC ASL3 node 1801 first when switching to ASL
       const preferredUnusedUsrp =
-        unusedLocalAslNodes.find((n) => n.rxChannel === 'usrp') ?? unusedLocalAslNodes[0] ?? null;
+        dedicatedWebPyucNode ??
+        unusedLocalAslNodes.find((n) => n.rxChannel === 'usrp') ??
+        unusedLocalAslNodes[0] ??
+        null;
       if (preferredUnusedUsrp) {
         if (pttActiveRef.current) void stopPtt();
         setMonitorAudioOn(false);
@@ -1063,6 +1223,7 @@ export function UsrpClientView({
   // Live talkgroup tune (for bridges) OR AllStarLink node connect (for unused local ASL nodes)
   const handleTuneTarget = async (target: string, label?: string, isUnlinkPreset = false) => {
     const clean = target.trim();
+    void reportServiceGroupActivity(`Tuned ${clean || 'target'}`);
 
     // Direct AllStarLink node link / disconnect when an unused local ASL node is selected
     if (isLocalAslSelection && localAslNodeNumber) {
@@ -1326,6 +1487,16 @@ export function UsrpClientView({
     (effectiveTelemetry?.state === 'rx' || monitorStatus === 'receiving' || aslNodeKeyed);
   const isTransmitting = pttActive || effectiveTelemetry?.state === 'tx';
 
+  // Keep server 10-minute inactivity timer fresh while live RX or TX traffic is active
+  useEffect(() => {
+    if (!serviceGroup?.active) return;
+    if (isTransmitting) {
+      void reportServiceGroupActivity('Active Web pyUC TX');
+    } else if (isReceiving) {
+      void reportServiceGroupActivity('Active Web pyUC RX');
+    }
+  }, [isReceiving, isTransmitting, reportServiceGroupActivity, serviceGroup?.active]);
+
   const heroCallsign = isLocalAslSelection
     ? isTransmitting
       ? station.callsign || `NODE ${localAslNodeNumber}`
@@ -1476,12 +1647,13 @@ export function UsrpClientView({
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <select
-            aria-label="Select Bridge Instance or Unused Local AllStarLink/USRP Node"
+            aria-label="Select Bridge Instance or Local AllStarLink/USRP Node"
             value={dropdownValue}
             onChange={(e) => {
               const val = e.target.value;
               if (pttActiveRef.current) void stopPtt();
               setMonitorAudioOn(false);
+              void reportServiceGroupActivity('Changed Web pyUC target');
               if (val.startsWith('asl:')) {
                 setSelectedLocalAslNodeNum(val.slice(4));
               } else if (val.startsWith('bridge:')) {
@@ -1491,6 +1663,17 @@ export function UsrpClientView({
             }}
             className="h-9 max-w-[320px] rounded-md border border-[#222B38] bg-[#0B0F14] px-3 text-xs font-mono text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none cursor-pointer"
           >
+            {dedicatedWebPyucNode && (
+              <optgroup label="Dedicated Web pyUC Service Group (ASL3)">
+                <option
+                  key={`asl-${dedicatedWebPyucNode.nodeNumber.replace(/\D/g, '')}`}
+                  value={`asl:${dedicatedWebPyucNode.nodeNumber.replace(/\D/g, '')}`}
+                >
+                  Node {dedicatedWebPyucNode.nodeNumber.replace(/\D/g, '')} — Web pyUC Exclusive (USRP :
+                  {dedicatedWebPyucNode.usrpRxPort || 32801}/{dedicatedWebPyucNode.usrpTxPort || 34801})
+                </option>
+              </optgroup>
+            )}
             {bridges.length > 0 && (
               <optgroup label="Configured Bridge Instances">
                 {bridges.map((b) => (
@@ -1500,9 +1683,9 @@ export function UsrpClientView({
                 ))}
               </optgroup>
             )}
-            {unusedLocalAslNodes.length > 0 && (
+            {otherUnusedLocalAslNodes.length > 0 && (
               <optgroup label="Unused Local AllStarLink / USRP Nodes">
-                {unusedLocalAslNodes.map((n) => {
+                {otherUnusedLocalAslNodes.map((n) => {
                   const cleanNum = n.nodeNumber.replace(/\D/g, '');
                   const title = n.label?.trim() ? `Node ${cleanNum} — ${n.label.trim()}` : `Node ${cleanNum}`;
                   const detail =
@@ -1521,7 +1704,10 @@ export function UsrpClientView({
 
           <button
             type="button"
-            onClick={handleToggleMonitorAudio}
+            onClick={() => {
+              void reportServiceGroupActivity('Toggled RX speaker');
+              void handleToggleMonitorAudio();
+            }}
             title={
               isLocalAslSelection && !localAslHasUsrp
                 ? 'Live browser RX audio requires rxchannel = USRP on this local node'
@@ -1546,7 +1732,196 @@ export function UsrpClientView({
                 : 'Listen RX Audio'}
             </span>
           </button>
+
+          <button
+            type="button"
+            disabled={serviceGroupBusy !== null}
+            onClick={() => void handleToggleServiceGroup()}
+            className={`inline-flex h-9 items-center gap-2 rounded-md border px-3.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+              serviceGroup?.active
+                ? 'border-[#DC2626]/70 bg-[#2A1215] text-[#FCA5A5] hover:bg-[#3A161B]'
+                : 'border-[#16A34A]/70 bg-[#0D2318] text-[#86EFAC] hover:bg-[#123022]'
+            }`}
+          >
+            {serviceGroupBusy === 'starting' ? (
+              <>
+                <Power className="h-3.5 w-3.5 animate-pulse" />
+                <span>Starting Stack...</span>
+              </>
+            ) : serviceGroupBusy === 'stopping' ? (
+              <>
+                <Power className="h-3.5 w-3.5 animate-pulse" />
+                <span>Stopping Stack...</span>
+              </>
+            ) : serviceGroup?.active ? (
+              <>
+                <Square className="h-3.5 w-3.5 fill-current" />
+                <span>Stop Service Group</span>
+              </>
+            ) : (
+              <>
+                <Play className="h-3.5 w-3.5 fill-current" />
+                <span>Start Service Group</span>
+              </>
+            )}
+          </button>
         </div>
+      </div>
+
+      {/* ===================================================================== */}
+      {/* DEDICATED WEB pyUC SERVICE GROUP STRIP (5 UNITS + ASL3 1801 + 10m)    */}
+      {/* ===================================================================== */}
+      <div className="rounded-md border border-[#222B38] bg-[#0F141B] px-4 py-3 space-y-2.5">
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#EEF2F6]">
+              <Server className="h-3.5 w-3.5 text-[#38BDF8]" />
+              <span>Web pyUC Service Group</span>
+            </span>
+            <span className="font-mono text-[11px] text-[#64748B]">
+              {serviceGroup?.targetUnit || 'dvswitch-web-pyuc.target'}
+            </span>
+            <span
+              className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[11px] ${
+                serviceGroup?.active
+                  ? 'border-[#22C55E]/40 bg-[#0D2118] text-[#86EFAC]'
+                  : 'border-[#222B38] bg-[#11161D] text-[#94A3B8]'
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  serviceGroup?.active ? 'bg-[#22C55E]' : 'bg-[#64748B]'
+                }`}
+              />
+              {serviceGroup
+                ? serviceGroup.active
+                  ? `${serviceGroup.runningCount}/${serviceGroup.totalCount} Running`
+                  : `Stopped (0/${serviceGroup.totalCount})`
+                : 'Checking...'}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                const targetNum = serviceGroup?.aslNodeNumber || WEB_PYUC_ASL_NODE_NUMBER;
+                if (pttActiveRef.current) void stopPtt();
+                setMonitorAudioOn(false);
+                setSelectedLocalAslNodeNum(targetNum);
+                void reportServiceGroupActivity(`Selected ASL3 Node ${targetNum}`);
+              }}
+              title="Switch Web pyUC audio directly to dedicated local ASL3 Node 1801"
+              className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[11px] transition-colors cursor-pointer ${
+                isLocalAslSelection && localAslNodeNumber === (serviceGroup?.aslNodeNumber || WEB_PYUC_ASL_NODE_NUMBER)
+                  ? 'border-[#38BDF8]/60 bg-[#0C2233] text-[#7DD3FC]'
+                  : 'border-[#222B38] bg-[#11161D] text-[#CBD5E1] hover:border-[#38BDF8]'
+              }`}
+            >
+              <Link2 className="h-3 w-3 text-[#38BDF8]" />
+              <span>
+                ASL3 Node {serviceGroup?.aslNodeNumber || WEB_PYUC_ASL_NODE_NUMBER} · USRP :
+                {serviceGroup?.aslUsrpRxPort || 32801}/{serviceGroup?.aslUsrpTxPort || 34801}
+              </span>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {serviceGroup?.active ? (
+              <div className="flex items-center gap-2">
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] tabular-nums ${
+                    localRemainingSec !== null && localRemainingSec <= 30
+                      ? 'border-[#EF4444]/60 bg-[#2A1215] text-[#FCA5A5]'
+                      : localRemainingSec !== null && localRemainingSec <= 120
+                      ? 'border-[#F59E0B]/60 bg-[#241B0D] text-[#FCD34D]'
+                      : 'border-[#222B38] bg-[#11161D] text-[#CBD5E1]'
+                  }`}
+                >
+                  <Clock className="h-3 w-3" />
+                  <span>
+                    Auto-stop in {formatDurationMmSs(localRemainingSec ?? serviceGroup.remainingSec ?? 600)}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void reportServiceGroupActivity('Manual 10m timer reset', true)}
+                  title="Reset 10-minute inactivity timeout"
+                  className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#11161D] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>Reset 10m</span>
+                </button>
+              </div>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[#94A3B8]">
+                <Clock className="h-3 w-3 text-[#64748B]" />
+                <span>
+                  {serviceGroup?.lastAutoStoppedAt
+                    ? `Auto-stopped at ${formatClockTime(serviceGroup.lastAutoStoppedAt)} (10m idle)`
+                    : 'On-demand stack · 10m inactivity auto-stop'}
+                </span>
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* 5 Dedicated Member Services Row */}
+        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+          {(serviceGroup?.units ?? [
+            { unit: 'analog_reflector.service', label: 'Analog_Reflector', shortLabel: 'AR', status: 'stopped', uptimeSec: 0, memoryMb: 0 },
+            { unit: 'mmdvm_bridge.service', label: 'MMDVM_Bridge', shortLabel: 'MMDVM', status: 'stopped', uptimeSec: 0, memoryMb: 0 },
+            { unit: 'ysfgateway.service', label: 'YSFGateway', shortLabel: 'YSF', status: 'stopped', uptimeSec: 0, memoryMb: 0 },
+            { unit: 'p25gateway.service', label: 'P25Gateway', shortLabel: 'P25', status: 'stopped', uptimeSec: 0, memoryMb: 0 },
+            { unit: 'nxdngateway.service', label: 'NXDNGateway', shortLabel: 'NXDN', status: 'stopped', uptimeSec: 0, memoryMb: 0 },
+          ]).map((u) => {
+            const notFound = u.loadState === 'not-found';
+            const running = !notFound && u.status === 'running';
+            const errored = !notFound && u.status === 'error';
+            return (
+              <span
+                key={u.unit}
+                title={`${u.unit} — ${notFound ? 'Not installed' : running ? `Running (${u.memoryMb} MB)` : errored ? 'Fault' : 'Stopped'}`}
+                className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[11px] ${
+                  notFound
+                    ? 'border-[#1E2734] bg-[#0B0F14] text-[#475569]'
+                    : running
+                    ? 'border-[#22C55E]/35 bg-[#0D2118]/70 text-[#BBF7D0]'
+                    : errored
+                    ? 'border-[#EF4444]/40 bg-[#2A1215]/70 text-[#FCA5A5]'
+                    : 'border-[#1E2734] bg-[#0B0F14] text-[#94A3B8]'
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    notFound
+                      ? 'bg-[#334155]'
+                      : running
+                      ? 'bg-[#22C55E]'
+                      : errored
+                      ? 'bg-[#EF4444]'
+                      : 'bg-[#475569]'
+                  }`}
+                />
+                <span>{u.unit}</span>
+              </span>
+            );
+          })}
+        </div>
+
+        {serviceGroupError && (
+          <div className="flex items-center justify-between gap-2 rounded border border-[#DC2626]/40 bg-[#261114] px-3 py-1.5 text-xs text-[#FCA5A5]">
+            <span className="inline-flex items-center gap-1.5">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span>{serviceGroupError}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setServiceGroupError(null)}
+              className="opacity-75 hover:opacity-100 cursor-pointer"
+              aria-label="Dismiss service group error"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* ===================================================================== */}

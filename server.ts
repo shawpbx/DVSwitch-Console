@@ -84,6 +84,8 @@ import type {
   SslProxyConfig,
   StationIdentity,
   TlsStatusInfo,
+  WebPyucServiceGroupStatus,
+  WebPyucServiceGroupUnitStatus,
   YsfReflectorConfig,
   ZipLookupResult,
 } from './src/types/dvswitch.ts';
@@ -254,6 +256,18 @@ import {
   sanitizeReflectorSlug,
   suggestNextPrivateAslNode,
   upsertRptConfLocalNodes,
+  WEB_PYUC_ASL_NODE_NUMBER,
+  WEB_PYUC_INACTIVITY_TIMEOUT_SEC,
+  WEB_PYUC_MANAGED_BRIDGE_ID,
+  WEB_PYUC_MANAGED_NODE_ID,
+  WEB_PYUC_SERVICE_GROUP_META,
+  WEB_PYUC_SERVICE_GROUP_UNITS,
+  WEB_PYUC_TARGET_UNIT,
+  WEB_PYUC_USRP_RX_PORT,
+  WEB_PYUC_USRP_TX_PORT,
+  generateWebPyucMemberDropIn,
+  generateWebPyucTargetUnit,
+  isWebPyucManagedNode,
 } from './src/lib/generators.ts';
 import {
   collectAllOccupiedPorts,
@@ -476,6 +490,7 @@ const ALLOWED_SYSTEMD_UNITS = new Set([
   'asterisk.service',
   'allmon3.service',
   'qx18b-usrp.service',
+  WEB_PYUC_TARGET_UNIT,
 ]);
 
 function isSafeSlug(slug: string): boolean {
@@ -1882,11 +1897,14 @@ function createDemoState(
       aboutText:
         'This read-only sandbox demonstrates the DVSwitch & AllStarLink 3 WebGUI. Visitors can explore the Public Dashboard and sign into the Live Demo Console with one click. Connecting to live AllStarLink nodes, digital talkgroups/reflectors, RF transmission (PTT), and server changes are disabled.',
     },
-    services: defaults.services.map((svc) => ({
-      ...svc,
-      status: svc.unit === 'analog_reflector.service' ? 'stopped' : 'running',
-      uptimeSec: svc.unit === 'analog_reflector.service' ? 0 : 14820,
-    })),
+    services: defaults.services.map((svc) => {
+      const isWebPyucGrouped = (WEB_PYUC_SERVICE_GROUP_UNITS as readonly string[]).includes(svc.unit);
+      return {
+        ...svc,
+        status: isWebPyucGrouped ? 'stopped' : 'running',
+        uptimeSec: isWebPyucGrouped ? 0 : 14820,
+      };
+    }),
     heard: [
       {
         id: 'demo-heard-1',
@@ -2555,6 +2573,110 @@ function syncQx18bAslNode(): {
   return { syncedNode: qxNode, removedNodeNumber };
 }
 
+function syncWebPyucAslNode1801(): {
+  node: AllStarNodeConfig;
+  changed: boolean;
+} {
+  const existingNodes = getAllStarNodes(state.allstar).map((n) => ({ ...n }));
+  const byNodeIdx = existingNodes.findIndex(
+    (n) =>
+      n.id === WEB_PYUC_MANAGED_NODE_ID ||
+      n.managedByBridgeId === WEB_PYUC_MANAGED_BRIDGE_ID ||
+      n.nodeNumber.replace(/\D/g, '').trim() === WEB_PYUC_ASL_NODE_NUMBER
+  );
+  const prev = byNodeIdx >= 0 ? existingNodes[byNodeIdx] : null;
+  const resolvedTxPort =
+    prev?.rxChannel === 'usrp' &&
+    Number.isInteger(prev.usrpTxPort) &&
+    Number(prev.usrpTxPort) > 0 &&
+    Number(prev.usrpTxPort) <= 65535
+      ? Number(prev.usrpTxPort)
+      : WEB_PYUC_USRP_TX_PORT;
+  const resolvedRxPort =
+    prev?.rxChannel === 'usrp' &&
+    Number.isInteger(prev.usrpRxPort) &&
+    Number(prev.usrpRxPort) > 0 &&
+    Number(prev.usrpRxPort) <= 65535
+      ? Number(prev.usrpRxPort)
+      : WEB_PYUC_USRP_RX_PORT;
+
+  const pyucNode: AllStarNodeConfig = {
+    id: prev?.id || WEB_PYUC_MANAGED_NODE_ID,
+    label: 'DVSwitch USRP Client (Web pyUC)',
+    nodeNumber: WEB_PYUC_ASL_NODE_NUMBER,
+    nodePassword: prev?.nodePassword ?? '',
+    registrationServer: prev?.registrationServer || 'register.allstarlink.org',
+    enableHttpRegistration: false,
+    rxChannel: 'usrp',
+    usrpTxPort: resolvedTxPort,
+    usrpRxPort: resolvedRxPort,
+    duplex: 0,
+    idRecording: prev?.idRecording || `|i${(state.station.callsign || 'N0CALL').toUpperCase()}`,
+    disableId: prev?.disableId ?? true,
+    idTimeSec: prev?.idTimeSec ?? 540,
+    politeIdMs: prev?.politeIdMs ?? 30000,
+    hangTimeMs: prev?.hangTimeMs ?? 100,
+    txTimeoutSec: prev?.txTimeoutSec ?? 180,
+    statpostEnabled: false,
+    statpostUrl: prev?.statpostUrl || 'http://stats.allstarlink.org/uhandler',
+    startupMacro: prev?.startupMacro ?? '',
+    lnkActEnable: prev?.lnkActEnable,
+    lnkActTime: prev?.lnkActTime,
+    lnkActMacro: prev?.lnkActMacro,
+    lnkActTimerWarn: prev?.lnkActTimerWarn,
+    managedByBridgeId: WEB_PYUC_MANAGED_BRIDGE_ID,
+  };
+
+  const changed =
+    !prev ||
+    prev.nodeNumber !== pyucNode.nodeNumber ||
+    prev.rxChannel !== pyucNode.rxChannel ||
+    prev.usrpTxPort !== pyucNode.usrpTxPort ||
+    prev.usrpRxPort !== pyucNode.usrpRxPort ||
+    prev.managedByBridgeId !== pyucNode.managedByBridgeId;
+
+  const nextNodes =
+    byNodeIdx >= 0
+      ? existingNodes.map((n, i) => (i === byNodeIdx ? pyucNode : n))
+      : [...existingNodes, pyucNode];
+
+  state.allstar = { ...state.allstar, nodes: nextNodes };
+
+  // Route Analog_Reflector ASL audio bridge exclusively to local ASL3 node 1801 (crossed USRP ports)
+  if (state.analogReflector) {
+    const existingAslBridges = Array.isArray(state.analogReflector.aslBridges)
+      ? state.analogReflector.aslBridges
+      : [];
+    const arIdx = existingAslBridges.findIndex(
+      (b) => (b.node ?? '').replace(/\D/g, '').trim() === WEB_PYUC_ASL_NODE_NUMBER
+    );
+    const prevArBridge = arIdx >= 0 ? existingAslBridges[arIdx] : null;
+    const arBridgeEntry = {
+      id: prevArBridge?.id || 'asl-web-pyuc-1801',
+      node: WEB_PYUC_ASL_NODE_NUMBER,
+      address: '127.0.0.1',
+      // Crossed USRP ports: AR listens on ASL TX port; AR transmits to ASL RX port
+      rxPort: String(resolvedTxPort),
+      txPort: String(resolvedRxPort),
+      rights: prevArBridge?.rights ?? 3,
+      amiUserName: prevArBridge?.amiUserName || state.allmon3?.nodes?.[0]?.user || 'admin',
+      amiSecret: prevArBridge?.amiSecret || state.allmon3?.nodes?.[0]?.pass || '',
+    };
+    const nextAslBridges =
+      arIdx >= 0
+        ? existingAslBridges.map((b, i) => (i === arIdx ? { ...b, ...arBridgeEntry } : b))
+        : [arBridgeEntry, ...existingAslBridges];
+    state.analogReflector = {
+      ...state.analogReflector,
+      aslBridges: nextAslBridges,
+      activeAslNode: state.analogReflector.activeAslNode || WEB_PYUC_ASL_NODE_NUMBER,
+    };
+  }
+
+  return { node: pyucNode, changed };
+}
+
+syncWebPyucAslNode1801();
 syncQx18bAslNode();
 
 // Migrate any legacy single-admin record from state.json into dedicated dvswitch-users.json
@@ -8539,6 +8661,7 @@ async function startServer() {
       // Block live UDP/USRP RX audio streams
       if (
         (p.startsWith('/bridges/') && p.endsWith('/audio-stream')) ||
+        (p.startsWith('/allstar/nodes/') && p.endsWith('/audio-stream')) ||
         p === '/analog-reflector/audio-stream'
       ) {
         res.status(403).json({
@@ -17510,6 +17633,7 @@ async function startServer() {
         enqueuePcmToUsrpTxSession(sess, rawBuf);
       }
       armUsrpTxWatchdog(sess, 1500);
+      touchWebPyucActivity(`Active USRP TX (${bridge.name})`);
       res.json({
         ok: true,
         keyed: true,
@@ -17682,10 +17806,24 @@ async function startServer() {
       if (!settled && !child.killed) beginStream();
     }, 1500);
 
+    let lastRxActivityTouchMs = 0;
     child.stdout.on('data', (chunk: Buffer) => {
       if (!headersSent) {
         clearTimeout(readyTimer);
         beginStream();
+      }
+      // Detect non-silent RX audio energy to keep Web pyUC inactivity timer alive during live QSOs
+      const nowMs = Date.now();
+      if (nowMs - lastRxActivityTouchMs >= 3000 && chunk.length >= 32) {
+        let maxAbs = 0;
+        for (let i = 0; i + 1 < Math.min(chunk.length, 640); i += 16) {
+          const sample = Math.abs(chunk.readInt16LE(i));
+          if (sample > maxAbs) maxAbs = sample;
+        }
+        if (maxAbs >= 180) {
+          lastRxActivityTouchMs = nowMs;
+          touchWebPyucActivity(`Active RX audio on ASL Node ${resolved.cleanNode}`);
+        }
       }
       if (!res.writableEnded) {
         res.write(chunk);
@@ -17789,6 +17927,7 @@ async function startServer() {
         enqueuePcmToUsrpTxSession(sess, rawBuf);
       }
       armUsrpTxWatchdog(sess, 1500);
+      touchWebPyucActivity(`Active USRP TX on ASL Node ${resolved.cleanNode}`);
       res.json({
         ok: true,
         keyed: true,
@@ -17800,6 +17939,440 @@ async function startServer() {
       });
     }
   );
+
+  // ============================================================================
+  // Dedicated Service Group & 10-Minute Inactivity Watchdog for Web pyUC
+  // ============================================================================
+  const WEB_PYUC_START_ORDER = [
+    'ysfgateway.service',
+    'p25gateway.service',
+    'nxdngateway.service',
+    'mmdvm_bridge.service',
+    'analog_reflector.service',
+  ] as const;
+
+  const WEB_PYUC_STOP_ORDER = [
+    'analog_reflector.service',
+    'mmdvm_bridge.service',
+    'ysfgateway.service',
+    'p25gateway.service',
+    'nxdngateway.service',
+  ] as const;
+
+  const webPyucGroupState: {
+    active: boolean;
+    startedAtMs: number | null;
+    lastActivityAtMs: number | null;
+    lastActivityReason: string | null;
+    lastAutoStoppedAt: string | null;
+    lastStopReason: string | null;
+    transitioning: boolean;
+  } = {
+    active: false,
+    startedAtMs: null,
+    lastActivityAtMs: null,
+    lastActivityReason: null,
+    lastAutoStoppedAt: null,
+    lastStopReason: null,
+    transitioning: false,
+  };
+
+  function getWebPyucMemberUnitsSnapshot(): WebPyucServiceGroupUnitStatus[] {
+    return WEB_PYUC_SERVICE_GROUP_UNITS.map((unit) => {
+      const svc = state.services.find((s) => s.unit === unit);
+      const meta = WEB_PYUC_SERVICE_GROUP_META[unit];
+      return {
+        unit,
+        label: meta.label,
+        shortLabel: meta.shortLabel,
+        status: svc ? svc.status : 'stopped',
+        loadState: svc?.loadState,
+        uptimeSec: svc?.uptimeSec ?? 0,
+        memoryMb: svc?.memoryMb ?? 0,
+        pid: svc?.pid ?? undefined,
+      };
+    });
+  }
+
+  function isAnyWebPyucUnitRunning(): boolean {
+    return WEB_PYUC_SERVICE_GROUP_UNITS.some((unit) => {
+      const svc = state.services.find((s) => s.unit === unit);
+      return Boolean(svc && svc.loadState !== 'not-found' && svc.status === 'running');
+    });
+  }
+
+  function touchWebPyucActivity(reason: string): void {
+    if (IS_DEMO_MODE) return;
+    if (!webPyucGroupState.active && !isAnyWebPyucUnitRunning()) return;
+    const now = Date.now();
+    if (!webPyucGroupState.active) {
+      webPyucGroupState.active = true;
+      webPyucGroupState.startedAtMs = webPyucGroupState.startedAtMs ?? now;
+    }
+    webPyucGroupState.lastActivityAtMs = now;
+    webPyucGroupState.lastActivityReason = reason.slice(0, 120);
+  }
+
+  function getWebPyucServiceGroupStatus(): WebPyucServiceGroupStatus {
+    const units = getWebPyucMemberUnitsSnapshot();
+    const installedUnits = units.filter((u) => u.loadState !== 'not-found');
+    const runningCount = installedUnits.filter((u) => u.status === 'running').length;
+    const isRunning = webPyucGroupState.active || runningCount > 0;
+
+    if (isRunning && webPyucGroupState.lastActivityAtMs === null) {
+      webPyucGroupState.active = true;
+      webPyucGroupState.startedAtMs = webPyucGroupState.startedAtMs ?? Date.now();
+      webPyucGroupState.lastActivityAtMs = Date.now();
+      webPyucGroupState.lastActivityReason = webPyucGroupState.lastActivityReason || 'Active services detected';
+    } else if (!isRunning && webPyucGroupState.active && !webPyucGroupState.transitioning) {
+      webPyucGroupState.active = false;
+      webPyucGroupState.startedAtMs = null;
+      webPyucGroupState.lastActivityAtMs = null;
+    }
+
+    const remainingSec =
+      isRunning && webPyucGroupState.lastActivityAtMs !== null
+        ? Math.max(
+            0,
+            Math.ceil(
+              (webPyucGroupState.lastActivityAtMs + WEB_PYUC_INACTIVITY_TIMEOUT_SEC * 1000 - Date.now()) /
+                1000
+            )
+          )
+        : null;
+
+    const pyucNode = getAllStarNodes(state.allstar).find((n) => isWebPyucManagedNode(n));
+
+    return {
+      targetUnit: WEB_PYUC_TARGET_UNIT,
+      aslNodeNumber: pyucNode?.nodeNumber.replace(/\D/g, '') || WEB_PYUC_ASL_NODE_NUMBER,
+      aslNodeConfigured: Boolean(pyucNode && pyucNode.rxChannel === 'usrp'),
+      aslUsrpTxPort: Number(pyucNode?.usrpTxPort || WEB_PYUC_USRP_TX_PORT),
+      aslUsrpRxPort: Number(pyucNode?.usrpRxPort || WEB_PYUC_USRP_RX_PORT),
+      active: isRunning,
+      runningCount,
+      totalCount: WEB_PYUC_SERVICE_GROUP_UNITS.length,
+      installedCount: installedUnits.length,
+      timeoutSec: WEB_PYUC_INACTIVITY_TIMEOUT_SEC,
+      remainingSec,
+      lastActivityAt: webPyucGroupState.lastActivityAtMs
+        ? new Date(webPyucGroupState.lastActivityAtMs).toISOString()
+        : null,
+      lastActivityReason: webPyucGroupState.lastActivityReason,
+      startedAt: webPyucGroupState.startedAtMs
+        ? new Date(webPyucGroupState.startedAtMs).toISOString()
+        : null,
+      lastAutoStoppedAt: webPyucGroupState.lastAutoStoppedAt,
+      lastStopReason: webPyucGroupState.lastStopReason,
+      units,
+    };
+  }
+
+  async function provisionWebPyucServiceGroupFiles(): Promise<{
+    writtenFiles: string[];
+    warnings: string[];
+  }> {
+    const writtenFiles: string[] = [];
+    const warnings: string[] = [];
+    const { node: pyucNode } = syncWebPyucAslNode1801();
+    const targetContent = generateWebPyucTargetUnit();
+
+    if (hostEnv.mode === 'live-debian') {
+      writeSystemdUnitIfChanged(WEB_PYUC_TARGET_UNIT, targetContent, writtenFiles, warnings);
+      for (const unit of WEB_PYUC_SERVICE_GROUP_UNITS) {
+        const dropInDir = `/etc/systemd/system/${unit}.d`;
+        safeWriteFileInDir(
+          dropInDir,
+          '10-dvswitch-web-pyuc.conf',
+          generateWebPyucMemberDropIn(unit),
+          writtenFiles,
+          warnings
+        );
+      }
+
+      // Deploy exclusive ASL3 Node 1801 rpt stanza so Asterisk routes USRP audio for Web pyUC
+      const rptNodePath = `/etc/asterisk/rpt.d/rpt_${pyucNode.nodeNumber}.conf`;
+      if (!fs.existsSync(rptNodePath)) {
+        try {
+          const aslDeploy = await deployAllStarConfigurations(false);
+          for (const f of aslDeploy.writtenFiles) {
+            if (!writtenFiles.includes(f)) writtenFiles.push(f);
+          }
+          for (const w of aslDeploy.warnings) {
+            if (!warnings.includes(w)) warnings.push(w);
+          }
+        } catch (err) {
+          warnings.push(`ASL3 node ${pyucNode.nodeNumber} deploy warning: ${(err as Error).message}`);
+        }
+      }
+
+      if (fs.existsSync('/opt/Analog_Reflector')) {
+        try {
+          await deployAnalogReflectorConfiguration(false);
+        } catch (err) {
+          warnings.push(`Analog_Reflector config sync warning: ${(err as Error).message}`);
+        }
+      }
+
+      try {
+        await execFileAsync('systemctl', ['daemon-reload']);
+      } catch (err) {
+        warnings.push(`systemctl daemon-reload warning: ${(err as Error).message}`);
+      }
+
+      // Ensure grouped services remain disabled at boot so they only run on demand
+      for (const unit of WEB_PYUC_SERVICE_GROUP_UNITS) {
+        if (unit === 'analog_reflector.service' && state.analogReflector?.enableAtBoot) continue;
+        await execFileAsync('systemctl', ['disable', unit]).catch(() => undefined);
+      }
+    } else {
+      try {
+        fs.mkdirSync(DEPLOYED_CONFIG_DIR, { recursive: true });
+        const stagedPath = path.join(DEPLOYED_CONFIG_DIR, WEB_PYUC_TARGET_UNIT);
+        fs.writeFileSync(stagedPath, targetContent, 'utf8');
+        writtenFiles.push(stagedPath);
+      } catch {
+        // Non-fatal in read-only sandbox
+      }
+    }
+
+    return { writtenFiles, warnings };
+  }
+
+  async function startWebPyucServiceGroup(requestedBy = 'Web pyUC'): Promise<{
+    status: WebPyucServiceGroupStatus;
+    startedUnits: string[];
+    skippedUnits: string[];
+    warnings: string[];
+  }> {
+    webPyucGroupState.transitioning = true;
+    const startedUnits: string[] = [];
+    const skippedUnits: string[] = [];
+    const warnings: string[] = [];
+    try {
+      const prov = await provisionWebPyucServiceGroupFiles();
+      warnings.push(...prov.warnings);
+
+      refreshHostEnv();
+      syncAnalogBridgeServices();
+
+      if (hostEnv.mode === 'live-debian') {
+        await refreshLiveSystemdStatus();
+        for (const unit of WEB_PYUC_START_ORDER) {
+          const svc = state.services.find((s) => s.unit === unit);
+          if (svc?.loadState === 'not-found') {
+            skippedUnits.push(unit);
+            continue;
+          }
+          try {
+            await execFileAsync('systemctl', ['reset-failed', unit]).catch(() => undefined);
+            await execFileAsync('systemctl', ['start', unit], { timeout: 15_000 });
+            startedUnits.push(unit);
+          } catch (err) {
+            warnings.push(`${unit}: ${(err as Error).message}`);
+          }
+        }
+        await execFileAsync('systemctl', ['start', WEB_PYUC_TARGET_UNIT], { timeout: 10_000 }).catch(
+          () => undefined
+        );
+        await new Promise((r) => setTimeout(r, 900));
+        await refreshLiveSystemdStatus();
+      } else {
+        for (const unit of WEB_PYUC_START_ORDER) {
+          let svc = state.services.find((s) => s.unit === unit);
+          if (!svc) {
+            const meta = WEB_PYUC_SERVICE_GROUP_META[unit];
+            svc = {
+              unit,
+              label: meta.label,
+              description: meta.description,
+              status: 'running',
+              pid: 4100 + Math.floor(Math.random() * 800),
+              memoryMb: 18,
+              cpuPct: 0.4,
+              uptimeSec: 1,
+              ports: [],
+              configPath: `/etc/systemd/system/${WEB_PYUC_TARGET_UNIT}`,
+            };
+            state.services.push(svc);
+          } else {
+            svc.status = 'running';
+            svc.pid = svc.pid ?? 4100 + Math.floor(Math.random() * 800);
+            svc.memoryMb = svc.memoryMb || 18;
+            svc.cpuPct = svc.cpuPct || 0.4;
+            svc.uptimeSec = Math.max(1, svc.uptimeSec || 1);
+          }
+          startedUnits.push(unit);
+        }
+      }
+
+      const now = Date.now();
+      webPyucGroupState.active = true;
+      webPyucGroupState.startedAtMs = now;
+      webPyucGroupState.lastActivityAtMs = now;
+      webPyucGroupState.lastActivityReason = `Started by ${requestedBy}`;
+      webPyucGroupState.lastStopReason = null;
+
+      appendLog(
+        'analog_reflector.service',
+        'INFO',
+        `Started Web pyUC service group (${WEB_PYUC_TARGET_UNIT} · ASL3 Node ${WEB_PYUC_ASL_NODE_NUMBER}): ${startedUnits.join(', ') || 'none'} (10m auto-stop armed)`
+      );
+      return {
+        status: getWebPyucServiceGroupStatus(),
+        startedUnits,
+        skippedUnits,
+        warnings,
+      };
+    } finally {
+      webPyucGroupState.transitioning = false;
+    }
+  }
+
+  async function stopWebPyucServiceGroup(
+    reason = 'Stopped by operator',
+    isAutoStop = false
+  ): Promise<{
+    status: WebPyucServiceGroupStatus;
+    stoppedUnits: string[];
+    warnings: string[];
+  }> {
+    webPyucGroupState.transitioning = true;
+    const stoppedUnits: string[] = [];
+    const warnings: string[] = [];
+    try {
+      if (hostEnv.mode === 'live-debian') {
+        await execFileAsync('systemctl', ['stop', WEB_PYUC_TARGET_UNIT], { timeout: 10_000 }).catch(
+          () => undefined
+        );
+        for (const unit of WEB_PYUC_STOP_ORDER) {
+          try {
+            await execFileAsync('systemctl', ['stop', unit], { timeout: 12_000 });
+            stoppedUnits.push(unit);
+          } catch (err) {
+            const msg = (err as Error).message || '';
+            if (!/not loaded|not found/i.test(msg)) {
+              warnings.push(`${unit}: ${msg}`);
+            }
+          }
+        }
+        await refreshLiveSystemdStatus();
+      } else {
+        for (const unit of WEB_PYUC_STOP_ORDER) {
+          const svc = state.services.find((s) => s.unit === unit);
+          if (svc) {
+            svc.status = 'stopped';
+            svc.pid = null;
+            svc.memoryMb = 0;
+            svc.cpuPct = 0;
+            svc.uptimeSec = 0;
+            stoppedUnits.push(unit);
+          }
+        }
+      }
+
+      webPyucGroupState.active = false;
+      webPyucGroupState.startedAtMs = null;
+      webPyucGroupState.lastActivityAtMs = null;
+      webPyucGroupState.lastActivityReason = null;
+      webPyucGroupState.lastStopReason = reason;
+      if (isAutoStop) {
+        webPyucGroupState.lastAutoStoppedAt = new Date().toISOString();
+      }
+
+      appendLog(
+        'analog_reflector.service',
+        'INFO',
+        `Stopped Web pyUC service group (${WEB_PYUC_TARGET_UNIT}): ${reason}`
+      );
+      return {
+        status: getWebPyucServiceGroupStatus(),
+        stoppedUnits,
+        warnings,
+      };
+    } finally {
+      webPyucGroupState.transitioning = false;
+    }
+  }
+
+  // Server-authoritative 10-minute inactivity watchdog for Web pyUC service group
+  if (!IS_DEMO_MODE) {
+    setInterval(() => {
+      if (webPyucGroupState.transitioning) return;
+      if (!webPyucGroupState.active && !isAnyWebPyucUnitRunning()) return;
+
+      const now = Date.now();
+      // Keep alive if any active USRP TX session or recent RX audio stream is active
+      if (activeUsrpTxSessions.size > 0) {
+        touchWebPyucActivity('Active USRP TX transmission');
+        return;
+      }
+      for (const tap of liveTapTelemetry.values()) {
+        if (now - tap.updatedAt < 10_000 && tap.rxLevelDb > -50) {
+          touchWebPyucActivity('Active USRP RX audio');
+          return;
+        }
+      }
+      if (liveLogActiveStreams.size > 0) {
+        touchWebPyucActivity('Active digital voice traffic');
+        return;
+      }
+
+      if (webPyucGroupState.lastActivityAtMs === null) {
+        webPyucGroupState.lastActivityAtMs = now;
+        return;
+      }
+
+      if (now - webPyucGroupState.lastActivityAtMs >= WEB_PYUC_INACTIVITY_TIMEOUT_SEC * 1000) {
+        void stopWebPyucServiceGroup(
+          'Auto-stopped after 10 minutes of inactivity (no TX/RX traffic or Web pyUC activity)',
+          true
+        );
+      }
+    }, 5_000);
+  }
+
+  app.get('/api/usrp-client/service-group', async (_req, res) => {
+    if (hostEnv.mode === 'live-debian') {
+      await refreshLiveSystemdStatus();
+    }
+    res.json(getWebPyucServiceGroupStatus());
+  });
+
+  app.post('/api/usrp-client/service-group/start', async (req, res) => {
+    const session = getSessionFromRequest(req);
+    const result = await startWebPyucServiceGroup(session?.username || 'Web pyUC');
+    res.json({ ok: true, ...result });
+  });
+
+  app.post('/api/usrp-client/service-group/stop', async (req, res) => {
+    const session = getSessionFromRequest(req);
+    const result = await stopWebPyucServiceGroup(
+      `Stopped manually by ${session?.username || 'operator'}`,
+      false
+    );
+    res.json({ ok: true, ...result });
+  });
+
+  app.post('/api/usrp-client/service-group/activity', (req, res) => {
+    const rawReason =
+      typeof req.body?.reason === 'string'
+        ? req.body.reason.replace(/[\r\n\x00-\x1f\x7f]/g, ' ').trim().slice(0, 80)
+        : 'Web pyUC operator activity';
+    touchWebPyucActivity(rawReason || 'Web pyUC operator activity');
+    res.json(getWebPyucServiceGroupStatus());
+  });
+
+  app.post('/api/usrp-client/service-group/provision-node', async (_req, res) => {
+    const prov = await provisionWebPyucServiceGroupFiles();
+    persistState(`Configured ASL3 Node ${WEB_PYUC_ASL_NODE_NUMBER} for Web pyUC service group`);
+    res.json({
+      ok: true,
+      writtenFiles: prov.writtenFiles,
+      warnings: prov.warnings,
+      status: getWebPyucServiceGroupStatus(),
+    });
+  });
 
   app.post('/api/bridges/:id/usrp-tx/host-qx18b', (req, res) => {
     const bridge = state.bridges.find((b) => b.id === req.params.id);

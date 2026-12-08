@@ -16,7 +16,12 @@ import {
   X,
 } from 'lucide-react';
 import type { BridgeConfig, HostEnvironment, LogEntry, ServiceUnit } from '../types/dvswitch';
-import { getBridgeInstanceSlug } from '../lib/generators';
+import {
+  getBridgeInstanceSlug,
+  WEB_PYUC_ASL_NODE_NUMBER,
+  WEB_PYUC_SERVICE_GROUP_UNITS,
+  WEB_PYUC_TARGET_UNIT,
+} from '../lib/generators';
 import { authFetch } from '../lib/auth';
 import {
   GitHubUpdateBanner,
@@ -133,6 +138,7 @@ export function ServicesLogsView({
   onNotice,
 }: ServicesLogsViewProps) {
   const [busyUnit, setBusyUnit] = useState<string | null>(null);
+  const [webPyucGroupBusy, setWebPyucGroupBusy] = useState<'start' | 'stop' | null>(null);
   const [provisioningUnits, setProvisioningUnits] = useState(false);
   const [provisionSummary, setProvisionSummary] = useState<{
     message: string;
@@ -374,14 +380,40 @@ export function ServicesLogsView({
 
   const runningCount = services.filter((s) => s.status === 'running').length;
 
-  const { slugGroups, coreServices } = useMemo(() => {
+  const handleWebPyucGroupAction = async (action: 'start' | 'stop') => {
+    setWebPyucGroupBusy(action);
+    try {
+      const res = await authFetch(`/api/usrp-client/service-group/${action}`, {
+        method: 'POST',
+      });
+      const payload = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        onNotice?.(payload.error || `Failed to ${action} Web pyUC service group (HTTP ${res.status})`);
+        return;
+      }
+      onNotice?.(
+        action === 'start'
+          ? `Started Web pyUC service group (${WEB_PYUC_TARGET_UNIT} · ASL3 Node ${WEB_PYUC_ASL_NODE_NUMBER}) — 10m auto-stop armed.`
+          : `Stopped Web pyUC service group (${WEB_PYUC_TARGET_UNIT}).`
+      );
+      await onRefreshSnapshot?.();
+    } catch (err) {
+      onNotice?.(err instanceof Error ? err.message : `Unable to ${action} Web pyUC service group.`);
+    } finally {
+      setWebPyucGroupBusy(null);
+    }
+  };
+
+  const { slugGroups, webPyucGroupServices, coreServices } = useMemo(() => {
     const bridgeBySlug = new Map<string, BridgeConfig>();
     for (const b of bridges) {
       const slug = getBridgeInstanceSlug(b);
       if (slug) bridgeBySlug.set(slug, b);
     }
 
+    const webPyucUnitSet = new Set<string>(WEB_PYUC_SERVICE_GROUP_UNITS);
     const bySlug = new Map<string, ServiceUnit[]>();
+    const webPyucUnits: ServiceUnit[] = [];
     const standalone: ServiceUnit[] = [];
 
     for (const svc of services) {
@@ -390,10 +422,18 @@ export function ServicesLogsView({
         const list = bySlug.get(parsed.slug) ?? [];
         list.push(svc);
         bySlug.set(parsed.slug, list);
+      } else if (webPyucUnitSet.has(svc.unit)) {
+        webPyucUnits.push(svc);
       } else {
         standalone.push(svc);
       }
     }
+
+    webPyucUnits.sort(
+      (a, b) =>
+        WEB_PYUC_SERVICE_GROUP_UNITS.indexOf(a.unit as (typeof WEB_PYUC_SERVICE_GROUP_UNITS)[number]) -
+        WEB_PYUC_SERVICE_GROUP_UNITS.indexOf(b.unit as (typeof WEB_PYUC_SERVICE_GROUP_UNITS)[number])
+    );
 
     const groups = Array.from(bySlug.entries())
       .sort(([slugA], [slugB]) =>
@@ -411,7 +451,7 @@ export function ServicesLogsView({
         };
       });
 
-    return { slugGroups: groups, coreServices: standalone };
+    return { slugGroups: groups, webPyucGroupServices: webPyucUnits, coreServices: standalone };
   }, [services, bridges]);
 
   const renderServiceRow = (svc: ServiceUnit) => {
@@ -949,9 +989,72 @@ export function ServicesLogsView({
                 );
               })}
 
+              {webPyucGroupServices.length > 0 && (() => {
+                const webPyucRunning = webPyucGroupServices.filter(
+                  (u) => u.loadState !== 'not-found' && u.status === 'running'
+                ).length;
+                const webPyucCountColor =
+                  webPyucRunning === webPyucGroupServices.length
+                    ? 'text-[#22C55E]'
+                    : webPyucRunning > 0
+                    ? 'text-[#F59E0B]'
+                    : 'text-[#64748B]';
+                return (
+                  <Fragment key="web-pyuc-service-group">
+                    <tr className="bg-[#0D141E] border-t border-[#222B38]">
+                      <td colSpan={7} className="px-5 py-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                            <span className="font-semibold text-[#EEF2F6]">
+                              DVSwitch USRP Client (Web pyUC) Service Group
+                            </span>
+                            <span className="font-mono text-[#38BDF8]">
+                              {WEB_PYUC_TARGET_UNIT}
+                            </span>
+                            <span className="font-mono text-[#94A3B8]">
+                              · Exclusive ASL3 Node {WEB_PYUC_ASL_NODE_NUMBER} · 10m Auto-Stop
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2.5">
+                            <span className={`font-mono text-[11px] tabular-nums ${webPyucCountColor}`}>
+                              {webPyucRunning}/{webPyucGroupServices.length} active
+                            </span>
+                            <button
+                              type="button"
+                              disabled={webPyucGroupBusy !== null}
+                              onClick={() =>
+                                void handleWebPyucGroupAction(webPyucRunning > 0 ? 'stop' : 'start')
+                              }
+                              className={`inline-flex items-center gap-1 rounded border px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                                webPyucRunning > 0
+                                  ? 'border-[#DC2626]/60 bg-[#2A1215] text-[#FCA5A5] hover:bg-[#3A161B]'
+                                  : 'border-[#16A34A]/60 bg-[#0D2318] text-[#86EFAC] hover:bg-[#123022]'
+                              }`}
+                            >
+                              {webPyucRunning > 0 ? (
+                                <>
+                                  <Square className="h-2.5 w-2.5 fill-current" />
+                                  <span>{webPyucGroupBusy === 'stop' ? 'Stopping...' : 'Stop Group'}</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Play className="h-2.5 w-2.5 fill-current" />
+                                  <span>{webPyucGroupBusy === 'start' ? 'Starting...' : 'Start Group'}</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      </td>
+                    </tr>
+                    {webPyucGroupServices.map(renderServiceRow)}
+                  </Fragment>
+                );
+              })()}
+
               {coreServices.length > 0 && (
                 <>
-                  {slugGroups.length > 0 && (
+                  {(slugGroups.length > 0 || webPyucGroupServices.length > 0) && (
                     <tr className="bg-[#0D131B] border-t border-[#222B38]">
                       <td colSpan={7} className="px-5 py-2">
                         <div className="flex items-center justify-between gap-2 text-[11px]">

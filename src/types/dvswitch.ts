@@ -2006,5 +2006,37 @@ export interface RemoteControlSshTicketResponse {
   expiresInSec: number;
 }
 
+export interface WebPyucServiceGroupUnitStatus {
+  unit: string;
+  label: string;
+  shortLabel: string;
+  status: ServiceStatus;
+  loadState?: string;
+  uptimeSec: number;
+  memoryMb: number;
+  pid?: number;
+}
+
+export interface WebPyucServiceGroupStatus {
+  targetUnit: string;
+  aslNodeNumber: string;
+  aslNodeConfigured: boolean;
+  aslUsrpTxPort: number;
+  aslUsrpRxPort: number;
+  active: boolean;
+  runningCount: number;
+  totalCount: number;
+  installedCount: number;
+  timeoutSec: number;
+  remainingSec: number | null;
+  lastActivityAt: string | null;
+  lastActivityReason: string | null;
+  startedAt: string | null;
+  lastAutoStoppedAt: string | null;
+  lastStopReason: string | null;
+  units: WebPyucServiceGroupUnitStatus[];
+}
+
+
 
 
