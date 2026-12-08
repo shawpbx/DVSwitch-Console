@@ -62,6 +62,24 @@ function formatShortTime(iso: string): string {
   }
 }
 
+function formatAlertDateTime(iso: string): string {
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    const now = new Date();
+    const sameDay =
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (sameDay) return timeStr;
+    const dateStr = d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    return `${dateStr} ${timeStr}`;
+  } catch {
+    return iso;
+  }
+}
+
 function dbToPercent(db: number): number {
   const clamped = Math.max(-60, Math.min(0, Number.isFinite(db) ? db : -60));
   return Math.round(((clamped + 60) / 60) * 100);
@@ -584,6 +602,20 @@ export function PublicLandingView({
     0
   );
 
+  const recentPublicAlerts = useMemo(() => {
+    const nowMs = Date.now();
+    const windowMs = 24 * 60 * 60 * 1000;
+    return (dashData?.weatherAlerts ?? []).filter((alert) => {
+      if (alert.expires) {
+        const expMs = Date.parse(alert.expires);
+        if (Number.isFinite(expMs) && expMs <= nowMs) return false;
+      }
+      if (!alert.effective) return true;
+      const ts = Date.parse(alert.effective);
+      return Number.isNaN(ts) || nowMs - ts <= windowMs;
+    });
+  }, [dashData?.weatherAlerts, dashData?.polledAt]);
+
   const jumpToInfoSection = (sectionId: string) => {
     setActiveView('info');
     window.setTimeout(() => {
@@ -829,23 +861,23 @@ export function PublicLandingView({
               </div>
             )}
 
-            {/* Active Weather, Earthquake & Wildfire Alerts (when enabled in Weather Alerts) */}
-            {(dashData?.weatherAlerts ?? []).length > 0 && (
+            {/* Active Weather, Earthquake & Wildfire Alerts — Last 24 Hours (when enabled in Weather Alerts) */}
+            {recentPublicAlerts.length > 0 && (
               <section className="space-y-3" aria-label="Active Weather and Hazard Alerts">
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     <AlertTriangle className="h-4 w-4 text-[#FB923C]" />
                     <h2 className="font-display text-sm font-semibold uppercase tracking-wider text-[#EEF2F6]">
-                      Active Weather &amp; Hazard Alerts ({dashData!.weatherAlerts!.length})
+                      Active Weather &amp; Hazard Alerts ({recentPublicAlerts.length})
                     </h2>
                   </div>
                   <span className="font-mono text-[11px] text-[#64748B]">
-                    NWS · USGS · NIFC WFIGS
+                    Last 24h · NWS · USGS · NIFC WFIGS
                   </span>
                 </div>
 
                 <div className="space-y-2.5">
-                  {dashData!.weatherAlerts!.map((alert: PublicDashboardWeatherAlert) => {
+                  {recentPublicAlerts.map((alert: PublicDashboardWeatherAlert) => {
                     const expanded = Boolean(expandedAlertIds[alert.id]);
                     const borderTone =
                       alert.severity === 'Extreme'
@@ -968,10 +1000,19 @@ export function PublicLandingView({
                               )}
                               <span>·</span>
                               <span>{alert.senderName}</span>
+                              {alert.effective && (
+                                <>
+                                  <span>·</span>
+                                  <span>
+                                    {alert.source === 'nifc' ? 'Updated' : 'Issued'}{' '}
+                                    {formatAlertDateTime(alert.effective)}
+                                  </span>
+                                </>
+                              )}
                               {alert.expires && (
                                 <>
                                   <span>·</span>
-                                  <span>Until {formatShortTime(alert.expires)}</span>
+                                  <span>Until {formatAlertDateTime(alert.expires)}</span>
                                 </>
                               )}
                             </div>

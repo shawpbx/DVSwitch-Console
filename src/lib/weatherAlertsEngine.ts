@@ -1306,13 +1306,14 @@ export function registerWeatherAlertsRoutes(
         typeof attr.poly_DateCurrent === 'number' && Number.isFinite(attr.poly_DateCurrent)
           ? attr.poly_DateCurrent
           : discMs;
-      const effectiveIso = updatedMs ? new Date(updatedMs).toISOString() : new Date().toISOString();
+      const prev = existingMap.get(id);
+      const effectiveIso = updatedMs
+        ? new Date(updatedMs).toISOString()
+        : prev?.effective ?? prev?.firstSeenAt ?? new Date().toISOString();
       const cause = cleanText(attr.attr_FireCause, 64);
       const shortDesc = cleanText(attr.attr_IncidentShortDescription, 400);
       const containText =
         percentContained !== null ? `${percentContained}% contained` : 'containment unreported';
-
-      const prev = existingMap.get(id);
       results.push({
         id,
         source: 'nifc',
@@ -2491,25 +2492,38 @@ export function registerWeatherAlertsRoutes(
       if (!deps.isModuleEnabled() || !store.config.showOnPublicDashboard) {
         return [];
       }
-      return getMergedActiveAlerts().map((a) => ({
-        id: a.id,
-        source: a.source ?? 'nws',
-        event: a.event,
-        severity: a.severity,
-        headline: a.headline,
-        description: a.description,
-        instruction: a.instruction,
-        areaDesc: a.areaDesc,
-        senderName: a.senderName,
-        effective: a.effective,
-        expires: a.expires,
-        injected: a.injected,
-        magnitude: a.magnitude ?? null,
-        depthKm: a.depthKm ?? null,
-        distanceMiles: a.distanceMiles ?? null,
-        acres: a.acres ?? null,
-        percentContained: a.percentContained ?? null,
-      }));
+      const nowMs = Date.now();
+      const windowMs = 24 * 60 * 60 * 1000;
+      return getMergedActiveAlerts()
+        .filter((a) => {
+          if (a.expires) {
+            const expMs = Date.parse(a.expires);
+            if (Number.isFinite(expMs) && expMs <= nowMs) return false;
+          }
+          const refIso = a.effective || a.onset || a.firstSeenAt;
+          const refMs = refIso ? Date.parse(refIso) : NaN;
+          if (!Number.isFinite(refMs)) return false;
+          return nowMs - refMs <= windowMs;
+        })
+        .map((a) => ({
+          id: a.id,
+          source: a.source ?? 'nws',
+          event: a.event,
+          severity: a.severity,
+          headline: a.headline,
+          description: a.description,
+          instruction: a.instruction,
+          areaDesc: a.areaDesc,
+          senderName: a.senderName,
+          effective: a.effective ?? a.onset ?? a.firstSeenAt,
+          expires: a.expires,
+          injected: a.injected,
+          magnitude: a.magnitude ?? null,
+          depthKm: a.depthKm ?? null,
+          distanceMiles: a.distanceMiles ?? null,
+          acres: a.acres ?? null,
+          percentContained: a.percentContained ?? null,
+        }));
     },
   };
 }

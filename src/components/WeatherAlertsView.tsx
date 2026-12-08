@@ -1944,7 +1944,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                   <div>
                     <div className="font-medium text-[#EEF2F6]">Show active alerts on Public Dashboard</div>
                     <div className="text-[11px] text-[#64748B]">
-                      Displays active NWS weather, USGS earthquake, and NIFC wildfire alerts on your public live dashboard.
+                      Displays active NWS weather, USGS earthquake, and NIFC wildfire alerts from the last 24 hours on your public live dashboard.
                     </div>
                   </div>
                   <input
@@ -2366,7 +2366,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                 {
                   key: 'showOnPublicDashboard' as const,
                   title: 'Show active alerts on Public Live Dashboard',
-                  desc: 'Publishes active NWS weather, USGS earthquake, and NIFC wildfire alerts to visitors on the Public Dashboard.',
+                  desc: 'Publishes active NWS weather, USGS earthquake, and NIFC wildfire alerts from the last 24 hours to visitors on the Public Dashboard.',
                 },
                 {
                   key: 'exportStatusJson' as const,
