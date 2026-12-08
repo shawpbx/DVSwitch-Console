@@ -29,6 +29,7 @@ const CATEGORY_LABELS: Record<UfwExpectedRule['category'], string> = {
   asl3: 'AllStarLink 3',
   dvswitch: 'DVSwitch',
   reflectors: 'Reflectors',
+  pbx: 'Internal PBX',
 };
 
 export function UfwFirewallView({ onNotice }: UfwFirewallViewProps) {

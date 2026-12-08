@@ -20,6 +20,7 @@ import {
   Menu,
   Mic,
   Network,
+  Phone,
   PhoneCall,
   Plus,
   Radio,
@@ -85,6 +86,7 @@ import { PrivateHostsView } from './components/PrivateHostsView';
 import { SystemHealthBar } from './components/SystemHealthBar';
 import { UsrpClientView } from './components/UsrpClientView';
 import { WeatherAlertsView } from './components/WeatherAlertsView';
+import { PbxView } from './components/PbxView';
 import {
   DEFAULT_QX18B_CONFIG,
   getBridgeDisplayName,
@@ -106,6 +108,7 @@ type PrimaryTab =
   | 'reflectors'
   | 'asl-config'
   | 'asl-connections'
+  | 'pbx'
   | 'announcements'
   | 'weather-alerts'
   | 'remote-control'
@@ -175,6 +178,12 @@ const PRIMARY_NAV_ITEMS: {
     label: 'ASL Connections',
     breadcrumb: 'AllStarLink Active Node Connections',
     icon: Link2,
+  },
+  {
+    id: 'pbx',
+    label: 'PBX',
+    breadcrumb: 'Internal PBX (Phone Extensions — No PSTN)',
+    icon: Phone,
   },
   {
     id: 'announcements',
@@ -1459,6 +1468,7 @@ export default function App() {
     backupRestore: true,
     remoteControl: true,
     weatherAlerts: true,
+    pbx: true,
     existingStackMode: false,
   };
 
@@ -1482,6 +1492,9 @@ export default function App() {
     }
     if (tabId === 'asl-config' || tabId === 'asl-connections') {
       return activeModules.asl3;
+    }
+    if (tabId === 'pbx') {
+      return activeModules.pbx !== false;
     }
     if (tabId === 'announcements') {
       return activeModules.ttsAnnouncements;
@@ -1669,6 +1682,7 @@ export default function App() {
     activeModules.backupRestore,
     activeModules.remoteControl,
     activeModules.weatherAlerts,
+    activeModules.pbx,
     activeModules.landingPage,
   ]);
 
@@ -3027,6 +3041,16 @@ export default function App() {
               <>
                 {activeTab === 'weather-alerts' && (
                   <WeatherAlertsView onNotice={showNotice} />
+                )}
+
+                {activeTab === 'pbx' && (
+                  <PbxView
+                    onNotice={showNotice}
+                    onOpenUfwFirewall={() => {
+                      setActiveTab('advanced');
+                      setAdvancedSubTab('ufw-firewall');
+                    }}
+                  />
                 )}
 
                 {activeTab === 'usrp-client' && (

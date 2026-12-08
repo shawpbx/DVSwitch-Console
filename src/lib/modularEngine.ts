@@ -40,6 +40,7 @@ export const DEFAULT_ENABLED_MODULES: EnabledModulesConfig = {
   backupRestore: true,
   remoteControl: true,
   weatherAlerts: true,
+  pbx: true,
   existingStackMode: false,
 };
 
@@ -237,6 +238,7 @@ export function sanitizeModulesConfig(
       typeof obj.remoteControl === 'boolean' ? obj.remoteControl : fallback.remoteControl,
     weatherAlerts:
       typeof obj.weatherAlerts === 'boolean' ? obj.weatherAlerts : fallback.weatherAlerts,
+    pbx: typeof obj.pbx === 'boolean' ? obj.pbx : (fallback.pbx ?? true),
     existingStackMode:
       typeof obj.existingStackMode === 'boolean'
         ? obj.existingStackMode

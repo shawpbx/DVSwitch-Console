@@ -16,6 +16,7 @@ import {
   Lock,
   Megaphone,
   Network,
+  Phone,
   Play,
   Plus,
   Radio,
@@ -462,6 +463,7 @@ export function ModulesPortalView({
       draftModules.backupRestore,
       draftModules.remoteControl,
       draftModules.weatherAlerts !== false,
+      draftModules.pbx !== false,
     ].filter(Boolean).length;
   }, [draftModules]);
 
@@ -718,6 +720,7 @@ export function ModulesPortalView({
         backupRestore: true,
         remoteControl: true,
         weatherAlerts: true,
+        pbx: true,
         existingStackMode: draftModules.existingStackMode,
       });
     } else if (preset === 'asl3-only') {
@@ -732,6 +735,7 @@ export function ModulesPortalView({
         backupRestore: true,
         remoteControl: true,
         weatherAlerts: true,
+        pbx: true,
         existingStackMode: true,
       });
     } else if (preset === 'dvswitch-only') {
@@ -746,6 +750,7 @@ export function ModulesPortalView({
         backupRestore: true,
         remoteControl: false,
         weatherAlerts: false,
+        pbx: false,
         existingStackMode: true,
       });
     } else {
@@ -760,6 +765,7 @@ export function ModulesPortalView({
         backupRestore: true,
         remoteControl: true,
         weatherAlerts: true,
+        pbx: false,
         existingStackMode: true,
       });
     }
@@ -1240,6 +1246,26 @@ export function ModulesPortalView({
                   checked={draftModules.weatherAlerts !== false}
                   onChange={(e) =>
                     setDraftModules((prev) => ({ ...prev, weatherAlerts: e.target.checked }))
+                  }
+                  className="mt-1 h-4 w-4 accent-[#0284C7] cursor-pointer"
+                />
+              </label>
+
+              <label className="flex items-start justify-between gap-4 rounded border border-[#1E2734] bg-[#0B0F14] p-3.5 cursor-pointer hover:border-[#334155]">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 text-xs font-medium text-[#EEF2F6]">
+                    <Phone className="h-3.5 w-3.5 text-[#38BDF8]" />
+                    <span>9. Internal PBX (Local SIP Extensions — No PSTN)</span>
+                  </div>
+                  <p className="text-[11px] text-[#94A3B8]">
+                    Manage internal Asterisk PJSIP phone extensions with operator callsigns and names, open SIP/RTP ports in UFW, and block all outside PSTN trunks.
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={draftModules.pbx !== false}
+                  onChange={(e) =>
+                    setDraftModules((prev) => ({ ...prev, pbx: e.target.checked }))
                   }
                   className="mt-1 h-4 w-4 accent-[#0284C7] cursor-pointer"
                 />

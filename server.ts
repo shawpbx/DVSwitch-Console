@@ -317,6 +317,10 @@ import {
   registerWeatherAlertsRoutes,
   type WeatherAlertsEngineHandle,
 } from './src/lib/weatherAlertsEngine.ts';
+import {
+  registerPbxRoutes,
+  type PbxEngineHandle,
+} from './src/lib/pbxEngine.ts';
 import { registerBackupRoutes, type BackupEngineHandle } from './src/lib/backupEngine.ts';
 
 const execFileAsync = promisify(execFile);
@@ -7983,6 +7987,7 @@ async function startServer() {
 
   // Public Live Dashboard Telemetry (unauthenticated, 2s cached — strictly sanitized public data, zero IPs/secrets)
   let weatherAlertsEngine: WeatherAlertsEngineHandle | null = null;
+  let pbxEngine: PbxEngineHandle | null = null;
   let publicDashboardCache: { expiresAt: number; payload: PublicDashboardResponse } | null = null;
   app.get('/api/public/dashboard', async (_req, res) => {
     const landing = state.landingPage;
@@ -8900,6 +8905,7 @@ async function startServer() {
     onAnnouncementsRestored: () => {
       announcementEngine.reloadFromDisk();
       weatherAlertsEngine?.reloadFromDisk();
+      pbxEngine?.reloadFromDisk();
     },
     onStateRestored: async (restoredScopes) => {
       const reloadedServices: string[] = [];
@@ -9827,6 +9833,7 @@ async function startServer() {
     bridges: state.bridges,
     reflectors: state.reflectors,
     analogReflector: state.analogReflector,
+    pbx: pbxEngine?.getConfig() ?? null,
   });
 
   const canRunLiveUfw = () =>
@@ -9834,6 +9841,21 @@ async function startServer() {
     process.env.DVSWITCH_LIVE_MODE === 'true' &&
     typeof process.getuid === 'function' &&
     process.getuid() === 0;
+
+  // Register Module 9: Internal PBX (/api/pbx/*) routes (Local Extensions Only — No PSTN/Trunks)
+  pbxEngine = registerPbxRoutes(app, {
+    rootDir: demoSandboxRoot,
+    deployedConfigDir: DEPLOYED_CONFIG_DIR,
+    isLiveMode: () => hostEnv.mode === 'live-debian',
+    canRunLiveUfw,
+    isDemoMode: () => IS_DEMO_MODE,
+    isModuleEnabled: () => state.modules.pbx !== false,
+    getHostLocalIp: () => hostEnv.localIp,
+    buildUfwStateInput,
+    requireAdminSession: (req, res) => requireAdminSession(req, res),
+    appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
+    onConfigChanged: (reason) => backupEngineHandle?.scheduleAutoBackup(reason),
+  });
 
   app.get('/api/firewall/ufw/status', async (req, res) => {
     if (!requireAdminSession(req, res)) return;

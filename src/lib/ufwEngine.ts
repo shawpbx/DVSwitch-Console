@@ -7,6 +7,7 @@ import type {
   BridgeConfig,
   EnabledModulesConfig,
   InstallerOptions,
+  PbxConfig,
   ReflectorInstance,
   SslProxyConfig,
   UfwActionResult,
@@ -27,6 +28,7 @@ export interface UfwStateInput {
   bridges: BridgeConfig[];
   reflectors: ReflectorInstance[];
   analogReflector: AnalogReflectorConfig;
+  pbx?: PbxConfig | null;
 }
 
 const PORT_SPEC_REGEX = /^(\d{1,5})(?::(\d{1,5}))?$/;
@@ -408,6 +410,43 @@ export function computeExpectedUfwRules(
         category: 'dvswitch',
         reason: 'DVSwitch Mobile Android/iOS client UDP port',
         comment: 'Analog_Reflector Mobile',
+      });
+    }
+  }
+
+  // 8. Internal PBX (Asterisk PJSIP — Local Extensions Only, No PSTN/Trunks)
+  if (input.modules.pbx !== false && input.pbx?.enabled) {
+    const sipPort = Number(input.pbx.sipPort) || 5060;
+    const rtpStart = Number(input.pbx.rtpStartPort) || 10000;
+    const rtpEnd = Number(input.pbx.rtpEndPort) || 20000;
+    if (sipPort >= 1024 && sipPort <= 65535) {
+      pushRule({
+        portSpec: String(sipPort),
+        proto: 'udp',
+        service: 'Internal PBX SIP (UDP)',
+        category: 'pbx',
+        reason: 'SIP extension registration and internal call signaling (no PSTN trunks)',
+        comment: 'DVSwitch PBX SIP UDP',
+      });
+      if (input.pbx.enableTcp) {
+        pushRule({
+          portSpec: String(sipPort),
+          proto: 'tcp',
+          service: 'Internal PBX SIP (TCP)',
+          category: 'pbx',
+          reason: 'TCP SIP signaling for local IP phones and softphones',
+          comment: 'DVSwitch PBX SIP TCP',
+        });
+      }
+    }
+    if (rtpStart >= 1024 && rtpEnd <= 65535 && rtpEnd > rtpStart) {
+      pushRule({
+        portSpec: `${rtpStart}:${rtpEnd}`,
+        proto: 'udp',
+        service: 'Internal PBX RTP Media',
+        category: 'pbx',
+        reason: 'Voice audio streams between internal SIP phone extensions',
+        comment: 'DVSwitch PBX RTP Media',
       });
     }
   }

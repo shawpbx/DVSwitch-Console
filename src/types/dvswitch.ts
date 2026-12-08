@@ -1566,6 +1566,8 @@ export interface EnabledModulesConfig {
   remoteControl: boolean;
   /** Module 8: SkywarnPlus-NG Weather Alerts (Live NOAA/NWS Alerts, SayAlert & Tailmessage) */
   weatherAlerts: boolean;
+  /** Module 9: Internal PBX (Local SIP Extensions via Asterisk PJSIP — No PSTN/Trunks) */
+  pbx?: boolean;
   /** True once admin has acknowledged/configured module selection (or skipped full installer) */
   existingStackMode?: boolean;
 }
@@ -1915,7 +1917,7 @@ export interface UfwExpectedRule {
   portSpec: string;
   proto: UfwProto;
   service: string;
-  category: 'system' | 'webui' | 'asl3' | 'dvswitch' | 'reflectors';
+  category: 'system' | 'webui' | 'asl3' | 'dvswitch' | 'reflectors' | 'pbx';
   reason: string;
   comment: string;
   status: 'open' | 'missing';
@@ -2235,7 +2237,97 @@ export interface WeatherAlertsStateResponse {
   logs: WeatherAlertLogEntry[];
 }
 
+// ============================================================================
+// Module 9: Internal PBX (Local SIP Phone Extensions — No PSTN / No Trunks)
+// ============================================================================
 
+export type PbxTransport = 'udp' | 'tcp';
 
+export interface PbxExtension {
+  id: string;
+  /** 3–5 digit internal extension number (e.g. "1001") */
+  extension: string;
+  /** Operator amateur radio callsign (e.g. "KE6UPI") */
+  callsign: string;
+  /** Operator display name (e.g. "John Smith" or "Shack Desk") */
+  name: string;
+  /** SIP PJSIP authentication password */
+  secret: string;
+  /** SIP signaling transport */
+  transport: PbxTransport;
+  /** Allowed audio codecs (e.g. ulaw, alaw, g722) */
+  codecs: string[];
+  /** Simultaneous phone/softphone registrations allowed per extension (1–5) */
+  maxContacts: number;
+  /** Enable/disable extension in generated Asterisk config */
+  enabled: boolean;
+  /** Optional device or location note */
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
 
+export interface PbxConfig {
+  /** Master enable for the Internal PBX dialplan & PJSIP stack */
+  enabled: boolean;
+  /** SIP signaling port (default 5060) */
+  sipPort: number;
+  /** Also expose TCP SIP signaling on sipPort in addition to UDP */
+  enableTcp: boolean;
+  /** Start of RTP media UDP port range (default 10000) */
+  rtpStartPort: number;
+  /** End of RTP media UDP port range (default 20000) */
+  rtpEndPort: number;
+  /** Ring timeout in seconds for internal extension calls (10–120) */
+  ringTimeoutSec: number;
+  /** Optional source IPv4/CIDR restriction when opening UFW rules ("any" or e.g. "192.168.1.0/24") */
+  allowSourceCidr: string;
+  /** Optional public IP/FQDN for PJSIP NAT signaling & media (leave empty for LAN-only) */
+  externalAddress: string;
+  /** Comma-separated local RFC1918 subnets for PJSIP NAT detection */
+  localNet: string;
+  /** Hard invariant: strictly internal PBX — PSTN & external trunks are permanently disabled */
+  outboundTrunksDisabled: true;
+}
 
+export interface PbxExtensionRegistration {
+  extension: string;
+  status: 'registered' | 'offline' | 'unknown';
+  contactUri: string | null;
+  rttMs: number | null;
+  userAgent: string | null;
+}
+
+export interface PbxUfwPortStatus {
+  portSpec: string;
+  proto: UfwProto;
+  label: string;
+  comment: string;
+  open: boolean;
+  matchedRuleNum: number | null;
+  from: string;
+}
+
+export interface PbxStateResponse {
+  config: PbxConfig;
+  extensions: PbxExtension[];
+  registrations: Record<string, PbxExtensionRegistration>;
+  hostMode: 'live-debian' | 'workbench';
+  demoMode: boolean;
+  hostIp: string;
+  asteriskRunning: boolean;
+  pjsipLoaded: boolean;
+  lastAppliedAt: string | null;
+  lastApplyError: string | null;
+  ufw: {
+    installed: boolean;
+    active: boolean;
+    ports: PbxUfwPortStatus[];
+    missingCount: number;
+  };
+  generatedFiles: {
+    pjsipConf: string;
+    extensionsConf: string;
+    rtpConf: string;
+  };
+}
