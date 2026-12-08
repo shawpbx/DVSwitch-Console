@@ -1103,6 +1103,41 @@ export function registerAnnouncementAndUserRoutes(
       manualNodes: DiscoveredAslNode[];
     }>;
   };
+  getAnnouncementsDir: () => string;
+  synthesizeExternalAudio: (opts: {
+    text: string;
+    ttsEngine?: AnnouncementTtsEngine;
+    voiceModel: string;
+    outputBaseName: string;
+    normalized: boolean;
+    normalizationTarget: NormalizationTarget;
+    courtesyTone: CourtesyToneType;
+    lengthScale?: number;
+    kokoroSpeed?: number;
+  }) => Promise<{
+    wavPath: string;
+    ulawPath: string;
+    durationSec: number;
+    sizeBytes: number;
+    sha256: string;
+    engineUsed: string;
+  }>;
+  executeLocalAsteriskPlayback: (
+    nodeNumber: string,
+    audioFilename: string,
+    playbackMode: AnnouncementPlaybackMode
+  ) => Promise<{ command: string; output: string }>;
+  getTtsCapabilities: () => Promise<{
+    piperReady: boolean;
+    kokoroReady: boolean;
+    espeakReady: boolean;
+    voices: Array<{
+      id: string;
+      label: string;
+      engine: AnnouncementTtsEngine;
+      installed: boolean;
+    }>;
+  }>;
 } {
   const dataDir = path.join(deps.rootDir, 'data');
   const storePath = path.join(dataDir, 'announcements-state.json');
@@ -5913,5 +5948,75 @@ if __name__ == "__main__":
         sites,
       };
     },
+    getAnnouncementsDir: () => getAnnouncementsDir(),
+    synthesizeExternalAudio: (opts: {
+      text: string;
+      ttsEngine?: AnnouncementTtsEngine;
+      voiceModel: string;
+      outputBaseName: string;
+      normalized: boolean;
+      normalizationTarget: NormalizationTarget;
+      courtesyTone: CourtesyToneType;
+      lengthScale?: number;
+      kokoroSpeed?: number;
+    }) => synthesizeTtsAudio(opts),
+    executeLocalAsteriskPlayback: (
+      nodeNumber: string,
+      audioFilename: string,
+      playbackMode: AnnouncementPlaybackMode
+    ) => executeLocalAsteriskPlayback(nodeNumber, audioFilename, playbackMode),
+    getTtsCapabilities: async () => {
+      const [piper, kokoro, espeakBin] = await Promise.all([
+        detectPiperRuntime(),
+        detectKokoroRuntime(),
+        findBinary(['/usr/bin/espeak-ng', 'espeak-ng', '/usr/bin/espeak', 'espeak']),
+      ]);
+      const installedPiper = scanInstalledPiperVoices();
+      const voices: Array<{
+        id: string;
+        label: string;
+        engine: AnnouncementTtsEngine;
+        installed: boolean;
+      }> = [];
+      for (const v of installedPiper) {
+        voices.push({
+          id: v.modelName,
+          label: `${v.modelName} (Piper)`,
+          engine: 'piper',
+          installed: true,
+        });
+      }
+      if (voices.length === 0) {
+        voices.push(
+          { id: 'en_US-lessac-medium', label: 'en_US-lessac-medium (Piper Default)', engine: 'piper', installed: false },
+          { id: 'en_US-ryan-medium', label: 'en_US-ryan-medium (Piper Male)', engine: 'piper', installed: false },
+          { id: 'en_US-amy-medium', label: 'en_US-amy-medium (Piper Female)', engine: 'piper', installed: false }
+        );
+      }
+      const kokoroVoices = [
+        { id: 'af_heart', label: 'af_heart — American Female (Kokoro-82M)' },
+        { id: 'af_bella', label: 'af_bella — American Female (Kokoro-82M)' },
+        { id: 'af_sarah', label: 'af_sarah — American Female (Kokoro-82M)' },
+        { id: 'am_michael', label: 'am_michael — American Male (Kokoro-82M)' },
+        { id: 'am_adam', label: 'am_adam — American Male (Kokoro-82M)' },
+        { id: 'bf_emma', label: 'bf_emma — British Female (Kokoro-82M)' },
+        { id: 'bm_george', label: 'bm_george — British Male (Kokoro-82M)' },
+      ];
+      for (const kv of kokoroVoices) {
+        voices.push({
+          id: kv.id,
+          label: kv.label,
+          engine: 'kokoro',
+          installed: kokoro.ready,
+        });
+      }
+      return {
+        piperReady: piper.method !== 'none' && installedPiper.length > 0,
+        kokoroReady: kokoro.ready,
+        espeakReady: Boolean(espeakBin),
+        voices,
+      };
+    },
   };
 }
+

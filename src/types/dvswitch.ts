@@ -1558,6 +1558,8 @@ export interface EnabledModulesConfig {
   backupRestore: boolean;
   /** Module 7: Remote Control (Reverse HTTPS Web Console & SSH Tunnel to Satellites) */
   remoteControl: boolean;
+  /** Module 8: SkywarnPlus-NG Weather Alerts (Live NOAA/NWS Alerts, SayAlert & Tailmessage) */
+  weatherAlerts: boolean;
   /** True once admin has acknowledged/configured module selection (or skipped full installer) */
   existingStackMode?: boolean;
 }
@@ -2036,6 +2038,139 @@ export interface WebPyucServiceGroupStatus {
   lastStopReason: string | null;
   units: WebPyucServiceGroupUnitStatus[];
 }
+
+// ============================================================================
+// Module 8: Weather Alerts (SkywarnPlus-NG Integrated NWS Engine)
+// ============================================================================
+
+export type WeatherAlertSeverity = 'Extreme' | 'Severe' | 'Moderate' | 'Minor' | 'Unknown';
+
+export type WeatherAlertZoneType = 'county' | 'forecast' | 'fire';
+
+export interface WeatherAlertZone {
+  code: string; // NWS UGC code, e.g. CAC065 or CAZ048
+  name: string;
+  state: string;
+  type: WeatherAlertZoneType;
+  enabled: boolean;
+}
+
+export interface WeatherAlertItem {
+  id: string;
+  event: string;
+  severity: WeatherAlertSeverity;
+  urgency: string;
+  certainty: string;
+  headline: string;
+  description: string;
+  instruction: string;
+  areaDesc: string;
+  affectedZones: string[];
+  senderName: string;
+  onset: string | null;
+  effective: string | null;
+  expires: string | null;
+  ends: string | null;
+  status: string;
+  messageType: string;
+  injected: boolean;
+  firstSeenAt: string;
+  lastAnnouncedAt: string | null;
+}
+
+export type WeatherAlertLogKind =
+  | 'poll'
+  | 'sayalert'
+  | 'allclear'
+  | 'tailmessage'
+  | 'inject'
+  | 'broadcast'
+  | 'system';
+
+export interface WeatherAlertLogEntry {
+  id: string;
+  timestamp: string;
+  level: 'INFO' | 'WARN' | 'ERROR';
+  kind: WeatherAlertLogKind;
+  message: string;
+  nodes?: string[];
+  event?: string;
+  audioFilename?: string;
+}
+
+export interface WeatherAlertsConfig {
+  enabled: boolean;
+  pollIntervalSec: number;
+  zones: WeatherAlertZone[];
+  targetNodes: string[];
+  playbackMode: AnnouncementPlaybackMode;
+  sayAlert: boolean;
+  sayAllClear: boolean;
+  allClearText: string;
+  alertPrefixText: string;
+  sayCountyNames: boolean;
+  sayAlertSuffix: boolean;
+  alertSuffixText: string;
+  tailmessageEnabled: boolean;
+  tailmessageIntervalMin: number;
+  minSeverity: WeatherAlertSeverity;
+  maxAlerts: number;
+  blockedEvents: string[];
+  priorityEvents: string[];
+  quietHoursEnabled: boolean;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+  overrideQuietHoursForExtreme: boolean;
+  ttsEngine: AnnouncementTtsEngine;
+  voiceModel: string;
+  lengthScale: number;
+  kokoroSpeed: number;
+  courtesyTone: CourtesyToneType;
+  normalized: boolean;
+  normalizationTarget: NormalizationTarget;
+  exportStatusJson: boolean;
+}
+
+export interface WeatherAlertLocalNodeOption {
+  nodeNumber: string;
+  label: string;
+}
+
+export interface WeatherAlertTtsVoiceOption {
+  id: string;
+  label: string;
+  engine: AnnouncementTtsEngine;
+  installed: boolean;
+}
+
+export interface WeatherAlertsStateResponse {
+  config: WeatherAlertsConfig;
+  activeAlerts: WeatherAlertItem[];
+  injectedCount: number;
+  lastPollAt: string | null;
+  nextPollAt: string | null;
+  lastPollStatus: 'idle' | 'ok' | 'error';
+  lastPollError: string | null;
+  lastTailmessageAt: string | null;
+  tailmessageAudioFilename: string | null;
+  lastBroadcastAudioFilename: string | null;
+  inQuietHours: boolean;
+  hostMode: 'live-debian' | 'workbench';
+  demoMode: boolean;
+  stationCallsign: string;
+  stationLocation: string;
+  stationLatitude: number;
+  stationLongitude: number;
+  localNodes: WeatherAlertLocalNodeOption[];
+  ttsCapabilities: {
+    piperReady: boolean;
+    kokoroReady: boolean;
+    espeakReady: boolean;
+    voices: WeatherAlertTtsVoiceOption[];
+  };
+  logs: WeatherAlertLogEntry[];
+}
+
 
 
 

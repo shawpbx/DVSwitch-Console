@@ -313,6 +313,7 @@ import {
   type ConsoleUserRole,
 } from './src/lib/userStore.ts';
 import { registerAnnouncementAndUserRoutes } from './src/lib/announcementsEngine.ts';
+import { registerWeatherAlertsRoutes } from './src/lib/weatherAlertsEngine.ts';
 import { registerBackupRoutes, type BackupEngineHandle } from './src/lib/backupEngine.ts';
 
 const execFileAsync = promisify(execFile);
@@ -8754,6 +8755,32 @@ async function startServer() {
       applyPrimarySyncedAslSchedules(siteId, siteName, incoming),
   });
 
+  // Register Module 8: SkywarnPlus-NG Weather Alerts (/api/weather-alerts/*) routes
+  const weatherAlertsEngine = registerWeatherAlertsRoutes(app, {
+    rootDir: demoSandboxRoot,
+    isLiveMode: () => hostEnv.mode === 'live-debian',
+    isDemoMode: () => IS_DEMO_MODE,
+    isModuleEnabled: () => state.modules.weatherAlerts !== false,
+    getStationIdentity: () => state.station,
+    getLocalAllStarConfig: () => state.allstar,
+    getLocalBridgeAslNodes: () =>
+      state.bridges
+        .filter((b) => isLocalAslBridge(b) && b.aslNodeNumber?.trim())
+        .map((b) => ({ nodeNumber: b.aslNodeNumber!.trim(), label: b.name })),
+    getAnnouncementsDir: () => announcementEngine.getAnnouncementsDir(),
+    synthesizeExternalAudio: (opts) => announcementEngine.synthesizeExternalAudio(opts),
+    executeLocalAsteriskPlayback: (nodeNumber, audioFilename, playbackMode) =>
+      announcementEngine.executeLocalAsteriskPlayback(nodeNumber, audioFilename, playbackMode),
+    getTtsCapabilities: () => announcementEngine.getTtsCapabilities(),
+    getSession: (req) => {
+      const sess = getSessionFromRequest(req);
+      if (!sess) return null;
+      return { username: sess.username, role: sess.role };
+    },
+    appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
+    onConfigChanged: (reason) => backupEngineHandle?.scheduleAutoBackup(reason),
+  });
+
   // Register Module 7: Remote Control (Reverse HTTPS Console & SSH Tunnel) routes (disabled in Demo Mode)
   remoteControlHandle = IS_DEMO_MODE
     ? null
@@ -8806,6 +8833,7 @@ async function startServer() {
     appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
     onAnnouncementsRestored: () => {
       announcementEngine.reloadFromDisk();
+      weatherAlertsEngine.reloadFromDisk();
     },
     onStateRestored: async (restoredScopes) => {
       const reloadedServices: string[] = [];

@@ -5,6 +5,7 @@ import {
   BadgeCheck,
   BookMarked,
   ChevronRight,
+  CloudLightning,
   ExternalLink,
   Eye,
   FileCode2,
@@ -83,6 +84,7 @@ import { FileManagerView } from './components/FileManagerView';
 import { PrivateHostsView } from './components/PrivateHostsView';
 import { SystemHealthBar } from './components/SystemHealthBar';
 import { UsrpClientView } from './components/UsrpClientView';
+import { WeatherAlertsView } from './components/WeatherAlertsView';
 import {
   DEFAULT_QX18B_CONFIG,
   getBridgeDisplayName,
@@ -105,6 +107,7 @@ type PrimaryTab =
   | 'asl-config'
   | 'asl-connections'
   | 'announcements'
+  | 'weather-alerts'
   | 'remote-control'
   | 'landing-page';
 
@@ -178,6 +181,12 @@ const PRIMARY_NAV_ITEMS: {
     label: 'Announcements',
     breadcrumb: 'Announcement Manager (AllStarLink 3)',
     icon: Megaphone,
+  },
+  {
+    id: 'weather-alerts',
+    label: 'Weather Alerts',
+    breadcrumb: 'Weather Alerts (SkywarnPlus-NG)',
+    icon: CloudLightning,
   },
   {
     id: 'remote-control',
@@ -1437,6 +1446,7 @@ export default function App() {
     masterRemoteSync: true,
     backupRestore: true,
     remoteControl: true,
+    weatherAlerts: true,
     existingStackMode: false,
   };
 
@@ -1463,6 +1473,9 @@ export default function App() {
     }
     if (tabId === 'announcements') {
       return activeModules.ttsAnnouncements;
+    }
+    if (tabId === 'weather-alerts') {
+      return activeModules.weatherAlerts !== false;
     }
     if (tabId === 'remote-control') {
       return activeModules.remoteControl !== false || activeModules.masterRemoteSync;
@@ -1639,6 +1652,7 @@ export default function App() {
     activeModules.masterRemoteSync,
     activeModules.backupRestore,
     activeModules.remoteControl,
+    activeModules.weatherAlerts,
     activeModules.landingPage,
   ]);
 
@@ -2981,6 +2995,10 @@ export default function App() {
               </div>
             ) : (
               <>
+                {activeTab === 'weather-alerts' && (
+                  <WeatherAlertsView onNotice={showNotice} />
+                )}
+
                 {activeTab === 'usrp-client' && (
                   <UsrpClientView
                     station={snapshot.station}

@@ -1,0 +1,2145 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  CloudLightning,
+  Compass,
+  FlaskConical,
+  Headphones,
+  History,
+  MapPin,
+  Megaphone,
+  Pause,
+  Play,
+  Plus,
+  Radio,
+  RefreshCw,
+  Save,
+  Search,
+  SlidersHorizontal,
+  Trash2,
+  Volume2,
+  X,
+} from 'lucide-react';
+import type {
+  AnnouncementPlaybackMode,
+  AnnouncementTtsEngine,
+  CourtesyToneType,
+  NormalizationTarget,
+  WeatherAlertItem,
+  WeatherAlertLogKind,
+  WeatherAlertSeverity,
+  WeatherAlertZone,
+  WeatherAlertsConfig,
+  WeatherAlertsStateResponse,
+} from '../types/dvswitch';
+import { authFetch } from '../lib/auth';
+
+type WeatherSubTab = 'alerts' | 'zones' | 'audio' | 'logs';
+
+interface WeatherAlertsViewProps {
+  onNotice?: (message: string) => void;
+}
+
+const US_STATES = [
+  'AL', 'AK', 'AZ', 'AR', 'CA', 'CO', 'CT', 'DE', 'FL', 'GA',
+  'HI', 'ID', 'IL', 'IN', 'IA', 'KS', 'KY', 'LA', 'ME', 'MD',
+  'MA', 'MI', 'MN', 'MS', 'MO', 'MT', 'NE', 'NV', 'NH', 'NJ',
+  'NM', 'NY', 'NC', 'ND', 'OH', 'OK', 'OR', 'PA', 'RI', 'SC',
+  'SD', 'TN', 'TX', 'UT', 'VT', 'VA', 'WA', 'WV', 'WI', 'WY',
+  'DC', 'PR', 'VI', 'GU', 'AS',
+];
+
+const TEST_ALERT_PRESETS: Array<{
+  event: string;
+  severity: WeatherAlertSeverity;
+  headline: string;
+}> = [
+  {
+    event: 'Tornado Warning',
+    severity: 'Extreme',
+    headline: 'TEST Tornado Warning — Doppler radar indicated rotation moving northeast at 35 MPH.',
+  },
+  {
+    event: 'Severe Thunderstorm Warning',
+    severity: 'Severe',
+    headline: 'TEST Severe Thunderstorm Warning — 65 MPH wind gusts and quarter-size hail.',
+  },
+  {
+    event: 'Flash Flood Warning',
+    severity: 'Severe',
+    headline: 'TEST Flash Flood Warning — Heavy rainfall causing rapid creek and roadway flooding.',
+  },
+  {
+    event: 'Red Flag Warning',
+    severity: 'Moderate',
+    headline: 'TEST Red Flag Warning — Critical fire weather conditions with gusty winds and low humidity.',
+  },
+  {
+    event: 'Winter Storm Warning',
+    severity: 'Severe',
+    headline: 'TEST Winter Storm Warning — Heavy snow accumulations and hazardous travel conditions.',
+  },
+];
+
+function severityColorClass(severity: WeatherAlertSeverity): string {
+  switch (severity) {
+    case 'Extreme':
+      return 'text-[#F87171]';
+    case 'Severe':
+      return 'text-[#FB923C]';
+    case 'Moderate':
+      return 'text-[#FACC15]';
+    case 'Minor':
+      return 'text-[#38BDF8]';
+    default:
+      return 'text-[#94A3B8]';
+  }
+}
+
+function severityBorderClass(severity: WeatherAlertSeverity): string {
+  switch (severity) {
+    case 'Extreme':
+      return 'border-[#DC2626]/50 bg-[#1B1014]';
+    case 'Severe':
+      return 'border-[#EA580C]/45 bg-[#1A130F]';
+    case 'Moderate':
+      return 'border-[#CA8A04]/40 bg-[#18160F]';
+    case 'Minor':
+      return 'border-[#0284C7]/40 bg-[#0F1722]';
+    default:
+      return 'border-[#222B38] bg-[#11161D]';
+  }
+}
+
+function formatTimeShort(iso: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function formatExpiryRemaining(iso: string | null): string {
+  if (!iso) return 'No expiry';
+  const ms = Date.parse(iso) - Date.now();
+  if (Number.isNaN(ms)) return '—';
+  if (ms <= 0) return 'Expired';
+  const totalMin = Math.round(ms / 60_000);
+  if (totalMin < 60) return `Expires in ${totalMin}m`;
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return `Expires in ${h}h ${m}m`;
+}
+
+export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
+  const [subTab, setSubTab] = useState<WeatherSubTab>('alerts');
+  const [data, setData] = useState<WeatherAlertsStateResponse | null>(null);
+  const [draft, setDraft] = useState<WeatherAlertsConfig | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
+  const [saving, setSaving] = useState(false);
+  const [polling, setPolling] = useState(false);
+  const [broadcasting, setBroadcasting] = useState(false);
+  const [expandedAlertIds, setExpandedAlertIds] = useState<Record<string, boolean>>({});
+
+  // Test injector state
+  const [showInjector, setShowInjector] = useState(false);
+  const [injectEvent, setInjectEvent] = useState('Tornado Warning');
+  const [injectSeverity, setInjectSeverity] = useState<WeatherAlertSeverity>('Extreme');
+  const [injectArea, setInjectArea] = useState('');
+  const [injectHeadline, setInjectHeadline] = useState(TEST_ALERT_PRESETS[0].headline);
+  const [injectDurationMin, setInjectDurationMin] = useState(30);
+  const [injectBroadcastNow, setInjectBroadcastNow] = useState(false);
+  const [injectBusy, setInjectBusy] = useState(false);
+
+  // Zone search & detect state
+  const [detectingZones, setDetectingZones] = useState(false);
+  const [searchState, setSearchState] = useState('CA');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchingZones, setSearchingZones] = useState(false);
+  const [searchResults, setSearchResults] = useState<WeatherAlertZone[]>([]);
+  const [manualZoneCode, setManualZoneCode] = useState('');
+  const [manualZoneName, setManualZoneName] = useState('');
+
+  // Blocked / Priority event input state
+  const [newBlockedEvent, setNewBlockedEvent] = useState('');
+  const [newPriorityEvent, setNewPriorityEvent] = useState('');
+
+  // Log filter
+  const [logFilter, setLogFilter] = useState<'all' | WeatherAlertLogKind>('all');
+
+  // Authenticated browser audio preview player
+  const [previewAudioUrl, setPreviewAudioUrl] = useState<string | null>(null);
+  const [previewLabel, setPreviewLabel] = useState<string | null>(null);
+  const [previewScript, setPreviewScript] = useState<string | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const previewObjectUrlRef = useRef<string | null>(null);
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+
+  const dirtyRef = useRef(false);
+
+  const fetchState = useCallback(async (quiet = false) => {
+    if (!quiet) setLoading(true);
+    try {
+      const res = await authFetch('/api/weather-alerts/state');
+      const body = (await res.json().catch(() => ({}))) as WeatherAlertsStateResponse & {
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(body.error ?? `HTTP ${res.status}`);
+      }
+      setData(body);
+      if (!dirtyRef.current) {
+        setDraft(body.config);
+      }
+      setErrorBanner(null);
+    } catch (err) {
+      if (!quiet) {
+        setErrorBanner(err instanceof Error ? err.message : 'Failed to load Weather Alerts state.');
+      }
+    } finally {
+      if (!quiet) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchState(false);
+    const timer = window.setInterval(() => {
+      void fetchState(true);
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [fetchState]);
+
+  useEffect(() => {
+    return () => {
+      if (previewObjectUrlRef.current) {
+        URL.revokeObjectURL(previewObjectUrlRef.current);
+        previewObjectUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  const updateDraft = (updater: (prev: WeatherAlertsConfig) => WeatherAlertsConfig) => {
+    dirtyRef.current = true;
+    setDraft((prev) => (prev ? updater(prev) : prev));
+  };
+
+  const hasUnsavedChanges = useMemo(() => {
+    if (!data || !draft) return false;
+    return JSON.stringify(data.config) !== JSON.stringify(draft);
+  }, [data, draft]);
+
+  const loadAudioPreviewByFilename = async (
+    filename: string,
+    label: string,
+    scriptText?: string
+  ) => {
+    setPreviewBusy(true);
+    setErrorBanner(null);
+    try {
+      const res = await authFetch(`/api/weather-alerts/audio/${encodeURIComponent(filename)}`);
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error ?? `Audio preview unavailable (HTTP ${res.status})`);
+      }
+      const blob = await res.blob();
+      if (previewObjectUrlRef.current) {
+        URL.revokeObjectURL(previewObjectUrlRef.current);
+      }
+      const url = URL.createObjectURL(blob);
+      previewObjectUrlRef.current = url;
+      setPreviewAudioUrl(url);
+      setPreviewLabel(label);
+      setPreviewScript(scriptText ?? null);
+      window.setTimeout(() => {
+        audioElRef.current?.play().catch(() => {
+          // Browser autoplay may require manual click
+        });
+      }, 60);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to load audio preview.');
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+
+  const handleSaveConfig = async (overrideConfig?: WeatherAlertsConfig) => {
+    const configToSave = overrideConfig ?? draft;
+    if (!configToSave) return;
+    setSaving(true);
+    setErrorBanner(null);
+    try {
+      const res = await authFetch('/api/weather-alerts/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(configToSave),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        state?: WeatherAlertsStateResponse;
+        error?: string;
+      };
+      if (!res.ok || !body.state) {
+        throw new Error(body.error ?? `HTTP ${res.status}`);
+      }
+      dirtyRef.current = false;
+      setData(body.state);
+      setDraft(body.state.config);
+      onNotice?.('Weather Alerts (SkywarnPlus-NG) settings saved.');
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to save Weather Alerts settings.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleMonitorEnabled = async () => {
+    if (!draft) return;
+    const next = { ...draft, enabled: !draft.enabled };
+    setDraft(next);
+    await handleSaveConfig(next);
+  };
+
+  const handlePollNow = async () => {
+    setPolling(true);
+    setErrorBanner(null);
+    try {
+      const res = await authFetch('/api/weather-alerts/poll', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string | null;
+        state?: WeatherAlertsStateResponse;
+      };
+      if (!res.ok) {
+        throw new Error(body.error ?? `HTTP ${res.status}`);
+      }
+      if (body.state) {
+        setData(body.state);
+        if (!dirtyRef.current) setDraft(body.state.config);
+      }
+      if (body.error) {
+        setErrorBanner(body.error);
+      } else {
+        onNotice?.(
+          `Polled NOAA/NWS: ${body.state?.activeAlerts.length ?? 0} active alert(s).`
+        );
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'NWS poll failed.');
+    } finally {
+      setPolling(false);
+    }
+  };
+
+  const handleBroadcastOrPreview = async (opts: {
+    alertId?: string;
+    kind?: 'sayalert' | 'tailmessage' | 'allclear';
+    previewOnly: boolean;
+    label: string;
+  }) => {
+    if (opts.previewOnly) setPreviewBusy(true);
+    else setBroadcasting(true);
+    setErrorBanner(null);
+    try {
+      const res = await authFetch('/api/weather-alerts/broadcast-now', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          alertId: opts.alertId,
+          kind: opts.kind ?? 'sayalert',
+          previewOnly: opts.previewOnly,
+        }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        audioFilename?: string;
+        script?: string;
+        playedNodes?: string[];
+        errors?: string[];
+        state?: WeatherAlertsStateResponse;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(body.error ?? `HTTP ${res.status}`);
+      }
+      if (body.state) {
+        setData(body.state);
+      }
+      if (body.audioFilename) {
+        await loadAudioPreviewByFilename(body.audioFilename, opts.label, body.script);
+      }
+      if (!opts.previewOnly) {
+        const nodesText = body.playedNodes?.length
+          ? ` on ASL3 node(s) ${body.playedNodes.join(', ')}`
+          : '';
+        onNotice?.(`Broadcast "${opts.label}"${nodesText}.`);
+      } else {
+        onNotice?.(`Generated browser audio preview for "${opts.label}".`);
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Weather audio action failed.');
+    } finally {
+      setBroadcasting(false);
+      setPreviewBusy(false);
+    }
+  };
+
+  const handleInjectTestAlert = async () => {
+    setInjectBusy(true);
+    setErrorBanner(null);
+    try {
+      const res = await authFetch('/api/weather-alerts/inject', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          event: injectEvent,
+          severity: injectSeverity,
+          areaDesc: injectArea.trim() || undefined,
+          headline: injectHeadline.trim() || undefined,
+          durationMin: injectDurationMin,
+          broadcastNow: injectBroadcastNow,
+        }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        alert?: WeatherAlertItem;
+        playback?: { audioFilename?: string; playedNodes?: string[] } | null;
+        state?: WeatherAlertsStateResponse;
+        error?: string;
+      };
+      if (!res.ok || !body.state) {
+        throw new Error(body.error ?? `HTTP ${res.status}`);
+      }
+      setData(body.state);
+      setShowInjector(false);
+      if (body.playback?.audioFilename) {
+        await loadAudioPreviewByFilename(
+          body.playback.audioFilename,
+          `TEST ${injectEvent}`
+        );
+      }
+      onNotice?.(
+        `Injected test alert "${injectEvent}"${
+          body.playback?.playedNodes?.length
+            ? ` and transmitted on ASL3 node(s) ${body.playback.playedNodes.join(', ')}`
+            : ''
+        }.`
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to inject test alert.');
+    } finally {
+      setInjectBusy(false);
+    }
+  };
+
+  const handleClearInjected = async (playAllClear = false) => {
+    setInjectBusy(true);
+    setErrorBanner(null);
+    try {
+      const res = await authFetch(
+        `/api/weather-alerts/inject${playAllClear ? '?allClear=true' : ''}`,
+        { method: 'DELETE' }
+      );
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        cleared?: number;
+        state?: WeatherAlertsStateResponse;
+        error?: string;
+      };
+      if (!res.ok || !body.state) {
+        throw new Error(body.error ?? `HTTP ${res.status}`);
+      }
+      setData(body.state);
+      onNotice?.(`Cleared ${body.cleared ?? 0} injected test alert(s).`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to clear test alerts.');
+    } finally {
+      setInjectBusy(false);
+    }
+  };
+
+  const handleAutoDetectZones = async () => {
+    setDetectingZones(true);
+    setErrorBanner(null);
+    try {
+      const res = await authFetch('/api/weather-alerts/zones/detect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        location?: string;
+        zones?: WeatherAlertZone[];
+        error?: string;
+      };
+      if (!res.ok || !body.zones) {
+        throw new Error(body.error ?? `HTTP ${res.status}`);
+      }
+      updateDraft((prev) => {
+        const existingCodes = new Set(prev.zones.map((z) => z.code));
+        const additions = body.zones!.filter((z) => !existingCodes.has(z.code));
+        return {
+          ...prev,
+          zones: [...prev.zones, ...additions],
+        };
+      });
+      onNotice?.(
+        `Detected ${body.zones.length} NWS zone(s) for ${body.location || 'station coordinates'}. Click Save Settings to apply.`
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'NWS coordinate lookup failed.');
+    } finally {
+      setDetectingZones(false);
+    }
+  };
+
+  const handleSearchZones = async () => {
+    setSearchingZones(true);
+    setErrorBanner(null);
+    try {
+      const params = new URLSearchParams({
+        state: searchState,
+        q: searchQuery.trim(),
+      });
+      const res = await authFetch(`/api/weather-alerts/zones/search?${params.toString()}`);
+      const body = (await res.json().catch(() => ({}))) as {
+        zones?: WeatherAlertZone[];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(body.error ?? `HTTP ${res.status}`);
+      }
+      setSearchResults(body.zones ?? []);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Zone search failed.');
+    } finally {
+      setSearchingZones(false);
+    }
+  };
+
+  const handleAddZone = (zone: WeatherAlertZone) => {
+    updateDraft((prev) => {
+      if (prev.zones.some((z) => z.code === zone.code)) return prev;
+      return {
+        ...prev,
+        zones: [...prev.zones, { ...zone, enabled: true }],
+      };
+    });
+  };
+
+  const handleAddManualZone = () => {
+    const code = manualZoneCode.trim().toUpperCase();
+    if (!/^[A-Z]{2}[CZ]\d{3}$/.test(code)) {
+      setErrorBanner('Enter a valid 6-character NWS UGC code (for example, CAC065 or CAZ048).');
+      return;
+    }
+    setErrorBanner(null);
+    handleAddZone({
+      code,
+      name: manualZoneName.trim() || code,
+      state: code.slice(0, 2),
+      type: code[2] === 'C' ? 'county' : 'forecast',
+      enabled: true,
+    });
+    setManualZoneCode('');
+    setManualZoneName('');
+  };
+
+  const filteredLogs = useMemo(() => {
+    const logs = data?.logs ?? [];
+    if (logFilter === 'all') return logs;
+    return logs.filter((l) => l.kind === logFilter);
+  }, [data?.logs, logFilter]);
+
+  const availableVoicesForEngine = useMemo(() => {
+    if (!data || !draft) return [];
+    return data.ttsCapabilities.voices.filter((v) => v.engine === draft.ttsEngine);
+  }, [data, draft]);
+
+  if (loading && !data) {
+    return (
+      <div className="space-y-4">
+        <div className="h-16 rounded-md border border-[#222B38] bg-[#11161D] animate-pulse" />
+        <div className="h-64 rounded-md border border-[#222B38] bg-[#11161D] animate-pulse" />
+      </div>
+    );
+  }
+
+  const activeAlerts = data?.activeAlerts ?? [];
+  const enabledZonesCount = (draft?.zones ?? []).filter((z) => z.enabled).length;
+  const targetNodesCount = draft?.targetNodes.length ?? 0;
+
+  return (
+    <div className="space-y-5">
+      {/* Top Operational Header & Primary Controls */}
+      <div className="rounded-md border border-[#222B38] bg-[#11161D]">
+        <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 border-b border-[#1E2734]">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2.5">
+              <CloudLightning className="h-4 w-4 text-[#38BDF8]" />
+              <h2 className="text-sm font-semibold text-[#EEF2F6]">
+                Weather Alerts (SkywarnPlus-NG)
+              </h2>
+              <span className="font-mono text-xs text-[#64748B]">·</span>
+              <span
+                className={`font-mono text-xs font-medium ${
+                  draft?.enabled ? 'text-[#22C55E]' : 'text-[#94A3B8]'
+                }`}
+              >
+                {draft?.enabled ? 'MONITORING ACTIVE' : 'MONITOR PAUSED'}
+              </span>
+              {data?.inQuietHours && (
+                <>
+                  <span className="font-mono text-xs text-[#64748B]">·</span>
+                  <span className="font-mono text-xs text-[#FACC15]">QUIET HOURS</span>
+                </>
+              )}
+            </div>
+            <p className="text-xs text-[#94A3B8]">
+              Live NOAA/NWS alert polling via api.weather.gov with automated SayAlert, SayAllClear, and Tailmessage TTS playback on AllStarLink 3.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleToggleMonitorEnabled}
+              disabled={saving || data?.demoMode}
+              className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
+                draft?.enabled
+                  ? 'border-[#22C55E]/40 bg-[#0D2117] text-[#86EFAC] hover:bg-[#122D1F]'
+                  : 'border-[#334155] bg-[#171F2A] text-[#CBD5E1] hover:border-[#475569] hover:text-[#EEF2F6]'
+              }`}
+            >
+              {draft?.enabled ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+              <span>{draft?.enabled ? 'Pause Monitor' : 'Enable Monitor'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handlePollNow}
+              disabled={polling || data?.demoMode}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#171F2A] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8]/50 hover:text-[#EEF2F6] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${polling ? 'animate-spin' : ''}`} />
+              <span>{polling ? 'Polling NWS...' : 'Poll NWS Now'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowInjector((v) => !v)}
+              disabled={data?.demoMode}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#0284C7]/50 bg-[#0C2133] px-3 py-1.5 text-xs font-medium text-[#7DD3FC] hover:bg-[#102B42] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              <FlaskConical className="h-3.5 w-3.5" />
+              <span>Inject Test Alert</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Tabular Operational Telemetry Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[#1E2734] text-xs">
+          <div className="px-5 py-3">
+            <div className="text-[11px] text-[#64748B] uppercase tracking-wider">Active Alerts</div>
+            <div className="mt-1 flex items-baseline gap-2 font-mono tabular-nums">
+              <span
+                className={`text-lg font-semibold ${
+                  activeAlerts.length > 0
+                    ? severityColorClass(activeAlerts[0].severity)
+                    : 'text-[#22C55E]'
+                }`}
+              >
+                {activeAlerts.length}
+              </span>
+              <span className="text-[11px] text-[#94A3B8]">
+                {activeAlerts.length === 0
+                  ? 'All Clear'
+                  : `${activeAlerts[0].severity}${
+                      (data?.injectedCount ?? 0) > 0 ? ` · ${data?.injectedCount} test` : ''
+                    }`}
+              </span>
+            </div>
+          </div>
+
+          <div className="px-5 py-3">
+            <div className="text-[11px] text-[#64748B] uppercase tracking-wider">Monitored Zones</div>
+            <div className="mt-1 flex items-baseline gap-2 font-mono tabular-nums">
+              <span className="text-lg font-semibold text-[#EEF2F6]">{enabledZonesCount}</span>
+              <span className="text-[11px] text-[#94A3B8] truncate">
+                {enabledZonesCount > 0
+                  ? draft?.zones
+                      .filter((z) => z.enabled)
+                      .slice(0, 2)
+                      .map((z) => z.code)
+                      .join(', ')
+                  : 'None configured'}
+              </span>
+            </div>
+          </div>
+
+          <div className="px-5 py-3">
+            <div className="text-[11px] text-[#64748B] uppercase tracking-wider">ASL3 Target Nodes</div>
+            <div className="mt-1 flex items-baseline gap-2 font-mono tabular-nums">
+              <span className="text-lg font-semibold text-[#EEF2F6]">{targetNodesCount}</span>
+              <span className="text-[11px] text-[#94A3B8] truncate">
+                {targetNodesCount > 0
+                  ? `${draft?.targetNodes.slice(0, 3).join(', ')} (${draft?.playbackMode})`
+                  : 'Audio preview only'}
+              </span>
+            </div>
+          </div>
+
+          <div className="px-5 py-3">
+            <div className="text-[11px] text-[#64748B] uppercase tracking-wider">Last NWS Poll</div>
+            <div className="mt-1 flex items-baseline gap-2 font-mono tabular-nums">
+              <span className="text-sm font-semibold text-[#EEF2F6]">
+                {formatTimeShort(data?.lastPollAt ?? null)}
+              </span>
+              <span
+                className={`text-[11px] ${
+                  data?.lastPollStatus === 'error'
+                    ? 'text-[#F87171]'
+                    : data?.lastPollStatus === 'ok'
+                    ? 'text-[#22C55E]'
+                    : 'text-[#64748B]'
+                }`}
+              >
+                {data?.lastPollStatus === 'error'
+                  ? 'Error'
+                  : data?.lastPollStatus === 'ok'
+                  ? `Every ${draft?.pollIntervalSec ?? 120}s`
+                  : 'Idle'}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Error Banner */}
+      {errorBanner && (
+        <div className="flex items-start justify-between gap-3 rounded-md border border-[#DC2626]/50 bg-[#261114] px-4 py-3 text-xs text-[#FCA5A5]">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-[#F87171] mt-0.5" />
+            <span>{errorBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setErrorBanner(null)}
+            className="text-[#FCA5A5] hover:text-white cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Unsaved Settings Bar */}
+      {hasUnsavedChanges && draft && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#0284C7]/50 bg-[#0B1C2C] px-4 py-2.5 text-xs">
+          <span className="text-[#BAE6FD]">
+            You have unsaved Weather Alerts configuration changes.
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                dirtyRef.current = false;
+                if (data) setDraft(data.config);
+              }}
+              className="rounded border border-[#334155] px-2.5 py-1 text-[#CBD5E1] hover:text-white cursor-pointer"
+            >
+              Discard
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSaveConfig()}
+              disabled={saving || data?.demoMode}
+              className="inline-flex items-center gap-1.5 rounded bg-[#0284C7] px-3 py-1 font-medium text-white hover:bg-[#0369A1] cursor-pointer disabled:opacity-50"
+            >
+              <Save className="h-3.5 w-3.5" />
+              <span>{saving ? 'Saving...' : 'Save Settings'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Browser Audio Preview Bar */}
+      {previewAudioUrl && (
+        <div className="flex flex-wrap items-center justify-between gap-4 rounded-md border border-[#222B38] bg-[#0F1620] px-4 py-3">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex items-center gap-2 text-xs font-medium text-[#EEF2F6]">
+              <Volume2 className="h-3.5 w-3.5 text-[#38BDF8] shrink-0" />
+              <span className="truncate">Audio Preview: {previewLabel}</span>
+            </div>
+            {previewScript && (
+              <p className="text-[11px] text-[#94A3B8] line-clamp-2">{previewScript}</p>
+            )}
+          </div>
+          <div className="flex items-center gap-3">
+            <audio
+              ref={audioElRef}
+              controls
+              src={previewAudioUrl}
+              className="h-8 max-w-[260px]"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                setPreviewAudioUrl(null);
+                setPreviewLabel(null);
+                setPreviewScript(null);
+              }}
+              className="text-[#64748B] hover:text-[#EEF2F6] cursor-pointer"
+              aria-label="Close audio preview"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Collapsible Inject Test Alert Drawer */}
+      {showInjector && (
+        <div className="rounded-md border border-[#0284C7]/45 bg-[#11161D] p-5 space-y-4">
+          <div className="flex items-center justify-between border-b border-[#1E2734] pb-3">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#EEF2F6]">
+              <FlaskConical className="h-4 w-4 text-[#38BDF8]" />
+              <span>SkywarnPlus-NG Test Alert Injector</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowInjector(false)}
+              className="text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {TEST_ALERT_PRESETS.map((preset) => (
+              <button
+                key={preset.event}
+                type="button"
+                onClick={() => {
+                  setInjectEvent(preset.event);
+                  setInjectSeverity(preset.severity);
+                  setInjectHeadline(preset.headline);
+                }}
+                className={`rounded border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                  injectEvent === preset.event
+                    ? 'border-[#38BDF8] bg-[#0C2133] text-[#EEF2F6]'
+                    : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8] hover:border-[#334155] hover:text-[#EEF2F6]'
+                }`}
+              >
+                {preset.event}
+              </button>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <label className="space-y-1">
+              <span className="text-[#94A3B8]">Alert Event</span>
+              <input
+                type="text"
+                value={injectEvent}
+                onChange={(e) => setInjectEvent(e.target.value)}
+                className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[#94A3B8]">Severity</span>
+              <select
+                value={injectSeverity}
+                onChange={(e) => setInjectSeverity(e.target.value as WeatherAlertSeverity)}
+                className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              >
+                <option value="Extreme">Extreme</option>
+                <option value="Severe">Severe</option>
+                <option value="Moderate">Moderate</option>
+                <option value="Minor">Minor</option>
+              </select>
+            </label>
+            <label className="space-y-1">
+              <span className="text-[#94A3B8]">County / Area Description</span>
+              <input
+                type="text"
+                value={injectArea}
+                onChange={(e) => setInjectArea(e.target.value)}
+                placeholder={draft?.zones[0]?.name || data?.stationLocation || 'Local County'}
+                className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              />
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+            <label className="sm:col-span-3 space-y-1">
+              <span className="text-[#94A3B8]">Headline</span>
+              <input
+                type="text"
+                value={injectHeadline}
+                onChange={(e) => setInjectHeadline(e.target.value)}
+                className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[#94A3B8]">Duration (minutes)</span>
+              <input
+                type="number"
+                min={2}
+                max={240}
+                value={injectDurationMin}
+                onChange={(e) => setInjectDurationMin(Number(e.target.value) || 30)}
+                className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <label className="inline-flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={injectBroadcastNow}
+                onChange={(e) => setInjectBroadcastNow(e.target.checked)}
+                className="h-3.5 w-3.5 accent-[#0284C7]"
+              />
+              <span>
+                Transmit immediately on selected ASL3 node(s) ({targetNodesCount} selected)
+              </span>
+            </label>
+
+            <button
+              type="button"
+              onClick={handleInjectTestAlert}
+              disabled={injectBusy || !injectEvent.trim()}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer disabled:opacity-50"
+            >
+              <FlaskConical className="h-3.5 w-3.5" />
+              <span>{injectBusy ? 'Injecting...' : 'Inject Test Alert'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Sub-Navigation Tabs */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222B38]">
+        <div role="tablist" aria-label="Weather Alerts Sections" className="flex flex-wrap items-center gap-1">
+          {[
+            { id: 'alerts' as WeatherSubTab, label: `Active Alerts (${activeAlerts.length})`, icon: CloudLightning },
+            { id: 'zones' as WeatherSubTab, label: `Zones & Filters (${enabledZonesCount})`, icon: MapPin },
+            { id: 'audio' as WeatherSubTab, label: 'Voice, Tailmessage & ASL3', icon: Megaphone },
+            { id: 'logs' as WeatherSubTab, label: 'Broadcast Log', icon: History },
+          ].map((tab) => {
+            const Icon = tab.icon;
+            const active = subTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setSubTab(tab.id)}
+                className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer -mb-px ${
+                  active
+                    ? 'border-[#38BDF8] bg-[#11161D] text-[#EEF2F6]'
+                    : 'border-transparent text-[#94A3B8] hover:border-[#334155] hover:text-[#EEF2F6]'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-2 pb-1.5">
+          {(data?.injectedCount ?? 0) > 0 && (
+            <button
+              type="button"
+              onClick={() => void handleClearInjected(false)}
+              disabled={injectBusy || data?.demoMode}
+              className="inline-flex items-center gap-1.5 rounded border border-[#334155] bg-[#171F2A] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#DC2626]/60 hover:text-[#FCA5A5] cursor-pointer disabled:opacity-50"
+            >
+              <Trash2 className="h-3 w-3" />
+              <span>Clear Test Alerts ({data?.injectedCount})</span>
+            </button>
+          )}
+          {activeAlerts.length > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                void handleBroadcastOrPreview({
+                  kind: 'sayalert',
+                  previewOnly: false,
+                  label: `${activeAlerts.length} Active Weather Alert(s)`,
+                })
+              }
+              disabled={broadcasting || data?.demoMode || targetNodesCount === 0}
+              className="inline-flex items-center gap-1.5 rounded border border-[#EA580C]/50 bg-[#26140D] px-2.5 py-1 text-[11px] font-medium text-[#FDBA74] hover:bg-[#331B11] cursor-pointer disabled:opacity-50"
+            >
+              <Radio className="h-3 w-3" />
+              <span>{broadcasting ? 'Transmitting...' : 'Broadcast Active on ASL3'}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* ==================================================================== */}
+      {/* TAB 1: ACTIVE WEATHER ALERTS                                         */}
+      {/* ==================================================================== */}
+      {subTab === 'alerts' && (
+        <div className="space-y-4">
+          {activeAlerts.length === 0 ? (
+            <div className="rounded-md border border-[#222B38] bg-[#11161D] px-6 py-10 text-center space-y-3">
+              <CheckCircle2 className="mx-auto h-7 w-7 text-[#22C55E]" />
+              <div className="text-sm font-semibold text-[#EEF2F6]">
+                All Clear — No Active NOAA/NWS Weather Alerts
+              </div>
+              <p className="mx-auto max-w-lg text-xs text-[#94A3B8]">
+                {enabledZonesCount === 0
+                  ? 'No NWS county or forecast zones are configured yet. Open Zones & Filters to auto-detect your local zones from your Station ID coordinates or search by state.'
+                  : `Monitoring ${enabledZonesCount} NWS zone(s) (${draft?.zones
+                      .filter((z) => z.enabled)
+                      .map((z) => z.code)
+                      .join(', ')}). New alerts matching your severity filters will appear here and trigger automatic SayAlert playback.`}
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+                {enabledZonesCount === 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setSubTab('zones')}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
+                  >
+                    <MapPin className="h-3.5 w-3.5" />
+                    <span>Configure NWS Zones</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handlePollNow}
+                    disabled={polling || data?.demoMode}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#334155] bg-[#171F2A] px-3.5 py-1.5 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8]/50 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${polling ? 'animate-spin' : ''}`} />
+                    <span>Poll NWS Now</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowInjector(true)}
+                  disabled={data?.demoMode}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#0284C7]/50 bg-[#0C2133] px-3.5 py-1.5 text-xs font-medium text-[#7DD3FC] hover:bg-[#102B42] cursor-pointer disabled:opacity-50"
+                >
+                  <FlaskConical className="h-3.5 w-3.5" />
+                  <span>Inject Test Alert</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleBroadcastOrPreview({
+                      kind: 'sayalert',
+                      previewOnly: true,
+                      label: 'Sample Weather Alert Voice Preview',
+                    })
+                  }
+                  disabled={previewBusy || data?.demoMode}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#0B0F14] px-3.5 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#334155] hover:text-[#EEF2F6] cursor-pointer disabled:opacity-50"
+                >
+                  <Headphones className="h-3.5 w-3.5" />
+                  <span>Audition Sample Voice</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {activeAlerts.map((alert) => {
+                const expanded = Boolean(expandedAlertIds[alert.id]);
+                return (
+                  <div
+                    key={alert.id}
+                    className={`rounded-md border p-4 transition-colors ${severityBorderClass(
+                      alert.severity
+                    )}`}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="space-y-1 min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span
+                            className={`font-mono font-semibold uppercase tracking-wide ${severityColorClass(
+                              alert.severity
+                            )}`}
+                          >
+                            {alert.severity}
+                          </span>
+                          <span className="text-[#475569]">·</span>
+                          <span className="text-sm font-semibold text-[#EEF2F6]">
+                            {alert.event}
+                          </span>
+                          {alert.injected && (
+                            <>
+                              <span className="text-[#475569]">·</span>
+                              <span className="font-mono text-[11px] font-semibold text-[#38BDF8]">
+                                INJECTED TEST
+                              </span>
+                            </>
+                          )}
+                        </div>
+
+                        <div className="text-xs text-[#CBD5E1]">
+                          {alert.headline || alert.areaDesc}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-[#94A3B8] tabular-nums">
+                          <span>{alert.areaDesc}</span>
+                          <span>·</span>
+                          <span>{formatExpiryRemaining(alert.expires)}</span>
+                          <span>·</span>
+                          <span>{alert.senderName}</span>
+                          {alert.lastAnnouncedAt && (
+                            <>
+                              <span>·</span>
+                              <span className="text-[#86EFAC]">
+                                Announced {formatTimeShort(alert.lastAnnouncedAt)}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleBroadcastOrPreview({
+                              alertId: alert.id,
+                              kind: 'sayalert',
+                              previewOnly: true,
+                              label: alert.event,
+                            })
+                          }
+                          disabled={previewBusy || data?.demoMode}
+                          className="inline-flex items-center gap-1 rounded border border-[#334155] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8]/50 hover:text-[#EEF2F6] cursor-pointer disabled:opacity-50"
+                        >
+                          <Headphones className="h-3 w-3" />
+                          <span>Preview</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleBroadcastOrPreview({
+                              alertId: alert.id,
+                              kind: 'sayalert',
+                              previewOnly: false,
+                              label: alert.event,
+                            })
+                          }
+                          disabled={broadcasting || data?.demoMode || targetNodesCount === 0}
+                          className="inline-flex items-center gap-1 rounded border border-[#0284C7]/50 bg-[#0C2133] px-2.5 py-1.5 text-[11px] font-medium text-[#7DD3FC] hover:bg-[#102B42] cursor-pointer disabled:opacity-50"
+                        >
+                          <Radio className="h-3 w-3" />
+                          <span>Play on ASL3</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedAlertIds((prev) => ({
+                              ...prev,
+                              [alert.id]: !prev[alert.id],
+                            }))
+                          }
+                          className="inline-flex items-center rounded border border-[#222B38] bg-[#0B0F14] p-1.5 text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer"
+                          aria-label={expanded ? 'Collapse alert details' : 'Expand alert details'}
+                        >
+                          {expanded ? (
+                            <ChevronUp className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    {expanded && (
+                      <div className="mt-3 pt-3 border-t border-[#222B38]/80 space-y-2.5 text-xs">
+                        {alert.description && (
+                          <div>
+                            <div className="text-[11px] font-medium uppercase tracking-wider text-[#64748B] mb-1">
+                              NWS Description
+                            </div>
+                            <pre className="whitespace-pre-wrap font-sans text-xs text-[#CBD5E1] leading-relaxed">
+                              {alert.description}
+                            </pre>
+                          </div>
+                        )}
+                        {alert.instruction && (
+                          <div>
+                            <div className="text-[11px] font-medium uppercase tracking-wider text-[#FACC15] mb-1">
+                              Precautionary / Preparedness Actions
+                            </div>
+                            <p className="text-xs text-[#E2E8F0] leading-relaxed">
+                              {alert.instruction}
+                            </p>
+                          </div>
+                        )}
+                        <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-[#64748B]">
+                          <span>Urgency: {alert.urgency}</span>
+                          <span>Certainty: {alert.certainty}</span>
+                          {alert.affectedZones.length > 0 && (
+                            <span>UGC: {alert.affectedZones.join(', ')}</span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* TAB 2: MONITORED ZONES & FILTERING                                   */}
+      {/* ==================================================================== */}
+      {subTab === 'zones' && draft && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          {/* Left 7 cols: Monitored Zones + NWS Lookup */}
+          <div className="lg:col-span-7 space-y-5">
+            <div className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2734] pb-3">
+                <div>
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-[#EEF2F6]">
+                    Monitored NWS County &amp; Forecast Zones (UGC)
+                  </h3>
+                  <p className="mt-0.5 text-[11px] text-[#94A3B8]">
+                    Add your County (<code className="font-mono text-[#CBD5E1]">CAC065</code>) and Public Forecast Zone (<code className="font-mono text-[#CBD5E1]">CAZ048</code>) for complete NOAA coverage.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleAutoDetectZones}
+                  disabled={detectingZones || data?.demoMode}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#0284C7]/50 bg-[#0C2133] px-3 py-1.5 text-xs font-medium text-[#7DD3FC] hover:bg-[#102B42] whitespace-nowrap cursor-pointer disabled:opacity-50"
+                >
+                  <Compass className={`h-3.5 w-3.5 ${detectingZones ? 'animate-spin' : ''}`} />
+                  <span>{detectingZones ? 'Detecting...' : 'Auto-Detect from Station Lat/Lon'}</span>
+                </button>
+              </div>
+
+              {draft.zones.length === 0 ? (
+                <div className="rounded border border-dashed border-[#2A3544] bg-[#0B0F14] px-4 py-6 text-center text-xs text-[#94A3B8]">
+                  No zones configured yet. Click <span className="text-[#EEF2F6]">Auto-Detect</span> above (using Station coordinates{' '}
+                  <span className="font-mono text-[#CBD5E1]">
+                    {data?.stationLatitude?.toFixed(3) ?? '0.000'}, {data?.stationLongitude?.toFixed(3) ?? '0.000'}
+                  </span>
+                  ) or search by state below.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-[#1E2734] text-[11px] uppercase tracking-wider text-[#64748B]">
+                        <th className="py-2 pr-3 font-medium">Active</th>
+                        <th className="py-2 pr-3 font-medium">UGC Code</th>
+                        <th className="py-2 pr-3 font-medium">Area Name</th>
+                        <th className="py-2 pr-3 font-medium">Type</th>
+                        <th className="py-2 text-right font-medium">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#1E2734]">
+                      {draft.zones.map((zone) => (
+                        <tr key={zone.code} className="hover:bg-[#151C25]">
+                          <td className="py-2.5 pr-3">
+                            <input
+                              type="checkbox"
+                              checked={zone.enabled}
+                              onChange={(e) =>
+                                updateDraft((prev) => ({
+                                  ...prev,
+                                  zones: prev.zones.map((z) =>
+                                    z.code === zone.code ? { ...z, enabled: e.target.checked } : z
+                                  ),
+                                }))
+                              }
+                              className="h-3.5 w-3.5 accent-[#0284C7] cursor-pointer"
+                            />
+                          </td>
+                          <td className="py-2.5 pr-3 font-mono font-medium text-[#38BDF8]">
+                            {zone.code}
+                          </td>
+                          <td className="py-2.5 pr-3 text-[#EEF2F6]">
+                            {zone.name}{' '}
+                            <span className="font-mono text-[11px] text-[#64748B]">
+                              ({zone.state})
+                            </span>
+                          </td>
+                          <td className="py-2.5 pr-3 font-mono text-[11px] uppercase text-[#94A3B8]">
+                            {zone.type}
+                          </td>
+                          <td className="py-2.5 text-right">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateDraft((prev) => ({
+                                  ...prev,
+                                  zones: prev.zones.filter((z) => z.code !== zone.code),
+                                }))
+                              }
+                              className="text-[#64748B] hover:text-[#F87171] cursor-pointer"
+                              aria-label={`Remove ${zone.code}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {/* Live NWS State/County Search */}
+              <div className="pt-3 border-t border-[#1E2734] space-y-3">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-[#94A3B8]">
+                  Lookup NWS Zones by State
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={searchState}
+                    onChange={(e) => setSearchState(e.target.value)}
+                    className="rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    {US_STATES.map((st) => (
+                      <option key={st} value={st}>
+                        {st}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void handleSearchZones();
+                    }}
+                    placeholder="County or zone name (e.g. Riverside, Orange)..."
+                    className="flex-1 min-w-[180px] rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleSearchZones}
+                    disabled={searchingZones}
+                    className="inline-flex items-center gap-1.5 rounded border border-[#334155] bg-[#171F2A] px-3 py-1.5 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8]/50 cursor-pointer disabled:opacity-50"
+                  >
+                    <Search className="h-3.5 w-3.5" />
+                    <span>{searchingZones ? 'Searching...' : 'Search NWS'}</span>
+                  </button>
+                </div>
+
+                {searchResults.length > 0 && (
+                  <div className="max-h-52 overflow-y-auto rounded border border-[#222B38] bg-[#0B0F14] divide-y divide-[#1E2734]">
+                    {searchResults.map((z) => {
+                      const alreadyAdded = draft.zones.some((ex) => ex.code === z.code);
+                      return (
+                        <div
+                          key={z.code}
+                          className="flex items-center justify-between gap-3 px-3 py-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-mono font-medium text-[#38BDF8]">{z.code}</span>
+                            <span className="mx-2 text-[#475569]">·</span>
+                            <span className="text-[#EEF2F6]">{z.name}</span>
+                            <span className="ml-2 font-mono text-[10px] uppercase text-[#64748B]">
+                              {z.type}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={alreadyAdded}
+                            onClick={() => handleAddZone(z)}
+                            className="shrink-0 rounded border border-[#334155] bg-[#171F2A] px-2 py-0.5 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white disabled:opacity-40 cursor-pointer"
+                          >
+                            {alreadyAdded ? 'Added' : 'Add'}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Manual UGC Entry */}
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <input
+                    type="text"
+                    value={manualZoneCode}
+                    onChange={(e) => setManualZoneCode(e.target.value.toUpperCase())}
+                    placeholder="Manual UGC (e.g. CAC065)"
+                    maxLength={6}
+                    className="w-40 rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-xs uppercase text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={manualZoneName}
+                    onChange={(e) => setManualZoneName(e.target.value)}
+                    placeholder="Label (optional)"
+                    className="flex-1 min-w-[140px] rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddManualZone}
+                    className="inline-flex items-center gap-1 rounded border border-[#334155] bg-[#171F2A] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8]/50 hover:text-white cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Add UGC</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Right 5 cols: Filtering, Quiet Hours & Event Lists */}
+          <div className="lg:col-span-5 space-y-5">
+            <div className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4 text-xs">
+              <div className="flex items-center gap-2 border-b border-[#1E2734] pb-3 text-xs font-semibold uppercase tracking-wider text-[#EEF2F6]">
+                <SlidersHorizontal className="h-3.5 w-3.5 text-[#38BDF8]" />
+                <span>Polling &amp; Severity Thresholds</span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <label className="space-y-1">
+                  <span className="text-[#94A3B8]">Poll Interval (sec)</span>
+                  <input
+                    type="number"
+                    min={60}
+                    max={600}
+                    step={30}
+                    value={draft.pollIntervalSec}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        pollIntervalSec: Math.max(60, Math.min(600, Number(e.target.value) || 120)),
+                      }))
+                    }
+                    className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-[#EEF2F6]"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[#94A3B8]">Minimum Severity</span>
+                  <select
+                    value={draft.minSeverity}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        minSeverity: e.target.value as WeatherAlertSeverity,
+                      }))
+                    }
+                    className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-[#EEF2F6]"
+                  >
+                    <option value="Minor">Minor &amp; Above</option>
+                    <option value="Moderate">Moderate &amp; Above</option>
+                    <option value="Severe">Severe &amp; Extreme</option>
+                    <option value="Extreme">Extreme Only</option>
+                  </select>
+                </label>
+              </div>
+
+              <label className="block space-y-1">
+                <span className="text-[#94A3B8]">Max Simultaneous Active Alerts (1–15)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={15}
+                  value={draft.maxAlerts}
+                  onChange={(e) =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      maxAlerts: Math.max(1, Math.min(15, Number(e.target.value) || 5)),
+                    }))
+                  }
+                  className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-[#EEF2F6]"
+                />
+              </label>
+
+              {/* Quiet Hours */}
+              <div className="pt-3 border-t border-[#1E2734] space-y-3">
+                <label className="flex items-center justify-between gap-2 cursor-pointer">
+                  <span className="font-medium text-[#EEF2F6]">Enable Quiet Hours</span>
+                  <input
+                    type="checkbox"
+                    checked={draft.quietHoursEnabled}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({ ...prev, quietHoursEnabled: e.target.checked }))
+                    }
+                    className="h-4 w-4 accent-[#0284C7]"
+                  />
+                </label>
+
+                {draft.quietHoursEnabled && (
+                  <div className="space-y-2.5">
+                    <div className="grid grid-cols-2 gap-3">
+                      <label className="space-y-1">
+                        <span className="text-[#94A3B8]">Start (24h)</span>
+                        <input
+                          type="time"
+                          value={draft.quietHoursStart}
+                          onChange={(e) =>
+                            updateDraft((prev) => ({ ...prev, quietHoursStart: e.target.value }))
+                          }
+                          className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-[#EEF2F6]"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-[#94A3B8]">End (24h)</span>
+                        <input
+                          type="time"
+                          value={draft.quietHoursEnd}
+                          onChange={(e) =>
+                            updateDraft((prev) => ({ ...prev, quietHoursEnd: e.target.value }))
+                          }
+                          className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-[#EEF2F6]"
+                        />
+                      </label>
+                    </div>
+
+                    <label className="flex items-center gap-2 text-[#CBD5E1] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={draft.overrideQuietHoursForExtreme}
+                        onChange={(e) =>
+                          updateDraft((prev) => ({
+                            ...prev,
+                            overrideQuietHoursForExtreme: e.target.checked,
+                          }))
+                        }
+                        className="h-3.5 w-3.5 accent-[#0284C7]"
+                      />
+                      <span>Always break through Quiet Hours for Extreme / Priority alerts</span>
+                    </label>
+                  </div>
+                )}
+              </div>
+
+              {/* Blocked Events */}
+              <div className="pt-3 border-t border-[#1E2734] space-y-2">
+                <div className="font-medium text-[#EEF2F6]">Blocked Events (Ignored)</div>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newBlockedEvent}
+                    onChange={(e) => setNewBlockedEvent(e.target.value)}
+                    placeholder="e.g. Heat Advisory"
+                    className="flex-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1 text-xs text-[#EEF2F6]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const val = newBlockedEvent.trim();
+                      if (!val) return;
+                      updateDraft((prev) => ({
+                        ...prev,
+                        blockedEvents: Array.from(new Set([...prev.blockedEvents, val])),
+                      }));
+                      setNewBlockedEvent('');
+                    }}
+                    className="rounded border border-[#334155] bg-[#171F2A] px-2.5 py-1 text-xs text-[#EEF2F6] hover:border-[#38BDF8] cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {draft.blockedEvents.map((ev) => (
+                    <button
+                      key={ev}
+                      type="button"
+                      onClick={() =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          blockedEvents: prev.blockedEvents.filter((item) => item !== ev),
+                        }))
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14] px-2 py-0.5 text-[11px] text-[#94A3B8] hover:border-[#DC2626]/50 hover:text-[#FCA5A5] cursor-pointer"
+                    >
+                      <span>{ev}</span>
+                      <X className="h-3 w-3" />
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Priority Override Events */}
+              <div className="pt-3 border-t border-[#1E2734] space-y-2">
+                <div className="font-medium text-[#EEF2F6]">Priority Events (Always Announce)</div>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newPriorityEvent}
+                    onChange={(e) => setNewPriorityEvent(e.target.value)}
+                    placeholder="e.g. Tornado Warning"
+                    className="flex-1 rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1 text-xs text-[#EEF2F6]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const val = newPriorityEvent.trim();
+                      if (!val) return;
+                      updateDraft((prev) => ({
+                        ...prev,
+                        priorityEvents: Array.from(new Set([...prev.priorityEvents, val])),
+                      }));
+                      setNewPriorityEvent('');
+                    }}
+                    className="rounded border border-[#334155] bg-[#171F2A] px-2.5 py-1 text-xs text-[#EEF2F6] hover:border-[#38BDF8] cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {draft.priorityEvents.map((ev) => (
+                    <button
+                      key={ev}
+                      type="button"
+                      onClick={() =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          priorityEvents: prev.priorityEvents.filter((item) => item !== ev),
+                        }))
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-[#EA580C]/40 bg-[#1A130F] px-2 py-0.5 text-[11px] text-[#FDBA74] hover:border-[#DC2626] cursor-pointer"
+                    >
+                      <span>{ev}</span>
+                      <X className="h-3 w-3" />
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="pt-2">
+                <button
+                  type="button"
+                  onClick={() => void handleSaveConfig()}
+                  disabled={saving || data?.demoMode}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer disabled:opacity-50"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  <span>{saving ? 'Saving...' : 'Save Zones & Filter Settings'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* TAB 3: VOICE, TAILMESSAGE & ASL3 NODES                               */}
+      {/* ==================================================================== */}
+      {subTab === 'audio' && draft && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          {/* Left 6 cols: ASL3 Nodes & SkywarnPlus-NG Behavior */}
+          <div className="lg:col-span-6 rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4 text-xs">
+            <div className="border-b border-[#1E2734] pb-3">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-[#EEF2F6]">
+                AllStarLink 3 Node Routing &amp; Skywarn Behavior
+              </h3>
+              <p className="mt-0.5 text-[11px] text-[#94A3B8]">
+                Choose which local ASL3 nodes broadcast automated weather alerts and how tailmessages rotate while alerts remain active.
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <div className="font-medium text-[#CBD5E1]">Target Local ASL3 Nodes</div>
+              {(data?.localNodes ?? []).length === 0 ? (
+                <div className="rounded border border-[#222B38] bg-[#0B0F14] px-3 py-2.5 text-[11px] text-[#94A3B8]">
+                  No local ASL3 nodes detected in ASL Configuration. Audio previews will still work in the browser.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {(data?.localNodes ?? []).map((node) => {
+                    const checked = draft.targetNodes.includes(node.nodeNumber);
+                    return (
+                      <label
+                        key={node.nodeNumber}
+                        className={`flex items-center justify-between gap-2 rounded border px-3 py-2 cursor-pointer ${
+                          checked
+                            ? 'border-[#38BDF8]/60 bg-[#0C2133]/60 text-[#EEF2F6]'
+                            : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8] hover:border-[#334155]'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="font-mono font-semibold text-xs">{node.nodeNumber}</div>
+                          <div className="truncate text-[11px] text-[#94A3B8]">{node.label}</div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            updateDraft((prev) => ({
+                              ...prev,
+                              targetNodes: e.target.checked
+                                ? Array.from(new Set([...prev.targetNodes, node.nodeNumber]))
+                                : prev.targetNodes.filter((n) => n !== node.nodeNumber),
+                            }));
+                          }}
+                          className="h-4 w-4 accent-[#0284C7]"
+                        />
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              <label className="space-y-1">
+                <span className="text-[#94A3B8]">Asterisk Playback Mode</span>
+                <select
+                  value={draft.playbackMode}
+                  onChange={(e) =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      playbackMode: e.target.value as AnnouncementPlaybackMode,
+                    }))
+                  }
+                  className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-[#EEF2F6]"
+                >
+                  <option value="localplay">localplay (Local Node Only)</option>
+                  <option value="playback">playback (Global Linked Nodes)</option>
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-[#94A3B8]">Tailmessage Interval (min)</span>
+                <input
+                  type="number"
+                  min={5}
+                  max={60}
+                  value={draft.tailmessageIntervalMin}
+                  onChange={(e) =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      tailmessageIntervalMin: Math.max(
+                        5,
+                        Math.min(60, Number(e.target.value) || 15)
+                      ),
+                    }))
+                  }
+                  className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-[#EEF2F6]"
+                />
+              </label>
+            </div>
+
+            <div className="space-y-2.5 pt-2 border-t border-[#1E2734]">
+              {[
+                {
+                  key: 'sayAlert' as const,
+                  title: 'SayAlert — Announce new alerts immediately on arrival',
+                  desc: 'Speaks newly issued NWS alerts once upon detection.',
+                },
+                {
+                  key: 'sayAllClear' as const,
+                  title: 'SayAllClear — Announce when all alerts expire',
+                  desc: 'Transmits the All-Clear message once active alert count returns to 0.',
+                },
+                {
+                  key: 'tailmessageEnabled' as const,
+                  title: 'Tailmessage — Periodic active-alert reminder & audio file',
+                  desc: 'Keeps wx_tailmessage.ulaw updated and plays reminders at the configured interval.',
+                },
+                {
+                  key: 'sayCountyNames' as const,
+                  title: 'Include affected county / area names in spoken alerts',
+                  desc: 'Reads up to 3 affected counties from NWS areaDesc.',
+                },
+                {
+                  key: 'sayAlertSuffix' as const,
+                  title: 'Append closing advisory suffix',
+                  desc: 'Appends the Skywarn suffix text after active alert headlines.',
+                },
+                {
+                  key: 'exportStatusJson' as const,
+                  title: 'Export live status JSON (/tmp/skywarn_alert_status.json)',
+                  desc: 'Allows external Asterisk scripts or Allmon3 widgets to read active alert state.',
+                },
+              ].map((item) => (
+                <label
+                  key={item.key}
+                  className="flex items-start justify-between gap-3 cursor-pointer"
+                >
+                  <div>
+                    <div className="font-medium text-[#EEF2F6]">{item.title}</div>
+                    <div className="text-[11px] text-[#64748B]">{item.desc}</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={draft[item.key]}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({ ...prev, [item.key]: e.target.checked }))
+                    }
+                    className="mt-0.5 h-4 w-4 accent-[#0284C7] shrink-0"
+                  />
+                </label>
+              ))}
+            </div>
+
+            <div className="space-y-3 pt-2 border-t border-[#1E2734]">
+              <label className="block space-y-1">
+                <span className="text-[#94A3B8]">Alert Prefix Text</span>
+                <input
+                  type="text"
+                  value={draft.alertPrefixText}
+                  onChange={(e) =>
+                    updateDraft((prev) => ({ ...prev, alertPrefixText: e.target.value }))
+                  }
+                  className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-[#EEF2F6]"
+                />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-[#94A3B8]">Alert Suffix Text</span>
+                <input
+                  type="text"
+                  value={draft.alertSuffixText}
+                  onChange={(e) =>
+                    updateDraft((prev) => ({ ...prev, alertSuffixText: e.target.value }))
+                  }
+                  className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-[#EEF2F6]"
+                />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-[#94A3B8]">All-Clear Announcement Script</span>
+                <textarea
+                  rows={2}
+                  value={draft.allClearText}
+                  onChange={(e) =>
+                    updateDraft((prev) => ({ ...prev, allClearText: e.target.value }))
+                  }
+                  className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-[#EEF2F6]"
+                />
+              </label>
+            </div>
+          </div>
+
+          {/* Right 6 cols: TTS Engine, Voice & Audio Audition */}
+          <div className="lg:col-span-6 rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4 text-xs">
+            <div className="border-b border-[#1E2734] pb-3">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-[#EEF2F6]">
+                TTS Voice Synthesis &amp; Pre-Alert Chime
+              </h3>
+              <p className="mt-0.5 text-[11px] text-[#94A3B8]">
+                Reuses your installed Piper TTS / Kokoro-82M neural voices and Asterisk 8 kHz u-law audio pipeline from Announcement Manager.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-[#94A3B8]">
+              <span>
+                Piper:{' '}
+                <span
+                  className={
+                    data?.ttsCapabilities.piperReady ? 'text-[#22C55E]' : 'text-[#64748B]'
+                  }
+                >
+                  {data?.ttsCapabilities.piperReady ? 'Ready' : 'Not installed'}
+                </span>
+              </span>
+              <span>·</span>
+              <span>
+                Kokoro-82M:{' '}
+                <span
+                  className={
+                    data?.ttsCapabilities.kokoroReady ? 'text-[#22C55E]' : 'text-[#64748B]'
+                  }
+                >
+                  {data?.ttsCapabilities.kokoroReady ? 'Ready' : 'Not installed'}
+                </span>
+              </span>
+              <span>·</span>
+              <span>
+                eSpeak-ng:{' '}
+                <span
+                  className={
+                    data?.ttsCapabilities.espeakReady ? 'text-[#22C55E]' : 'text-[#64748B]'
+                  }
+                >
+                  {data?.ttsCapabilities.espeakReady ? 'Fallback available' : 'Not installed'}
+                </span>
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="space-y-1">
+                <span className="text-[#94A3B8]">TTS Engine</span>
+                <select
+                  value={draft.ttsEngine}
+                  onChange={(e) => {
+                    const nextEngine = e.target.value as AnnouncementTtsEngine;
+                    const firstVoice = data?.ttsCapabilities.voices.find(
+                      (v) => v.engine === nextEngine
+                    );
+                    updateDraft((prev) => ({
+                      ...prev,
+                      ttsEngine: nextEngine,
+                      voiceModel: firstVoice?.id ?? prev.voiceModel,
+                    }));
+                  }}
+                  className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-[#EEF2F6]"
+                >
+                  <option value="piper">Piper TTS (Local Neural)</option>
+                  <option value="kokoro">Kokoro-82M (Local Neural)</option>
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-[#94A3B8]">Voice Model</span>
+                <select
+                  value={draft.voiceModel}
+                  onChange={(e) =>
+                    updateDraft((prev) => ({ ...prev, voiceModel: e.target.value }))
+                  }
+                  className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-[#EEF2F6]"
+                >
+                  {availableVoicesForEngine.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label}
+                      {v.installed ? '' : ' [install in Announcements]'}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="space-y-1">
+                <span className="text-[#94A3B8]">Pre-Alert Attention Tone</span>
+                <select
+                  value={draft.courtesyTone}
+                  onChange={(e) =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      courtesyTone: e.target.value as CourtesyToneType,
+                    }))
+                  }
+                  className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-[#EEF2F6]"
+                >
+                  <option value="nws_weather">NWS Weather Attention Tone</option>
+                  <option value="soft_two_tone">Soft Two-Tone Chime</option>
+                  <option value="repeater_beep">Repeater Courtesy Beep</option>
+                  <option value="none">None (Speech Only)</option>
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-[#94A3B8]">Loudness Target</span>
+                <select
+                  value={draft.normalizationTarget}
+                  onChange={(e) =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      normalizationTarget: e.target.value as NormalizationTarget,
+                    }))
+                  }
+                  className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-[#EEF2F6]"
+                >
+                  <option value="broadcast">Broadcast Standard (-16 LUFS)</option>
+                  <option value="-3dB">Peak Normalize (-3 dB)</option>
+                  <option value="-6dB">Conservative Peak (-6 dB)</option>
+                </select>
+              </label>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-[#94A3B8]">
+                <span>
+                  {draft.ttsEngine === 'kokoro' ? 'Kokoro Speech Speed' : 'Piper Length Scale (Pace)'}
+                </span>
+                <span className="font-mono text-[#EEF2F6]">
+                  {draft.ttsEngine === 'kokoro'
+                    ? `${draft.kokoroSpeed.toFixed(2)}×`
+                    : draft.lengthScale.toFixed(2)}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.7}
+                max={1.4}
+                step={0.05}
+                value={draft.ttsEngine === 'kokoro' ? draft.kokoroSpeed : draft.lengthScale}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  updateDraft((prev) =>
+                    prev.ttsEngine === 'kokoro'
+                      ? { ...prev, kokoroSpeed: val }
+                      : { ...prev, lengthScale: val }
+                  );
+                }}
+                className="w-full accent-[#38BDF8]"
+              />
+            </div>
+
+            <label className="flex items-center justify-between gap-2 cursor-pointer pt-1">
+              <span className="text-[#CBD5E1]">Normalize audio levels for FM repeater modulation</span>
+              <input
+                type="checkbox"
+                checked={draft.normalized}
+                onChange={(e) =>
+                  updateDraft((prev) => ({ ...prev, normalized: e.target.checked }))
+                }
+                className="h-4 w-4 accent-[#0284C7]"
+              />
+            </label>
+
+            <div className="pt-3 border-t border-[#1E2734] space-y-2.5">
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleBroadcastOrPreview({
+                      kind: 'sayalert',
+                      previewOnly: true,
+                      label: 'SayAlert Voice Audition',
+                    })
+                  }
+                  disabled={previewBusy || data?.demoMode}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded border border-[#334155] bg-[#171F2A] px-3 py-2 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8]/50 cursor-pointer disabled:opacity-50"
+                >
+                  <Headphones className="h-3.5 w-3.5" />
+                  <span>{previewBusy ? 'Synthesizing...' : 'Audition SayAlert'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleBroadcastOrPreview({
+                      kind: 'allclear',
+                      previewOnly: true,
+                      label: 'All Clear Voice Audition',
+                    })
+                  }
+                  disabled={previewBusy || data?.demoMode}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded border border-[#334155] bg-[#171F2A] px-3 py-2 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8]/50 cursor-pointer disabled:opacity-50"
+                >
+                  <Volume2 className="h-3.5 w-3.5" />
+                  <span>Audition All-Clear</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void handleSaveConfig()}
+                disabled={saving || data?.demoMode}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" />
+                <span>{saving ? 'Saving...' : 'Save Voice & ASL3 Settings'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* TAB 4: BROADCAST LOG & HISTORY                                       */}
+      {/* ==================================================================== */}
+      {subTab === 'logs' && (
+        <div className="rounded-md border border-[#222B38] bg-[#11161D]">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2734] px-5 py-3">
+            <div className="text-xs font-semibold uppercase tracking-wider text-[#EEF2F6]">
+              SkywarnPlus-NG Activity &amp; Broadcast Log
+            </div>
+            <div className="flex flex-wrap items-center gap-1">
+              {(
+                [
+                  { id: 'all', label: 'All' },
+                  { id: 'sayalert', label: 'SayAlert' },
+                  { id: 'tailmessage', label: 'Tailmessage' },
+                  { id: 'allclear', label: 'All Clear' },
+                  { id: 'inject', label: 'Tests' },
+                  { id: 'poll', label: 'NWS Polls' },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setLogFilter(f.id)}
+                  className={`rounded border px-2 py-1 text-[11px] font-medium cursor-pointer ${
+                    logFilter === f.id
+                      ? 'border-[#38BDF8] bg-[#0C2133] text-[#EEF2F6]'
+                      : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8] hover:text-[#EEF2F6]'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {filteredLogs.length === 0 ? (
+            <div className="px-5 py-10 text-center text-xs text-[#64748B]">
+              No matching Weather Alerts log entries yet.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#1E2734] text-[11px] uppercase tracking-wider text-[#64748B]">
+                    <th className="py-2.5 pl-5 pr-3 font-medium">Time</th>
+                    <th className="py-2.5 pr-3 font-medium">Type</th>
+                    <th className="py-2.5 pr-3 font-medium">Message</th>
+                    <th className="py-2.5 pr-5 text-right font-medium">Audio</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#1E2734]">
+                  {filteredLogs.map((entry) => (
+                    <tr key={entry.id} className="hover:bg-[#151C25]">
+                      <td className="py-2.5 pl-5 pr-3 font-mono text-[11px] text-[#94A3B8] whitespace-nowrap tabular-nums">
+                        {formatTimeShort(entry.timestamp)}
+                      </td>
+                      <td className="py-2.5 pr-3 font-mono text-[11px] uppercase whitespace-nowrap">
+                        <span
+                          className={
+                            entry.level === 'ERROR'
+                              ? 'text-[#F87171]'
+                              : entry.level === 'WARN'
+                              ? 'text-[#FACC15]'
+                              : 'text-[#38BDF8]'
+                          }
+                        >
+                          {entry.kind}
+                        </span>
+                      </td>
+                      <td className="py-2.5 pr-3 text-[#CBD5E1]">{entry.message}</td>
+                      <td className="py-2.5 pr-5 text-right whitespace-nowrap">
+                        {entry.audioFilename ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void loadAudioPreviewByFilename(
+                                entry.audioFilename!,
+                                entry.event || entry.kind
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded border border-[#334155] bg-[#0B0F14] px-2 py-0.5 text-[11px] text-[#7DD3FC] hover:border-[#38BDF8] cursor-pointer"
+                          >
+                            <Play className="h-3 w-3" />
+                            <span>Play</span>
+                          </button>
+                        ) : (
+                          <span className="text-[#475569]">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

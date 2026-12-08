@@ -39,6 +39,7 @@ export const DEFAULT_ENABLED_MODULES: EnabledModulesConfig = {
   masterRemoteSync: true,
   backupRestore: true,
   remoteControl: true,
+  weatherAlerts: true,
   existingStackMode: false,
 };
 
@@ -234,6 +235,8 @@ export function sanitizeModulesConfig(
       typeof obj.backupRestore === 'boolean' ? obj.backupRestore : fallback.backupRestore,
     remoteControl:
       typeof obj.remoteControl === 'boolean' ? obj.remoteControl : fallback.remoteControl,
+    weatherAlerts:
+      typeof obj.weatherAlerts === 'boolean' ? obj.weatherAlerts : fallback.weatherAlerts,
     existingStackMode:
       typeof obj.existingStackMode === 'boolean'
         ? obj.existingStackMode
