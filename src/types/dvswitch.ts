@@ -1875,6 +1875,26 @@ export interface PublicAudioAdminResponse {
   blocked: PublicAudioBlockEntry[];
 }
 
+export interface PublicDashboardWeatherAlert {
+  id: string;
+  source: WeatherAlertSource;
+  event: string;
+  severity: WeatherAlertSeverity;
+  headline: string;
+  description: string;
+  instruction: string;
+  areaDesc: string;
+  senderName: string;
+  effective: string | null;
+  expires: string | null;
+  injected: boolean;
+  magnitude?: number | null;
+  depthKm?: number | null;
+  distanceMiles?: number | null;
+  acres?: number | null;
+  percentContained?: number | null;
+}
+
 export interface PublicDashboardResponse {
   enabled: boolean;
   polledAt: string;
@@ -1885,6 +1905,7 @@ export interface PublicDashboardResponse {
   aslNodes: PublicDashboardAslNode[];
   reflectors: PublicDashboardReflector[];
   publicAudioMonitor?: PublicDashboardAudioMonitorInfo;
+  weatherAlerts?: PublicDashboardWeatherAlert[];
 }
 
 export type UfwProto = 'tcp' | 'udp';
@@ -2159,6 +2180,7 @@ export interface WeatherAlertsConfig {
   normalized: boolean;
   normalizationTarget: NormalizationTarget;
   exportStatusJson: boolean;
+  showOnPublicDashboard: boolean;
 }
 
 export interface WeatherAlertLocalNodeOption {

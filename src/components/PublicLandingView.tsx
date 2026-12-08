@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ArrowLeft,
   CalendarClock,
+  ChevronDown,
+  ChevronUp,
   Clock,
+  CloudLightning,
   ExternalLink,
+  Flame,
   Globe,
   Headphones,
   Info,
@@ -23,6 +28,7 @@ import {
 } from 'lucide-react';
 import type {
   PublicDashboardResponse,
+  PublicDashboardWeatherAlert,
   PublicLandingResponse,
 } from '../types/dvswitch';
 import { createBoostedPlaybackChain } from '../lib/browserMicCapture';
@@ -95,6 +101,7 @@ export function PublicLandingView({
 
   const [activeView, setActiveView] = useState<PublicViewTab>(resolveInitialView);
   const [dashData, setDashData] = useState<PublicDashboardResponse | null>(null);
+  const [expandedAlertIds, setExpandedAlertIds] = useState<Record<string, boolean>>({});
   const [dashLoading, setDashLoading] = useState(false);
 
   useEffect(() => {
@@ -820,6 +827,196 @@ export function PublicLandingView({
                   {landing.dashboardBanner.trim()}
                 </div>
               </div>
+            )}
+
+            {/* Active Weather, Earthquake & Wildfire Alerts (when enabled in Weather Alerts) */}
+            {(dashData?.weatherAlerts ?? []).length > 0 && (
+              <section className="space-y-3" aria-label="Active Weather and Hazard Alerts">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="h-4 w-4 text-[#FB923C]" />
+                    <h2 className="font-display text-sm font-semibold uppercase tracking-wider text-[#EEF2F6]">
+                      Active Weather &amp; Hazard Alerts ({dashData!.weatherAlerts!.length})
+                    </h2>
+                  </div>
+                  <span className="font-mono text-[11px] text-[#64748B]">
+                    NWS · USGS · NIFC WFIGS
+                  </span>
+                </div>
+
+                <div className="space-y-2.5">
+                  {dashData!.weatherAlerts!.map((alert: PublicDashboardWeatherAlert) => {
+                    const expanded = Boolean(expandedAlertIds[alert.id]);
+                    const borderTone =
+                      alert.severity === 'Extreme'
+                        ? 'border-[#DC2626]/55 bg-[#1B1014]'
+                        : alert.severity === 'Severe'
+                        ? 'border-[#EA580C]/45 bg-[#1A130F]'
+                        : alert.severity === 'Moderate'
+                        ? 'border-[#CA8A04]/40 bg-[#18160F]'
+                        : 'border-[#0284C7]/40 bg-[#0F1722]';
+                    const sevColor =
+                      alert.severity === 'Extreme'
+                        ? 'text-[#F87171]'
+                        : alert.severity === 'Severe'
+                        ? 'text-[#FB923C]'
+                        : alert.severity === 'Moderate'
+                        ? 'text-[#FACC15]'
+                        : 'text-[#38BDF8]';
+                    const srcLabel =
+                      alert.source === 'usgs'
+                        ? 'USGS QUAKE'
+                        : alert.source === 'nifc'
+                        ? 'NIFC FIRE'
+                        : 'NWS';
+                    const srcColor =
+                      alert.source === 'usgs'
+                        ? 'text-[#FACC15]'
+                        : alert.source === 'nifc'
+                        ? 'text-[#FB923C]'
+                        : 'text-[#38BDF8]';
+                    const SrcIcon =
+                      alert.source === 'usgs'
+                        ? Activity
+                        : alert.source === 'nifc'
+                        ? Flame
+                        : CloudLightning;
+                    const hasDetailBody = Boolean(alert.description || alert.instruction);
+
+                    return (
+                      <div key={alert.id} className={`rounded-md border px-4 py-3.5 ${borderTone}`}>
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                              <SrcIcon className={`h-3.5 w-3.5 shrink-0 ${srcColor}`} />
+                              <span className={`font-mono text-[11px] font-semibold ${srcColor}`}>
+                                {srcLabel}
+                              </span>
+                              <span className="text-[#475569]">·</span>
+                              <span
+                                className={`font-mono text-[11px] font-semibold uppercase tracking-wide ${sevColor}`}
+                              >
+                                {alert.severity}
+                              </span>
+                              <span className="text-[#475569]">·</span>
+                              <span className="text-sm font-semibold text-[#EEF2F6]">
+                                {alert.event}
+                              </span>
+                              {alert.injected && (
+                                <>
+                                  <span className="text-[#475569]">·</span>
+                                  <span className="font-mono text-[11px] font-semibold text-[#38BDF8]">
+                                    TEST ALERT
+                                  </span>
+                                </>
+                              )}
+                            </div>
+
+                            {alert.headline && (
+                              <div className="text-xs text-[#CBD5E1]">{alert.headline}</div>
+                            )}
+
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-[#94A3B8] tabular-nums">
+                              <span>{alert.areaDesc}</span>
+                              {alert.source === 'usgs' && (
+                                <>
+                                  {typeof alert.magnitude === 'number' && (
+                                    <>
+                                      <span>·</span>
+                                      <span className="text-[#FACC15]">
+                                        M{alert.magnitude.toFixed(1)}
+                                      </span>
+                                    </>
+                                  )}
+                                  {typeof alert.distanceMiles === 'number' && (
+                                    <>
+                                      <span>·</span>
+                                      <span>{alert.distanceMiles.toFixed(1)} mi away</span>
+                                    </>
+                                  )}
+                                  {typeof alert.depthKm === 'number' && (
+                                    <>
+                                      <span>·</span>
+                                      <span>Depth {alert.depthKm.toFixed(1)} km</span>
+                                    </>
+                                  )}
+                                </>
+                              )}
+                              {alert.source === 'nifc' && (
+                                <>
+                                  {typeof alert.acres === 'number' && (
+                                    <>
+                                      <span>·</span>
+                                      <span className="text-[#FB923C]">
+                                        {Math.round(alert.acres).toLocaleString()} acres
+                                      </span>
+                                    </>
+                                  )}
+                                  {typeof alert.percentContained === 'number' && (
+                                    <>
+                                      <span>·</span>
+                                      <span>{alert.percentContained}% contained</span>
+                                    </>
+                                  )}
+                                  {typeof alert.distanceMiles === 'number' && (
+                                    <>
+                                      <span>·</span>
+                                      <span>{alert.distanceMiles.toFixed(1)} mi away</span>
+                                    </>
+                                  )}
+                                </>
+                              )}
+                              <span>·</span>
+                              <span>{alert.senderName}</span>
+                              {alert.expires && (
+                                <>
+                                  <span>·</span>
+                                  <span>Until {formatShortTime(alert.expires)}</span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          {hasDetailBody && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedAlertIds((prev) => ({
+                                  ...prev,
+                                  [alert.id]: !prev[alert.id],
+                                }))
+                              }
+                              className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#0B0F14]/80 px-2.5 py-1 text-[11px] text-[#CBD5E1] hover:border-[#38BDF8]/50 hover:text-[#EEF2F6] cursor-pointer shrink-0"
+                            >
+                              <span>{expanded ? 'Hide Details' : 'Details'}</span>
+                              {expanded ? (
+                                <ChevronUp className="h-3.5 w-3.5" />
+                              ) : (
+                                <ChevronDown className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          )}
+                        </div>
+
+                        {expanded && hasDetailBody && (
+                          <div className="mt-3 pt-3 border-t border-[#222B38]/80 space-y-2 text-xs">
+                            {alert.description && (
+                              <pre className="whitespace-pre-wrap font-sans text-xs text-[#CBD5E1] leading-relaxed">
+                                {alert.description}
+                              </pre>
+                            )}
+                            {alert.instruction && (
+                              <div className="text-xs text-[#FDE047] leading-relaxed">
+                                {alert.instruction}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
             )}
 
             {/* KPI Summary Ledger */}

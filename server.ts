@@ -313,7 +313,10 @@ import {
   type ConsoleUserRole,
 } from './src/lib/userStore.ts';
 import { registerAnnouncementAndUserRoutes } from './src/lib/announcementsEngine.ts';
-import { registerWeatherAlertsRoutes } from './src/lib/weatherAlertsEngine.ts';
+import {
+  registerWeatherAlertsRoutes,
+  type WeatherAlertsEngineHandle,
+} from './src/lib/weatherAlertsEngine.ts';
 import { registerBackupRoutes, type BackupEngineHandle } from './src/lib/backupEngine.ts';
 
 const execFileAsync = promisify(execFile);
@@ -7979,6 +7982,7 @@ async function startServer() {
   };
 
   // Public Live Dashboard Telemetry (unauthenticated, 2s cached — strictly sanitized public data, zero IPs/secrets)
+  let weatherAlertsEngine: WeatherAlertsEngineHandle | null = null;
   let publicDashboardCache: { expiresAt: number; payload: PublicDashboardResponse } | null = null;
   app.get('/api/public/dashboard', async (_req, res) => {
     const landing = state.landingPage;
@@ -8003,6 +8007,7 @@ async function startServer() {
       allowedBridges: audioPolicy.allowedBridges,
       listeners: publicActiveListeners,
     };
+    const publicWeatherAlerts = weatherAlertsEngine?.getPublicDashboardAlerts() ?? [];
 
     if (!isEnabled) {
       const empty: PublicDashboardResponse = {
@@ -8023,6 +8028,7 @@ async function startServer() {
           allowedBridgeIds: [],
           listeners: [],
         },
+        weatherAlerts: [],
       };
       res.json(empty);
       return;
@@ -8033,6 +8039,7 @@ async function startServer() {
       res.json({
         ...publicDashboardCache.payload,
         publicAudioMonitor: publicAudioMonitorInfo,
+        weatherAlerts: publicWeatherAlerts,
       });
       return;
     }
@@ -8142,6 +8149,7 @@ async function startServer() {
         aslNodes,
         reflectors,
         publicAudioMonitor: publicAudioMonitorInfo,
+        weatherAlerts: publicWeatherAlerts,
       };
       publicDashboardCache = { expiresAt: now + 2000, payload };
       res.json(payload);
@@ -8808,7 +8816,7 @@ async function startServer() {
   });
 
   // Register Module 8: SkywarnPlus-NG Weather Alerts (/api/weather-alerts/*) routes
-  const weatherAlertsEngine = registerWeatherAlertsRoutes(app, {
+  weatherAlertsEngine = registerWeatherAlertsRoutes(app, {
     rootDir: demoSandboxRoot,
     isLiveMode: () => hostEnv.mode === 'live-debian',
     isDemoMode: () => IS_DEMO_MODE,
@@ -8891,7 +8899,7 @@ async function startServer() {
     appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
     onAnnouncementsRestored: () => {
       announcementEngine.reloadFromDisk();
-      weatherAlertsEngine.reloadFromDisk();
+      weatherAlertsEngine?.reloadFromDisk();
     },
     onStateRestored: async (restoredScopes) => {
       const reloadedServices: string[] = [];

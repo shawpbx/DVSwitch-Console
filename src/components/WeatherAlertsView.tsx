@@ -1750,6 +1750,12 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                 </label>
               </div>
 
+              {!stationHasCoords && (
+                <div className="rounded border border-[#CA8A04]/40 bg-[#18160F] px-3 py-2 text-[11px] text-[#FDE047]">
+                  Station Latitude &amp; Longitude are currently unset (0.000, 0.000). Set your coordinates under Advanced → Station ID so NIFC WFIGS radius filtering can locate nearby fire perimeters.
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <label className="space-y-1">
                   <span className="text-[#94A3B8]">Max Distance (miles)</span>
@@ -1844,20 +1850,26 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                   ))}
                 </div>
 
-                <label className="inline-flex items-center gap-2 text-[11px] text-[#CBD5E1] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={draft.wildfireIncludePrescribed}
-                    onChange={(e) =>
-                      updateDraft((prev) => ({
-                        ...prev,
-                        wildfireIncludePrescribed: e.target.checked,
-                      }))
-                    }
-                    className="h-3.5 w-3.5 accent-[#0284C7]"
-                  />
-                  <span>Include Prescribed Burns (RX)</span>
-                </label>
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="inline-flex items-center gap-2 text-[11px] text-[#CBD5E1] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={draft.wildfireIncludePrescribed}
+                      onChange={(e) =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          wildfireIncludePrescribed: e.target.checked,
+                        }))
+                      }
+                      className="h-3.5 w-3.5 accent-[#0284C7]"
+                    />
+                    <span>Include Prescribed Burns (RX)</span>
+                  </label>
+                  <span className="font-mono text-[11px] text-[#64748B] tabular-nums">
+                    Anchor: {data?.stationLatitude?.toFixed(3) ?? '0.000'},{' '}
+                    {data?.stationLongitude?.toFixed(3) ?? '0.000'}
+                  </span>
+                </div>
               </div>
             </div>
           </div>
@@ -1925,6 +1937,26 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                   className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-[#EEF2F6]"
                 />
               </label>
+
+              {/* Public Dashboard Visibility */}
+              <div className="pt-3 border-t border-[#1E2734]">
+                <label className="flex items-start justify-between gap-3 cursor-pointer">
+                  <div>
+                    <div className="font-medium text-[#EEF2F6]">Show active alerts on Public Dashboard</div>
+                    <div className="text-[11px] text-[#64748B]">
+                      Displays active NWS weather, USGS earthquake, and NIFC wildfire alerts on your public live dashboard.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={draft.showOnPublicDashboard}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({ ...prev, showOnPublicDashboard: e.target.checked }))
+                    }
+                    className="mt-0.5 h-4 w-4 accent-[#0284C7] shrink-0"
+                  />
+                </label>
+              </div>
 
               {/* Quiet Hours */}
               <div className="pt-3 border-t border-[#1E2734] space-y-3">
@@ -2330,6 +2362,11 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                   key: 'sayAlertSuffix' as const,
                   title: 'Append closing advisory suffix',
                   desc: 'Appends the Skywarn suffix text after active alert headlines.',
+                },
+                {
+                  key: 'showOnPublicDashboard' as const,
+                  title: 'Show active alerts on Public Live Dashboard',
+                  desc: 'Publishes active NWS weather, USGS earthquake, and NIFC wildfire alerts to visitors on the Public Dashboard.',
                 },
                 {
                   key: 'exportStatusJson' as const,

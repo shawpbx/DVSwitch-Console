@@ -9,6 +9,7 @@ import type {
   ConsoleUserRole,
   CourtesyToneType,
   NormalizationTarget,
+  PublicDashboardWeatherAlert,
   StationIdentity,
   WeatherAlertItem,
   WeatherAlertLocalNodeOption,
@@ -108,6 +109,7 @@ export const DEFAULT_WEATHER_ALERTS_CONFIG: WeatherAlertsConfig = {
   normalized: true,
   normalizationTarget: 'broadcast',
   exportStatusJson: true,
+  showOnPublicDashboard: true,
 };
 
 interface AlertBroadcastTracker {
@@ -176,6 +178,7 @@ export interface WeatherAlertsEngineHandle {
   reloadFromDisk: () => void;
   pollNow: (opts?: { manual?: boolean; suppressBroadcast?: boolean }) => Promise<void>;
   getActiveAlertSummary: () => { count: number; highestSeverity: WeatherAlertSeverity | null };
+  getPublicDashboardAlerts: () => PublicDashboardWeatherAlert[];
 }
 
 function cleanText(raw: unknown, maxLen: number, fallback = ''): string {
@@ -400,6 +403,10 @@ function sanitizeWeatherAlertsConfig(
     normalizationTarget,
     exportStatusJson:
       typeof obj.exportStatusJson === 'boolean' ? obj.exportStatusJson : fallback.exportStatusJson,
+    showOnPublicDashboard:
+      typeof obj.showOnPublicDashboard === 'boolean'
+        ? obj.showOnPublicDashboard
+        : (fallback.showOnPublicDashboard ?? true),
   };
 }
 
@@ -2479,6 +2486,30 @@ export function registerWeatherAlertsRoutes(
         count: active.length,
         highestSeverity: active[0]?.severity ?? null,
       };
+    },
+    getPublicDashboardAlerts: () => {
+      if (!deps.isModuleEnabled() || !store.config.showOnPublicDashboard) {
+        return [];
+      }
+      return getMergedActiveAlerts().map((a) => ({
+        id: a.id,
+        source: a.source ?? 'nws',
+        event: a.event,
+        severity: a.severity,
+        headline: a.headline,
+        description: a.description,
+        instruction: a.instruction,
+        areaDesc: a.areaDesc,
+        senderName: a.senderName,
+        effective: a.effective,
+        expires: a.expires,
+        injected: a.injected,
+        magnitude: a.magnitude ?? null,
+        depthKm: a.depthKm ?? null,
+        distanceMiles: a.distanceMiles ?? null,
+        acres: a.acres ?? null,
+        percentContained: a.percentContained ?? null,
+      }));
     },
   };
 }
