@@ -295,6 +295,124 @@ export function getDmrLocalPort(
   return 62032 + idx * 2;
 }
 
+export interface WebPyucStackPorts {
+  dmr: { tlvTx: number; tlvRx: number; localPort: number };
+  dstar: { tlvTx: number; tlvRx: number; gatewayPort: number; localPort: number };
+  nxdn: {
+    tlvTx: number;
+    tlvRx: number;
+    rptPort: number;
+    localPort: number;
+    networkPort: number;
+    remotePort: number;
+  };
+  p25: {
+    tlvTx: number;
+    tlvRx: number;
+    rptPort: number;
+    localPort: number;
+    networkPort: number;
+    remotePort: number;
+  };
+  ysf: {
+    tlvTx: number;
+    tlvRx: number;
+    rptPort: number;
+    localPort: number;
+    networkPort: number;
+    remotePort: number;
+  };
+  stfu: { tlvTx: number; tlvRx: number };
+}
+
+/**
+ * Computes a dedicated, collision-free UDP port map for the Web pyUC service group
+ * (mmdvm_bridge.service, ysfgateway.service, p25gateway.service, nxdngateway.service)
+ * so starting the Web pyUC stack NEVER collides (EADDRINUSE / err 98) with active
+ * per-bridge instances (mmdvm_bridge@<slug>, p25gateway@<slug>, etc.).
+ */
+export function getWebPyucStackPorts(bridges: BridgeConfig[]): WebPyucStackPorts {
+  const used = new Set<number>();
+  for (const b of bridges) {
+    if (b.tlvRxPort) used.add(b.tlvRxPort);
+    if (b.tlvTxPort) used.add(b.tlvTxPort);
+    if (b.usrpRxPort) used.add(b.usrpRxPort);
+    if (b.usrpTxPort) used.add(b.usrpTxPort);
+    if (b.mode === 'DMR') {
+      used.add(getDmrLocalPort(b, bridges));
+    } else if (b.mode === 'YSF') {
+      const p = getYsfInstancePorts(b, bridges);
+      used.add(p.rptPort);
+      used.add(p.localPort);
+      used.add(p.networkPort);
+      used.add(p.remotePort);
+    } else if (b.mode === 'P25') {
+      const p = getP25InstancePorts(b, bridges);
+      used.add(p.rptPort);
+      used.add(p.localPort);
+      used.add(p.networkPort);
+      used.add(p.remotePort);
+    } else if (b.mode === 'NXDN') {
+      const p = getNxdnInstancePorts(b, bridges);
+      used.add(p.rptPort);
+      used.add(p.localPort);
+      used.add(p.networkPort);
+      used.add(p.remotePort);
+    }
+  }
+
+  const reserve = (preferred: number, step = 1): number => {
+    let port = preferred;
+    while (used.has(port) && port < 65000) {
+      port += step;
+    }
+    used.add(port);
+    return port;
+  };
+
+  return {
+    dmr: {
+      tlvTx: reserve(38100),
+      tlvRx: reserve(38103),
+      localPort: reserve(62132, 2),
+    },
+    dstar: {
+      tlvTx: reserve(38200),
+      tlvRx: reserve(38203),
+      gatewayPort: reserve(20810),
+      localPort: reserve(20811),
+    },
+    nxdn: {
+      tlvTx: reserve(38300),
+      tlvRx: reserve(38303),
+      rptPort: reserve(32821),
+      localPort: reserve(42821),
+      networkPort: reserve(42825),
+      remotePort: reserve(6175),
+    },
+    p25: {
+      tlvTx: reserve(38400),
+      tlvRx: reserve(38403),
+      rptPort: reserve(32810),
+      localPort: reserve(42820),
+      networkPort: reserve(42810),
+      remotePort: reserve(6174),
+    },
+    ysf: {
+      tlvTx: reserve(38500),
+      tlvRx: reserve(38503),
+      rptPort: reserve(3820),
+      localPort: reserve(4820),
+      networkPort: reserve(42801),
+      remotePort: reserve(6173),
+    },
+    stfu: {
+      tlvTx: reserve(38600),
+      tlvRx: reserve(38603),
+    },
+  };
+}
+
 const BRIDGE_FREQ_BANDS_HZ: ReadonlyArray<{ minHz: number; maxHz: number; stepHz: number }> = [
   { minHz: 144_500_000, maxHz: 147_975_000, stepHz: 12_500 }, // 2m (144–148 MHz)
   { minHz: 222_250_000, maxHz: 224_975_000, stepHz: 12_500 }, // 1.25m (222–225 MHz)
@@ -881,9 +999,11 @@ export function generateMmdvmBridgeIni(
     !dmrBridge && ysfBridge && (ysfBridge.ysfCallsign?.trim() || ysfBridge.ysfCallsignSuffix?.trim())
       ? getYsfCallsignParts(station, ysfBridge).full
       : station.callsign;
+  const pyucPorts = getWebPyucStackPorts(bridges);
 
-  return `; MMDVM_Bridge.ini — Generated for Debian 13 (Trixie)
+  return `; MMDVM_Bridge.ini — Generated for Debian 13 (Trixie) — Web pyUC Service Group
 ; Target Path: /opt/MMDVM_Bridge/MMDVM_Bridge.ini
+; Isolated UDP ports prevent collisions with per-bridge mmdvm_bridge@<slug> instances.
 
 [General]
 Callsign=${mmdvmCallsign}
@@ -930,7 +1050,7 @@ Type=Direct
 Address=${dmrBridge ? dmrBridge.masterAddress : '3102.master.brandmeister.network'}
 Port=${dmrBridge ? dmrBridge.masterPort : 62031}
 Jitter=${dmrBridge ? dmrBridge.jitterBufferMs : 360}
-Local=62032
+Local=${pyucPorts.dmr.localPort}
 Password=${resolveDmrNetworkPassword(station, dmrBridge)}
 Slot1=${dmrBridge?.timeslot === 1 ? 1 : 0}
 Slot2=${dmrBridge?.timeslot === 1 ? 0 : 1}
@@ -943,9 +1063,9 @@ Enable=${ysfBridge ? 1 : 0}
 [System Fusion Network]
 Enable=${ysfBridge ? 1 : 0}
 LocalAddress=127.0.0.1
-LocalPort=3200
+LocalPort=${pyucPorts.ysf.rptPort}
 GatewayAddress=127.0.0.1
-GatewayPort=4200
+GatewayPort=${pyucPorts.ysf.localPort}
 Debug=0
 
 [D-Star]
@@ -955,8 +1075,8 @@ Module=C
 [D-Star Network]
 Enable=${dstarBridge ? 1 : 0}
 GatewayAddress=127.0.0.1
-GatewayPort=20010
-LocalPort=20011
+GatewayPort=${pyucPorts.dstar.gatewayPort}
+LocalPort=${pyucPorts.dstar.localPort}
 Debug=0
 
 [P25]
@@ -966,9 +1086,9 @@ NAC=293
 [P25 Network]
 Enable=${p25Bridge ? 1 : 0}
 GatewayAddress=127.0.0.1
-GatewayPort=42020
+GatewayPort=${pyucPorts.p25.localPort}
 LocalAddress=127.0.0.1
-LocalPort=32010
+LocalPort=${pyucPorts.p25.rptPort}
 Debug=0
 
 [NXDN]
@@ -978,8 +1098,8 @@ RAN=1
 [NXDN Network]
 Enable=${nxdnBridge ? 1 : 0}
 GatewayAddress=127.0.0.1
-GatewayPort=42021
-LocalPort=32021
+GatewayPort=${pyucPorts.nxdn.localPort}
+LocalPort=${pyucPorts.nxdn.rptPort}
 Debug=0
 `;
 }
@@ -1248,22 +1368,24 @@ LogLevel = ${stfuLogLevel}
 }
 
 export function generateDvswitchIni(bridges: BridgeConfig[], station?: StationIdentity): string {
-  const byMode = (mode: BridgeConfig['mode'], fallbackRx: number, fallbackTx: number) => {
+  const pyucPorts = getWebPyucStackPorts(bridges);
+  const byMode = (mode: BridgeConfig['mode'], isolatedRx: number, isolatedTx: number) => {
     const match = bridges.find((b) => b.mode === mode);
     return {
-      rx: match ? match.tlvTxPort : fallbackRx,
-      tx: match ? match.tlvRxPort : fallbackTx,
+      // Always use isolated Web pyUC TLV ports so mmdvm_bridge.service never collides (err 98) with per-bridge mmdvm_bridge@<slug> services
+      rx: isolatedRx,
+      tx: isolatedTx,
       tg: match ? match.talkgroup : '9',
     };
   };
 
-  const dmr = byMode('DMR', 31103, 31100);
-  const ysf = byMode('YSF', 35103, 35100);
-  const dstar = byMode('DSTAR', 32103, 32100);
-  const p25 = byMode('P25', 34103, 34100);
-  const nxdn = byMode('NXDN', 33103, 33100);
+  const dmr = byMode('DMR', pyucPorts.dmr.tlvRx, pyucPorts.dmr.tlvTx);
+  const ysf = byMode('YSF', pyucPorts.ysf.tlvRx, pyucPorts.ysf.tlvTx);
+  const dstar = byMode('DSTAR', pyucPorts.dstar.tlvRx, pyucPorts.dstar.tlvTx);
+  const p25 = byMode('P25', pyucPorts.p25.tlvRx, pyucPorts.p25.tlvTx);
+  const nxdn = byMode('NXDN', pyucPorts.nxdn.tlvRx, pyucPorts.nxdn.tlvTx);
   const stfuBridge = bridges.find((b) => b.mode === 'STFU');
-  const stfu = byMode('STFU', 36103, 36100);
+  const stfu = byMode('STFU', pyucPorts.stfu.tlvRx, pyucPorts.stfu.tlvTx);
   const resolvedStfu = station ? resolveBridgeStation(station, stfuBridge) : null;
   const stfuBmAddress =
     stfuBridge?.masterAddress?.trim() && stfuBridge.masterAddress.trim() !== '127.0.0.1'
@@ -1443,16 +1565,17 @@ export function generateP25GatewayIni(
     bridges.find((b) => b.mode === 'P25');
   const resolved = resolveBridgeStation(station, p25Bridge);
   const startupTg = getP25StartupTalkgroup(p25Bridge);
+  const pyucPorts = getWebPyucStackPorts(bridges);
 
-  return `; P25Gateway.ini — Generated for Debian 13 (Trixie)
+  return `; P25Gateway.ini — Generated for Debian 13 (Trixie) — Web pyUC Service Group
 ; Target Path : /opt/P25Gateway/P25Gateway.ini
 
 [General]
 Callsign=${resolved.callsign}
 RptAddress=127.0.0.1
-RptPort=32010
+RptPort=${pyucPorts.p25.rptPort}
 LocalAddress=127.0.0.1
-LocalPort=42020
+LocalPort=${pyucPorts.p25.localPort}
 Daemon=0
 
 [Id Lookup]
@@ -1471,7 +1594,7 @@ FilePath=/var/log/mmdvm
 FileRoot=P25Gateway
 
 [Network]
-Port=42010
+Port=${pyucPorts.p25.networkPort}
 HostsFile1=/var/lib/mmdvm/P25Hosts.txt
 HostsFile2=/var/lib/mmdvm/private_P25Hosts.txt
 ReloadTime=60
@@ -1483,7 +1606,7 @@ Debug=0
 
 [Remote Commands]
 Enable=1
-Port=6074
+Port=${pyucPorts.p25.remotePort}
 `;
 }
 
@@ -1567,17 +1690,18 @@ export function generateNxdnGatewayIni(
     bridges.find((b) => b.mode === 'NXDN');
   const resolved = resolveBridgeStation(station, nxdnBridge);
   const startupTg = getNxdnStartupTalkgroup(nxdnBridge);
+  const pyucPorts = getWebPyucStackPorts(bridges);
 
-  return `; NXDNGateway.ini — Generated for Debian 13 (Trixie)
+  return `; NXDNGateway.ini — Generated for Debian 13 (Trixie) — Web pyUC Service Group
 ; Target Path : /opt/NXDNGateway/NXDNGateway.ini
 
 [General]
 Callsign=${resolved.callsign}
 Suffix=ND
 RptAddress=127.0.0.1
-RptPort=32021
+RptPort=${pyucPorts.nxdn.rptPort}
 LocalAddress=127.0.0.1
-LocalPort=42021
+LocalPort=${pyucPorts.nxdn.localPort}
 Daemon=0
 
 [Id Lookup]
@@ -1596,7 +1720,7 @@ FilePath=/var/log/mmdvm
 FileRoot=NXDNGateway
 
 [Network]
-Port=42025
+Port=${pyucPorts.nxdn.networkPort}
 HostsFile1=/var/lib/mmdvm/NXDNHosts.txt
 HostsFile2=/var/lib/mmdvm/private_NXDNHosts.txt
 ReloadTime=60
@@ -1607,7 +1731,7 @@ Debug=0
 
 [Remote Commands]
 Enable=1
-Port=6075
+Port=${pyucPorts.nxdn.remotePort}
 `;
 }
 
@@ -1691,8 +1815,9 @@ export function generateYsfGatewayIni(
     bridges.find((b) => b.mode === 'YSF');
   const { base, suffix, full } = getYsfCallsignParts(station, ysfBridge);
   const startupName = getYsfStartupReflector(ysfBridge);
+  const pyucPorts = getWebPyucStackPorts(bridges);
 
-  return `; YSFGateway.ini — Generated for Debian 13 (Trixie)
+  return `; YSFGateway.ini — Generated for Debian 13 (Trixie) — Web pyUC Service Group
 ; Target Path : /opt/YSFGateway/YSFGateway.ini
 ; YSF Callsign: ${full}
 
@@ -1701,9 +1826,9 @@ Callsign=${base}
 Suffix=${suffix || 'RPT'}
 Id=${repeaterId}
 RptAddress=127.0.0.1
-RptPort=3200
+RptPort=${pyucPorts.ysf.rptPort}
 LocalAddress=127.0.0.1
-LocalPort=4200
+LocalPort=${pyucPorts.ysf.localPort}
 WiresXCommandPassthrough=0
 Debug=0
 Daemon=0
@@ -1732,7 +1857,7 @@ Debug=0
 
 [YSF Network]
 Enable=1
-Port=42001
+Port=${pyucPorts.ysf.networkPort}
 Hosts=/var/lib/mmdvm/YSFHosts.txt
 ReloadTime=60
 ParrotAddress=127.0.0.1
@@ -1740,7 +1865,7 @@ ParrotPort=42012
 
 [Remote Commands]
 Enable=1
-Port=6073
+Port=${pyucPorts.ysf.remotePort}
 `;
 }
 

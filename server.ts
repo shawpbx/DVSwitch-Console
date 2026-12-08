@@ -18106,6 +18106,52 @@ async function startServer() {
         }
       }
 
+      // Write isolated non-colliding Web pyUC INI configs so mmdvm_bridge.service and its gateways
+      // never collide (err: 98 EADDRINUSE) with active per-bridge @<slug> instances.
+      if (fs.existsSync('/opt/MMDVM_Bridge')) {
+        safeWriteFileInDir(
+          '/opt/MMDVM_Bridge',
+          'MMDVM_Bridge.ini',
+          generateMmdvmBridgeIni(state.station, state.bridges),
+          writtenFiles,
+          warnings
+        );
+        safeWriteFileInDir(
+          '/opt/MMDVM_Bridge',
+          'DVSwitch.ini',
+          generateDvswitchIni(state.bridges, state.station),
+          writtenFiles,
+          warnings
+        );
+      }
+      if (fs.existsSync('/opt/YSFGateway')) {
+        safeWriteFileInDir(
+          '/opt/YSFGateway',
+          'YSFGateway.ini',
+          generateYsfGatewayIni(state.station, state.bridges),
+          writtenFiles,
+          warnings
+        );
+      }
+      if (fs.existsSync('/opt/P25Gateway')) {
+        safeWriteFileInDir(
+          '/opt/P25Gateway',
+          'P25Gateway.ini',
+          generateP25GatewayIni(state.station, state.bridges),
+          writtenFiles,
+          warnings
+        );
+      }
+      if (fs.existsSync('/opt/NXDNGateway')) {
+        safeWriteFileInDir(
+          '/opt/NXDNGateway',
+          'NXDNGateway.ini',
+          generateNxdnGatewayIni(state.station, state.bridges),
+          writtenFiles,
+          warnings
+        );
+      }
+
       if (fs.existsSync('/opt/Analog_Reflector')) {
         try {
           await deployAnalogReflectorConfiguration(false);
@@ -19001,6 +19047,13 @@ async function startServer() {
           }
         } else if (unit === 'analog_reflector.service' && fs.existsSync('/opt/Analog_Reflector')) {
           await deployAnalogReflectorConfiguration(false);
+        } else if (
+          unit === 'mmdvm_bridge.service' ||
+          unit === 'ysfgateway.service' ||
+          unit === 'p25gateway.service' ||
+          unit === 'nxdngateway.service'
+        ) {
+          await provisionWebPyucServiceGroupFiles();
         } else if (matchedReflector) {
           const resolvedBin = resolveReflectorBinaryPath(matchedReflector.type);
           if (!resolvedBin) {
