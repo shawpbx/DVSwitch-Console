@@ -35,6 +35,7 @@ export const DEFAULT_ENABLED_MODULES: EnabledModulesConfig = {
   asl3: true,
   dvswitchAnalogBridges: true,
   dvswitchReflectors: true,
+  webPyuc: true,
   ttsAnnouncements: true,
   masterRemoteSync: true,
   backupRestore: true,
@@ -224,6 +225,10 @@ export function sanitizeModulesConfig(
       typeof obj.dvswitchReflectors === 'boolean'
         ? obj.dvswitchReflectors
         : fallback.dvswitchReflectors,
+    webPyuc:
+      typeof obj.webPyuc === 'boolean'
+        ? obj.webPyuc
+        : (fallback.webPyuc ?? true),
     ttsAnnouncements:
       typeof obj.ttsAnnouncements === 'boolean'
         ? obj.ttsAnnouncements

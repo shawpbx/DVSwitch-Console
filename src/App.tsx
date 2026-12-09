@@ -1477,6 +1477,7 @@ export default function App() {
     asl3: true,
     dvswitchAnalogBridges: true,
     dvswitchReflectors: true,
+    webPyuc: true,
     ttsAnnouncements: true,
     masterRemoteSync: true,
     backupRestore: true,
@@ -1492,7 +1493,7 @@ export default function App() {
 
   const isPrimaryTabVisibleByModule = (tabId: PrimaryTab): boolean => {
     if (tabId === 'usrp-client') {
-      return activeModules.dvswitchAnalogBridges || activeModules.asl3;
+      return activeModules.webPyuc !== false;
     }
     if (
       tabId === 'monitor' ||
@@ -1691,6 +1692,7 @@ export default function App() {
     activeModules.asl3,
     activeModules.dvswitchAnalogBridges,
     activeModules.dvswitchReflectors,
+    activeModules.webPyuc,
     activeModules.ttsAnnouncements,
     activeModules.masterRemoteSync,
     activeModules.backupRestore,
@@ -3071,24 +3073,14 @@ export default function App() {
                   <UsrpClientView
                     station={snapshot.station}
                     allstar={snapshot.allstar}
-                    bridges={snapshot.bridges}
+                    webPyuc={snapshot.webPyuc}
                     streams={streams}
                     heard={snapshot.heard}
                     isLiveHost={snapshot.host.mode === 'live-debian'}
                     tls={snapshot.host.tls}
-                    selectedBridgeId={selectedBridgeId}
-                    onSelectBridge={setSelectedBridgeId}
-                    onUpdateBridge={handleUpdateBridge}
-                    onBridgeTuned={(updated) => {
+                    onWebPyucUpdated={(updated) => {
                       setSnapshot((prev) =>
-                        prev
-                          ? {
-                              ...prev,
-                              bridges: prev.bridges.map((b) =>
-                                b.id === updated.id ? updated : b
-                              ),
-                            }
-                          : prev
+                        prev ? { ...prev, webPyuc: updated } : prev
                       );
                     }}
                     onNotice={showNotice}
@@ -3096,8 +3088,9 @@ export default function App() {
                       setActiveTab('advanced');
                       setAdvancedSubTab('installer');
                     }}
-                    onOpenBridgeConfig={() => {
-                      setActiveTab('analog-bridge');
+                    onOpenServices={() => {
+                      setActiveTab('advanced');
+                      setAdvancedSubTab('services');
                     }}
                     onOpenAslConfig={() => {
                       setActiveTab('asl-config');
@@ -3517,6 +3510,7 @@ export default function App() {
                         host={snapshot.host}
                         services={snapshot.services}
                         bridges={snapshot.bridges}
+                        webPyuc={snapshot.webPyuc}
                         logs={snapshot.logs}
                         githubCheckTrigger={githubCheckTrigger}
                         onServiceAction={handleServiceAction}

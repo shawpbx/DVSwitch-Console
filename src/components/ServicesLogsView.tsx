@@ -15,12 +15,14 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import type { BridgeConfig, HostEnvironment, LogEntry, ServiceUnit } from '../types/dvswitch';
+import type { BridgeConfig, HostEnvironment, LogEntry, ServiceUnit, WebPyucConfig } from '../types/dvswitch';
 import {
   getBridgeInstanceSlug,
   WEB_PYUC_ASL_NODE_NUMBER,
   WEB_PYUC_SERVICE_GROUP_UNITS,
   WEB_PYUC_TARGET_UNIT,
+  WEB_PYUC_USRP_RX_PORT,
+  WEB_PYUC_USRP_TX_PORT,
 } from '../lib/generators';
 import { authFetch } from '../lib/auth';
 import {
@@ -69,6 +71,7 @@ interface ServicesLogsViewProps {
   host: HostEnvironment;
   services: ServiceUnit[];
   bridges?: BridgeConfig[];
+  webPyuc?: WebPyucConfig;
   logs: LogEntry[];
   githubCheckTrigger?: number;
   onServiceAction: (unit: string, action: 'start' | 'stop' | 'restart') => Promise<void>;
@@ -131,6 +134,7 @@ export function ServicesLogsView({
   host,
   services,
   bridges = [],
+  webPyuc,
   logs,
   githubCheckTrigger,
   onServiceAction,
@@ -1012,7 +1016,7 @@ export function ServicesLogsView({
                               {WEB_PYUC_TARGET_UNIT}
                             </span>
                             <span className="font-mono text-[#94A3B8]">
-                              · Exclusive ASL3 Node {WEB_PYUC_ASL_NODE_NUMBER} · 10m Auto-Stop
+                              · Standalone Module · Exclusive ASL3 Node {webPyuc?.aslNodeNumber || WEB_PYUC_ASL_NODE_NUMBER} (USRP {webPyuc?.usrpTxPort || WEB_PYUC_USRP_TX_PORT}/{webPyuc?.usrpRxPort || WEB_PYUC_USRP_RX_PORT}) · 10m Auto-Stop
                             </span>
                           </div>
                           <div className="flex items-center gap-2.5">

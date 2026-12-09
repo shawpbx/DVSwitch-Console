@@ -1125,6 +1125,7 @@ export interface ConsoleSnapshot {
   sslProxy: SslProxyConfig;
   landingPage: LandingPageConfig;
   demoServer?: DemoServerConfig;
+  webPyuc?: WebPyucConfig;
   services: ServiceUnit[];
   heard: HeardEntry[];
   logs: LogEntry[];
@@ -1556,6 +1557,8 @@ export interface EnabledModulesConfig {
   dvswitchAnalogBridges: boolean;
   /** Module 3.b: DVSwitch Reflectors (YSF, P25, NXDN Reflectors & Dashboard) */
   dvswitchReflectors: boolean;
+  /** Module 3.c: Standalone DVSwitch USRP Client (Web pyUC) under its dedicated Service Group */
+  webPyuc?: boolean;
   /** Module 4: Piper & Kokoro-82M TTS Announcement Manager */
   ttsAnnouncements: boolean;
   /** Module 5: Master & Remote Multi-Site Sync (Announcements & ASL Connections) */
@@ -2046,6 +2049,38 @@ export interface WebPyucServiceGroupUnitStatus {
   uptimeSec: number;
   memoryMb: number;
   pid?: number;
+}
+
+export type WebPyucMode = 'ASL' | 'DMR' | 'YSF' | 'P25' | 'NXDN' | 'DSTAR';
+
+export interface WebPyucConfig {
+  enabled: boolean;
+  /** Exclusive local ASL3 USRP node assigned to Web pyUC (default '1801') */
+  aslNodeNumber: string;
+  /** ASL3 USRP TX port (Asterisk sends audio out here; Web pyUC listens here, default 34801) */
+  usrpTxPort: number;
+  /** ASL3 USRP RX port (Asterisk listens here; Web pyUC transmits here, default 32801) */
+  usrpRxPort: number;
+  /** Standalone operating mode (independent of Analog_Bridge cross-mode instances) */
+  activeMode: WebPyucMode;
+  /** Standalone active talkgroup / reflector / ASL node target */
+  activeTalkgroup: string;
+  activeTalkgroupLabel: string;
+  /** Standalone DMR network settings for Web pyUC's isolated mmdvm_bridge.service */
+  dmrMasterAddress: string;
+  dmrMasterPort: number;
+  dmrMasterPassword: string;
+  dmrTimeslot: 1 | 2;
+  dmrColorCode: number;
+  /** Standalone vocoder settings for Web pyUC's isolated analog_bridge.service */
+  vocoderEngine: 'md380-emu' | 'ambe3000-usb' | 'ambe-server';
+  vocoderPort: number;
+  /** Optional callsign / DMR ID override for Web pyUC */
+  callsignOverride?: string;
+  dmrIdOverride?: string;
+  /** Standalone audio gains (dB) */
+  rxAudioGain: number;
+  txAudioGain: number;
 }
 
 export interface WebPyucServiceGroupStatus {

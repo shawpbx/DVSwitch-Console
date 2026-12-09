@@ -458,6 +458,7 @@ export function ModulesPortalView({
       draftModules.asl3,
       draftModules.dvswitchAnalogBridges,
       draftModules.dvswitchReflectors,
+      draftModules.webPyuc !== false,
       draftModules.ttsAnnouncements,
       draftModules.masterRemoteSync,
       draftModules.backupRestore,
@@ -715,6 +716,7 @@ export function ModulesPortalView({
         asl3: true,
         dvswitchAnalogBridges: true,
         dvswitchReflectors: true,
+        webPyuc: true,
         ttsAnnouncements: true,
         masterRemoteSync: true,
         backupRestore: true,
@@ -730,6 +732,7 @@ export function ModulesPortalView({
         asl3: true,
         dvswitchAnalogBridges: false,
         dvswitchReflectors: false,
+        webPyuc: true,
         ttsAnnouncements: true,
         masterRemoteSync: true,
         backupRestore: true,
@@ -745,6 +748,7 @@ export function ModulesPortalView({
         asl3: false,
         dvswitchAnalogBridges: true,
         dvswitchReflectors: true,
+        webPyuc: true,
         ttsAnnouncements: false,
         masterRemoteSync: false,
         backupRestore: true,
@@ -760,6 +764,7 @@ export function ModulesPortalView({
         asl3: false,
         dvswitchAnalogBridges: false,
         dvswitchReflectors: false,
+        webPyuc: false,
         ttsAnnouncements: true,
         masterRemoteSync: true,
         backupRestore: true,
@@ -1120,6 +1125,28 @@ export function ModulesPortalView({
                       setDraftModules((prev) => ({
                         ...prev,
                         dvswitchReflectors: e.target.checked,
+                      }))
+                    }
+                    className="mt-1 h-4 w-4 accent-[#0284C7] cursor-pointer"
+                  />
+                </label>
+
+                <label className="flex items-start justify-between gap-4 rounded border border-[#1E2734] bg-[#0B0F14] p-3.5 cursor-pointer hover:border-[#334155]">
+                  <div className="space-y-1">
+                    <div className="text-xs font-medium text-[#EEF2F6]">
+                      3.c DVSwitch USRP Client (Web pyUC) — Standalone Service Group
+                    </div>
+                    <p className="text-[11px] text-[#94A3B8]">
+                      Dedicated on-demand browser USRP transceiver under <code className="font-mono text-[#CBD5E1]">dvswitch-web-pyuc.target</code> with its own isolated services and assigned ASL3 node, completely decoupled from Analog_Bridge cross-modes.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={draftModules.webPyuc !== false}
+                    onChange={(e) =>
+                      setDraftModules((prev) => ({
+                        ...prev,
+                        webPyuc: e.target.checked,
                       }))
                     }
                     className="mt-1 h-4 w-4 accent-[#0284C7] cursor-pointer"

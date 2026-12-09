@@ -25,6 +25,7 @@ import type {
   SimpleUsbNodeSettings,
   SimpleUsbProfile,
   StationIdentity,
+  WebPyucConfig,
   YsfReflectorConfig,
 } from '../types/dvswitch.ts';
 
@@ -326,19 +327,20 @@ export interface WebPyucStackPorts {
 }
 
 /**
- * Computes a dedicated, collision-free UDP port map for the Web pyUC service group
- * (mmdvm_bridge.service, ysfgateway.service, p25gateway.service, nxdngateway.service)
- * so starting the Web pyUC stack NEVER collides (EADDRINUSE / err 98) with active
- * per-bridge instances (mmdvm_bridge@<slug>, p25gateway@<slug>, etc.).
+ * Computes collision-free UDP ports for the standalone DVSwitch USRP Client (Web pyUC)
+ * Service Group (analog_bridge.service, mmdvm_bridge.service, ysfgateway.service,
+ * p25gateway.service, nxdngateway.service) using its own dedicated high-port block so
+ * starting or tuning Web pyUC NEVER shares ports or collides (EADDRINUSE / err 98)
+ * with any cross-mode Analog_Bridge / MMDVM_Bridge @<slug> instances.
  */
 export function getWebPyucStackPorts(bridges: BridgeConfig[]): WebPyucStackPorts {
-  const enabledBridges = bridges.filter((b) => b.enabled);
   const used = new Set<number>();
-  for (const b of enabledBridges) {
+  for (const b of bridges) {
     if (b.tlvRxPort) used.add(b.tlvRxPort);
     if (b.tlvTxPort) used.add(b.tlvTxPort);
     if (b.usrpRxPort) used.add(b.usrpRxPort);
     if (b.usrpTxPort) used.add(b.usrpTxPort);
+    if (b.vocoderPort) used.add(b.vocoderPort);
     if (b.mode === 'DMR') {
       used.add(getDmrLocalPort(b, bridges));
     } else if (b.mode === 'YSF') {
@@ -371,63 +373,45 @@ export function getWebPyucStackPorts(bridges: BridgeConfig[]): WebPyucStackPorts
     return port;
   };
 
-  const hasEnabledMode = (mode: BridgeConfig['mode']) =>
-    enabledBridges.some((b) => b.mode === mode);
-  const firstBridgeForMode = (mode: BridgeConfig['mode']) =>
-    bridges.find((b) => b.mode === mode);
-
-  const dmrHasInstance = hasEnabledMode('DMR');
-  const dmrFallback = firstBridgeForMode('DMR');
-  const dstarHasInstance = hasEnabledMode('DSTAR');
-  const dstarFallback = firstBridgeForMode('DSTAR');
-  const nxdnHasInstance = hasEnabledMode('NXDN');
-  const nxdnFallback = firstBridgeForMode('NXDN');
-  const p25HasInstance = hasEnabledMode('P25');
-  const p25Fallback = firstBridgeForMode('P25');
-  const ysfHasInstance = hasEnabledMode('YSF');
-  const ysfFallback = firstBridgeForMode('YSF');
-  const stfuHasInstance = hasEnabledMode('STFU');
-  const stfuFallback = firstBridgeForMode('STFU');
-
   return {
     dmr: {
-      tlvTx: reserve(dmrHasInstance ? 38100 : dmrFallback?.tlvRxPort || 31100),
-      tlvRx: reserve(dmrHasInstance ? 38103 : dmrFallback?.tlvTxPort || 31103),
-      localPort: reserve(dmrHasInstance ? 62132 : 62032, 2),
+      tlvTx: reserve(38100),
+      tlvRx: reserve(38103),
+      localPort: reserve(62132, 2),
     },
     dstar: {
-      tlvTx: reserve(dstarHasInstance ? 38200 : dstarFallback?.tlvRxPort || 32100),
-      tlvRx: reserve(dstarHasInstance ? 38203 : dstarFallback?.tlvTxPort || 32103),
-      gatewayPort: reserve(dstarHasInstance ? 20810 : 20010),
-      localPort: reserve(dstarHasInstance ? 20811 : 20011),
+      tlvTx: reserve(38200),
+      tlvRx: reserve(38203),
+      gatewayPort: reserve(20810),
+      localPort: reserve(20811),
     },
     nxdn: {
-      tlvTx: reserve(nxdnHasInstance ? 38300 : nxdnFallback?.tlvRxPort || 33100),
-      tlvRx: reserve(nxdnHasInstance ? 38303 : nxdnFallback?.tlvTxPort || 33103),
-      rptPort: reserve(nxdnHasInstance ? 32821 : 32021),
-      localPort: reserve(nxdnHasInstance ? 42821 : 42021),
-      networkPort: reserve(nxdnHasInstance ? 42825 : 42025),
-      remotePort: reserve(nxdnHasInstance ? 6175 : 6075),
+      tlvTx: reserve(38300),
+      tlvRx: reserve(38303),
+      rptPort: reserve(32821),
+      localPort: reserve(42821),
+      networkPort: reserve(42825),
+      remotePort: reserve(6175),
     },
     p25: {
-      tlvTx: reserve(p25HasInstance ? 38400 : p25Fallback?.tlvRxPort || 34100),
-      tlvRx: reserve(p25HasInstance ? 38403 : p25Fallback?.tlvTxPort || 34103),
-      rptPort: reserve(p25HasInstance ? 32810 : 32010),
-      localPort: reserve(p25HasInstance ? 42820 : 42020),
-      networkPort: reserve(p25HasInstance ? 42810 : 42010),
-      remotePort: reserve(p25HasInstance ? 6174 : 6074),
+      tlvTx: reserve(38400),
+      tlvRx: reserve(38403),
+      rptPort: reserve(32810),
+      localPort: reserve(42820),
+      networkPort: reserve(42810),
+      remotePort: reserve(6174),
     },
     ysf: {
-      tlvTx: reserve(ysfHasInstance ? 38500 : ysfFallback?.tlvRxPort || 35100),
-      tlvRx: reserve(ysfHasInstance ? 38503 : ysfFallback?.tlvTxPort || 35103),
-      rptPort: reserve(ysfHasInstance ? 3820 : 3200),
-      localPort: reserve(ysfHasInstance ? 4820 : 4200),
-      networkPort: reserve(ysfHasInstance ? 42801 : 42000),
-      remotePort: reserve(ysfHasInstance ? 6173 : 6073),
+      tlvTx: reserve(38500),
+      tlvRx: reserve(38503),
+      rptPort: reserve(3820),
+      localPort: reserve(4820),
+      networkPort: reserve(42801),
+      remotePort: reserve(6173),
     },
     stfu: {
-      tlvTx: reserve(stfuHasInstance ? 38600 : stfuFallback?.tlvRxPort || 36100),
-      tlvRx: reserve(stfuHasInstance ? 38603 : stfuFallback?.tlvTxPort || 36103),
+      tlvTx: reserve(38600),
+      tlvRx: reserve(38603),
     },
   };
 }
@@ -1006,23 +990,40 @@ export function getYsfCallsignParts(
 
 export function generateMmdvmBridgeIni(
   station: StationIdentity,
-  bridges: BridgeConfig[]
+  bridges: BridgeConfig[],
+  webPyuc?: WebPyucConfig
 ): string {
-  const repeaterId = `${station.dmrId}${station.repeaterSuffix.padStart(2, '0')}`;
-  const dmrBridge = bridges.find((b) => b.mode === 'DMR' && b.enabled);
-  const ysfBridge = bridges.find((b) => b.mode === 'YSF' && b.enabled);
-  const dstarBridge = bridges.find((b) => b.mode === 'DSTAR' && b.enabled);
-  const p25Bridge = bridges.find((b) => b.mode === 'P25' && b.enabled);
-  const nxdnBridge = bridges.find((b) => b.mode === 'NXDN' && b.enabled);
-  const mmdvmCallsign =
-    !dmrBridge && ysfBridge && (ysfBridge.ysfCallsign?.trim() || ysfBridge.ysfCallsignSuffix?.trim())
-      ? getYsfCallsignParts(station, ysfBridge).full
-      : station.callsign;
+  const cleanDmrId = (webPyuc?.dmrIdOverride?.replace(/\D/g, '').slice(0, 7) || station.dmrId || '3100000');
+  const repeaterId = `${cleanDmrId}${station.repeaterSuffix.padStart(2, '0')}`;
+  const mmdvmCallsign = sanitizeIniValue(webPyuc?.callsignOverride?.trim() || station.callsign || 'N0CALL').toUpperCase();
   const pyucPorts = getWebPyucStackPorts(bridges);
 
-  return `; MMDVM_Bridge.ini — Generated for Debian 13 (Trixie) — Web pyUC Service Group
+  const dmrAddress = sanitizeIniValue(
+    webPyuc?.dmrMasterAddress?.trim() || '3102.master.brandmeister.network'
+  );
+  const dmrPort =
+    Number.isInteger(webPyuc?.dmrMasterPort) && (webPyuc?.dmrMasterPort ?? 0) > 0
+      ? Number(webPyuc!.dmrMasterPort)
+      : 62031;
+  const dmrPassword = sanitizeIniValue(
+    webPyuc?.dmrMasterPassword?.trim() || station.brandmeisterPassword?.trim() || 'passw0rd'
+  );
+  const dmrColorCode =
+    Number.isInteger(webPyuc?.dmrColorCode) &&
+    Number(webPyuc?.dmrColorCode) >= 1 &&
+    Number(webPyuc?.dmrColorCode) <= 15
+      ? Number(webPyuc!.dmrColorCode)
+      : 1;
+  const dmrTimeslot = webPyuc?.dmrTimeslot === 1 ? 1 : 2;
+  const enableDmr = 1;
+  const enableYsf = 1;
+  const enableP25 = 1;
+  const enableNxdn = 1;
+  const enableDstar = webPyuc?.activeMode === 'DSTAR' ? 1 : 0;
+
+  return `; MMDVM_Bridge.ini — Generated for Debian 13 (Trixie) — Standalone Web pyUC Service Group
 ; Target Path: /opt/MMDVM_Bridge/MMDVM_Bridge.ini
-; Isolated UDP ports prevent collisions with per-bridge mmdvm_bridge@<slug> instances.
+; Dedicated isolated stack decoupled from Analog_Bridge cross-mode @<slug> instances.
 
 [General]
 Callsign=${mmdvmCallsign}
@@ -1037,9 +1038,9 @@ Power=1
 Latitude=${station.latitude}
 Longitude=${station.longitude}
 Height=15
-Location=${station.location}
-Description=DVSwitch Debian 13 Digital Voice Bridge (${station.gridSquare})
-URL=https://www.qrz.com/db/${station.callsign}
+Location=${sanitizeIniValue(station.location)}
+Description=DVSwitch Web pyUC Standalone Service Group (${sanitizeIniValue(station.gridSquare)})
+URL=https://www.qrz.com/db/${mmdvmCallsign}
 
 [Log]
 DisplayLevel=1
@@ -1056,31 +1057,31 @@ File=/var/lib/mmdvm/NXDN.csv
 Time=24
 
 [DMR]
-Enable=${dmrBridge ? 1 : 0}
-ColorCode=${dmrBridge ? dmrBridge.colorCode || 1 : 1}
+Enable=${enableDmr}
+ColorCode=${dmrColorCode}
 EmbeddedLCOnly=0
 DumpTAData=1
 CallHang=10
 ModeHang=3
 
 [DMR Network]
-Enable=${dmrBridge ? 1 : 0}
+Enable=${enableDmr}
 Type=Direct
-Address=${dmrBridge ? dmrBridge.masterAddress : '3102.master.brandmeister.network'}
-Port=${dmrBridge ? dmrBridge.masterPort : 62031}
-Jitter=${dmrBridge ? dmrBridge.jitterBufferMs : 360}
+Address=${dmrAddress}
+Port=${dmrPort}
+Jitter=360
 Local=${pyucPorts.dmr.localPort}
-Password=${resolveDmrNetworkPassword(station, dmrBridge)}
-Slot1=${dmrBridge?.timeslot === 1 ? 1 : 0}
-Slot2=${dmrBridge?.timeslot === 1 ? 0 : 1}
+Password=${dmrPassword}
+Slot1=${dmrTimeslot === 1 ? 1 : 0}
+Slot2=${dmrTimeslot === 1 ? 0 : 1}
 ModeHang=3
 Debug=0
 
 [System Fusion]
-Enable=${ysfBridge ? 1 : 0}
+Enable=${enableYsf}
 
 [System Fusion Network]
-Enable=${ysfBridge ? 1 : 0}
+Enable=${enableYsf}
 LocalAddress=127.0.0.1
 LocalPort=${pyucPorts.ysf.rptPort}
 GatewayAddress=127.0.0.1
@@ -1088,22 +1089,22 @@ GatewayPort=${pyucPorts.ysf.localPort}
 Debug=0
 
 [D-Star]
-Enable=${dstarBridge ? 1 : 0}
+Enable=${enableDstar}
 Module=C
 
 [D-Star Network]
-Enable=${dstarBridge ? 1 : 0}
+Enable=${enableDstar}
 GatewayAddress=127.0.0.1
 GatewayPort=${pyucPorts.dstar.gatewayPort}
 LocalPort=${pyucPorts.dstar.localPort}
 Debug=0
 
 [P25]
-Enable=${p25Bridge ? 1 : 0}
+Enable=${enableP25}
 NAC=293
 
 [P25 Network]
-Enable=${p25Bridge ? 1 : 0}
+Enable=${enableP25}
 GatewayAddress=127.0.0.1
 GatewayPort=${pyucPorts.p25.localPort}
 LocalAddress=127.0.0.1
@@ -1111,11 +1112,11 @@ LocalPort=${pyucPorts.p25.rptPort}
 Debug=0
 
 [NXDN]
-Enable=${nxdnBridge ? 1 : 0}
+Enable=${enableNxdn}
 RAN=1
 
 [NXDN Network]
-Enable=${nxdnBridge ? 1 : 0}
+Enable=${enableNxdn}
 GatewayAddress=127.0.0.1
 GatewayPort=${pyucPorts.nxdn.localPort}
 LocalPort=${pyucPorts.nxdn.rptPort}
@@ -1386,49 +1387,44 @@ LogLevel = ${stfuLogLevel}
 `;
 }
 
-export function generateDvswitchIni(bridges: BridgeConfig[], station?: StationIdentity): string {
+export function generateDvswitchIni(
+  bridges: BridgeConfig[],
+  station?: StationIdentity,
+  webPyuc?: WebPyucConfig
+): string {
   const pyucPorts = getWebPyucStackPorts(bridges);
-  const byMode = (mode: BridgeConfig['mode'], isolatedRx: number, isolatedTx: number) => {
-    const match = bridges.find((b) => b.mode === mode);
-    return {
-      // Always use isolated Web pyUC TLV ports so mmdvm_bridge.service never collides (err 98) with per-bridge mmdvm_bridge@<slug> services
-      rx: isolatedRx,
-      tx: isolatedTx,
-      tg: match ? match.talkgroup : '9',
-    };
-  };
+  const dmr = { rx: pyucPorts.dmr.tlvRx, tx: pyucPorts.dmr.tlvTx, tg: webPyuc?.activeMode === 'DMR' && webPyuc.activeTalkgroup ? sanitizeIniValue(webPyuc.activeTalkgroup) : '91' };
+  const ysf = { rx: pyucPorts.ysf.tlvRx, tx: pyucPorts.ysf.tlvTx, tg: '9' };
+  const dstar = { rx: pyucPorts.dstar.tlvRx, tx: pyucPorts.dstar.tlvTx, tg: '9' };
+  const p25 = { rx: pyucPorts.p25.tlvRx, tx: pyucPorts.p25.tlvTx, tg: webPyuc?.activeMode === 'P25' && webPyuc.activeTalkgroup ? sanitizeIniValue(webPyuc.activeTalkgroup) : '10200' };
+  const nxdn = { rx: pyucPorts.nxdn.tlvRx, tx: pyucPorts.nxdn.tlvTx, tg: webPyuc?.activeMode === 'NXDN' && webPyuc.activeTalkgroup ? sanitizeIniValue(webPyuc.activeTalkgroup) : '65000' };
+  const stfu = { rx: pyucPorts.stfu.tlvRx, tx: pyucPorts.stfu.tlvTx, tg: '91' };
 
-  const dmr = byMode('DMR', pyucPorts.dmr.tlvRx, pyucPorts.dmr.tlvTx);
-  const ysf = byMode('YSF', pyucPorts.ysf.tlvRx, pyucPorts.ysf.tlvTx);
-  const dstar = byMode('DSTAR', pyucPorts.dstar.tlvRx, pyucPorts.dstar.tlvTx);
-  const p25 = byMode('P25', pyucPorts.p25.tlvRx, pyucPorts.p25.tlvTx);
-  const nxdn = byMode('NXDN', pyucPorts.nxdn.tlvRx, pyucPorts.nxdn.tlvTx);
-  const stfuBridge = bridges.find((b) => b.mode === 'STFU');
-  const stfu = byMode('STFU', pyucPorts.stfu.tlvRx, pyucPorts.stfu.tlvTx);
-  const resolvedStfu = station ? resolveBridgeStation(station, stfuBridge) : null;
-  const stfuBmAddress =
-    stfuBridge?.masterAddress?.trim() && stfuBridge.masterAddress.trim() !== '127.0.0.1'
-      ? sanitizeIniValue(stfuBridge.masterAddress)
-      : '3102.repeater.net';
-  const stfuBmPort = stfuBridge?.masterPort || 54006;
-  const stfuPassword = station
-    ? resolveDmrNetworkPassword(station, stfuBridge)
-    : sanitizeIniValue(stfuBridge?.masterPassword) || 'passw0rd';
-  const stfuUserId = resolvedStfu?.dmrId || stfuBridge?.dmrIdOverride?.replace(/\D/g, '').slice(0, 7) || '1234567';
-  const stfuAlias = sanitizeIniValue(
-    stfuBridge?.stfuTalkerAlias?.trim() ||
-      (resolvedStfu ? `${resolvedStfu.callsign} ${resolvedStfu.location}` : 'N0CALL')
-  ).slice(0, 27);
-  const stfuStartTg = stfuBridge?.talkgroup?.trim().replace(/\D/g, '') || '91';
+  const stfuBmAddress = sanitizeIniValue(
+    webPyuc?.dmrMasterAddress?.trim() || '3102.repeater.net'
+  );
+  const stfuBmPort = 54006;
+  const stfuPassword = sanitizeIniValue(
+    webPyuc?.dmrMasterPassword?.trim() || station?.brandmeisterPassword?.trim() || 'passw0rd'
+  );
+  const stfuUserId =
+    webPyuc?.dmrIdOverride?.replace(/\D/g, '').slice(0, 7) ||
+    station?.dmrId?.replace(/\D/g, '').slice(0, 7) ||
+    '1234567';
+  const callsign = sanitizeIniValue(
+    webPyuc?.callsignOverride?.trim() || station?.callsign || 'N0CALL'
+  ).toUpperCase();
+  const stfuAlias = sanitizeIniValue(`${callsign} ${station?.location || ''}`).slice(0, 27);
+  const stfuStartTg = dmr.tg.replace(/\D/g, '') || '91';
 
-  return `; DVSwitch.ini — TLV Interconnect Map for MMDVM_Bridge & STFU
+  return `; DVSwitch.ini — Standalone Web pyUC TLV Interconnect Map (Isolated from Cross-Mode Bridges)
 ; Target Path: /opt/MMDVM_Bridge/DVSwitch.ini
 
 [DMR]
 address = 127.0.0.1
 txPort = ${dmr.tx}
 rxPort = ${dmr.rx}
-slot = 2
+slot = ${webPyuc?.dmrTimeslot === 1 ? 1 : 2}
 fallbackID = ${stfuUserId}
 exportTG = 0
 hangTimerInFrames = 0
@@ -1477,7 +1473,7 @@ rxPort = ${stfu.rx}
 UserID = ${stfuUserId.slice(0, 7)}
 TalkerAlias = ${stfuAlias}
 StartTG = ${stfuStartTg}
-LogLevel = ${stfuBridge?.logLevel ?? 3}
+LogLevel = 3
 `;
 }
 
@@ -6030,6 +6026,7 @@ export const WEB_PYUC_INACTIVITY_TIMEOUT_SEC = 600; // 10 minutes
 
 export const WEB_PYUC_SERVICE_GROUP_UNITS = [
   'analog_reflector.service',
+  'analog_bridge.service',
   'mmdvm_bridge.service',
   'ysfgateway.service',
   'p25gateway.service',
@@ -6045,10 +6042,15 @@ export const WEB_PYUC_SERVICE_GROUP_META: Record<
     shortLabel: 'AR',
     description: 'Web pyUC / HTML5 USRP client reflector frontend',
   },
+  'analog_bridge.service': {
+    label: 'Analog_Bridge (Web pyUC)',
+    shortLabel: 'AB',
+    description: 'Standalone USRP <-> TLV audio transcoder dedicated to Web pyUC',
+  },
   'mmdvm_bridge.service': {
     label: 'MMDVM_Bridge',
     shortLabel: 'MMDVM',
-    description: 'Multi-mode digital voice bridge for Web pyUC',
+    description: 'Standalone multi-mode digital voice bridge for Web pyUC',
   },
   'ysfgateway.service': {
     label: 'YSFGateway',
@@ -6068,26 +6070,127 @@ export const WEB_PYUC_SERVICE_GROUP_META: Record<
 };
 
 export function isWebPyucManagedNode(
-  node: Pick<AllStarNodeConfig, 'id' | 'managedByBridgeId' | 'nodeNumber'> | null | undefined
+  node: Pick<AllStarNodeConfig, 'id' | 'managedByBridgeId' | 'nodeNumber'> | null | undefined,
+  configuredNodeNumber?: string
 ): boolean {
   if (!node) return false;
+  const cleanNode = (node.nodeNumber ?? '').replace(/\D/g, '').trim();
+  const targetNum = (configuredNodeNumber ?? WEB_PYUC_ASL_NODE_NUMBER).replace(/\D/g, '').trim();
   return (
     node.id === WEB_PYUC_MANAGED_NODE_ID ||
     node.managedByBridgeId === WEB_PYUC_MANAGED_BRIDGE_ID ||
-    (node.nodeNumber ?? '').replace(/\D/g, '').trim() === WEB_PYUC_ASL_NODE_NUMBER
+    (cleanNode !== '' && (cleanNode === targetNum || cleanNode === WEB_PYUC_ASL_NODE_NUMBER))
   );
 }
 
-export function generateWebPyucTargetUnit(): string {
+export function generateWebPyucAnalogBridgeIni(
+  station: StationIdentity,
+  webPyuc: WebPyucConfig,
+  bridges: BridgeConfig[]
+): string {
+  const pyucPorts = getWebPyucStackPorts(bridges);
+  const modeKey =
+    webPyuc.activeMode === 'YSF'
+      ? 'ysf'
+      : webPyuc.activeMode === 'P25'
+      ? 'p25'
+      : webPyuc.activeMode === 'NXDN'
+      ? 'nxdn'
+      : webPyuc.activeMode === 'DSTAR'
+      ? 'dstar'
+      : 'dmr';
+  // Crossed TLV ports: MMDVM_Bridge txPort -> Analog_Bridge rxPort, MMDVM_Bridge rxPort -> Analog_Bridge txPort
+  const tlvTxPort = pyucPorts[modeKey].tlvRx;
+  const tlvRxPort = pyucPorts[modeKey].tlvTx;
+  // Crossed USRP ports with assigned ASL3 node: ASL txPort -> AB rxPort, ASL rxPort -> AB txPort
+  const usrpTxPort = webPyuc.usrpRxPort || WEB_PYUC_USRP_RX_PORT;
+  const usrpRxPort = webPyuc.usrpTxPort || WEB_PYUC_USRP_TX_PORT;
+  const aslNode = (webPyuc.aslNodeNumber || WEB_PYUC_ASL_NODE_NUMBER).replace(/\D/g, '') || WEB_PYUC_ASL_NODE_NUMBER;
+  const dmrId =
+    webPyuc.dmrIdOverride?.replace(/\D/g, '').slice(0, 7) ||
+    station.dmrId?.replace(/\D/g, '').slice(0, 7) ||
+    '3100000';
+  const repeaterId = `${dmrId}${(station.repeaterSuffix || '01').padStart(2, '0')}`;
+  const ambeMode =
+    webPyuc.activeMode === 'YSF'
+      ? 'YSFN'
+      : webPyuc.activeMode === 'P25'
+      ? 'P25'
+      : webPyuc.activeMode === 'NXDN'
+      ? 'NXDN'
+      : webPyuc.activeMode === 'DSTAR'
+      ? 'DSTAR'
+      : 'DMR';
+  const txTg =
+    webPyuc.activeMode === 'YSF'
+      ? '9'
+      : sanitizeIniValue(webPyuc.activeTalkgroup || '91').replace(/\D/g, '') || '91';
+  const useEmulator = webPyuc.vocoderEngine === 'md380-emu';
+  const useSerial = webPyuc.vocoderEngine === 'ambe3000-usb';
+  const vocoderPort =
+    Number.isInteger(webPyuc.vocoderPort) && webPyuc.vocoderPort >= 1024 && webPyuc.vocoderPort <= 65535
+      ? webPyuc.vocoderPort
+      : 2480;
+  const dv3000Block = useSerial
+    ? `address = /dev/ttyUSB0\nbaud = 460800\nserial = true`
+    : `address = 127.0.0.1\nrxPort = ${useEmulator ? 2460 : vocoderPort}\nserial = false`;
+
+  return `; Analog_Bridge.ini — Standalone DVSwitch USRP Client (Web pyUC) Service Group
+; Target Path : /opt/Analog_Bridge/Analog_Bridge.ini
+; Systemd Unit: analog_bridge.service (PartOf=${WEB_PYUC_TARGET_UNIT})
+; Assigned ASL: Local ASL3 Node ${aslNode} (ASL USRP TX ${usrpRxPort} / RX ${usrpTxPort})
+; Completely isolated from cross-mode analog_bridge@<slug> instances.
+
+[GENERAL]
+logLevel = 2
+subscriberFile = /var/lib/dvswitch/subscriber_ids.csv
+exportMetadata = true
+transferRootDir = /tmp
+decoderFallBack = true
+useEmulator = ${useEmulator ? 'true' : 'false'}
+emulatorAddress = 127.0.0.1:${vocoderPort}
+
+[AMBE_AUDIO]
+address = 127.0.0.1
+txPort = ${tlvTxPort}
+rxPort = ${tlvRxPort}
+ambeMode = ${ambeMode}
+minTxTimeMS = 2500
+gatewayDmrId = ${dmrId}
+repeaterID = ${repeaterId}
+txTg = ${txTg}
+txTs = ${webPyuc.dmrTimeslot === 1 ? 1 : 2}
+colorCode = ${webPyuc.dmrColorCode || 1}
+
+[USRP]
+address = 127.0.0.1
+txPort = ${usrpTxPort}
+rxPort = ${usrpRxPort}
+usrpAudio = AUDIO_USE_AGC
+usrpGain = ${dbToAnalogGain(webPyuc.txAudioGain ?? 0)}
+usrpAGC = -20,10,100
+tlvAudio = AUDIO_UNITY
+tlvGain = ${dbToAnalogGain(webPyuc.rxAudioGain ?? 0)}
+
+[DV3000]
+${dv3000Block}
+`;
+}
+
+export function generateWebPyucTargetUnit(webPyuc?: Partial<WebPyucConfig>): string {
+  const aslNode = (webPyuc?.aslNodeNumber || WEB_PYUC_ASL_NODE_NUMBER).replace(/\D/g, '') || WEB_PYUC_ASL_NODE_NUMBER;
+  const txPort = webPyuc?.usrpTxPort || WEB_PYUC_USRP_TX_PORT;
+  const rxPort = webPyuc?.usrpRxPort || WEB_PYUC_USRP_RX_PORT;
   return `# /etc/systemd/system/${WEB_PYUC_TARGET_UNIT}
 # Dedicated on-demand systemd service group for DVSwitch USRP Client (Web pyUC)
-# Exclusive ASL3 USRP Audio Node: ${WEB_PYUC_ASL_NODE_NUMBER} (USRP TX ${WEB_PYUC_USRP_TX_PORT} / RX ${WEB_PYUC_USRP_RX_PORT})
+# Exclusive ASL3 USRP Audio Node: ${aslNode} (USRP TX ${txPort} / RX ${rxPort})
+# Completely decoupled from Analog_Bridge cross-mode (@<slug>) instances.
 # Intentionally NOT enabled at boot; started on demand from Web pyUC and auto-stopped after 10 min of inactivity.
 
 [Unit]
-Description=DVSwitch USRP Client (Web pyUC) Dedicated Service Group (ASL3 Node ${WEB_PYUC_ASL_NODE_NUMBER})
+Description=DVSwitch USRP Client (Web pyUC) Dedicated Service Group (ASL3 Node ${aslNode})
 After=network-online.target asterisk.service
-Wants=mmdvm_bridge.service ysfgateway.service p25gateway.service nxdngateway.service analog_reflector.service
+Wants=mmdvm_bridge.service analog_bridge.service ysfgateway.service p25gateway.service nxdngateway.service analog_reflector.service
 StopWhenUnneeded=no
 
 [Install]
