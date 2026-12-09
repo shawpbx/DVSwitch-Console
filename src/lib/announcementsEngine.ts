@@ -1657,13 +1657,33 @@ export function registerAnnouncementAndUserRoutes(
     return path.join(dataDir, 'kokoro');
   };
 
-  const detectKokoroRuntime = async (): Promise<{
+  let cachedKokoroPython: { path: string; verifiedAt: number } | null = null;
+  const KOKORO_CACHE_TTL_MS = 60_000;
+
+  const formatPythonProbeError = (err: unknown): string => {
+    const e = err as { stderr?: string; stdout?: string; killed?: boolean; signal?: string; message?: string };
+    if (e?.killed || e?.signal === 'SIGTERM') {
+      return 'Timed out importing kokoro_onnx (cold import took >25s).';
+    }
+    const raw = (e?.stderr || e?.stdout || e?.message || 'Unknown Python import error').trim();
+    const lines = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const tail = lines.length > 0 ? lines.slice(-2).join(' — ') : raw;
+    return tail.slice(0, 260);
+  };
+
+  const detectKokoroRuntime = async (opts?: {
+    bypassCache?: boolean;
+  }): Promise<{
     kokoroDir: string;
     pythonPath: string | null;
     modelPath: string | null;
     voicesPath: string | null;
     installed: boolean;
     ready: boolean;
+    runtimeError: string | null;
   }> => {
     const kokoroDir = getDefaultKokoroDir();
     const modelCandidates = [
@@ -1690,22 +1710,40 @@ export function registerAnnouncementAndUserRoutes(
       voicesPath = null;
     }
 
-    const pyCandidates = [
-      path.join(kokoroDir, 'venv', 'bin', 'python3'),
-      path.join(kokoroDir, 'venv', 'bin', 'python'),
-      '/usr/bin/python3',
-      'python3',
-    ];
     let pythonPath: string | null = null;
-    for (const candidate of pyCandidates) {
-      const resolved = await findBinary([candidate]);
-      if (!resolved) continue;
-      try {
-        await execFileAsync(resolved, ['-c', 'import kokoro_onnx, numpy'], { timeout: 6000 });
-        pythonPath = resolved;
-        break;
-      } catch {
-        // kokoro_onnx not available in this interpreter
+    let runtimeError: string | null = null;
+
+    if (
+      !opts?.bypassCache &&
+      cachedKokoroPython &&
+      Date.now() - cachedKokoroPython.verifiedAt < KOKORO_CACHE_TTL_MS &&
+      fs.existsSync(cachedKokoroPython.path)
+    ) {
+      pythonPath = cachedKokoroPython.path;
+    } else {
+      const venvPy3 = path.join(kokoroDir, 'venv', 'bin', 'python3');
+      const venvPy = path.join(kokoroDir, 'venv', 'bin', 'python');
+      const pyCandidates = [venvPy3, venvPy, '/usr/bin/python3', 'python3'];
+      const seenResolved = new Set<string>();
+
+      for (const candidate of pyCandidates) {
+        const resolved = await findBinary([candidate]);
+        if (!resolved || seenResolved.has(resolved)) continue;
+        seenResolved.add(resolved);
+        try {
+          await execFileAsync(resolved, ['-c', 'from kokoro_onnx import Kokoro; import numpy'], {
+            timeout: 25_000,
+          });
+          pythonPath = resolved;
+          cachedKokoroPython = { path: resolved, verifiedAt: Date.now() };
+          runtimeError = null;
+          break;
+        } catch (err) {
+          // Record diagnostic error from the dedicated venv interpreter if it exists
+          if ((candidate === venvPy3 || candidate === venvPy) && !runtimeError) {
+            runtimeError = formatPythonProbeError(err);
+          }
+        }
       }
     }
 
@@ -1718,6 +1756,7 @@ export function registerAnnouncementAndUserRoutes(
       voicesPath,
       installed,
       ready,
+      runtimeError: installed ? null : runtimeError,
     };
   };
 
@@ -1812,6 +1851,7 @@ if __name__ == "__main__":
       kokoroVoicesPath: kokoro.voicesPath,
       kokoroDir: kokoro.kokoroDir,
       kokoroReady: kokoro.ready,
+      kokoroRuntimeError: kokoro.runtimeError,
       espeakInstalled: Boolean(espeakPath),
       espeakPath,
       ffmpegInstalled: Boolean(ffmpegPath),
@@ -4440,15 +4480,16 @@ if __name__ == "__main__":
     }
 
     try {
+      cachedKokoroPython = null;
       ensureDir(annDir);
       ensureDir(kokoroDir);
 
-      // Step 1: Ensure Debian audio + Python venv tools are installed
+      // Step 1: Ensure Debian audio, native Kokoro/ONNX shared libraries, and Python venv tools are installed
       const needApt: string[] = [];
       if (!(await findBinary(['/usr/bin/sox', 'sox']))) needApt.push('sox');
       if (!(await findBinary(['/usr/bin/ffmpeg', 'ffmpeg']))) needApt.push('ffmpeg');
       if (!(await findBinary(['/usr/bin/python3', 'python3']))) needApt.push('python3');
-      needApt.push('python3-venv', 'python3-pip');
+      needApt.push('python3-venv', 'python3-pip', 'espeak-ng', 'libsndfile1', 'libgomp1');
       logStep(`Ensuring system prerequisites (${needApt.join(', ')})...`);
       await execFileAsync('apt-get', ['update', '-qq'], {
         timeout: 90_000,
@@ -4470,22 +4511,45 @@ if __name__ == "__main__":
 
       let hasKokoroPkg = false;
       try {
-        await execFileAsync(venvPy, ['-c', 'import kokoro_onnx, numpy'], { timeout: 6000 });
+        await execFileAsync(venvPy, ['-c', 'from kokoro_onnx import Kokoro; import numpy'], {
+          timeout: 25_000,
+        });
         hasKokoroPkg = true;
       } catch {
         hasKokoroPkg = false;
       }
       if (!hasKokoroPkg) {
-        logStep('Installing kokoro-onnx into /opt/kokoro/venv (this may take 1–2 minutes)...');
-        await execFileAsync(venvPip, ['install', '--upgrade', '--no-cache-dir', 'pip'], {
-          timeout: 120_000,
-        }).catch(() => {});
-        await execFileAsync(venvPip, ['install', '--no-cache-dir', 'kokoro-onnx'], {
-          timeout: 420_000,
-        });
+        logStep('Installing kokoro-onnx, onnxruntime & numpy into /opt/kokoro/venv (this may take 1–2 minutes)...');
+        await execFileAsync(
+          venvPip,
+          ['install', '--upgrade', '--no-cache-dir', 'pip', 'setuptools', 'wheel'],
+          { timeout: 120_000 }
+        ).catch(() => {});
+        await execFileAsync(
+          venvPip,
+          ['install', '--no-cache-dir', '--upgrade', 'kokoro-onnx', 'onnxruntime', 'numpy'],
+          { timeout: 420_000 }
+        );
         logStep('Installed kokoro-onnx runtime.');
       } else {
-        logStep('kokoro-onnx Python runtime already installed.');
+        logStep('kokoro-onnx Python runtime already installed and verified.');
+      }
+
+      // Step 2b: Verify Python runtime imports cleanly right now
+      try {
+        await execFileAsync(venvPy, ['-c', 'from kokoro_onnx import Kokoro; import numpy'], {
+          timeout: 30_000,
+        });
+        cachedKokoroPython = { path: venvPy, verifiedAt: Date.now() };
+        logStep('Verified kokoro_onnx Python runtime import.');
+      } catch (verifyErr) {
+        const reason = formatPythonProbeError(verifyErr);
+        logStep(`Runtime import verification failed: ${reason}`);
+        return {
+          ok: false,
+          steps,
+          error: `kokoro_onnx runtime failed to load in ${venvPy}: ${reason}`,
+        };
       }
 
       // Step 3: Download Kokoro-82M v1.0 ONNX model (~310 MB) & voices pack (~27 MB)
@@ -4525,7 +4589,18 @@ if __name__ == "__main__":
       logStep(`Wrote Kokoro-82M runner script to ${path.join(kokoroDir, 'synthesize_kokoro.py')}.`);
 
       const status = await probeTtsEngineStatus();
-      return { ok: status.kokoroReady, steps };
+      if (!status.kokoroReady) {
+        const diag =
+          status.kokoroRuntimeError ||
+          (!status.kokoroModelPath
+            ? 'kokoro-v1.0.onnx is missing or incomplete.'
+            : !status.kokoroVoicesPath
+            ? 'voices-v1.0.bin is missing or incomplete.'
+            : 'Runtime check did not pass.');
+        logStep(`Final readiness check failed: ${diag}`);
+        return { ok: false, steps, error: diag };
+      }
+      return { ok: true, steps };
     } catch (err) {
       return { ok: false, steps, error: (err as Error).message };
     }

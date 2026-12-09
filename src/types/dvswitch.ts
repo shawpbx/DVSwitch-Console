@@ -1333,6 +1333,7 @@ export interface AnnouncementEngineStatus {
   kokoroVoicesPath: string | null;
   kokoroDir: string;
   kokoroReady: boolean;
+  kokoroRuntimeError?: string | null;
   espeakInstalled: boolean;
   espeakPath: string | null;
   ffmpegInstalled: boolean;

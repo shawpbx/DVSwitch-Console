@@ -604,6 +604,7 @@ export function AnnouncementsView({
         const msg = data.error || data.message || 'Kokoro-82M installation failed.';
         setError(msg);
         setCreateError(msg);
+        await loadAll(true);
         return;
       }
       onNotice?.(data.message || 'Kokoro-82M installed and ready.');
@@ -1489,6 +1490,11 @@ export function AnnouncementsView({
                         Voices Pack: <strong>{stateData.engineStatus.kokoroVoicesPath ? 'Present' : 'Missing (~27 MB)'}</strong> ·
                         Dir: <code className="font-mono">{stateData.engineStatus.kokoroDir}</code>
                       </p>
+                      {stateData.engineStatus.kokoroRuntimeError && (
+                        <p className="font-mono text-[11px] text-[#FCA5A5] break-words">
+                          Runtime detail: {stateData.engineStatus.kokoroRuntimeError}
+                        </p>
+                      )}
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -3192,11 +3198,18 @@ export function AnnouncementsView({
                   Runs alongside Piper TTS—pick either engine per announcement in Tab 1.
                 </p>
                 {stateData?.engineStatus?.isLiveMode && (
-                  <p className="font-mono text-[10px] text-[#64748B]">
-                    Python runtime: {stateData.engineStatus.kokoroPythonPath || 'Not installed'} ·
-                    Model: {stateData.engineStatus.kokoroModelPath ? 'kokoro-v1.0.onnx' : 'Missing'} ·
-                    Voices pack: {stateData.engineStatus.kokoroVoicesPath ? 'voices-v1.0.bin' : 'Missing'}
-                  </p>
+                  <>
+                    <p className="font-mono text-[10px] text-[#64748B]">
+                      Python runtime: {stateData.engineStatus.kokoroPythonPath || 'Not installed'} ·
+                      Model: {stateData.engineStatus.kokoroModelPath ? 'kokoro-v1.0.onnx' : 'Missing'} ·
+                      Voices pack: {stateData.engineStatus.kokoroVoicesPath ? 'voices-v1.0.bin' : 'Missing'}
+                    </p>
+                    {stateData.engineStatus.kokoroRuntimeError && !stateData.engineStatus.kokoroReady && (
+                      <p className="font-mono text-[10px] text-[#FCA5A5] break-words">
+                        Runtime detail: {stateData.engineStatus.kokoroRuntimeError}
+                      </p>
+                    )}
+                  </>
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
