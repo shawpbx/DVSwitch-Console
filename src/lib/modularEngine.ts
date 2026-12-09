@@ -79,7 +79,7 @@ export const DEFAULT_LANDING_PAGE_CONFIG: LandingPageConfig = {
   showLastHeard: true,
   showAslConnections: true,
   showReflectors: true,
-  publicAudioMonitorEnabled: false,
+  publicAudioMonitorEnabled: true,
   publicAudioMonitorBridgeIds: [],
   publicAudioMonitorTimeoutMin: 10,
   publicAudioMonitorMaxListeners: 5,

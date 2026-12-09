@@ -1821,7 +1821,7 @@ export function ModulesPortalView({
                   className="h-4 w-4 accent-[#0284C7] cursor-pointer"
                 />
                 <span>
-                  Enable RX-only live audio listening on the Public Dashboard (off by default)
+                  Enable RX-only live audio listening on the Public Dashboard
                 </span>
               </label>
 

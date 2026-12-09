@@ -1113,8 +1113,8 @@ export function PublicLandingView({
               </div>
             </div>
 
-            {/* Live RX-Only Audio Monitor (Opt-In with 10-Minute Timer) */}
-            {publicAudioEnabled && allowedAudioBridges.length > 0 && (
+            {/* Live RX-Only Audio Monitor (with Callsign Input & 10-Minute Auto-Disconnect Timer) */}
+            {publicAudioEnabled && (
               <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div className="flex items-start gap-3 min-w-0">
@@ -1137,18 +1137,22 @@ export function PublicLandingView({
                         <span className="rounded border border-[#222B38] bg-[#0B0F14] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[#94A3B8]">
                           RX Only
                         </span>
-                        {audioMonitorOn && audioRemainingSec !== null && (
-                          <span
-                            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] tabular-nums ${
-                              audioRemainingSec <= 60
+                        <span
+                          className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] tabular-nums ${
+                            audioMonitorOn && audioRemainingSec !== null
+                              ? audioRemainingSec <= 60
                                 ? 'border-[#F59E0B]/50 bg-[#1F170A] text-[#FCD34D]'
                                 : 'border-[#38BDF8]/40 bg-[#0C2438] text-[#7DD3FC]'
-                            }`}
-                          >
-                            <Clock className="h-3 w-3" />
-                            <span>{formatCountdownMmSs(audioRemainingSec)} left</span>
+                              : 'border-[#222B38] bg-[#0B0F14] text-[#94A3B8]'
+                          }`}
+                        >
+                          <Clock className="h-3 w-3" />
+                          <span>
+                            {audioMonitorOn && audioRemainingSec !== null
+                              ? `${formatCountdownMmSs(audioRemainingSec)} left`
+                              : `${formatCountdownMmSs(configuredAudioTimeoutSec)} timeout`}
                           </span>
-                        )}
+                        </span>
                       </div>
                       <p className="mt-0.5 text-xs text-[#94A3B8]">
                         {audioMonitorOn
@@ -1157,7 +1161,9 @@ export function PublicLandingView({
                             : audioStatus === 'connecting'
                             ? 'Connecting to live RX stream...'
                             : `Listening for incoming transmissions · Auto-stops at ${Math.max(1, Math.round(configuredAudioTimeoutSec / 60))}m`
-                          : `Listen to live receive-only audio with a ${Math.max(1, Math.round(configuredAudioTimeoutSec / 60))}-minute auto-disconnect timer.`}
+                          : allowedAudioBridges.length === 0
+                          ? `Enter your callsign to listen once an active digital bridge is online (${Math.max(1, Math.round(configuredAudioTimeoutSec / 60))}-minute auto-disconnect timer).`
+                          : `Enter your callsign to listen to live receive-only audio with a ${Math.max(1, Math.round(configuredAudioTimeoutSec / 60))}-minute auto-disconnect timer.`}
                       </p>
                     </div>
                   </div>
@@ -1178,6 +1184,12 @@ export function PublicLandingView({
                           setAudioError(null);
                         }
                       }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !audioMonitorOn && allowedAudioBridges.length > 0) {
+                          e.preventDefault();
+                          handleTogglePublicAudio();
+                        }
+                      }}
                       disabled={audioMonitorOn}
                       maxLength={32}
                       placeholder={requireListenerName ? 'Callsign or Name *' : 'Callsign or Name (optional)'}
@@ -1188,6 +1200,7 @@ export function PublicLandingView({
                     <select
                       aria-label="Select bridge to listen"
                       value={selectedAudioBridgeId}
+                      disabled={allowedAudioBridges.length === 0}
                       onChange={(e) => {
                         const nextId = e.target.value;
                         setSelectedAudioBridgeId(nextId);
@@ -1195,13 +1208,17 @@ export function PublicLandingView({
                           startOrSwitchPublicAudio(nextId);
                         }
                       }}
-                      className="rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      className="rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none disabled:opacity-60"
                     >
-                      {allowedAudioBridges.map((bridge) => (
-                        <option key={bridge.id} value={bridge.id}>
-                          {bridge.name} ({bridge.mode})
-                        </option>
-                      ))}
+                      {allowedAudioBridges.length === 0 ? (
+                        <option value="">No active bridges</option>
+                      ) : (
+                        allowedAudioBridges.map((bridge) => (
+                          <option key={bridge.id} value={bridge.id}>
+                            {bridge.name} ({bridge.mode})
+                          </option>
+                        ))
+                      )}
                     </select>
 
                     {audioMonitorOn && (
@@ -1237,8 +1254,9 @@ export function PublicLandingView({
 
                     <button
                       type="button"
+                      disabled={!audioMonitorOn && allowedAudioBridges.length === 0}
                       onClick={handleTogglePublicAudio}
-                      className={`inline-flex items-center gap-2 rounded-md border px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                      className={`inline-flex items-center gap-2 rounded-md border px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                         audioMonitorOn
                           ? 'border-[#EF4444]/50 bg-[#261216] text-[#FCA5A5] hover:border-[#EF4444] hover:bg-[#33161C]'
                           : 'border-[#22C55E]/60 bg-[#0D2116] text-[#4ADE80] hover:border-[#22C55E] hover:bg-[#122D1E]'
@@ -1414,6 +1432,68 @@ export function PublicLandingView({
               </section>
             )}
 
+            {/* Last Heard Activity (directly under Live Digital Voice Bridges) */}
+            {landing.showLastHeard && (
+              <section className="rounded-md border border-[#222B38] bg-[#11161D] overflow-hidden">
+                <div className="flex items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
+                  <div className="flex items-center gap-2">
+                    <Waves className="h-4 w-4 text-[#38BDF8]" />
+                    <h2 className="font-display text-sm font-semibold text-[#EEF2F6]">
+                      Last Heard Activity
+                    </h2>
+                  </div>
+                  <span className="font-mono text-[11px] text-[#64748B] tabular-nums">
+                    {(dashData?.heard ?? []).length} entries
+                  </span>
+                </div>
+
+                {(dashData?.heard ?? []).length === 0 ? (
+                  <div className="px-5 py-6 text-xs text-[#94A3B8]">
+                    No transmissions recorded yet. Live activity will appear here automatically.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-[#222B38] bg-[#0E131A] font-mono text-[11px] uppercase tracking-wider text-[#64748B]">
+                          <th className="px-4 py-2.5 font-medium">Time</th>
+                          <th className="px-4 py-2.5 font-medium">Callsign</th>
+                          <th className="px-4 py-2.5 font-medium">Mode</th>
+                          <th className="px-4 py-2.5 font-medium">Target / TG</th>
+                          <th className="px-4 py-2.5 font-medium">Bridge</th>
+                          <th className="px-4 py-2.5 font-medium text-right">Duration</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#1E2734] font-mono tabular-nums">
+                        {(dashData?.heard ?? []).map((entry) => (
+                          <tr key={entry.id} className="hover:bg-[#151C26] transition-colors">
+                            <td className="px-4 py-2.5 text-[#94A3B8] whitespace-nowrap">
+                              {formatShortTime(entry.timestamp)}
+                            </td>
+                            <td className="px-4 py-2.5 font-semibold text-[#38BDF8] whitespace-nowrap">
+                              {entry.callsign}
+                            </td>
+                            <td className="px-4 py-2.5 text-[#CBD5E1] whitespace-nowrap">
+                              {entry.mode}
+                            </td>
+                            <td className="px-4 py-2.5 text-[#EEF2F6] whitespace-nowrap">
+                              {entry.target || '—'}
+                            </td>
+                            <td className="px-4 py-2.5 text-[#94A3B8] whitespace-nowrap">
+                              {entry.bridgeName || '—'}
+                            </td>
+                            <td className="px-4 py-2.5 text-right text-[#CBD5E1] whitespace-nowrap">
+                              {formatDuration(entry.durationSec)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            )}
+
             {/* ASL3 Connections + Hosted Reflectors */}
             {(landing.showAslConnections || landing.showReflectors) && (
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
@@ -1561,68 +1641,6 @@ export function PublicLandingView({
                   </section>
                 )}
               </div>
-            )}
-
-            {/* Last Heard Table */}
-            {landing.showLastHeard && (
-              <section className="rounded-md border border-[#222B38] bg-[#11161D] overflow-hidden">
-                <div className="flex items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
-                  <div className="flex items-center gap-2">
-                    <Waves className="h-4 w-4 text-[#38BDF8]" />
-                    <h2 className="font-display text-sm font-semibold text-[#EEF2F6]">
-                      Last Heard Activity
-                    </h2>
-                  </div>
-                  <span className="font-mono text-[11px] text-[#64748B] tabular-nums">
-                    {(dashData?.heard ?? []).length} entries
-                  </span>
-                </div>
-
-                {(dashData?.heard ?? []).length === 0 ? (
-                  <div className="px-5 py-6 text-xs text-[#94A3B8]">
-                    No transmissions recorded yet. Live activity will appear here automatically.
-                  </div>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse text-xs">
-                      <thead>
-                        <tr className="border-b border-[#222B38] bg-[#0E131A] font-mono text-[11px] uppercase tracking-wider text-[#64748B]">
-                          <th className="px-4 py-2.5 font-medium">Time</th>
-                          <th className="px-4 py-2.5 font-medium">Callsign</th>
-                          <th className="px-4 py-2.5 font-medium">Mode</th>
-                          <th className="px-4 py-2.5 font-medium">Target / TG</th>
-                          <th className="px-4 py-2.5 font-medium">Bridge</th>
-                          <th className="px-4 py-2.5 font-medium text-right">Duration</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#1E2734] font-mono tabular-nums">
-                        {(dashData?.heard ?? []).map((entry) => (
-                          <tr key={entry.id} className="hover:bg-[#151C26] transition-colors">
-                            <td className="px-4 py-2.5 text-[#94A3B8] whitespace-nowrap">
-                              {formatShortTime(entry.timestamp)}
-                            </td>
-                            <td className="px-4 py-2.5 font-semibold text-[#38BDF8] whitespace-nowrap">
-                              {entry.callsign}
-                            </td>
-                            <td className="px-4 py-2.5 text-[#CBD5E1] whitespace-nowrap">
-                              {entry.mode}
-                            </td>
-                            <td className="px-4 py-2.5 text-[#EEF2F6] whitespace-nowrap">
-                              {entry.target || '—'}
-                            </td>
-                            <td className="px-4 py-2.5 text-[#94A3B8] whitespace-nowrap">
-                              {entry.bridgeName || '—'}
-                            </td>
-                            <td className="px-4 py-2.5 text-right text-[#CBD5E1] whitespace-nowrap">
-                              {formatDuration(entry.durationSec)}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </section>
             )}
 
             {/* Editable Page Info Blocks on Dashboard */}

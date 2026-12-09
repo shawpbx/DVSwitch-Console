@@ -1935,7 +1935,7 @@ function createDemoState(
       enabled: true,
       dashboardEnabled: true,
       showLiveStatus: true,
-      publicAudioMonitorEnabled: false,
+      publicAudioMonitorEnabled: true,
       mode: 'club',
       siteTitle: 'DVSwitch Live Demo Hub',
       tagline: 'Interactive Read-Only Sandbox — Explore AllStarLink 3, Digital Bridges & Reflectors',
@@ -8584,11 +8584,14 @@ async function startServer() {
     const configuredIds = Array.isArray(landing.publicAudioMonitorBridgeIds)
       ? landing.publicAudioMonitorBridgeIds
       : [];
+    const matchedConfiguredBridges =
+      configuredIds.length > 0
+        ? enabledBridges.filter((b) => configuredIds.includes(b.id))
+        : [];
+    const effectiveBridges =
+      matchedConfiguredBridges.length > 0 ? matchedConfiguredBridges : enabledBridges;
     const allowedBridges = enabled
-      ? (configuredIds.length > 0
-          ? enabledBridges.filter((b) => configuredIds.includes(b.id))
-          : enabledBridges
-        ).map((b) => ({
+      ? effectiveBridges.map((b) => ({
           id: b.id,
           name: b.name || b.mode,
           mode: b.mode,
