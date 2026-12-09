@@ -641,7 +641,10 @@ export function scanExistingAsl3Configs(opts: {
     const disableId = Boolean(kv.rxchannel) && !kv.idrecording?.trim() && !kv.idtalkover?.trim();
     const statpostUrl = (kv.statpost_url ?? 'http://stats.allstarlink.org/uhandler').trim().slice(0, 256);
     const statpostEnabled = Boolean(kv.statpost_url && kv.statpost_url.trim().length > 0);
-    const startupMacro = (kv.startup_macro ?? '').trim().slice(0, 64);
+    const startupMacro = (kv.startup_macro ?? '')
+      .replace(/^\s*startup_macro\s*=\s*/i, '')
+      .trim()
+      .slice(0, 128);
     const lnkActEnable = kv.lnkactenable !== undefined ? parseIniBool(kv.lnkactenable, false) : false;
     const lnkActTime = kv.lnkacttime !== undefined ? parseIniInt(kv.lnkacttime, 1800, 60, 86400) : undefined;
     const lnkActMacro = (kv.lnkactmacro ?? '').trim().slice(0, 64);

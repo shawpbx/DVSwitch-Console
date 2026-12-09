@@ -10836,6 +10836,15 @@ async function startServer() {
       return n === 0 || n === 1 || n === 2 || n === 3 || n === 4 ? n : fallback;
     };
 
+    const sanitizeStartupMacro = (val: unknown, fallback = ''): string => {
+      if (typeof val !== 'string') return fallback;
+      return val
+        .replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '')
+        .replace(/^\s*startup_macro\s*=\s*/i, '')
+        .trim()
+        .slice(0, 128);
+    };
+
     const sanitizeRxChannel = (
       val: unknown,
       fallback: AllStarNodeConfig['rxChannel']
@@ -10952,7 +10961,7 @@ async function startServer() {
           idTimeSec: Math.max(60, Math.min(3600, Number(raw.idTimeSec ?? fallback?.idTimeSec ?? 540))),
           politeIdMs: Math.max(0, Math.min(120000, Number(raw.politeIdMs ?? fallback?.politeIdMs ?? 30000))),
           hangTimeMs: Math.max(0, Math.min(10000, Number(raw.hangTimeMs ?? fallback?.hangTimeMs ?? 100))),
-          txTimeoutSec: Math.max(30, Math.min(1800, Number(raw.txTimeoutSec ?? fallback?.txTimeoutSec ?? 180))),
+          txTimeoutSec: Math.max(15, Math.min(1800, Number(raw.txTimeoutSec ?? fallback?.txTimeoutSec ?? 180))),
           noUnkeyCt:
             typeof raw.noUnkeyCt === 'boolean'
               ? raw.noUnkeyCt
@@ -10976,10 +10985,7 @@ async function startServer() {
             typeof raw.statpostUrl === 'string'
               ? raw.statpostUrl.trim().slice(0, 160)
               : fallback?.statpostUrl || 'http://stats.allstarlink.org/uhandler',
-          startupMacro:
-            typeof raw.startupMacro === 'string'
-              ? raw.startupMacro.replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '').trim().slice(0, 64)
-              : fallback?.startupMacro ?? '',
+          startupMacro: sanitizeStartupMacro(raw.startupMacro, fallback?.startupMacro ?? ''),
           lnkActEnable:
             typeof raw.lnkActEnable === 'boolean'
               ? raw.lnkActEnable
@@ -11055,7 +11061,7 @@ async function startServer() {
         idTimeSec: Math.max(60, Math.min(3600, Number(patch.idTimeSec ?? state.allstar.idTimeSec))),
         politeIdMs: Math.max(0, Math.min(120000, Number(patch.politeIdMs ?? state.allstar.politeIdMs))),
         hangTimeMs: Math.max(0, Math.min(10000, Number(patch.hangTimeMs ?? state.allstar.hangTimeMs))),
-        txTimeoutSec: Math.max(30, Math.min(1800, Number(patch.txTimeoutSec ?? state.allstar.txTimeoutSec))),
+        txTimeoutSec: Math.max(15, Math.min(1800, Number(patch.txTimeoutSec ?? state.allstar.txTimeoutSec))),
         statpostEnabled:
           typeof patch.statpostEnabled === 'boolean'
             ? patch.statpostEnabled
@@ -11064,10 +11070,7 @@ async function startServer() {
           typeof patch.statpostUrl === 'string'
             ? patch.statpostUrl.trim().slice(0, 160)
             : state.allstar.statpostUrl,
-        startupMacro:
-          typeof patch.startupMacro === 'string'
-            ? patch.startupMacro.replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '').trim().slice(0, 64)
-            : state.allstar.startupMacro ?? '',
+        startupMacro: sanitizeStartupMacro(patch.startupMacro, state.allstar.startupMacro ?? ''),
         lnkActEnable:
           typeof patch.lnkActEnable === 'boolean'
             ? patch.lnkActEnable
@@ -11322,6 +11325,36 @@ async function startServer() {
           `Deleted ASL node cleanup warning for ${removedNodeNumbers.join(', ')}: ${(cleanupErr as Error).message}`
         );
       }
+    }
+
+    // Immediately sync per-node rpt.d drop-in files (including startup_macro =) on save so disk stays in sync with console state
+    refreshHostEnv();
+    try {
+      const rptDropInDir =
+        hostEnv.mode === 'live-debian' && hostEnv.configWritable
+          ? '/etc/asterisk/rpt.d'
+          : path.join(DEPLOYED_CONFIG_DIR, 'asterisk', 'rpt.d');
+      fs.mkdirSync(rptDropInDir, { recursive: true });
+      for (let idx = 0; idx < sanitizedNodes.length; idx++) {
+        const nodeObj = sanitizedNodes[idx];
+        const cleanNum = nodeObj.nodeNumber.replace(/\D/g, '').trim();
+        if (!cleanNum) continue;
+        const dropInFile = path.join(rptDropInDir, getAslNodeFileName(cleanNum));
+        const content = generateSingleAslNodeRptConf(
+          state.station,
+          state.allstar,
+          nodeObj,
+          state.bridges,
+          idx
+        );
+        fs.writeFileSync(dropInFile, content, 'utf8');
+      }
+    } catch (syncErr) {
+      appendLog(
+        'asterisk.service',
+        'WARN',
+        `Saved ASL3 settings in state, but could not sync rpt.d drop-in file(s): ${(syncErr as Error).message}`
+      );
     }
 
     state.installer.aslIaxPort = validIaxPort;
@@ -11696,55 +11729,176 @@ async function startServer() {
     }
   });
 
+  function resolveAsteriskBinaryPath(): string {
+    const candidates = ['/usr/sbin/asterisk', '/sbin/asterisk', '/usr/bin/asterisk'];
+    for (const candidate of candidates) {
+      try {
+        if (fs.existsSync(candidate)) return candidate;
+      } catch {
+        // ignore fs error
+      }
+    }
+    return 'asterisk';
+  }
+
+  function detectAsteriskCliError(output: string): { kind: 'connect' | 'node' | 'command'; message: string } | null {
+    const text = (output || '').trim();
+    if (!text) return null;
+    if (
+      /Unable to connect to remote asterisk/i.test(text) ||
+      /does \/var\/run\/asterisk\/asterisk\.ctl exist|does \/run\/asterisk\/asterisk\.ctl exist/i.test(text) ||
+      /Permission denied/i.test(text)
+    ) {
+      return {
+        kind: 'connect',
+        message: text.split(/\r?\n/)[0].trim().slice(0, 180),
+      };
+    }
+    if (/No such command/i.test(text)) {
+      return {
+        kind: 'command',
+        message: text.split(/\r?\n/)[0].trim().slice(0, 180),
+      };
+    }
+    if (/(?:Node\s+\d+\s+not\s+found|Unable to find node|Invalid node|No such node)/i.test(text)) {
+      return {
+        kind: 'node',
+        message: text.split(/\r?\n/)[0].trim().slice(0, 180),
+      };
+    }
+    return null;
+  }
+
+  async function runAsteriskRx(
+    cmd: string,
+    timeoutMs = 8000
+  ): Promise<{
+    ok: boolean;
+    stdout: string;
+    stderr: string;
+    combined: string;
+    errorKind?: 'connect' | 'node' | 'command' | 'exec';
+    error?: string;
+    usedSudo: boolean;
+  }> {
+    const astBin = resolveAsteriskBinaryPath();
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+
+    const invoke = async (useSudo: boolean) => {
+      const bin = useSudo ? 'sudo' : astBin;
+      const args = useSudo ? ['-n', astBin, '-rx', cmd] : ['-rx', cmd];
+      const { stdout, stderr } = await execFileAsync(bin, args, {
+        timeout: timeoutMs,
+        maxBuffer: 256 * 1024,
+      });
+      const out = stdout || '';
+      const err = stderr || '';
+      const combined = `${out}${err ? `\n${err}` : ''}`.trim();
+      return { stdout: out, stderr: err, combined };
+    };
+
+    try {
+      const first = await invoke(false);
+      const cliErr = detectAsteriskCliError(first.combined);
+      if (!cliErr) {
+        return { ok: true, ...first, usedSudo: false };
+      }
+      if (cliErr.kind === 'connect' && !isRoot) {
+        try {
+          const retry = await invoke(true);
+          const retryErr = detectAsteriskCliError(retry.combined);
+          if (!retryErr) {
+            return { ok: true, ...retry, usedSudo: true };
+          }
+          return {
+            ok: false,
+            ...retry,
+            errorKind: retryErr.kind,
+            error: retryErr.message,
+            usedSudo: true,
+          };
+        } catch (sudoErr) {
+          return {
+            ok: false,
+            ...first,
+            errorKind: 'connect',
+            error: `${cliErr.message} (sudo fallback failed: ${(sudoErr as Error).message.slice(0, 120)})`,
+            usedSudo: true,
+          };
+        }
+      }
+      return {
+        ok: false,
+        ...first,
+        errorKind: cliErr.kind,
+        error: cliErr.message,
+        usedSudo: false,
+      };
+    } catch (directErr) {
+      const directMsg = (directErr as Error).message || 'Asterisk command failed';
+      if (!isRoot) {
+        try {
+          const retry = await invoke(true);
+          const retryErr = detectAsteriskCliError(retry.combined);
+          if (!retryErr) {
+            return { ok: true, ...retry, usedSudo: true };
+          }
+          return {
+            ok: false,
+            ...retry,
+            errorKind: retryErr.kind,
+            error: retryErr.message,
+            usedSudo: true,
+          };
+        } catch (sudoErr) {
+          const sudoMsg = (sudoErr as Error).message || '';
+          return {
+            ok: false,
+            stdout: '',
+            stderr: sudoMsg,
+            combined: sudoMsg,
+            errorKind: 'exec',
+            error: `${directMsg.slice(0, 120)} (sudo fallback failed: ${sudoMsg.slice(0, 120)})`,
+            usedSudo: true,
+          };
+        }
+      }
+      return {
+        ok: false,
+        stdout: '',
+        stderr: directMsg,
+        combined: directMsg,
+        errorKind: 'exec',
+        error: directMsg.slice(0, 180),
+        usedSudo: false,
+      };
+    }
+  }
+
   function parseRptLstatsOutput(raw: string): AslConnectedPeer[] {
     const peers: AslConnectedPeer[] = [];
     const seen = new Set<string>();
     for (const rawLine of raw.split(/\r?\n/)) {
       const line = rawLine.trim();
-      if (!line || /^NODE\s+/i.test(line) || /^[-=]+/.test(line) || /^No\s+connections/i.test(line)) {
+      if (
+        !line ||
+        /^NODE\s+/i.test(line) ||
+        /^[-=]+/.test(line) ||
+        /^No\s+connections/i.test(line) ||
+        /^Connected\s+nodes/i.test(line) ||
+        /^Unable\s+to\s+connect/i.test(line) ||
+        /^No\s+such\s+command/i.test(line)
+      ) {
         continue;
       }
-      // Typical ASL3 `rpt lstats <node>` columns:
-      // NODE  PEER  RECONNECTS  DIRECTION  CONNECT TIME  CONNECT STATE
-      // e.g. 55553  192.168.1.10  0  OUT  01:12:04  ESTABLISHED
-      // or   T55553 / R55553 / C55553 in some formats
-      const cols = line.split(/\s+/);
-      if (cols.length >= 2) {
-        const rawNodeToken = cols[0].replace(/^[A-Za-z]+/, '');
-        if (/^\d{1,7}$/.test(rawNodeToken)) {
-          const peerKey = rawNodeToken;
-          if (seen.has(peerKey)) continue;
-          seen.add(peerKey);
-          const second = cols[1] || '';
-          const ipAddress = /^[\d.:a-fA-F-]+$/.test(second) ? second : '';
-          const dirToken = cols.find((c) => /^(IN|OUT|INBOUND|OUTBOUND)$/i.test(c))?.toUpperCase() ?? '';
-          const direction: AslConnectedPeer['direction'] =
-            dirToken.startsWith('IN') ? 'IN' : dirToken.startsWith('OUT') ? 'OUT' : 'UNKNOWN';
-          const elapsed = cols.find((c) => /^\d+:\d{2}:\d{2}$/.test(c)) ?? '';
-          const stateToken = cols[cols.length - 1] || '';
-          const mode: AslConnectedPeer['mode'] =
-            /monitor|rx/i.test(line) ? 'Monitor' : /transceive|established|tx/i.test(line) ? 'Transceive' : 'Unknown';
-          const isKeyed = /\b(KEYED|YES|TX)\b/i.test(line);
-          const linkType: AslConnectedPeer['linkType'] =
-            /^3\d{6}$/.test(rawNodeToken) ? 'EchoLink' : 'AllStar';
-          peers.push({
-            nodeNumber: rawNodeToken,
-            ipAddress,
-            direction,
-            mode,
-            elapsed,
-            isKeyed,
-            linkType,
-            rawLine: line,
-          });
-          continue;
-        }
-      }
-      // Fallback for `rpt stats` "Nodes currently connected to us : T55553, R1999"
-      const statsMatch = line.match(/Nodes\s+currently\s+connected\s+to\s+us\s*:\s*(.+)$/i);
+
+      // Format A: `rpt stats <node>` summary line (handles both space-padded and ASL3 dot-leader format):
+      // e.g. "Nodes currently connected to us..................: T55553, R1999"
+      // or   "Nodes currently connected to us : <NONE>"
+      const statsMatch = line.match(/Nodes\s+currently\s+connected\s+to\s+us[\s.]*:\s*(.+)$/i);
       if (statsMatch) {
         const listRaw = statsMatch[1].trim();
-        if (listRaw && !/<NONE>/i.test(listRaw)) {
+        if (listRaw && !/^<NONE>$|^NONE$/i.test(listRaw)) {
           for (const token of listRaw.split(/[,\s]+/)) {
             const m = token.trim().match(/^([A-Za-z]*)(\d{1,7})$/);
             if (!m) continue;
@@ -11764,9 +11918,103 @@ async function startServer() {
             });
           }
         }
+        continue;
+      }
+
+      // Format B: ASL3 `rpt lstats <node>` tabular rows:
+      // NODE  PEER  RECONNECTS  DIRECTION  CONNECT TIME  CONNECT STATE
+      // e.g. 55553  192.168.1.10  0  OUT  01:12:04  ESTABLISHED
+      // or   55553  192.168.1.10  0  OUT  1 day, 02:14:05  ESTABLISHED
+      // or   T55553  127.0.0.1:4569  0  IN  00:10:02  KEYED
+      const cols = line.split(/\s+/);
+      if (cols.length >= 2) {
+        const nodeTokenMatch = cols[0].match(/^([A-Za-z]*)(\d{1,7})$/);
+        if (nodeTokenMatch) {
+          const nodePrefix = nodeTokenMatch[1].toUpperCase();
+          const rawNodeToken = nodeTokenMatch[2];
+          if (seen.has(rawNodeToken)) continue;
+          seen.add(rawNodeToken);
+          const second = cols[1] || '';
+          const ipAddress =
+            /^[\d.:a-fA-F[\]-]+$/.test(second) || /^\([a-z0-9_-]+\)$/i.test(second)
+              ? second
+              : '';
+          const dirToken =
+            cols.find((c) => /^(IN|OUT|INBOUND|OUTBOUND)$/i.test(c))?.toUpperCase() ?? '';
+          const direction: AslConnectedPeer['direction'] =
+            dirToken.startsWith('IN') ? 'IN' : dirToken.startsWith('OUT') ? 'OUT' : 'UNKNOWN';
+          const elapsedMatch = line.match(/(?:\d+\s+days?,\s*|\d+d\s+)?\d+:\d{2}:\d{2}/i);
+          const elapsed = elapsedMatch ? elapsedMatch[0].trim() : '';
+          const mode: AslConnectedPeer['mode'] =
+            nodePrefix === 'R'
+              ? 'Monitor'
+              : nodePrefix === 'T'
+              ? 'Transceive'
+              : /monitor|\brx\b|receive/i.test(line)
+              ? 'Monitor'
+              : /transceive|established|connecting|\btx\b/i.test(line)
+              ? 'Transceive'
+              : 'Unknown';
+          const isKeyed = /\b(KEYED|YES)\b/i.test(line);
+          const linkType: AslConnectedPeer['linkType'] =
+            /^3\d{6}$/.test(rawNodeToken) || /echolink/i.test(second) ? 'EchoLink' : 'AllStar';
+          peers.push({
+            nodeNumber: rawNodeToken,
+            ipAddress,
+            direction,
+            mode,
+            elapsed,
+            isKeyed,
+            linkType,
+            rawLine: line,
+          });
+          continue;
+        }
       }
     }
     return peers;
+  }
+
+  function parseRptXnodeOutput(raw: string): AslConnectedPeer[] {
+    const peersByNode = new Map<string, AslConnectedPeer>();
+    for (const rawLine of raw.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || /^<NONE>$|^NONE$/i.test(line) || /^Unable\s+to/i.test(line)) continue;
+
+      // Comma-separated link list line emitted by `rpt xnode <node>`, e.g. "T55553,R1999" or "T55553"
+      if (/^[A-Za-z]?\d{1,7}(?:\s*,\s*[A-Za-z]?\d{1,7})*$/.test(line)) {
+        for (const token of line.split(',')) {
+          const m = token.trim().match(/^([A-Za-z]*)(\d{1,7})$/);
+          if (!m) continue;
+          const prefix = m[1].toUpperCase();
+          const num = m[2];
+          if (!peersByNode.has(num)) {
+            peersByNode.set(num, {
+              nodeNumber: num,
+              ipAddress: '',
+              direction: 'UNKNOWN',
+              mode: prefix === 'R' ? 'Monitor' : prefix === 'T' ? 'Transceive' : 'Unknown',
+              elapsed: '',
+              isKeyed: false,
+              linkType: /^3\d{6}$/.test(num) ? 'EchoLink' : 'AllStar',
+              rawLine: token.trim(),
+            });
+          }
+        }
+        continue;
+      }
+
+      // Optional keyed-state rows emitted by `rpt xnode`, e.g. "55553|1|..." or "55553 1 ..."
+      const keyedRow = line.match(/^(\d{1,7})[\s|]+([01])(?:[\s|]|$)/);
+      if (keyedRow) {
+        const num = keyedRow[1];
+        const existing = peersByNode.get(num);
+        if (existing) {
+          existing.isKeyed = keyedRow[2] === '1';
+        }
+      }
+    }
+    return Array.from(peersByNode.values());
   }
 
   async function querySingleLocalAslNode(
@@ -11775,28 +12023,61 @@ async function startServer() {
     if (!/^\d{1,7}$/.test(nodeNumber)) {
       return { connectedNodes: [], queryError: 'Invalid node number', responded: false };
     }
-    try {
-      const { stdout } = await execFileAsync('asterisk', ['-rx', `rpt lstats ${nodeNumber}`], {
-        timeout: 5000,
-        maxBuffer: 256 * 1024,
-      });
-      const parsed = parseRptLstatsOutput(stdout || '');
-      if (parsed.length > 0) {
-        return { connectedNodes: parsed, responded: true };
+
+    const lstatsRes = await runAsteriskRx(`rpt lstats ${nodeNumber}`, 5000);
+    if (!lstatsRes.ok) {
+      if (lstatsRes.errorKind === 'node') {
+        return {
+          connectedNodes: [],
+          queryError: lstatsRes.error || `Node ${nodeNumber} is not active in Asterisk`,
+          responded: true,
+        };
       }
-      // Also check `rpt stats <node>` in case `rpt lstats` is empty or uses alternate format
-      const statsRes = await execFileAsync('asterisk', ['-rx', `rpt stats ${nodeNumber}`], {
-        timeout: 5000,
-        maxBuffer: 256 * 1024,
-      });
-      return { connectedNodes: parseRptLstatsOutput(statsRes.stdout || ''), responded: true };
-    } catch (err) {
+      if (lstatsRes.errorKind === 'connect' || lstatsRes.errorKind === 'exec') {
+        return {
+          connectedNodes: [],
+          queryError: lstatsRes.error || 'Unable to connect to Asterisk CLI',
+          responded: false,
+        };
+      }
+    } else {
+      const parsedLstats = parseRptLstatsOutput(lstatsRes.stdout || '');
+      if (parsedLstats.length > 0) {
+        return { connectedNodes: parsedLstats, responded: true };
+      }
+    }
+
+    // Fallback 1: `rpt stats <node>` (ASL3 dot-leader summary line)
+    const statsRes = await runAsteriskRx(`rpt stats ${nodeNumber}`, 5000);
+    if (statsRes.ok) {
+      const parsedStats = parseRptLstatsOutput(statsRes.stdout || '');
+      if (parsedStats.length > 0) {
+        return { connectedNodes: parsedStats, responded: true };
+      }
+    } else if (statsRes.errorKind === 'node') {
       return {
         connectedNodes: [],
-        queryError: (err as Error).message.slice(0, 140),
-        responded: false,
+        queryError: statsRes.error || `Node ${nodeNumber} is not active in Asterisk`,
+        responded: true,
       };
     }
+
+    // Fallback 2: `rpt xnode <node>` (machine-readable ASL3 link summary used by Allmon3)
+    const xnodeRes = await runAsteriskRx(`rpt xnode ${nodeNumber}`, 5000);
+    if (xnodeRes.ok) {
+      const parsedXnode = parseRptXnodeOutput(xnodeRes.stdout || '');
+      return { connectedNodes: parsedXnode, responded: true };
+    }
+
+    if (lstatsRes.ok || statsRes.ok) {
+      return { connectedNodes: [], responded: true };
+    }
+
+    return {
+      connectedNodes: [],
+      queryError: xnodeRes.error || statsRes.error || lstatsRes.error || 'Asterisk query failed',
+      responded: false,
+    };
   }
 
   async function collectLocalAslStatusForNodes(
@@ -11862,43 +12143,45 @@ async function startServer() {
       return { ok: false, status: 400, error: 'Valid numeric local ASL node number is required.' };
     }
 
+    // Use direct app_rpt CLI `rpt cmd <node> ilink <op> <target>` so link controls work on ALL ASL2/ASL3 nodes
+    // regardless of custom [functions] DTMF mappings (and avoids stock ASL3 *813 colliding with *81 Say Time).
     const actionSpecMap: Record<
       AslConnectionActionType,
       { needsTarget: boolean; label: string; buildCmd: () => string }
     > = {
       connect: {
         needsTarget: true,
-        label: 'Connect (*3)',
-        buildCmd: () => `rpt fun ${localNode} *3${targetNode}`,
+        label: 'Connect (ilink 3)',
+        buildCmd: () => `rpt cmd ${localNode} ilink 3 ${targetNode}`,
       },
       'permanent-connect': {
         needsTarget: true,
-        label: 'Permanent Transceive (*813)',
-        buildCmd: () => `rpt fun ${localNode} *813${targetNode}`,
+        label: 'Permanent Transceive (ilink 13)',
+        buildCmd: () => `rpt cmd ${localNode} ilink 13 ${targetNode}`,
       },
       monitor: {
         needsTarget: true,
-        label: 'Monitor (*2)',
-        buildCmd: () => `rpt fun ${localNode} *2${targetNode}`,
+        label: 'Monitor (ilink 2)',
+        buildCmd: () => `rpt cmd ${localNode} ilink 2 ${targetNode}`,
       },
       'permanent-monitor': {
         needsTarget: true,
-        label: 'Permanent Monitor (*812)',
-        buildCmd: () => `rpt fun ${localNode} *812${targetNode}`,
+        label: 'Permanent Monitor (ilink 12)',
+        buildCmd: () => `rpt cmd ${localNode} ilink 12 ${targetNode}`,
       },
       disconnect: {
         needsTarget: true,
-        label: 'Disconnect (*1)',
-        buildCmd: () => `rpt fun ${localNode} *1${targetNode}`,
+        label: 'Disconnect (ilink 1)',
+        buildCmd: () => `rpt cmd ${localNode} ilink 1 ${targetNode}`,
       },
       'permanent-disconnect': {
         needsTarget: true,
-        label: 'Permanent Disconnect (*811)',
-        buildCmd: () => `rpt fun ${localNode} *811${targetNode}`,
+        label: 'Permanent Disconnect (ilink 11)',
+        buildCmd: () => `rpt cmd ${localNode} ilink 11 ${targetNode}`,
       },
       'disconnect-all': {
         needsTarget: false,
-        label: 'Disconnect All (*76)',
+        label: 'Disconnect All (ilink 6)',
         buildCmd: () => `rpt cmd ${localNode} ilink 6 0`,
       },
       'lat-enable': {
@@ -11920,6 +12203,9 @@ async function startServer() {
     if (spec.needsTarget && !/^\d{1,7}$/.test(targetNode)) {
       return { ok: false, status: 400, error: 'Valid numeric target ASL node number is required.' };
     }
+    if (spec.needsTarget && localNode === targetNode) {
+      return { ok: false, status: 400, error: 'Local node and target node cannot be the same.' };
+    }
 
     const rptArg = spec.buildCmd();
 
@@ -11933,51 +12219,56 @@ async function startServer() {
       };
     }
 
-    try {
-      const executedCommands: string[] = [rptArg];
-      const { stdout, stderr } = await execFileAsync('asterisk', ['-rx', rptArg], { timeout: 8000 });
-      let combinedOut = `${stdout || ''}${stderr ? `\n${stderr}` : ''}`.trim();
-
-      // For individual disconnect, verify whether an ASL3 permanent link (*813 / *812) is still active;
-      // if so, also issue ASL3 permanent disconnect (*811) so single-node disconnect always succeeds.
-      if (action === 'disconnect') {
-        await new Promise((resolve) => setTimeout(resolve, 250));
-        try {
-          const checkRes = await execFileAsync('asterisk', ['-rx', `rpt lstats ${localNode}`], {
-            timeout: 5000,
-          });
-          const remaining = parseRptLstatsOutput(checkRes.stdout || '');
-          const stillLinked = remaining.some((p) => p.nodeNumber === targetNode);
-          if (stillLinked) {
-            const permDiscArg = `rpt fun ${localNode} *811${targetNode}`;
-            executedCommands.push(permDiscArg);
-            const permRes = await execFileAsync('asterisk', ['-rx', permDiscArg], { timeout: 8000 });
-            const permOut = `${permRes.stdout || ''}${permRes.stderr ? `\n${permRes.stderr}` : ''}`.trim();
-            if (permOut) combinedOut = [combinedOut, permOut].filter(Boolean).join('\n');
-          }
-        } catch {
-          // Non-fatal fallback check
-        }
-      }
-
+    const executedCommands: string[] = [rptArg];
+    const execRes = await runAsteriskRx(rptArg, 8000);
+    if (!execRes.ok) {
       appendLog(
         'asterisk.service',
-        'INFO',
-        `ASL ${spec.label} on node ${localNode}${spec.needsTarget ? ` → ${targetNode}` : ''} (${executedCommands.join(' ; ')})`
+        'ERROR',
+        `ASL ${spec.label} failed on node ${localNode}${spec.needsTarget ? ` → ${targetNode}` : ''}: ${execRes.error || 'Unknown error'}`
       );
       return {
-        ok: true,
-        command: executedCommands.join(' && '),
-        output: combinedOut,
-        message: `${spec.label} sent to ASL node ${localNode}${spec.needsTarget ? ` (target ${targetNode})` : ''}.`,
-      };
-    } catch (err) {
-      return {
         ok: false,
-        status: 500,
-        error: `Asterisk command failed: ${(err as Error).message}`,
+        status: execRes.errorKind === 'node' ? 404 : 500,
+        command: rptArg,
+        output: execRes.combined,
+        error: `Asterisk command failed: ${execRes.error || 'Unable to execute rpt cmd'}`,
       };
     }
+
+    let combinedOut = execRes.combined;
+
+    // For individual disconnect, verify whether a permanent link (ilink 13 / ilink 12) is still active;
+    // if so, also issue permanent disconnect (ilink 11) so single-node disconnect always succeeds.
+    if (action === 'disconnect') {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      try {
+        const statusAfter = await querySingleLocalAslNode(localNode);
+        const stillLinked = statusAfter.connectedNodes.some((p) => p.nodeNumber === targetNode);
+        if (stillLinked) {
+          const permDiscArg = `rpt cmd ${localNode} ilink 11 ${targetNode}`;
+          executedCommands.push(permDiscArg);
+          const permRes = await runAsteriskRx(permDiscArg, 8000);
+          if (permRes.combined) {
+            combinedOut = [combinedOut, permRes.combined].filter(Boolean).join('\n');
+          }
+        }
+      } catch {
+        // Non-fatal fallback check
+      }
+    }
+
+    appendLog(
+      'asterisk.service',
+      'INFO',
+      `ASL ${spec.label} on node ${localNode}${spec.needsTarget ? ` → ${targetNode}` : ''} (${executedCommands.join(' ; ')})`
+    );
+    return {
+      ok: true,
+      command: executedCommands.join(' && '),
+      output: combinedOut,
+      message: `${spec.label} sent to ASL node ${localNode}${spec.needsTarget ? ` (target ${targetNode})` : ''}.`,
+    };
   }
 
   app.get('/api/allstar/connections', async (_req, res) => {

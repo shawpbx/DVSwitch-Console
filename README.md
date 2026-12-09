@@ -114,6 +114,27 @@ The built-in **Public Dashboard** is unauthenticated and strictly read-only—it
 
 ---
 
+## Weather & Hazard Alerts (NWS, USGS & NIFC WFIGS)
+
+Automated severe-weather and local hazard monitoring for AllStarLink 3 repeaters and the Public Live Dashboard:
+
+- **Supported Hazard Feeds**:
+  - **NOAA / NWS Weather Alerts**: Monitors active warnings, watches, and advisories for your selected county/forecast zones with severity, blocked-event, and priority-event filters.
+  - **USGS Earthquakes**: Alerts on earthquakes exceeding your configured minimum magnitude, radius around your station coordinates, and lookback window.
+  - **NIFC WFIGS Wildfire Incidents (Active Fire Perimeters)**: Tracks active wildfire perimeters within your configured radius and minimum acreage (with an optional toggle for prescribed fires).
+    - **Max Containment (%)** *(default `95%`)* sets the upper cutoff for how contained a wildfire can be and still trigger an alert, filtering out fires that are already under control or in mop-up:
+      - **`95%` (Default)**: Alerts on fires from `0%` to `95%` contained and ignores fires above `95%` (such as `100%` contained fires).
+      - **Lower value (e.g., `50%`)**: Only alerts on less-contained, actively developing fires (`0%`–`50%`).
+      - **`100%`**: Disables the containment filter so even fully contained active perimeters are included.
+      - **Newly reported fires**: Incidents without a reported containment percentage yet are always included so new starts are not missed.
+- **Voice, Volume & Tailmessages**:
+  - Generates 8 kHz mono `.wav` and `.ulaw` audio using **Piper TTS** or **Kokoro-82M** (requires an AVX2 x86_64 or ARM64 CPU; checked automatically via `lscpu`), with pre-alert attention tones, loudness normalization, and a custom **Output Volume / Gain** (`-18 dB` to `+6 dB`, soft-limited).
+  - **SayAlert & Repeats / Say All Clear**: Announces new hazards on arrival, optionally repeats while active, respects **Quiet Hours** (with Extreme override), and transmits an All-Clear message when hazards expire.
+  - **Tailmessages**: Maintains a concise `wx_tailmessage.ulaw` active-alert reminder and plays it automatically on your selected schedule (**Every 15 minutes**, **Every 30 minutes**, or **Once an hour**).
+- **ASL3 Playback Modes**: Transmits directly to your chosen local AllStarLink 3 nodes via **`rpt localplay`** (local node/repeater only) or **`rpt playback`** (local node plus all connected AllStar nodes), and optionally displays alerts from the last 24 hours on the Public Live Dashboard.
+
+---
+
 ## Resetting Admin Password & Managing Users (Command Line)
 
 All user credential commands run directly from `/opt/dvswitch-webgui` and take effect immediately on the running WebGUI server (no service restart required). Updating a password or deleting a user immediately revokes any active login sessions for that account.

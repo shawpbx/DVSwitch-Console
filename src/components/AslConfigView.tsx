@@ -193,6 +193,8 @@ export function AslConfigView({
 }: AslConfigViewProps) {
   const normalizedInitial = useMemo(() => normalizeDraft(allstar), [allstar]);
   const [draft, setDraft] = useState<AllStarConfig>(normalizedInitial);
+  const draftRef = useRef<AllStarConfig>(normalizedInitial);
+  draftRef.current = draft;
   const [selectedNodeId, setSelectedNodeId] = useState<string>(
     normalizedInitial.nodes?.[0]?.id ?? 'asl-node-1'
   );
@@ -273,12 +275,14 @@ export function AslConfigView({
   };
 
   useEffect(() => {
+    if (nodeModalOpen) return;
     const next = normalizeDraft(allstar);
+    draftRef.current = next;
     setDraft(next);
     setSelectedNodeId((curr) =>
       next.nodes?.some((n) => n.id === curr) ? curr : next.nodes?.[0]?.id ?? 'asl-node-1'
     );
-  }, [allstar]);
+  }, [allstar, nodeModalOpen]);
 
   useEffect(() => {
     if (!autoAddNodeTrigger || autoAddNodeTrigger <= lastAutoAddTriggerRef.current) {
@@ -405,7 +409,7 @@ export function AslConfigView({
         (!prev.echolink.astNode || prev.echolink.astNode === alsoUpdateEchoAstNode.from)
           ? alsoUpdateEchoAstNode.to
           : prev.echolink.astNode;
-      return normalizeDraft({
+      const nextDraft = normalizeDraft({
         ...prev,
         nodes: nextNodes,
         nodeNumber: primary?.nodeNumber ?? '',
@@ -414,6 +418,8 @@ export function AslConfigView({
           astNode: nextEchoAst,
         },
       });
+      draftRef.current = nextDraft;
+      return nextDraft;
     });
   };
 
@@ -863,12 +869,31 @@ export function AslConfigView({
     }));
   };
 
+  const sanitizeDraftForSave = (source: AllStarConfig): AllStarConfig => {
+    const normalized = normalizeDraft(source);
+    const cleanedNodes = (normalized.nodes ?? []).map((n) => ({
+      ...n,
+      startupMacro: (n.startupMacro ?? '')
+        .replace(/[\r\n;[\]]/g, '')
+        .replace(/^\s*startup_macro\s*=\s*/i, '')
+        .trim()
+        .slice(0, 128),
+    }));
+    return normalizeDraft({
+      ...normalized,
+      nodes: cleanedNodes,
+    });
+  };
+
   const handleSave = async (e?: React.FormEvent): Promise<boolean> => {
     if (e) e.preventDefault();
     setSaveError(null);
     setSaving(true);
     try {
-      const res = await onSaveAllStar(normalizeDraft(draft));
+      const payload = sanitizeDraftForSave(draftRef.current);
+      draftRef.current = payload;
+      setDraft(payload);
+      const res = await onSaveAllStar(payload);
       if (!res.ok) {
         setSaveError(res.error ?? 'Failed to save AllStarLink settings.');
         return false;
@@ -891,11 +916,32 @@ export function AslConfigView({
     }
   };
 
+  const handleSaveAndDeployNodeModal = async () => {
+    setSaveError(null);
+    setDeploying(true);
+    try {
+      const ok = await handleSave();
+      if (!ok) return;
+      const result = await onDeployAllStar(true);
+      if (result) {
+        setDeployResult(result);
+      }
+      nodeModalSnapshotRef.current = null;
+      setNodeModalOpen(false);
+      setNodeModalIsNew(false);
+    } finally {
+      setDeploying(false);
+    }
+  };
+
   const handleDeploy = async () => {
     setSaveError(null);
     setDeploying(true);
     try {
-      const saveRes = await onSaveAllStar(normalizeDraft(draft));
+      const payload = sanitizeDraftForSave(draftRef.current);
+      draftRef.current = payload;
+      setDraft(payload);
+      const saveRes = await onSaveAllStar(payload);
       if (!saveRes.ok) {
         setSaveError(saveRes.error ?? 'Failed to save AllStarLink settings before deploy.');
         return;
@@ -1401,7 +1447,14 @@ export function AslConfigView({
                         {cleanNum || 'New'}
                       </td>
                       <td className="px-4 py-2.5 text-[#EEF2F6]">
-                        {node.label?.trim() || (index === 0 ? 'Primary Node' : `Node ${index + 1}`)}
+                        <div>
+                          {node.label?.trim() || (index === 0 ? 'Primary Node' : `Node ${index + 1}`)}
+                        </div>
+                        {node.startupMacro?.trim() && (
+                          <div className="mt-0.5 font-mono text-[10px] text-[#38BDF8]">
+                            startup_macro = {node.startupMacro.trim()}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-2.5 font-mono text-[11px] tabular-nums">
                         {nodeInfo.kind === 'placeholder' ? (
@@ -1475,6 +1528,7 @@ export function AslConfigView({
           aria-labelledby="asl-node-modal-title"
         >
           <form
+            noValidate
             onSubmit={(e) => void handleSaveNodeModal(e)}
             className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-md border border-[#222B38] bg-[#11161D] shadow-2xl"
           >
@@ -2650,15 +2704,33 @@ export function AslConfigView({
               value={selectedNode.startupMacro ?? ''}
               onChange={(e) =>
                 updateSelectedNode({
-                  startupMacro: e.target.value.replace(/[\r\n;[\]]/g, '').slice(0, 64),
+                  startupMacro: e.target.value
+                    .replace(/[\r\n;[\]]/g, '')
+                    .replace(/^\s*startup_macro\s*=\s*/i, '')
+                    .slice(0, 128),
                 })
               }
-              placeholder="e.g. *31998 (optional DTMF macro run when Asterisk starts)"
+              onBlur={(e) =>
+                updateSelectedNode({
+                  startupMacro: e.target.value
+                    .replace(/[\r\n;[\]]/g, '')
+                    .replace(/^\s*startup_macro\s*=\s*/i, '')
+                    .trim()
+                    .slice(0, 128),
+                })
+              }
+              placeholder="e.g. *31998 or *8131998 (optional DTMF macro run when Asterisk starts)"
               className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
             />
+            {selectedNode.startupMacro?.trim() && (
+              <div className="rounded border border-[#1E2734] bg-[#11161D] px-2.5 py-1.5 font-mono text-[11px] text-[#38BDF8]">
+                startup_macro = {selectedNode.startupMacro.trim()}
+              </div>
+            )}
             <p className="text-[11px] text-[#94A3B8]">
               Optional DTMF command sequence executed automatically on node startup (for example{' '}
-              <span className="font-mono text-[#CBD5E1]">*31998</span> to auto-connect to a local private bridge node). Leave blank to omit.
+              <span className="font-mono text-[#CBD5E1]">*31998</span> or{' '}
+              <span className="font-mono text-[#CBD5E1]">*8131998</span> to auto-connect to a local bridge node). Leave blank to omit.
             </p>
           </div>
 
@@ -2765,8 +2837,10 @@ export function AslConfigView({
 
             {/* Modal Footer */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#222B38] bg-[#0E131A] px-5 py-3">
-              <span className="font-mono text-[11px] text-[#94A3B8]">
-                {nodeModalIsNew
+              <span className={`font-mono text-[11px] ${saveError ? 'text-[#FCA5A5]' : 'text-[#94A3B8]'}`}>
+                {saveError
+                  ? saveError
+                  : nodeModalIsNew
                   ? 'New node — click Save to add to your ASL3 configuration'
                   : `Editing node [${selectedNode.nodeNumber || 'New'}]`}
               </span>
@@ -2774,7 +2848,7 @@ export function AslConfigView({
                 <button
                   type="button"
                   onClick={handleCancelNodeModal}
-                  disabled={saving}
+                  disabled={saving || deploying}
                   className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3.5 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#334155] disabled:opacity-40 cursor-pointer"
                 >
                   Cancel
@@ -2782,14 +2856,28 @@ export function AslConfigView({
                 <button
                   type="submit"
                   disabled={saving || deploying}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#0284C7]/60 bg-[#0B1F30] px-3.5 py-1.5 text-xs font-semibold text-[#38BDF8] hover:bg-[#0F2C44] disabled:opacity-50 cursor-pointer"
                 >
-                  {saving ? (
+                  {saving && !deploying ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
                     <Save className="h-3.5 w-3.5" />
                   )}
-                  <span>{saving ? 'Saving…' : 'Save'}</span>
+                  <span>{saving && !deploying ? 'Saving…' : 'Save'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSaveAndDeployNodeModal()}
+                  disabled={saving || deploying}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
+                  title="Save node configuration, write /etc/asterisk/rpt.d files, and restart Asterisk"
+                >
+                  {deploying ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  <span>{deploying ? 'Applying…' : 'Save & Restart Asterisk'}</span>
                 </button>
               </div>
             </div>
@@ -2799,7 +2887,7 @@ export function AslConfigView({
 
       {/* Remote-LAN / EchoLink Configuration Form */}
       {activeSection !== 'nodes' && (
-      <form onSubmit={handleSave} className="space-y-6">
+      <form noValidate onSubmit={handleSave} className="space-y-6">
         {/* Card 1B: Remote / LAN AllStarLink [nodes] (/etc/asterisk/rpt.d/nodes.conf) */}
         {activeSection === 'remote-lan' && (
         <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">

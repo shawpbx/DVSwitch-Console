@@ -156,6 +156,10 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
   const [targetInputs, setTargetInputs] = useState<Record<string, string>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<{
+    tone: 'success' | 'info' | 'error';
+    text: string;
+  } | null>(null);
 
   // Scheduled Node Connections (Crontab & Remote Satellite Sync) state
   const [schedules, setSchedules] = useState<AslScheduledConnection[]>(
@@ -316,12 +320,15 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
       action === 'permanent-disconnect';
     const cleanTarget = (targetNode ?? targetInputs[nodeKey] ?? '').replace(/\D/g, '').trim();
     if (needsTarget && !cleanTarget) {
-      onNotify?.('Enter a target ASL node number first.', 'error');
+      const msg = 'Enter a target ASL node number first.';
+      setActionFeedback({ tone: 'error', text: msg });
+      onNotify?.(msg, 'error');
       return;
     }
 
     const opKey = `${nodeKey}:${action}:${cleanTarget}`;
     setBusyKey(opKey);
+    setActionFeedback(null);
     try {
       const res = await authFetch('/api/allstar/connections/action', {
         method: 'POST',
@@ -342,10 +349,11 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
       if (!res.ok) {
         throw new Error(payload.error || 'ASL link action failed');
       }
-      onNotify?.(
-        payload.message || (payload.queued ? 'Command queued for remote site.' : 'Command sent to Asterisk.'),
-        payload.queued ? 'info' : 'success'
-      );
+      const msg =
+        payload.message || (payload.queued ? 'Command queued for remote site.' : 'Command sent to Asterisk.');
+      const tone = payload.queued ? 'info' : 'success';
+      setActionFeedback({ tone, text: msg });
+      onNotify?.(msg, tone);
       if (
         action === 'connect' ||
         action === 'permanent-connect' ||
@@ -358,7 +366,9 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
         void fetchConnections(true);
       }, payload.queued ? 1200 : 900);
     } catch (err) {
-      onNotify?.((err as Error).message, 'error');
+      const msg = (err as Error).message;
+      setActionFeedback({ tone: 'error', text: msg });
+      onNotify?.(msg, 'error');
     } finally {
       setBusyKey(null);
     }
@@ -786,8 +796,35 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
         {!isLiveHost && (
           <div className="mt-3 text-xs text-[#8B98A5] bg-[#0B0F14] border border-[#222B38] rounded-lg px-3 py-2">
             Workbench preview mode — on your live Debian 13 ASL3 host, connected nodes are polled via Asterisk{' '}
-            <code className="font-mono text-[#E6EDF3]">rpt lstats</code> and schedules install directly into system{' '}
-            <code className="font-mono text-[#E6EDF3]">crontab</code>.
+            <code className="font-mono text-[#E6EDF3]">rpt lstats</code> /{' '}
+            <code className="font-mono text-[#E6EDF3]">rpt stats</code> /{' '}
+            <code className="font-mono text-[#E6EDF3]">rpt xnode</code> and link commands run via{' '}
+            <code className="font-mono text-[#E6EDF3]">rpt cmd &lt;node&gt; ilink</code>.
+          </div>
+        )}
+        {isLiveHost && data && !data.available && data.message && (
+          <div className="mt-3 text-xs text-[#F59E0B] bg-[#241D11] border border-[#4D3B18] rounded-lg px-3 py-2">
+            {data.message}
+          </div>
+        )}
+        {actionFeedback && (
+          <div
+            className={`mt-3 text-xs rounded-lg px-3 py-2 flex items-center justify-between gap-2 border ${
+              actionFeedback.tone === 'error'
+                ? 'text-[#F87171] bg-[#2A1519] border-[#5B212A]'
+                : actionFeedback.tone === 'info'
+                ? 'text-[#93C5FD] bg-[#0F1C2E] border-[#1E3A5F]'
+                : 'text-[#86EFAC] bg-[#0F2418] border-[#1E4D32]'
+            }`}
+          >
+            <span>{actionFeedback.text}</span>
+            <button
+              type="button"
+              onClick={() => setActionFeedback(null)}
+              className="text-[11px] opacity-75 hover:opacity-100 cursor-pointer"
+            >
+              Dismiss
+            </button>
           </div>
         )}
         {errorMsg && (
@@ -1023,11 +1060,11 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                                         )
                                       }
                                       disabled={isDisconnecting || isPermDisconnecting}
-                                      title={`Disconnect node ${peer.nodeNumber} via rpt fun ${node.nodeNumber} *1${peer.nodeNumber} (auto-falls back to *811 if permanent)`}
+                                      title={`Disconnect node ${peer.nodeNumber} via rpt cmd ${node.nodeNumber} ilink 1 ${peer.nodeNumber} (auto-falls back to ilink 11 if permanent)`}
                                       className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#1A222D] hover:bg-[#2A1519] border border-[#2D3848] hover:border-[#5B212A] text-[11px] text-[#E6EDF3] hover:text-[#FCA5A5] disabled:opacity-50 cursor-pointer"
                                     >
                                       <Link2Off className="w-3 h-3" />
-                                      {isDisconnecting ? 'Disconnecting...' : 'Disconnect (*1)'}
+                                      {isDisconnecting ? 'Disconnecting...' : 'Disconnect'}
                                     </button>
                                     <button
                                       type="button"
@@ -1040,11 +1077,11 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                                         )
                                       }
                                       disabled={isDisconnecting || isPermDisconnecting}
-                                      title={`Permanent disconnect node ${peer.nodeNumber} via rpt fun ${node.nodeNumber} *811${peer.nodeNumber}`}
+                                      title={`Permanent disconnect node ${peer.nodeNumber} via rpt cmd ${node.nodeNumber} ilink 11 ${peer.nodeNumber}`}
                                       className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#2A1519] hover:bg-[#3A1C22] border border-[#5B212A] text-[11px] text-[#FCA5A5] disabled:opacity-50 cursor-pointer"
                                     >
                                       <Link2Off className="w-3 h-3" />
-                                      {isPermDisconnecting ? 'Dropping...' : 'Perm Disc (*811)'}
+                                      {isPermDisconnecting ? 'Dropping...' : 'Perm Disc'}
                                     </button>
                                   </div>
                                 </td>
@@ -1096,6 +1133,12 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                           [nodeKey]: e.target.value.replace(/\D/g, '').slice(0, 7),
                         }))
                       }
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && targetVal && busyKey === null) {
+                          e.preventDefault();
+                          void handleLinkAction(node.nodeNumber, 'connect', undefined, nodeSiteId);
+                        }
+                      }}
                       placeholder="Target node (e.g. 1801 or 2060)"
                       className="w-48 px-2.5 py-1.5 rounded-md bg-[#0B0F14] border border-[#222B38] text-xs font-mono text-[#E6EDF3] placeholder:text-[#64748B] focus:outline-none focus:border-[#38BDF8]"
                     />
@@ -1105,10 +1148,10 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                         void handleLinkAction(node.nodeNumber, 'connect', undefined, nodeSiteId)
                       }
                       disabled={!targetVal || busyKey !== null}
-                      title="Transceive connect (*3<node>)"
+                      title={`Transceive connect via rpt cmd ${node.nodeNumber} ilink 3 <target>`}
                       className="px-2.5 py-1.5 rounded-md bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#0B0F14] text-xs font-semibold disabled:opacity-40 cursor-pointer"
                     >
-                      Connect (*3)
+                      Connect
                     </button>
                     <button
                       type="button"
@@ -1121,10 +1164,10 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                         )
                       }
                       disabled={!targetVal || busyKey !== null}
-                      title="ASL3 Permanent Transceive (*813<node>)"
+                      title={`Permanent Transceive via rpt cmd ${node.nodeNumber} ilink 13 <target>`}
                       className="px-2.5 py-1.5 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#38BDF8]/40 text-[#E6EDF3] text-xs font-medium disabled:opacity-40 cursor-pointer"
                     >
-                      Perm Transceive (*813)
+                      Perm Transceive
                     </button>
                     <button
                       type="button"
@@ -1132,10 +1175,10 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                         void handleLinkAction(node.nodeNumber, 'monitor', undefined, nodeSiteId)
                       }
                       disabled={!targetVal || busyKey !== null}
-                      title="Monitor only (*2<node>)"
+                      title={`Monitor only via rpt cmd ${node.nodeNumber} ilink 2 <target>`}
                       className="px-2.5 py-1.5 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[#E6EDF3] text-xs font-medium disabled:opacity-40 cursor-pointer"
                     >
-                      Monitor (*2)
+                      Monitor
                     </button>
                     <button
                       type="button"
@@ -1148,10 +1191,10 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                         )
                       }
                       disabled={!targetVal || busyKey !== null}
-                      title="ASL3 Permanent Monitor Only (*812<node>)"
+                      title={`Permanent Monitor Only via rpt cmd ${node.nodeNumber} ilink 12 <target>`}
                       className="px-2.5 py-1.5 rounded-md bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[#E6EDF3] text-xs font-medium disabled:opacity-40 cursor-pointer"
                     >
-                      Perm Monitor (*812)
+                      Perm Monitor
                     </button>
                     <button
                       type="button"
@@ -1160,9 +1203,9 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                       }
                       disabled={!targetVal || busyKey !== null}
                       className="px-2.5 py-1.5 rounded-md bg-[#1A222D] hover:bg-[#2A1519] border border-[#5B212A]/80 text-[#FCA5A5] text-xs font-medium disabled:opacity-40 cursor-pointer"
-                      title="Disconnect a specific target node (*1<node>)"
+                      title={`Disconnect a specific target node via rpt cmd ${node.nodeNumber} ilink 1 <target>`}
                     >
-                      Disconnect (*1)
+                      Disconnect
                     </button>
                     <button
                       type="button"
@@ -1176,9 +1219,9 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                       }
                       disabled={!targetVal || busyKey !== null}
                       className="px-2.5 py-1.5 rounded-md bg-[#2A1519] hover:bg-[#3A1C22] border border-[#5B212A] text-[#FCA5A5] text-xs font-medium disabled:opacity-40 cursor-pointer"
-                      title="ASL3 Permanent Disconnect (*811<node>)"
+                      title={`Permanent Disconnect via rpt cmd ${node.nodeNumber} ilink 11 <target>`}
                     >
-                      Perm Disconnect (*811)
+                      Perm Disconnect
                     </button>
                   </div>
                 </div>

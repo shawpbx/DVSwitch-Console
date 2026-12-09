@@ -165,12 +165,12 @@ run_ast() {
   fi
 }
 
-DTMF_PREFIX="*3"
+ILINK_CODE="3"
 case "\${CONNECT_MODE}" in
-  permanent-connect) DTMF_PREFIX="*813" ;;
-  permanent-monitor) DTMF_PREFIX="*812" ;;
-  monitor) DTMF_PREFIX="*2" ;;
-  *) DTMF_PREFIX="*3" ;;
+  permanent-connect) ILINK_CODE="13" ;;
+  permanent-monitor) ILINK_CODE="12" ;;
+  monitor) ILINK_CODE="2" ;;
+  *) ILINK_CODE="3" ;;
 esac
 
 case "\${PHASE}" in
@@ -180,16 +180,16 @@ case "\${PHASE}" in
       run_ast "rpt cmd \${LOCAL_NODE} cop 46 0" >/dev/null || true
       sleep 1
     fi
-    log_msg "Connecting node \${LOCAL_NODE} -> \${TARGET_NODE} via rpt fun \${LOCAL_NODE} \${DTMF_PREFIX}\${TARGET_NODE}"
-    OUT="$(run_ast "rpt fun \${LOCAL_NODE} \${DTMF_PREFIX}\${TARGET_NODE}")"
+    log_msg "Connecting node \${LOCAL_NODE} -> \${TARGET_NODE} via rpt cmd \${LOCAL_NODE} ilink \${ILINK_CODE} \${TARGET_NODE}"
+    OUT="$(run_ast "rpt cmd \${LOCAL_NODE} ilink \${ILINK_CODE} \${TARGET_NODE}")"
     RC=$?
     log_msg "Connect result (rc=\${RC}): \${OUT}"
     exit \${RC}
     ;;
 
   connect_and_lat)
-    log_msg "Connecting node \${LOCAL_NODE} -> \${TARGET_NODE} via rpt fun \${LOCAL_NODE} \${DTMF_PREFIX}\${TARGET_NODE}"
-    run_ast "rpt fun \${LOCAL_NODE} \${DTMF_PREFIX}\${TARGET_NODE}" >/dev/null || true
+    log_msg "Connecting node \${LOCAL_NODE} -> \${TARGET_NODE} via rpt cmd \${LOCAL_NODE} ilink \${ILINK_CODE} \${TARGET_NODE}"
+    run_ast "rpt cmd \${LOCAL_NODE} ilink \${ILINK_CODE} \${TARGET_NODE}" >/dev/null || true
     sleep 1
     log_msg "Enabling Link Activity Timer (cop 45) on node \${LOCAL_NODE}"
     OUT="$(run_ast "rpt cmd \${LOCAL_NODE} cop 45 0")"
@@ -206,14 +206,14 @@ case "\${PHASE}" in
       log_msg "Enable LAT result (rc=\${RC}): \${OUT}"
       exit \${RC}
     elif [[ "\${AFTER_ACTION}" == "disconnect" ]]; then
-      log_msg "Scheduled duration elapsed — disconnecting node \${LOCAL_NODE} from \${TARGET_NODE} (*1\${TARGET_NODE})"
-      OUT="$(run_ast "rpt fun \${LOCAL_NODE} *1\${TARGET_NODE}")"
+      log_msg "Scheduled duration elapsed — disconnecting node \${LOCAL_NODE} from \${TARGET_NODE} (ilink 1)"
+      OUT="$(run_ast "rpt cmd \${LOCAL_NODE} ilink 1 \${TARGET_NODE}")"
       RC=$?
       sleep 1
-      # Ensure ASL3 permanent links (*813 / *812) are also dropped if still linked
-      if run_ast "rpt lstats \${LOCAL_NODE}" | grep -qE "(^|[[:space:]]|[^0-9])\${TARGET_NODE}([[:space:]]|$)"; then
-        log_msg "Peer \${TARGET_NODE} still linked after *1 — issuing ASL3 permanent disconnect (*811 / ilink 11)"
-        run_ast "rpt fun \${LOCAL_NODE} *811\${TARGET_NODE}" >/dev/null || true
+      # Ensure permanent links (ilink 13 / ilink 12) are also dropped if still linked
+      if run_ast "rpt lstats \${LOCAL_NODE}" | grep -qE "(^|[[:space:]]|[^0-9])\${TARGET_NODE}([[:space:]]|$)" || run_ast "rpt xnode \${LOCAL_NODE}" | grep -qE "(^|,|[A-Za-z])\${TARGET_NODE}(,|[[:space:]]|$)"; then
+        log_msg "Peer \${TARGET_NODE} still linked after ilink 1 — issuing permanent disconnect (ilink 11)"
+        run_ast "rpt cmd \${LOCAL_NODE} ilink 11 \${TARGET_NODE}" >/dev/null || true
       fi
       log_msg "Disconnect result (rc=\${RC}): \${OUT}"
       exit \${RC}

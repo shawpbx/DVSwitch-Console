@@ -2293,8 +2293,9 @@ export function generateSingleAslNodeRptConf(
 
   const cleanStartupMacro = (n.startupMacro ?? '')
     .replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '')
+    .replace(/^\s*startup_macro\s*=\s*/i, '')
     .trim()
-    .slice(0, 64);
+    .slice(0, 128);
   const startupMacroLine = cleanStartupMacro
     ? `startup_macro = ${cleanStartupMacro}`
     : `; startup_macro = *31998`;
