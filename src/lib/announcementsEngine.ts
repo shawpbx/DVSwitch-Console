@@ -666,11 +666,30 @@ function generateCourtesyToneSamples(tone: CourtesyToneType, sampleRate = 8000):
   return Int16Array.from(out);
 }
 
+function clampVolumeDb(raw: unknown, fallback = 0): number {
+  const num = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : Number.NaN;
+  if (!Number.isFinite(num)) return fallback;
+  const clamped = Math.max(-18, Math.min(6, num));
+  return Math.round(clamped * 2) / 2;
+}
+
+function applyPcmGainDb(pcm: Int16Array, gainDb: number): Int16Array {
+  if (!Number.isFinite(gainDb) || Math.abs(gainDb) < 0.05) return pcm;
+  const scalar = Math.pow(10, Math.max(-24, Math.min(24, gainDb)) / 20);
+  const out = new Int16Array(pcm.length);
+  for (let i = 0; i < pcm.length; i++) {
+    const scaled = Math.round(pcm[i] * scalar);
+    out[i] = scaled > 32767 ? 32767 : scaled < -32767 ? -32767 : scaled;
+  }
+  return out;
+}
+
 function synthesizeFallbackAnnouncementPcm(
   text: string,
   tone: CourtesyToneType,
   normalized: boolean,
-  normTarget: NormalizationTarget
+  normTarget: NormalizationTarget,
+  volumeDb = 0
 ): Int16Array {
   const sampleRate = 8000;
   const chime = generateCourtesyToneSamples(tone, sampleRate);
@@ -704,7 +723,7 @@ function synthesizeFallbackAnnouncementPcm(
   const combined = new Int16Array(chime.length + speech.length);
   combined.set(chime, 0);
   combined.set(speech, chime.length);
-  return combined;
+  return applyPcmGainDb(combined, clampVolumeDb(volumeDb, 0));
 }
 
 function parseWavDurationSec(buf: Buffer): number {
@@ -1810,9 +1829,11 @@ if __name__ == "__main__":
     outputBaseName: string;
     normalized: boolean;
     normalizationTarget: NormalizationTarget;
+    volumeDb?: number;
     courtesyTone: CourtesyToneType;
     customToneFilename?: string;
   }): Promise<{ wavPath: string; ulawPath: string; durationSec: number; sizeBytes: number; sha256: string }> => {
+    const safeVolumeDb = clampVolumeDb(opts.volumeDb, 0);
     const annDir = getAnnouncementsDir();
     ensureDir(annDir);
     const wavPath = resolveSafeChildPath(annDir, `${opts.outputBaseName}.wav`);
@@ -1830,6 +1851,7 @@ if __name__ == "__main__":
       const tmpSpeechWav = `${tmpPrefix}_speech.wav`;
       const tmpChimeWav = `${tmpPrefix}_chime.wav`;
       const tmpMergedWav = `${tmpPrefix}_merged.wav`;
+      const tmpGainedWav = `${tmpPrefix}_gained.wav`;
 
       try {
         // Step 1: Convert input speech/upload to 8000Hz mono 16-bit PCM WAV (+ optional normalization)
@@ -1969,6 +1991,81 @@ if __name__ == "__main__":
           }
         }
 
+        // Step 2b: Apply custom output volume/gain (dB) with soft peak limiting so boosting never clips on RF
+        if (Math.abs(safeVolumeDb) >= 0.05) {
+          let gainedOk = false;
+          if (soxBin) {
+            try {
+              await execFileAsync(
+                soxBin,
+                [
+                  finalSourceWav,
+                  '-r',
+                  '8000',
+                  '-c',
+                  '1',
+                  '-b',
+                  '16',
+                  '-e',
+                  'signed-integer',
+                  tmpGainedWav,
+                  'gain',
+                  '-l',
+                  String(safeVolumeDb),
+                ],
+                { timeout: 30_000 }
+              );
+              if (fs.existsSync(tmpGainedWav) && fs.statSync(tmpGainedWav).size > 44) {
+                finalSourceWav = tmpGainedWav;
+                gainedOk = true;
+              }
+            } catch {
+              gainedOk = false;
+            }
+          }
+          if (!gainedOk && ffmpegBin) {
+            try {
+              await execFileAsync(
+                ffmpegBin,
+                [
+                  '-y',
+                  '-i',
+                  finalSourceWav,
+                  '-af',
+                  `volume=${safeVolumeDb}dB,alimiter=limit=0.95`,
+                  '-ar',
+                  '8000',
+                  '-ac',
+                  '1',
+                  '-c:a',
+                  'pcm_s16le',
+                  tmpGainedWav,
+                ],
+                { timeout: 30_000 }
+              );
+              if (fs.existsSync(tmpGainedWav) && fs.statSync(tmpGainedWav).size > 44) {
+                finalSourceWav = tmpGainedWav;
+                gainedOk = true;
+              }
+            } catch {
+              gainedOk = false;
+            }
+          }
+          if (!gainedOk) {
+            // Pure-Node PCM gain fallback
+            const srcBuf = fs.readFileSync(finalSourceWav);
+            if (srcBuf.length > 44 && srcBuf.toString('ascii', 0, 4) === 'RIFF') {
+              const pcmCount = Math.floor((srcBuf.length - 44) / 2);
+              const pcm = new Int16Array(pcmCount);
+              for (let i = 0; i < pcmCount; i++) {
+                pcm[i] = srcBuf.readInt16LE(44 + i * 2);
+              }
+              fs.writeFileSync(tmpGainedWav, encodePcm16Mono8kWav(applyPcmGainDb(pcm, safeVolumeDb)));
+              finalSourceWav = tmpGainedWav;
+            }
+          }
+        }
+
         fs.copyFileSync(finalSourceWav, wavPath);
 
         // Step 3: Encode 8kHz mono G.711 u-law (.ulaw) for Asterisk app_rpt
@@ -2020,7 +2117,7 @@ if __name__ == "__main__":
           sha256,
         };
       } finally {
-        for (const f of [tmpSpeechWav, tmpChimeWav, tmpMergedWav]) {
+        for (const f of [tmpSpeechWav, tmpChimeWav, tmpMergedWav, tmpGainedWav]) {
           try {
             if (fs.existsSync(f)) fs.unlinkSync(f);
           } catch {
@@ -2036,19 +2133,21 @@ if __name__ == "__main__":
     if (opts.inputFilePath && fs.existsSync(opts.inputFilePath)) {
       const rawIn = fs.readFileSync(opts.inputFilePath);
       if (rawIn.length >= 44 && rawIn.toString('ascii', 0, 4) === 'RIFF') {
-        wavBuf = rawIn;
         const pcmCount = Math.floor((rawIn.length - 44) / 2);
         const pcm = new Int16Array(pcmCount);
         for (let i = 0; i < pcmCount; i++) {
           pcm[i] = rawIn.readInt16LE(44 + i * 2);
         }
-        ulawBuf = encodeUlawFromPcm16(pcm);
+        const scaledPcm = applyPcmGainDb(pcm, safeVolumeDb);
+        wavBuf = Math.abs(safeVolumeDb) >= 0.05 ? encodePcm16Mono8kWav(scaledPcm) : rawIn;
+        ulawBuf = encodeUlawFromPcm16(scaledPcm);
       } else {
         const pcm = synthesizeFallbackAnnouncementPcm(
           opts.fallbackText || opts.outputBaseName,
           opts.courtesyTone,
           opts.normalized,
-          opts.normalizationTarget
+          opts.normalizationTarget,
+          safeVolumeDb
         );
         wavBuf = encodePcm16Mono8kWav(pcm);
         ulawBuf = encodeUlawFromPcm16(pcm);
@@ -2058,7 +2157,8 @@ if __name__ == "__main__":
         opts.fallbackText || opts.outputBaseName,
         opts.courtesyTone,
         opts.normalized,
-        opts.normalizationTarget
+        opts.normalizationTarget,
+        safeVolumeDb
       );
       wavBuf = encodePcm16Mono8kWav(pcm);
       ulawBuf = encodeUlawFromPcm16(pcm);
@@ -2096,6 +2196,7 @@ if __name__ == "__main__":
     outputBaseName: string;
     normalized: boolean;
     normalizationTarget: NormalizationTarget;
+    volumeDb?: number;
     courtesyTone: CourtesyToneType;
     customToneFilename?: string;
     lengthScale?: number;
@@ -2288,6 +2389,7 @@ if __name__ == "__main__":
         outputBaseName: opts.outputBaseName,
         normalized: opts.normalized,
         normalizationTarget: opts.normalizationTarget,
+        volumeDb: clampVolumeDb(opts.volumeDb, 0),
         courtesyTone: opts.courtesyTone,
         customToneFilename: opts.customToneFilename,
       });
@@ -3930,6 +4032,7 @@ if __name__ == "__main__":
       speed?: unknown;
       normalized?: unknown;
       normalizationTarget?: unknown;
+      volumeDb?: unknown;
       courtesyTone?: unknown;
       customToneFilename?: unknown;
     };
@@ -3984,6 +4087,17 @@ if __name__ == "__main__":
     }
     const kokoroSpeed = Math.round(parsedKokoroSpeed * 100) / 100;
 
+    const rawVolumeInput = body?.volumeDb;
+    const parsedVolumeDb =
+      rawVolumeInput === undefined || rawVolumeInput === null || rawVolumeInput === ''
+        ? 0
+        : Number(rawVolumeInput);
+    if (!Number.isFinite(parsedVolumeDb) || parsedVolumeDb < -18 || parsedVolumeDb > 6) {
+      res.status(400).json({ error: 'volumeDb must be a number between -18 and +6 dB.' });
+      return;
+    }
+    const volumeDb = clampVolumeDb(parsedVolumeDb, 0);
+
     const normalized = body?.normalized !== false;
     const normalizationTarget: NormalizationTarget =
       body?.normalizationTarget === '-3dB' || body?.normalizationTarget === '-6dB'
@@ -4009,6 +4123,7 @@ if __name__ == "__main__":
         outputBaseName: filename,
         normalized,
         normalizationTarget,
+        volumeDb,
         courtesyTone,
         customToneFilename,
         lengthScale: ttsEngine === 'piper' ? lengthScale : undefined,
@@ -4034,6 +4149,7 @@ if __name__ == "__main__":
         createdBy: session.username,
         normalized,
         normalizationTarget,
+        volumeDb,
         courtesyTone,
         customToneFilename,
         status: 'active',
@@ -4474,6 +4590,7 @@ if __name__ == "__main__":
       dataBase64?: unknown;
       normalized?: unknown;
       normalizationTarget?: unknown;
+      volumeDb?: unknown;
       courtesyTone?: unknown;
       customToneFilename?: unknown;
     };
@@ -4500,6 +4617,16 @@ if __name__ == "__main__":
       typeof body?.title === 'string' && body.title.trim()
         ? body.title.trim().slice(0, 80)
         : filename.replace(/_/g, ' ');
+    const rawUploadVol = body?.volumeDb;
+    const parsedUploadVol =
+      rawUploadVol === undefined || rawUploadVol === null || rawUploadVol === ''
+        ? 0
+        : Number(rawUploadVol);
+    if (!Number.isFinite(parsedUploadVol) || parsedUploadVol < -18 || parsedUploadVol > 6) {
+      res.status(400).json({ error: 'volumeDb must be a number between -18 and +6 dB.' });
+      return;
+    }
+    const volumeDb = clampVolumeDb(parsedUploadVol, 0);
     const normalized = body?.normalized !== false;
     const normalizationTarget: NormalizationTarget =
       body?.normalizationTarget === '-3dB' || body?.normalizationTarget === '-6dB'
@@ -4529,6 +4656,7 @@ if __name__ == "__main__":
         outputBaseName: filename,
         normalized,
         normalizationTarget,
+        volumeDb,
         courtesyTone,
         customToneFilename,
       });
@@ -4547,6 +4675,7 @@ if __name__ == "__main__":
         createdBy: session.username,
         normalized,
         normalizationTarget,
+        volumeDb,
         courtesyTone,
         customToneFilename,
         status: 'active',
@@ -4650,6 +4779,117 @@ if __name__ == "__main__":
     item.updatedAt = new Date().toISOString();
     persistStore();
     res.json({ announcement: item });
+  });
+
+  // Adjust output volume/gain (dB) on an existing announcement in the library
+  app.post('/api/announcements/:id/volume', async (req, res) => {
+    const session = requireAnnouncementUser(req, res);
+    if (!session) return;
+
+    const id = String(req.params.id ?? '').trim();
+    const item = store.announcements.find((a) => a.id === id);
+    if (!item) {
+      res.status(404).json({ error: 'Announcement not found.' });
+      return;
+    }
+
+    const rawVol = (req.body as { volumeDb?: unknown })?.volumeDb;
+    const parsedVol =
+      rawVol === undefined || rawVol === null || rawVol === '' ? Number.NaN : Number(rawVol);
+    if (!Number.isFinite(parsedVol) || parsedVol < -18 || parsedVol > 6) {
+      res.status(400).json({ error: 'volumeDb must be a number between -18 and +6 dB.' });
+      return;
+    }
+    const nextVolumeDb = clampVolumeDb(parsedVol, 0);
+    const prevVolumeDb = clampVolumeDb(item.volumeDb, 0);
+
+    try {
+      if (item.sourceType === 'tts' && item.text && item.text.trim()) {
+        // Re-synthesize TTS cleanly from source text so there is zero cumulative quality degradation
+        const processed = await synthesizeTtsAudio({
+          text: item.text,
+          ttsEngine: item.ttsEngine,
+          voiceModel: item.voiceModel || (item.ttsEngine === 'kokoro' ? 'af_heart' : 'en_US-lessac-medium'),
+          outputBaseName: item.filename,
+          normalized: item.normalized,
+          normalizationTarget: item.normalizationTarget,
+          volumeDb: nextVolumeDb,
+          courtesyTone: item.courtesyTone,
+          customToneFilename: item.customToneFilename,
+          lengthScale: item.lengthScale,
+          kokoroSpeed: item.kokoroSpeed,
+        });
+        item.volumeDb = nextVolumeDb;
+        item.durationSec = processed.durationSec;
+        item.sizeBytes = processed.sizeBytes;
+        item.sha256 = processed.sha256;
+        item.hasWav = fs.existsSync(processed.wavPath);
+        item.hasUlaw = fs.existsSync(processed.ulawPath);
+        item.updatedAt = new Date().toISOString();
+        persistStore();
+        res.json({ announcement: item });
+        return;
+      }
+
+      // Uploaded audio (or TTS without saved text): apply relative gain delta cleanly to existing WAV and re-encode u-law
+      const annDir = getAnnouncementsDir();
+      const wavPath = resolveSafeChildPath(annDir, `${item.filename}.wav`);
+      const ulawPath = resolveSafeChildPath(annDir, `${item.filename}.ulaw`);
+      if (!wavPath || !ulawPath || !fs.existsSync(wavPath)) {
+        res.status(404).json({ error: 'Audio WAV file not found on disk.' });
+        return;
+      }
+
+      const deltaDb = Math.round(Math.max(-24, Math.min(24, nextVolumeDb - prevVolumeDb)) * 2) / 2;
+      if (Math.abs(deltaDb) >= 0.05) {
+        const tmpIn = path.join(annDir, `.tmp_vol_in_${item.filename}_${Date.now()}.wav`);
+        try {
+          fs.copyFileSync(wavPath, tmpIn);
+          const processed = await processRawAudioToAsterisk({
+            inputFilePath: tmpIn,
+            fallbackText: item.title,
+            outputBaseName: item.filename,
+            normalized: false,
+            normalizationTarget: item.normalizationTarget,
+            volumeDb: Math.max(-18, Math.min(6, deltaDb)),
+            courtesyTone: 'none',
+          });
+          // If delta exceeded single-pass clamp (e.g. -18 -> +6 = +24 dB), apply remaining delta cleanly
+          const remainder = deltaDb - Math.max(-18, Math.min(6, deltaDb));
+          let finalProcessed = processed;
+          if (Math.abs(remainder) >= 0.05) {
+            fs.copyFileSync(wavPath, tmpIn);
+            finalProcessed = await processRawAudioToAsterisk({
+              inputFilePath: tmpIn,
+              fallbackText: item.title,
+              outputBaseName: item.filename,
+              normalized: false,
+              normalizationTarget: item.normalizationTarget,
+              volumeDb: clampVolumeDb(remainder, 0),
+              courtesyTone: 'none',
+            });
+          }
+          item.durationSec = finalProcessed.durationSec;
+          item.sizeBytes = finalProcessed.sizeBytes;
+          item.sha256 = finalProcessed.sha256;
+          item.hasWav = fs.existsSync(finalProcessed.wavPath);
+          item.hasUlaw = fs.existsSync(finalProcessed.ulawPath);
+        } finally {
+          try {
+            if (fs.existsSync(tmpIn)) fs.unlinkSync(tmpIn);
+          } catch {
+            // Ignore cleanup failure
+          }
+        }
+      }
+
+      item.volumeDb = nextVolumeDb;
+      item.updatedAt = new Date().toISOString();
+      persistStore();
+      res.json({ announcement: item });
+    } catch (err) {
+      res.status(500).json({ error: `Failed to adjust announcement volume: ${(err as Error).message}` });
+    }
   });
 
   // Delete announcement & any linked schedules
@@ -5985,6 +6225,7 @@ if __name__ == "__main__":
       outputBaseName: string;
       normalized: boolean;
       normalizationTarget: NormalizationTarget;
+      volumeDb?: number;
       courtesyTone: CourtesyToneType;
       lengthScale?: number;
       kokoroSpeed?: number;

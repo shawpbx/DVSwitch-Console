@@ -2560,6 +2560,50 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
               </label>
             </div>
 
+            <div className="space-y-2 rounded-md border border-[#1E2734] bg-[#0B0F14]/70 p-3">
+              <div className="flex items-center justify-between gap-2 text-[#94A3B8]">
+                <span className="font-medium text-[#CBD5E1]">Alert Audio Volume / Gain</span>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-[#EEF2F6]">
+                    {`${(draft.volumeDb ?? 0) > 0 ? '+' : ''}${(draft.volumeDb ?? 0).toFixed(1)} dB`}
+                    <span className="ml-1 text-[#94A3B8]">
+                      ({Math.round(Math.pow(10, (draft.volumeDb ?? 0) / 20) * 100)}%)
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    disabled={Math.abs(draft.volumeDb ?? 0) < 0.05}
+                    onClick={() =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        volumeDb: 0,
+                      }))
+                    }
+                    className="rounded border border-[#222B38] bg-[#11161D] px-1.5 py-0.5 text-[10px] text-[#94A3B8] hover:border-[#38BDF8] hover:text-[#EEF2F6] disabled:opacity-40 cursor-pointer"
+                  >
+                    Reset 0 dB
+                  </button>
+                </div>
+              </div>
+              <input
+                type="range"
+                min={-18}
+                max={6}
+                step={0.5}
+                value={draft.volumeDb ?? 0}
+                onChange={(e) => {
+                  const val = Math.round(Number(e.target.value) * 2) / 2;
+                  updateDraft((prev) => ({ ...prev, volumeDb: val }));
+                }}
+                className="w-full accent-[#38BDF8]"
+              />
+              <div className="flex items-center justify-between text-[10px] text-[#64748B] font-mono">
+                <span>-18 dB (Quieter)</span>
+                <span>0 dB (Default)</span>
+                <span>+6 dB (Louder, soft-limited)</span>
+              </div>
+            </div>
+
             <div className="space-y-2">
               <div className="flex items-center justify-between text-[#94A3B8]">
                 <span>

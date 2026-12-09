@@ -108,6 +108,7 @@ export const DEFAULT_WEATHER_ALERTS_CONFIG: WeatherAlertsConfig = {
   courtesyTone: 'nws_weather',
   normalized: true,
   normalizationTarget: 'broadcast',
+  volumeDb: 0,
   exportStatusJson: true,
   showOnPublicDashboard: true,
 };
@@ -144,6 +145,7 @@ export interface WeatherAlertsEngineDeps {
     courtesyTone: CourtesyToneType;
     lengthScale?: number;
     kokoroSpeed?: number;
+    volumeDb?: number;
   }) => Promise<{
     wavPath: string;
     ulawPath: string;
@@ -333,6 +335,13 @@ function sanitizeWeatherAlertsConfig(
   )
     ? (obj.normalizationTarget as NormalizationTarget)
     : fallback.normalizationTarget;
+  const volumeDbRaw =
+    typeof obj.volumeDb === 'number' && Number.isFinite(obj.volumeDb)
+      ? obj.volumeDb
+      : Number.parseFloat(String(obj.volumeDb ?? ''));
+  const volumeDb = Number.isFinite(volumeDbRaw)
+    ? Math.round(Math.max(-18, Math.min(6, volumeDbRaw)) * 2) / 2
+    : (fallback.volumeDb ?? 0);
 
   return {
     enabled: typeof obj.enabled === 'boolean' ? obj.enabled : fallback.enabled,
@@ -401,6 +410,7 @@ function sanitizeWeatherAlertsConfig(
     courtesyTone,
     normalized: typeof obj.normalized === 'boolean' ? obj.normalized : fallback.normalized,
     normalizationTarget,
+    volumeDb,
     exportStatusJson:
       typeof obj.exportStatusJson === 'boolean' ? obj.exportStatusJson : fallback.exportStatusJson,
     showOnPublicDashboard:
@@ -959,6 +969,7 @@ export function registerWeatherAlertsRoutes(
       courtesyTone: store.config.courtesyTone,
       lengthScale: store.config.lengthScale,
       kokoroSpeed: store.config.kokoroSpeed,
+      volumeDb: store.config.volumeDb,
     });
 
     const playedNodes: string[] = [];

@@ -1206,6 +1206,8 @@ export interface AnnouncementAudioItem {
   createdBy: string;
   normalized: boolean;
   normalizationTarget: NormalizationTarget;
+  /** Output volume/gain adjustment in dB (-18 to +6 dB, 0 = unity) */
+  volumeDb?: number;
   courtesyTone: CourtesyToneType;
   customToneFilename?: string;
   status: 'active' | 'disabled';
@@ -2217,6 +2219,8 @@ export interface WeatherAlertsConfig {
   courtesyTone: CourtesyToneType;
   normalized: boolean;
   normalizationTarget: NormalizationTarget;
+  /** Output alert audio volume/gain adjustment in dB (-18 to +6 dB, 0 = unity) */
+  volumeDb: number;
   exportStatusJson: boolean;
   showOnPublicDashboard: boolean;
 }
