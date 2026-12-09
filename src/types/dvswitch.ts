@@ -1334,6 +1334,10 @@ export interface AnnouncementEngineStatus {
   kokoroDir: string;
   kokoroReady: boolean;
   kokoroRuntimeError?: string | null;
+  kokoroCpuSupported?: boolean;
+  kokoroCpuModel?: string | null;
+  kokoroCpuFlags?: string | null;
+  kokoroCpuWarning?: string | null;
   espeakInstalled: boolean;
   espeakPath: string | null;
   ffmpegInstalled: boolean;

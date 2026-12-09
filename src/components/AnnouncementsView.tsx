@@ -1476,38 +1476,78 @@ export function AnnouncementsView({
             ttsEngine === 'kokoro' &&
             stateData?.engineStatus?.isLiveMode &&
             !stateData.engineStatus.kokoroReady && (
-              <div className="rounded-md border border-[#F59E0B]/40 bg-[#231B0E] p-4 space-y-2.5 text-xs text-[#FDE68A]">
+              <div
+                className={`rounded-md border p-4 space-y-2.5 text-xs ${
+                  stateData.engineStatus.kokoroCpuSupported === false
+                    ? 'border-[#EF4444]/40 bg-[#241114] text-[#FECACA]'
+                    : 'border-[#F59E0B]/40 bg-[#231B0E] text-[#FDE68A]'
+                }`}
+              >
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-start gap-2.5">
-                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#F59E0B]" />
+                    <AlertTriangle
+                      className={`mt-0.5 h-4 w-4 shrink-0 ${
+                        stateData.engineStatus.kokoroCpuSupported === false
+                          ? 'text-[#F87171]'
+                          : 'text-[#F59E0B]'
+                      }`}
+                    />
                     <div className="space-y-1">
-                      <div className="font-semibold text-[#FEF3C7]">
-                        Kokoro-82M Is Not Installed on This Server Yet
+                      <div
+                        className={`font-semibold ${
+                          stateData.engineStatus.kokoroCpuSupported === false
+                            ? 'text-[#FEE2E2]'
+                            : 'text-[#FEF3C7]'
+                        }`}
+                      >
+                        {stateData.engineStatus.kokoroCpuSupported === false
+                          ? 'Kokoro-82M Is Not Supported on This Server CPU (lscpu Check)'
+                          : 'Kokoro-82M Is Not Installed on This Server Yet'}
                       </div>
-                      <p className="text-[11px] text-[#FDE68A]/90">
-                        Runtime: <strong>{stateData.engineStatus.kokoroInstalled ? 'Installed' : 'Not Installed'}</strong> ·
-                        Model: <strong>{stateData.engineStatus.kokoroModelPath ? 'Present' : 'Missing (~310 MB)'}</strong> ·
-                        Voices Pack: <strong>{stateData.engineStatus.kokoroVoicesPath ? 'Present' : 'Missing (~27 MB)'}</strong> ·
-                        Dir: <code className="font-mono">{stateData.engineStatus.kokoroDir}</code>
-                      </p>
-                      {stateData.engineStatus.kokoroRuntimeError && (
-                        <p className="font-mono text-[11px] text-[#FCA5A5] break-words">
-                          Runtime detail: {stateData.engineStatus.kokoroRuntimeError}
+                      {stateData.engineStatus.kokoroCpuModel && (
+                        <p className="font-mono text-[11px] opacity-90">
+                          CPU: <strong>{stateData.engineStatus.kokoroCpuModel}</strong>
+                          {stateData.engineStatus.kokoroCpuFlags
+                            ? ` · ${stateData.engineStatus.kokoroCpuFlags}`
+                            : ''}
                         </p>
                       )}
+                      {stateData.engineStatus.kokoroCpuSupported === false &&
+                      stateData.engineStatus.kokoroCpuWarning ? (
+                        <p className="text-[11px] text-[#FECACA]">
+                          {stateData.engineStatus.kokoroCpuWarning}
+                        </p>
+                      ) : (
+                        <p className="text-[11px] text-[#FDE68A]/90">
+                          Runtime: <strong>{stateData.engineStatus.kokoroInstalled ? 'Installed' : 'Not Installed'}</strong> ·
+                          Model: <strong>{stateData.engineStatus.kokoroModelPath ? 'Present' : 'Missing (~310 MB)'}</strong> ·
+                          Voices Pack: <strong>{stateData.engineStatus.kokoroVoicesPath ? 'Present' : 'Missing (~27 MB)'}</strong> ·
+                          Dir: <code className="font-mono">{stateData.engineStatus.kokoroDir}</code>
+                        </p>
+                      )}
+                      {stateData.engineStatus.kokoroCpuSupported !== false &&
+                        stateData.engineStatus.kokoroRuntimeError && (
+                          <p className="font-mono text-[11px] text-[#FCA5A5] break-words">
+                            Runtime detail: {stateData.engineStatus.kokoroRuntimeError}
+                          </p>
+                        )}
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     {role === 'admin' && (
                       <button
                         type="button"
-                        disabled={installingKokoro}
+                        disabled={
+                          installingKokoro || stateData.engineStatus.kokoroCpuSupported === false
+                        }
                         onClick={() => void handleInstallKokoroEngine()}
-                        className="inline-flex items-center gap-1.5 rounded-md bg-[#F59E0B] px-3 py-1.5 text-xs font-semibold text-[#0B0F14] hover:bg-[#D97706] disabled:opacity-50 cursor-pointer"
+                        className="inline-flex items-center gap-1.5 rounded-md bg-[#F59E0B] px-3 py-1.5 text-xs font-semibold text-[#0B0F14] hover:bg-[#D97706] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                       >
                         <Download className="h-3.5 w-3.5" />
                         <span>
-                          {installingKokoro
+                          {stateData.engineStatus.kokoroCpuSupported === false
+                            ? 'Unsupported CPU (Requires AVX2)'
+                            : installingKokoro
                             ? 'Installing Kokoro-82M…'
                             : 'Install Kokoro-82M (~340 MB)'}
                         </span>
@@ -1516,7 +1556,7 @@ export function AnnouncementsView({
                     <button
                       type="button"
                       onClick={() => setTtsEngine('piper')}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-[#F59E0B]/50 bg-[#0B0F14] px-3 py-1.5 text-xs font-medium text-[#FEF3C7] hover:border-[#F59E0B] cursor-pointer"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#38BDF8]/50 bg-[#0B0F14] px-3 py-1.5 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8] cursor-pointer"
                     >
                       <span>Use Piper TTS Instead</span>
                     </button>
@@ -3183,6 +3223,8 @@ export function AnnouncementsView({
                     className={`rounded border px-2 py-0.5 font-mono text-[10px] ${
                       !stateData?.engineStatus?.isLiveMode || stateData.engineStatus.kokoroReady
                         ? 'border-[#22C55E]/40 bg-[#0D2318] text-[#86EFAC]'
+                        : stateData?.engineStatus?.kokoroCpuSupported === false
+                        ? 'border-[#EF4444]/40 bg-[#241114] text-[#FCA5A5]'
                         : 'border-[#F59E0B]/40 bg-[#231B0E] text-[#FDE68A]'
                     }`}
                   >
@@ -3190,6 +3232,8 @@ export function AnnouncementsView({
                       ? 'Workbench Preview Ready'
                       : stateData.engineStatus.kokoroReady
                       ? 'Installed & Ready'
+                      : stateData?.engineStatus?.kokoroCpuSupported === false
+                      ? 'Unsupported CPU (No AVX2)'
                       : 'Not Installed'}
                   </span>
                 </div>
@@ -3203,12 +3247,23 @@ export function AnnouncementsView({
                       Python runtime: {stateData.engineStatus.kokoroPythonPath || 'Not installed'} ·
                       Model: {stateData.engineStatus.kokoroModelPath ? 'kokoro-v1.0.onnx' : 'Missing'} ·
                       Voices pack: {stateData.engineStatus.kokoroVoicesPath ? 'voices-v1.0.bin' : 'Missing'}
+                      {stateData.engineStatus.kokoroCpuModel
+                        ? ` · CPU: ${stateData.engineStatus.kokoroCpuModel}`
+                        : ''}
                     </p>
-                    {stateData.engineStatus.kokoroRuntimeError && !stateData.engineStatus.kokoroReady && (
-                      <p className="font-mono text-[10px] text-[#FCA5A5] break-words">
-                        Runtime detail: {stateData.engineStatus.kokoroRuntimeError}
-                      </p>
-                    )}
+                    {stateData.engineStatus.kokoroCpuSupported === false &&
+                      stateData.engineStatus.kokoroCpuWarning && (
+                        <p className="rounded border border-[#EF4444]/30 bg-[#241114] px-2.5 py-1.5 text-[11px] text-[#FECACA]">
+                          {stateData.engineStatus.kokoroCpuWarning}
+                        </p>
+                      )}
+                    {stateData.engineStatus.kokoroCpuSupported !== false &&
+                      stateData.engineStatus.kokoroRuntimeError &&
+                      !stateData.engineStatus.kokoroReady && (
+                        <p className="font-mono text-[10px] text-[#FCA5A5] break-words">
+                          Runtime detail: {stateData.engineStatus.kokoroRuntimeError}
+                        </p>
+                      )}
                   </>
                 )}
               </div>
@@ -3216,13 +3271,22 @@ export function AnnouncementsView({
                 {role === 'admin' && (
                   <button
                     type="button"
-                    disabled={installingKokoro}
+                    disabled={
+                      installingKokoro ||
+                      (stateData?.engineStatus?.isLiveMode &&
+                        stateData.engineStatus.kokoroCpuSupported === false &&
+                        !stateData.engineStatus.kokoroReady)
+                    }
                     onClick={() => void handleInstallKokoroEngine()}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                   >
                     <Download className="h-3.5 w-3.5" />
                     <span>
-                      {installingKokoro
+                      {stateData?.engineStatus?.isLiveMode &&
+                      stateData.engineStatus.kokoroCpuSupported === false &&
+                      !stateData.engineStatus.kokoroReady
+                        ? 'Unsupported CPU (Requires AVX2)'
+                        : installingKokoro
                         ? 'Installing Kokoro-82M…'
                         : stateData?.engineStatus?.kokoroReady
                         ? 'Verify / Reinstall Kokoro-82M'

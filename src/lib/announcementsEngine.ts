@@ -1660,11 +1660,170 @@ export function registerAnnouncementAndUserRoutes(
   let cachedKokoroPython: { path: string; verifiedAt: number } | null = null;
   const KOKORO_CACHE_TTL_MS = 60_000;
 
+  interface KokoroCpuCheckResult {
+    supported: boolean;
+    source: 'lscpu' | 'cpuinfo' | 'arch';
+    arch: string;
+    modelName: string | null;
+    hypervisor: string | null;
+    flagsText: string;
+    missingAvxOnX64: boolean;
+    warning: string | null;
+  }
+
+  let cachedKokoroCpuCheck: KokoroCpuCheckResult | null = null;
+
+  const parseLscpuOutput = (raw: string): {
+    arch: string | null;
+    modelName: string | null;
+    hypervisor: string | null;
+    flags: Set<string>;
+  } => {
+    let arch: string | null = null;
+    let modelName: string | null = null;
+    let hypervisor: string | null = null;
+    const flags = new Set<string>();
+    for (const line of raw.split(/\r?\n/)) {
+      const idx = line.indexOf(':');
+      if (idx === -1) continue;
+      const key = line.slice(0, idx).trim().toLowerCase();
+      const val = line.slice(idx + 1).trim();
+      if (!val) continue;
+      if (key === 'architecture' && !arch) arch = val;
+      else if (key === 'model name' && !modelName) modelName = val;
+      else if (key === 'hypervisor vendor' && !hypervisor) hypervisor = val;
+      else if (key === 'flags' || key === 'features') {
+        for (const f of val.toLowerCase().split(/\s+/)) {
+          if (f) flags.add(f);
+        }
+      }
+    }
+    return { arch, modelName, hypervisor, flags };
+  };
+
+  const checkKokoroCpuSupport = async (opts?: {
+    bypassCache?: boolean;
+  }): Promise<KokoroCpuCheckResult> => {
+    if (!opts?.bypassCache && cachedKokoroCpuCheck) {
+      return cachedKokoroCpuCheck;
+    }
+
+    let source: 'lscpu' | 'cpuinfo' | 'arch' = 'arch';
+    let arch = String(process.arch);
+    let modelName: string | null = null;
+    let hypervisor: string | null = null;
+    let flagSet = new Set<string>();
+
+    // Primary check: lscpu (standard util-linux tool on Debian)
+    try {
+      const lscpuBin = (await findBinary(['/usr/bin/lscpu', '/bin/lscpu', 'lscpu'])) || 'lscpu';
+      const { stdout } = await execFileAsync(lscpuBin, [], {
+        timeout: 4000,
+        env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
+      });
+      if (stdout && stdout.trim().length > 0) {
+        const parsed = parseLscpuOutput(stdout);
+        source = 'lscpu';
+        if (parsed.arch) arch = parsed.arch;
+        if (parsed.modelName) modelName = parsed.modelName;
+        if (parsed.hypervisor) hypervisor = parsed.hypervisor;
+        if (parsed.flags.size > 0) flagSet = parsed.flags;
+      }
+    } catch {
+      // Fall back to /proc/cpuinfo below
+    }
+
+    // Fallback or supplement flags/model from /proc/cpuinfo if lscpu didn't expose them
+    if (flagSet.size === 0 || !modelName) {
+      try {
+        const cpuinfo = fs.readFileSync('/proc/cpuinfo', 'utf8');
+        if (source === 'arch') source = 'cpuinfo';
+        for (const line of cpuinfo.split(/\r?\n/)) {
+          const idx = line.indexOf(':');
+          if (idx === -1) continue;
+          const key = line.slice(0, idx).trim().toLowerCase();
+          const val = line.slice(idx + 1).trim();
+          if (!modelName && (key === 'model name' || key === 'hardware' || key === 'model')) {
+            modelName = val;
+          }
+          if (flagSet.size === 0 && (key === 'flags' || key === 'features')) {
+            for (const f of val.toLowerCase().split(/\s+/)) {
+              if (f) flagSet.add(f);
+            }
+          }
+        }
+      } catch {
+        // Non-Linux or unreadable /proc/cpuinfo
+      }
+    }
+
+    const normArch = arch.toLowerCase();
+    const isX64 = normArch === 'x86_64' || normArch === 'x64' || normArch === 'amd64';
+    const isArm64 = normArch === 'aarch64' || normArch === 'arm64';
+    const is32Bit =
+      normArch === 'i386' ||
+      normArch === 'i686' ||
+      normArch === 'ia32' ||
+      normArch.startsWith('armv7') ||
+      normArch.startsWith('armv6') ||
+      normArch === 'arm';
+
+    let supported = true;
+    let missingAvxOnX64 = false;
+    let flagsText = arch;
+    let warning: string | null = null;
+    const cpuLabel = modelName ? `${modelName} (${arch})` : arch;
+
+    if (isX64) {
+      const sse42 = flagSet.has('sse4_2');
+      const avx = flagSet.has('avx');
+      const avx2 = flagSet.has('avx2');
+      flagsText = `x86_64 (sse4_2=${sse42 ? 'yes' : 'no'}, avx=${avx ? 'yes' : 'no'}, avx2=${avx2 ? 'yes' : 'no'})`;
+      if (flagSet.size > 0 && (!avx || !avx2)) {
+        missingAvxOnX64 = true;
+        supported = false;
+        const missingList = [!avx ? 'AVX' : null, !avx2 ? 'AVX2' : null].filter(Boolean).join('/');
+        const vmHint = hypervisor
+          ? ` Hypervisor "${hypervisor}" detected — if your physical host supports AVX2, change the VM CPU type to "host" (or x86-64-v3) and reboot.`
+          : '';
+        warning = `CPU "${cpuLabel}" does not support ${missingList} (checked via ${source}). Prebuilt Kokoro-82M (onnxruntime) wheels require AVX2 on x86_64 and crash with SIGILL on CPUs without it (such as Intel Celeron J4105 / Pentium Silver J5005).${vmHint} Use Piper TTS instead.`;
+      }
+    } else if (isArm64) {
+      const asimd = flagSet.has('asimd');
+      const dotprod = flagSet.has('asimddp');
+      const i8mm = flagSet.has('i8mm');
+      flagsText = `arm64 (asimd=${asimd ? 'yes' : 'no'}, dotprod=${dotprod ? 'yes' : 'no'}, i8mm=${i8mm ? 'yes' : 'no'})`;
+    } else if (is32Bit) {
+      supported = false;
+      warning = `CPU "${cpuLabel}" is 32-bit (checked via ${source}). Kokoro-82M (onnxruntime) requires a 64-bit CPU (x86_64 with AVX2 or ARM64). Use Piper TTS instead.`;
+    }
+
+    const result: KokoroCpuCheckResult = {
+      supported,
+      source,
+      arch,
+      modelName,
+      hypervisor,
+      flagsText,
+      missingAvxOnX64,
+      warning,
+    };
+    cachedKokoroCpuCheck = result;
+    return result;
+  };
+
   const getCpuFeatureSummary = (): {
     arch: string;
     flagsText: string;
     missingAvxOnX64: boolean;
   } => {
+    if (cachedKokoroCpuCheck) {
+      return {
+        arch: cachedKokoroCpuCheck.arch,
+        flagsText: cachedKokoroCpuCheck.flagsText,
+        missingAvxOnX64: cachedKokoroCpuCheck.missingAvxOnX64,
+      };
+    }
     const arch = process.arch;
     try {
       const cpuinfo = fs.readFileSync('/proc/cpuinfo', 'utf8');
@@ -1954,9 +2113,10 @@ if __name__ == "__main__":
       annDirWritable = false;
     }
 
-    const [piper, kokoro, espeakPath, ffmpegPath, soxPath] = await Promise.all([
+    const [piper, kokoro, cpuCheck, espeakPath, ffmpegPath, soxPath] = await Promise.all([
       detectPiperRuntime(),
       detectKokoroRuntime(),
+      checkKokoroCpuSupport(),
       findBinary(['/usr/bin/espeak-ng', 'espeak-ng', '/usr/bin/espeak', 'espeak']),
       findBinary(['/usr/bin/ffmpeg', 'ffmpeg']),
       findBinary(['/usr/bin/sox', 'sox']),
@@ -1982,6 +2142,10 @@ if __name__ == "__main__":
       kokoroDir: kokoro.kokoroDir,
       kokoroReady: kokoro.ready,
       kokoroRuntimeError: kokoro.runtimeError,
+      kokoroCpuSupported: isLive ? cpuCheck.supported : true,
+      kokoroCpuModel: cpuCheck.modelName,
+      kokoroCpuFlags: cpuCheck.flagsText,
+      kokoroCpuWarning: isLive ? cpuCheck.warning : null,
       espeakInstalled: Boolean(espeakPath),
       espeakPath,
       ffmpegInstalled: Boolean(ffmpegPath),
@@ -4595,7 +4759,7 @@ if __name__ == "__main__":
 
   const installKokoroEngineCore = async (
     pushLog?: (line: string) => void
-  ): Promise<{ ok: boolean; steps: string[]; error?: string }> => {
+  ): Promise<{ ok: boolean; steps: string[]; error?: string; unsupportedCpu?: boolean }> => {
     const steps: string[] = [];
     const logStep = (msg: string) => {
       steps.push(msg);
@@ -4611,6 +4775,22 @@ if __name__ == "__main__":
 
     try {
       cachedKokoroPython = null;
+
+      // Step 0: Run lscpu preflight check before downloading models or installing Python packages
+      logStep('Running lscpu CPU compatibility check...');
+      const cpuCheck = await checkKokoroCpuSupport({ bypassCache: true });
+      const cpuDesc = cpuCheck.modelName
+        ? `${cpuCheck.modelName} — ${cpuCheck.flagsText}`
+        : cpuCheck.flagsText;
+      logStep(`Detected CPU (${cpuCheck.source}): ${cpuDesc}`);
+      if (!cpuCheck.supported) {
+        const msg =
+          cpuCheck.warning ||
+          'This CPU does not support the instruction set required by Kokoro-82M (onnxruntime). Use Piper TTS instead.';
+        logStep(`Preflight check stopped installation: ${msg}`);
+        return { ok: false, steps, error: msg, unsupportedCpu: true };
+      }
+
       ensureDir(annDir);
       ensureDir(kokoroDir);
 
@@ -4794,9 +4974,11 @@ if __name__ == "__main__":
     const result = await installKokoroEngineCore();
     const engineStatus = await probeTtsEngineStatus();
     if (!result.ok) {
-      res.status(500).json({
+      res.status(result.unsupportedCpu ? 400 : 500).json({
         ok: false,
-        error: `Kokoro-82M installation failed: ${result.error || 'Runtime check did not pass.'}`,
+        error: result.unsupportedCpu
+          ? result.error || 'CPU is not supported by Kokoro-82M. Use Piper TTS instead.'
+          : `Kokoro-82M installation failed: ${result.error || 'Runtime check did not pass.'}`,
         steps: result.steps,
         engineStatus,
       });
