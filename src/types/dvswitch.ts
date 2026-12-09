@@ -391,6 +391,7 @@ export interface SimpleUsbNodeSettings {
   echomode?: boolean;
   rxaudiodelay: number;
   rxondelay?: number;
+  txoffdelay?: number;
   rxmixerset: number;
   txmixaset: number;
   txmixbset: number;
@@ -421,6 +422,7 @@ export type SimpleUsbTuneParamKey =
   | 'duplex'
   | 'rxaudiodelay'
   | 'rxondelay'
+  | 'txoffdelay'
   | 'txmixa'
   | 'txmixb';
 
@@ -552,6 +554,12 @@ export interface AllStarNodeConfig {
   politeIdMs: number;
   hangTimeMs: number;
   txTimeoutSec: number;
+  /** Disable courtesy tone after unkey (`nounkeyct = 1`) to prevent ping-pong loops on simplex/repeater links */
+  noUnkeyCt?: boolean;
+  /** Hold off telemetry while RX/link activity is present (`holdofftelem = 1`) */
+  holdoffTelem?: boolean;
+  /** Link telemetry mode (`telemdefault`: 0 = off, 1 = on, 2 = local timed only) */
+  telemDefault?: 0 | 1 | 2;
   statpostEnabled: boolean;
   statpostUrl: string;
   startupMacro?: string;

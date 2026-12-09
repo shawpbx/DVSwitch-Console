@@ -157,6 +157,7 @@ export function SimpleUsbTunePanel({
     txmixb: SimpleUsbNodeSettings['txmixb'];
     rxaudiodelay: number;
     rxondelay: number;
+    txoffdelay: number;
   }
 
   const buildLogicDraft = useCallback(
@@ -175,6 +176,7 @@ export function SimpleUsbTunePanel({
       txmixb: s.txmixb,
       rxaudiodelay: s.rxaudiodelay ?? 0,
       rxondelay: s.rxondelay ?? 0,
+      txoffdelay: s.txoffdelay ?? 0,
     }),
     []
   );
@@ -221,6 +223,7 @@ export function SimpleUsbTunePanel({
     currentSettings.duplex,
     currentSettings.rxaudiodelay,
     currentSettings.rxondelay,
+    currentSettings.txoffdelay,
   ]);
 
   const fetchStatus = useCallback(
@@ -437,6 +440,7 @@ export function SimpleUsbTunePanel({
           txmixb: data.settings!.txmixb,
           rxaudiodelay: data.settings!.rxaudiodelay ?? 0,
           rxondelay: data.settings!.rxondelay ?? 0,
+          txoffdelay: data.settings!.txoffdelay ?? 0,
         }));
       }
       setHasUnsavedChanges(true);
@@ -473,6 +477,8 @@ export function SimpleUsbTunePanel({
       changes.rxaudiodelay = logicDraft.rxaudiodelay;
     if (logicDraft.rxondelay !== (liveSettings.rxondelay ?? 0))
       changes.rxondelay = logicDraft.rxondelay;
+    if (logicDraft.txoffdelay !== (liveSettings.txoffdelay ?? 0))
+      changes.txoffdelay = logicDraft.txoffdelay;
     return changes;
   }, [logicDraft, liveSettings, echoMode, pttKeyed]);
 
@@ -518,6 +524,7 @@ export function SimpleUsbTunePanel({
           txmixb: data.settings.txmixb,
           rxaudiodelay: data.settings.rxaudiodelay,
           rxondelay: data.settings.rxondelay,
+          txoffdelay: data.settings.txoffdelay,
         });
       }
       setFeedback({ ok: true, text: data.message });
@@ -572,6 +579,7 @@ export function SimpleUsbTunePanel({
             carrierfrom: data.settings.carrierfrom,
             ctcssfrom: data.settings.ctcssfrom,
             rxondelay: data.settings.rxondelay,
+            txoffdelay: data.settings.txoffdelay,
             rxaudiodelay: data.settings.rxaudiodelay,
             duplex: data.settings.duplex,
             txmixa: data.settings.txmixa,
@@ -1482,7 +1490,7 @@ export function SimpleUsbTunePanel({
 
                   <div>
                     <label className="block text-[11px] font-mono text-[#94A3B8]">
-                      rxondelay (0–250)
+                      rxondelay (0–250 · {logicDraft.rxondelay * 20} ms)
                     </label>
                     <input
                       type="number"
@@ -1496,6 +1504,28 @@ export function SimpleUsbTunePanel({
                       }}
                       className={`mt-1 w-full rounded-md border bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none ${
                         pendingLogicChanges.rxondelay !== undefined
+                          ? 'border-[#38BDF8]'
+                          : 'border-[#222B38]'
+                      }`}
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-mono text-[#94A3B8]">
+                      txoffdelay (0–250 · {logicDraft.txoffdelay * 20} ms)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={250}
+                      disabled={updatingLogicBatch}
+                      value={logicDraft.txoffdelay}
+                      onChange={(e) => {
+                        const v = Math.max(0, Math.min(250, Number(e.target.value) || 0));
+                        setLogicDraft((prev) => ({ ...prev, txoffdelay: v }));
+                      }}
+                      className={`mt-1 w-full rounded-md border bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none ${
+                        pendingLogicChanges.txoffdelay !== undefined
                           ? 'border-[#38BDF8]'
                           : 'border-[#222B38]'
                       }`}

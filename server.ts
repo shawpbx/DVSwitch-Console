@@ -10953,6 +10953,20 @@ async function startServer() {
           politeIdMs: Math.max(0, Math.min(120000, Number(raw.politeIdMs ?? fallback?.politeIdMs ?? 30000))),
           hangTimeMs: Math.max(0, Math.min(10000, Number(raw.hangTimeMs ?? fallback?.hangTimeMs ?? 100))),
           txTimeoutSec: Math.max(30, Math.min(1800, Number(raw.txTimeoutSec ?? fallback?.txTimeoutSec ?? 180))),
+          noUnkeyCt:
+            typeof raw.noUnkeyCt === 'boolean'
+              ? raw.noUnkeyCt
+              : fallback?.noUnkeyCt ?? false,
+          holdoffTelem:
+            typeof raw.holdoffTelem === 'boolean'
+              ? raw.holdoffTelem
+              : fallback?.holdoffTelem ?? false,
+          telemDefault:
+            raw.telemDefault === 0 || raw.telemDefault === 1 || raw.telemDefault === 2
+              ? raw.telemDefault
+              : fallback?.telemDefault === 0 || fallback?.telemDefault === 2
+              ? fallback.telemDefault
+              : 1,
           statpostEnabled: isPublicNode
             ? typeof raw.statpostEnabled === 'boolean'
               ? raw.statpostEnabled

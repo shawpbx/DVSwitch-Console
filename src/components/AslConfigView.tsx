@@ -2065,7 +2065,7 @@ export function AslConfigView({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div>
                   <label className="block text-[11px] text-[#94A3B8]">rxmixerset (0–999)</label>
                   <input
@@ -2105,23 +2105,234 @@ export function AslConfigView({
                     className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
                   />
                 </div>
-                <div>
-                  <label className="block text-[11px] text-[#94A3B8]">rxaudiodelay (0–24)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={24}
-                    value={selectedSimpleUsb.rxaudiodelay}
-                    onChange={(e) =>
-                      updateSelectedSimpleUsb({ rxaudiodelay: Number(e.target.value) })
-                    }
-                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                  />
+              </div>
+
+              {/* Key-Up Loop Prevention & Turnaround Timing (simpleusb.conf + rpt.conf) */}
+              <div className="rounded-md border border-[#1E2734] bg-[#11161D]/70 p-3.5 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-[#EEF2F6]">
+                      Key-Up Loop Prevention &amp; Turnaround Timing
+                    </div>
+                    <p className="text-[11px] text-[#64748B]">
+                      Stops simplex/repeater-link ping-ponging, squelch-tail re-keying, and courtesy-tone loops. Delays are in 20 ms increments.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateSelectedNode({
+                          simpleusb: normalizeSimpleUsbSettings(
+                            {
+                              ...selectedSimpleUsb,
+                              rxondelay: 0,
+                              txoffdelay: 0,
+                              rxaudiodelay: 0,
+                            },
+                            selectedSimpleUsbProfile
+                          ),
+                          noUnkeyCt: false,
+                          holdoffTelem: false,
+                          telemDefault: 1,
+                        })
+                      }
+                      className="rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1 text-[10px] font-medium text-[#94A3B8] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+                    >
+                      Reset (0 / Repeater)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateSelectedNode({
+                          simpleusb: normalizeSimpleUsbSettings(
+                            {
+                              ...selectedSimpleUsb,
+                              rxondelay: 10,
+                              txoffdelay: 10,
+                              rxaudiodelay: 5,
+                            },
+                            selectedSimpleUsbProfile
+                          ),
+                          noUnkeyCt: true,
+                          holdoffTelem: true,
+                          telemDefault: 2,
+                        })
+                      }
+                      className="rounded border border-[#38BDF8]/40 bg-[#0C2133] px-2 py-1 text-[10px] font-medium text-[#7DD3FC] hover:bg-[#0284C7] hover:text-white cursor-pointer"
+                    >
+                      Simplex Anti-Loop (200 ms)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateSelectedNode({
+                          simpleusb: normalizeSimpleUsbSettings(
+                            {
+                              ...selectedSimpleUsb,
+                              rxondelay: 25,
+                              txoffdelay: 25,
+                              rxaudiodelay: 8,
+                            },
+                            selectedSimpleUsbProfile
+                          ),
+                          noUnkeyCt: true,
+                          holdoffTelem: true,
+                          telemDefault: 0,
+                          hangTimeMs: 0,
+                        })
+                      }
+                      className="rounded border border-[#F59E0B]/40 bg-[#231B0E] px-2 py-1 text-[10px] font-medium text-[#FDE68A] hover:bg-[#D97706] hover:text-[#0B0F14] cursor-pointer"
+                    >
+                      Linked Repeater / Heavy Tail (500 ms)
+                    </button>
+                  </div>
                 </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div>
+                    <div className="flex items-center justify-between gap-1">
+                      <label className="text-[11px] font-mono text-[#CBD5E1]">
+                        rxondelay = <span className="text-[#64748B]">(0–250)</span>
+                      </label>
+                      <span className="font-mono text-[10px] text-[#38BDF8] tabular-nums">
+                        {(selectedSimpleUsb.rxondelay ?? 0) * 20} ms
+                      </span>
+                    </div>
+                    <input
+                      type="number"
+                      min={0}
+                      max={250}
+                      value={selectedSimpleUsb.rxondelay ?? 0}
+                      onChange={(e) =>
+                        updateSelectedSimpleUsb({
+                          rxondelay: Math.max(0, Math.min(250, Number(e.target.value) || 0)),
+                        })
+                      }
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                    />
+                    <p className="mt-1 text-[10px] text-[#64748B]">
+                      Delays COS assertion after RX opens to ignore kerchunks &amp; bounce.
+                    </p>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between gap-1">
+                      <label className="text-[11px] font-mono text-[#CBD5E1]">
+                        txoffdelay = <span className="text-[#64748B]">(0–250)</span>
+                      </label>
+                      <span className="font-mono text-[10px] text-[#38BDF8] tabular-nums">
+                        {(selectedSimpleUsb.txoffdelay ?? 0) * 20} ms
+                      </span>
+                    </div>
+                    <input
+                      type="number"
+                      min={0}
+                      max={250}
+                      value={selectedSimpleUsb.txoffdelay ?? 0}
+                      onChange={(e) =>
+                        updateSelectedSimpleUsb({
+                          txoffdelay: Math.max(0, Math.min(250, Number(e.target.value) || 0)),
+                        })
+                      }
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                    />
+                    <p className="mt-1 text-[10px] text-[#64748B]">
+                      Ignores COS right after local TX drops PTT to stop squelch-tail loops.
+                    </p>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between gap-1">
+                      <label className="text-[11px] font-mono text-[#CBD5E1]">
+                        rxaudiodelay = <span className="text-[#64748B]">(0–24)</span>
+                      </label>
+                      <span className="font-mono text-[10px] text-[#38BDF8] tabular-nums">
+                        {(selectedSimpleUsb.rxaudiodelay ?? 0) * 20} ms
+                      </span>
+                    </div>
+                    <input
+                      type="number"
+                      min={0}
+                      max={24}
+                      value={selectedSimpleUsb.rxaudiodelay}
+                      onChange={(e) =>
+                        updateSelectedSimpleUsb({
+                          rxaudiodelay: Math.max(0, Math.min(24, Number(e.target.value) || 0)),
+                        })
+                      }
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                    />
+                    <p className="mt-1 text-[10px] text-[#64748B]">
+                      Squelch-tail eliminator: delays RX audio so noise bursts are muted.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 border-t border-[#1E2734] pt-3 sm:grid-cols-3">
+                  <label className="flex items-start gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(selectedNode.noUnkeyCt)}
+                      onChange={(e) => updateSelectedNode({ noUnkeyCt: e.target.checked })}
+                      className="mt-0.5 h-3.5 w-3.5 accent-[#0284C7] shrink-0"
+                    />
+                    <span className="text-[11px]">
+                      <span className="block font-mono text-[#EEF2F6]">nounkeyct = 1</span>
+                      <span className="text-[10px] text-[#64748B]">
+                        Disable courtesy tone after unkey (stops CT ping-pong)
+                      </span>
+                    </span>
+                  </label>
+
+                  <label className="flex items-start gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(selectedNode.holdoffTelem)}
+                      onChange={(e) => updateSelectedNode({ holdoffTelem: e.target.checked })}
+                      className="mt-0.5 h-3.5 w-3.5 accent-[#0284C7] shrink-0"
+                    />
+                    <span className="text-[11px]">
+                      <span className="block font-mono text-[#EEF2F6]">holdofftelem = 1</span>
+                      <span className="text-[10px] text-[#64748B]">
+                        Hold off telemetry while RX / remote links are active
+                      </span>
+                    </span>
+                  </label>
+
+                  <div>
+                    <label className="block font-mono text-[11px] text-[#CBD5E1]">
+                      telemdefault <span className="text-[#64748B]">(rpt.conf)</span>
+                    </label>
+                    <select
+                      value={selectedNode.telemDefault ?? 1}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        updateSelectedNode({
+                          telemDefault: v === 0 || v === 2 ? v : 1,
+                        });
+                      }}
+                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2 py-1 font-mono text-[11px] text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    >
+                      <option value={1}>1 — Telemetry On (Default)</option>
+                      <option value={2}>2 — Local Timed Only (Anti-Loop)</option>
+                      <option value={0}>0 — Telemetry Off (Silent)</option>
+                    </select>
+                  </div>
+                </div>
+
+                {selectedSimpleUsb.duplex &&
+                  ((selectedSimpleUsb.rxondelay ?? 0) > 0 ||
+                    (selectedSimpleUsb.txoffdelay ?? 0) > 0) && (
+                    <p className="rounded border border-[#F59E0B]/30 bg-[#231B0E] px-2.5 py-1.5 text-[11px] text-[#FDE68A]">
+                      Note: <code className="font-mono">rxondelay</code> and{' '}
+                      <code className="font-mono">txoffdelay</code> are intended for simplex or half-duplex links. On full-duplex repeaters, leave both at <code className="font-mono">0</code> unless intentionally blanking receiver turnaround.
+                    </p>
+                  )}
               </div>
 
               {isSelectedAllScan && (
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 rounded-md border border-[#1E2734] bg-[#11161D]/70 p-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 rounded-md border border-[#1E2734] bg-[#11161D]/70 p-3">
                   <div>
                     <label className="block text-[11px] text-[#94A3B8]">
                       clipledgpio (AllScan UCI Clip LED)
@@ -2133,19 +2344,6 @@ export function AslConfigView({
                       value={selectedSimpleUsb.clipledgpio ?? 1}
                       onChange={(e) =>
                         updateSelectedSimpleUsb({ clipledgpio: Number(e.target.value) })
-                      }
-                      className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-[#94A3B8]">rxondelay (0–100)</label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={100}
-                      value={selectedSimpleUsb.rxondelay ?? 0}
-                      onChange={(e) =>
-                        updateSelectedSimpleUsb({ rxondelay: Number(e.target.value) })
                       }
                       className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
                     />

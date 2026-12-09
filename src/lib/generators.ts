@@ -2366,10 +2366,14 @@ export function generateSingleAslNodeRptConf(
   const idLines = idDisabled
     ? `; idrecording = ${idRec}      ; Commented out to disable periodic CW ID\n; idtalkover = ${idRec}       ; Commented out to disable CW ID during active traffic`
     : `idrecording = ${idRec}\nidtalkover = ${idRec}`;
+  const resolvedNoUnkeyCt = Boolean(n.noUnkeyCt);
+  const resolvedHoldoffTelem = Boolean(n.holdoffTelem);
+  const resolvedTelemDefault: 0 | 1 | 2 =
+    n.telemDefault === 0 || n.telemDefault === 2 ? n.telemDefault : 1;
   const usrpSilentLines =
     isUsrpNode || isSilentPseudoHub
       ? `althangtime = 0\nnounkeyct = 1\nholdofftelem = 1\ntelemdefault = 0\ntelemdynamic = 0\nunlinkedct =`
-      : `nounkeyct = 0\nholdofftelem = 0\ntelemdefault = 1`;
+      : `nounkeyct = ${resolvedNoUnkeyCt ? 1 : 0}\nholdofftelem = ${resolvedHoldoffTelem ? 1 : 0}\ntelemdefault = ${resolvedTelemDefault}`;
   const hubDuplexComment = autoPromotedPseudoHub
     ? '; Full-duplex DAHDI/pseudo hub (auto-promoted from duplex = 0 so linked digital nodes pass key-up & audio bidirectionally)\n'
     : '';
@@ -4975,6 +4979,7 @@ export const DEFAULT_SHARI_SIMPLEUSB: SimpleUsbNodeSettings = {
   deemphasis: false,
   preemphasis: false,
   rxondelay: 0,
+  txoffdelay: 0,
   rxaudiodelay: 0,
   rxmixerset: 500,
   txmixaset: 500,
@@ -5000,6 +5005,7 @@ export const DEFAULT_ALLSCAN_UCI_SIMPLEUSB: SimpleUsbNodeSettings = {
   deemphasis: false,
   preemphasis: false,
   rxondelay: 0,
+  txoffdelay: 0,
   rxaudiodelay: 0,
   rxmixerset: 500,
   txmixaset: 500,
@@ -5025,6 +5031,7 @@ export const DEFAULT_CMEDIA_SIMPLEUSB: SimpleUsbNodeSettings = {
   deemphasis: false,
   preemphasis: false,
   rxondelay: 0,
+  txoffdelay: 0,
   rxaudiodelay: 0,
   rxmixerset: 500,
   txmixaset: 500,
@@ -5050,6 +5057,7 @@ export const DEFAULT_HOTSPOTRADIO_DUPLEX_SIMPLEUSB: SimpleUsbNodeSettings = {
   deemphasis: false,
   preemphasis: false,
   rxondelay: 0,
+  txoffdelay: 0,
   rxaudiodelay: 0,
   rxmixerset: 500,
   txmixaset: 500,
@@ -5075,6 +5083,7 @@ export const DEFAULT_HOTSPOTRADIO_PIHAT_SIMPLEUSB: SimpleUsbNodeSettings = {
   deemphasis: false,
   preemphasis: false,
   rxondelay: 0,
+  txoffdelay: 0,
   rxaudiodelay: 0,
   rxmixerset: 500,
   txmixaset: 500,
@@ -5168,6 +5177,7 @@ export function normalizeSimpleUsbSettings(
         : defaults.preemphasis,
     echomode: typeof input?.echomode === 'boolean' ? input.echomode : false,
     rxondelay: clampInt(input?.rxondelay, defaults.rxondelay ?? 0, 0, 250),
+    txoffdelay: clampInt(input?.txoffdelay, defaults.txoffdelay ?? 0, 0, 250),
     rxaudiodelay: clampInt(input?.rxaudiodelay, defaults.rxaudiodelay, 0, 24),
     rxmixerset: clampInt(input?.rxmixerset, defaults.rxmixerset, 0, 999),
     txmixaset: clampInt(input?.txmixaset, defaults.txmixaset, 0, 999),
@@ -5205,6 +5215,7 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
     'deemphasis = no',
     'preemphasis = no',
     'rxondelay = 0',
+    'txoffdelay = 0',
     'rxaudiodelay = 0',
     'rxmixerset = 500',
     'txmixaset = 500',
@@ -5277,6 +5288,7 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
     lines.push(`deemphasis = ${usb.deemphasis ? 'yes' : 'no'}`);
     lines.push(`preemphasis = ${usb.preemphasis ? 'yes' : 'no'}`);
     lines.push(`rxondelay = ${usb.rxondelay ?? 0}`);
+    lines.push(`txoffdelay = ${usb.txoffdelay ?? 0}`);
     lines.push(`rxaudiodelay = ${usb.rxaudiodelay}`);
     lines.push(`rxmixerset = ${usb.rxmixerset}`);
     lines.push(`txmixaset = ${usb.txmixaset}`);

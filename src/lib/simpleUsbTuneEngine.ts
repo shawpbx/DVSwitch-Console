@@ -439,6 +439,7 @@ function kvToSimpleUsbPartial(kv: Record<string, string>): Partial<SimpleUsbNode
   if (kv.duplex !== undefined) parsed.duplex = parseBoolLoose(kv.duplex, false);
   if (kv.rxaudiodelay !== undefined) parsed.rxaudiodelay = parseIntClamped(kv.rxaudiodelay, 0, 0, 24);
   if (kv.rxondelay !== undefined) parsed.rxondelay = parseIntClamped(kv.rxondelay, 0, 0, 250);
+  if (kv.txoffdelay !== undefined) parsed.txoffdelay = parseIntClamped(kv.txoffdelay, 0, 0, 250);
   if (kv.carrierfrom) {
     const low = kv.carrierfrom.toLowerCase() as SimpleUsbNodeSettings['carrierfrom'];
     if (VALID_CARRIERFROM_VALUES.includes(low)) {
@@ -589,6 +590,7 @@ function updateSimpleUsbConfStanzaInPlace(
     if (patch.txmixa !== undefined) formatted.set('txmixa', patch.txmixa);
     if (patch.txmixb !== undefined) formatted.set('txmixb', patch.txmixb);
     if (patch.rxondelay !== undefined) formatted.set('rxondelay', String(parseIntClamped(patch.rxondelay, 0, 0, 250)));
+    if (patch.txoffdelay !== undefined) formatted.set('txoffdelay', String(parseIntClamped(patch.txoffdelay, 0, 0, 250)));
     if (patch.rxaudiodelay !== undefined) formatted.set('rxaudiodelay', String(parseIntClamped(patch.rxaudiodelay, 0, 0, 24)));
 
     if (formatted.size === 0) {
@@ -736,6 +738,9 @@ function parseMenuSupport0Csv(rawText: string): ParsedMenuSupport0Csv | null {
     if (ctcssStr) patch.ctcssfrom = ctcssStr;
     if (nums.length >= 11) {
       patch.rxondelay = parseIntClamped(nums[10], 0, 0, 250);
+    }
+    if (nums.length >= 12) {
+      patch.txoffdelay = parseIntClamped(nums[11], 0, 0, 250);
     }
     return {
       rawInts: nums,
@@ -902,6 +907,7 @@ function pickTunableSettingsPatch(settings: Partial<SimpleUsbNodeSettings>): Par
   if (settings.carrierfrom !== undefined) patch.carrierfrom = settings.carrierfrom;
   if (settings.ctcssfrom !== undefined) patch.ctcssfrom = settings.ctcssfrom;
   if (settings.rxondelay !== undefined) patch.rxondelay = settings.rxondelay;
+  if (settings.txoffdelay !== undefined) patch.txoffdelay = settings.txoffdelay;
   if (settings.rxaudiodelay !== undefined) patch.rxaudiodelay = settings.rxaudiodelay;
   if (settings.duplex !== undefined) patch.duplex = settings.duplex;
   if (settings.txmixa !== undefined) patch.txmixa = settings.txmixa;
@@ -968,6 +974,8 @@ function parseSusbStatusOutput(
       next.rxaudiodelay = parseIntClamped(val, next.rxaudiodelay, 0, 24);
     } else if (key === 'rxondelay') {
       next.rxondelay = parseIntClamped(val, next.rxondelay ?? 0, 0, 250);
+    } else if (key === 'txoffdelay') {
+      next.txoffdelay = parseIntClamped(val, next.txoffdelay ?? 0, 0, 250);
     } else if (key === 'carrierfrom' || key === 'cosfrom') {
       const low = val.toLowerCase() as SimpleUsbNodeSettings['carrierfrom'];
       if (VALID_CARRIERFROM_VALUES.includes(low)) {
@@ -2304,6 +2312,7 @@ export function registerSimpleUsbTuneRoutes(
       'duplex',
       'rxaudiodelay',
       'rxondelay',
+      'txoffdelay',
       'txmixa',
       'txmixb',
     ];
@@ -2340,6 +2349,10 @@ export function registerSimpleUsbTuneRoutes(
       patch.rxondelay = v;
       directCliCandidates = [`susb tune rxondelay ${v}`];
       verifiedMenuSupport = { letter: 'k', csvIndex: 10, desiredInt: v };
+    } else if (param === 'txoffdelay') {
+      const v = parseIntClamped(body.value, 0, 0, 250);
+      patch.txoffdelay = v;
+      directCliCandidates = [`susb tune txoffdelay ${v}`];
     } else if (
       param === 'rxboost' ||
       param === 'preemphasis' ||
@@ -2554,6 +2567,14 @@ export function registerSimpleUsbTuneRoutes(
           output: menuRes.output,
           hardwareError: menuRes.hardwareError,
         };
+      }
+    } else if (param === 'txoffdelay' && typeof patch.txoffdelay === 'number') {
+      const direct = await tryAsteriskCommands(directCliCandidates);
+      const directHwErr = extractSimpleUsbHardwareError(direct.output);
+      if (directHwErr) {
+        cliAttempt = { applied: false, output: direct.output, hardwareError: directHwErr };
+      } else {
+        cliAttempt = direct;
       }
     } else if (
       verifiedMenuSupport &&
@@ -3136,6 +3157,7 @@ export function registerSimpleUsbTuneRoutes(
       'duplex',
       'rxaudiodelay',
       'rxondelay',
+      'txoffdelay',
     ];
 
     const entries: Array<{ param: SimpleUsbTuneParamKey; value: boolean | number | string }> = [];
@@ -3200,6 +3222,10 @@ export function registerSimpleUsbTuneRoutes(
         const v = parseIntClamped(rawVal, 0, 0, 250);
         entries.push({ param, value: v });
         confPatch.rxondelay = v;
+      } else if (param === 'txoffdelay') {
+        const v = parseIntClamped(rawVal, 0, 0, 250);
+        entries.push({ param, value: v });
+        confPatch.txoffdelay = v;
       }
     }
 
@@ -3465,9 +3491,9 @@ export function registerSimpleUsbTuneRoutes(
         continue;
       }
 
-      if (param === 'rxondelay') {
+      if (param === 'rxondelay' || param === 'txoffdelay') {
         const v = Number(value);
-        const cmd = `susb tune rxondelay ${v}`;
+        const cmd = `susb tune ${param} ${v}`;
         const resCmd = await runAsteriskRx(cmd, 3500);
         const out = resCmd.output ? `${cmd} => ${resCmd.output}` : `Executed ${cmd}`;
         steps.push({
