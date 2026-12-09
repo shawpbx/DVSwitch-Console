@@ -2198,8 +2198,8 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
               )}
             </div>
 
-            <div className="grid grid-cols-2 gap-3 pt-1">
-              <label className="space-y-1">
+            <div className="pt-1">
+              <label className="block space-y-1">
                 <span className="text-[#94A3B8]">Asterisk Playback Mode</span>
                 <select
                   value={draft.playbackMode}
@@ -2214,26 +2214,6 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                   <option value="localplay">localplay (Local Node Only)</option>
                   <option value="playback">playback (Global Linked Nodes)</option>
                 </select>
-              </label>
-
-              <label className="space-y-1">
-                <span className="text-[#94A3B8]">Tailmessage Interval (min)</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={60}
-                  value={draft.tailmessageIntervalMin}
-                  onChange={(e) =>
-                    updateDraft((prev) => ({
-                      ...prev,
-                      tailmessageIntervalMin: Math.max(
-                        1,
-                        Math.min(60, Number(e.target.value) || 15)
-                      ),
-                    }))
-                  }
-                  className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 font-mono text-[#EEF2F6]"
-                />
               </label>
             </div>
 
@@ -2373,25 +2353,85 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                   title: 'Export live status JSON (/tmp/skywarn_alert_status.json)',
                   desc: 'Allows external Asterisk scripts or Allmon3 widgets to read active alert state.',
                 },
-              ].map((item) => (
-                <label
-                  key={item.key}
-                  className="flex items-start justify-between gap-3 cursor-pointer"
-                >
-                  <div>
-                    <div className="font-medium text-[#EEF2F6]">{item.title}</div>
-                    <div className="text-[11px] text-[#64748B]">{item.desc}</div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={draft[item.key]}
-                    onChange={(e) =>
-                      updateDraft((prev) => ({ ...prev, [item.key]: e.target.checked }))
-                    }
-                    className="mt-0.5 h-4 w-4 accent-[#0284C7] shrink-0"
-                  />
-                </label>
-              ))}
+              ].map((item) => {
+                if (item.key === 'tailmessageEnabled') {
+                  const standardIntervals = [15, 30, 60];
+                  const isCustomInterval = !standardIntervals.includes(draft.tailmessageIntervalMin);
+                  return (
+                    <div
+                      key={item.key}
+                      className="flex items-start justify-between gap-3"
+                    >
+                      <label
+                        htmlFor="wx-tailmessage-enabled"
+                        className="cursor-pointer flex-1"
+                      >
+                        <div className="font-medium text-[#EEF2F6]">{item.title}</div>
+                        <div className="text-[11px] text-[#64748B]">{item.desc}</div>
+                      </label>
+                      <div className="flex items-center gap-2 shrink-0 mt-0.5">
+                        <select
+                          aria-label="Tailmessage playback interval"
+                          value={draft.tailmessageIntervalMin}
+                          onChange={(e) =>
+                            updateDraft((prev) => ({
+                              ...prev,
+                              tailmessageIntervalMin: Math.max(
+                                1,
+                                Math.min(60, Number(e.target.value) || 15)
+                              ),
+                            }))
+                          }
+                          className={`rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1 text-[11px] text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none ${
+                            draft.tailmessageEnabled ? '' : 'opacity-60'
+                          }`}
+                        >
+                          {isCustomInterval && (
+                            <option value={draft.tailmessageIntervalMin}>
+                              Every {draft.tailmessageIntervalMin} min
+                            </option>
+                          )}
+                          <option value={15}>Every 15 minutes</option>
+                          <option value={30}>Every 30 minutes</option>
+                          <option value={60}>Once an hour</option>
+                        </select>
+                        <input
+                          id="wx-tailmessage-enabled"
+                          type="checkbox"
+                          checked={draft.tailmessageEnabled}
+                          onChange={(e) =>
+                            updateDraft((prev) => ({
+                              ...prev,
+                              tailmessageEnabled: e.target.checked,
+                            }))
+                          }
+                          className="h-4 w-4 accent-[#0284C7] shrink-0 cursor-pointer"
+                        />
+                      </div>
+                    </div>
+                  );
+                }
+
+                return (
+                  <label
+                    key={item.key}
+                    className="flex items-start justify-between gap-3 cursor-pointer"
+                  >
+                    <div>
+                      <div className="font-medium text-[#EEF2F6]">{item.title}</div>
+                      <div className="text-[11px] text-[#64748B]">{item.desc}</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={draft[item.key]}
+                      onChange={(e) =>
+                        updateDraft((prev) => ({ ...prev, [item.key]: e.target.checked }))
+                      }
+                      className="mt-0.5 h-4 w-4 accent-[#0284C7] shrink-0"
+                    />
+                  </label>
+                );
+              })}
             </div>
 
             <div className="space-y-3 pt-2 border-t border-[#1E2734]">
