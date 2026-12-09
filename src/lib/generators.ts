@@ -332,8 +332,9 @@ export interface WebPyucStackPorts {
  * per-bridge instances (mmdvm_bridge@<slug>, p25gateway@<slug>, etc.).
  */
 export function getWebPyucStackPorts(bridges: BridgeConfig[]): WebPyucStackPorts {
+  const enabledBridges = bridges.filter((b) => b.enabled);
   const used = new Set<number>();
-  for (const b of bridges) {
+  for (const b of enabledBridges) {
     if (b.tlvRxPort) used.add(b.tlvRxPort);
     if (b.tlvTxPort) used.add(b.tlvTxPort);
     if (b.usrpRxPort) used.add(b.usrpRxPort);
@@ -370,45 +371,63 @@ export function getWebPyucStackPorts(bridges: BridgeConfig[]): WebPyucStackPorts
     return port;
   };
 
+  const hasEnabledMode = (mode: BridgeConfig['mode']) =>
+    enabledBridges.some((b) => b.mode === mode);
+  const firstBridgeForMode = (mode: BridgeConfig['mode']) =>
+    bridges.find((b) => b.mode === mode);
+
+  const dmrHasInstance = hasEnabledMode('DMR');
+  const dmrFallback = firstBridgeForMode('DMR');
+  const dstarHasInstance = hasEnabledMode('DSTAR');
+  const dstarFallback = firstBridgeForMode('DSTAR');
+  const nxdnHasInstance = hasEnabledMode('NXDN');
+  const nxdnFallback = firstBridgeForMode('NXDN');
+  const p25HasInstance = hasEnabledMode('P25');
+  const p25Fallback = firstBridgeForMode('P25');
+  const ysfHasInstance = hasEnabledMode('YSF');
+  const ysfFallback = firstBridgeForMode('YSF');
+  const stfuHasInstance = hasEnabledMode('STFU');
+  const stfuFallback = firstBridgeForMode('STFU');
+
   return {
     dmr: {
-      tlvTx: reserve(38100),
-      tlvRx: reserve(38103),
-      localPort: reserve(62132, 2),
+      tlvTx: reserve(dmrHasInstance ? 38100 : dmrFallback?.tlvRxPort || 31100),
+      tlvRx: reserve(dmrHasInstance ? 38103 : dmrFallback?.tlvTxPort || 31103),
+      localPort: reserve(dmrHasInstance ? 62132 : 62032, 2),
     },
     dstar: {
-      tlvTx: reserve(38200),
-      tlvRx: reserve(38203),
-      gatewayPort: reserve(20810),
-      localPort: reserve(20811),
+      tlvTx: reserve(dstarHasInstance ? 38200 : dstarFallback?.tlvRxPort || 32100),
+      tlvRx: reserve(dstarHasInstance ? 38203 : dstarFallback?.tlvTxPort || 32103),
+      gatewayPort: reserve(dstarHasInstance ? 20810 : 20010),
+      localPort: reserve(dstarHasInstance ? 20811 : 20011),
     },
     nxdn: {
-      tlvTx: reserve(38300),
-      tlvRx: reserve(38303),
-      rptPort: reserve(32821),
-      localPort: reserve(42821),
-      networkPort: reserve(42825),
-      remotePort: reserve(6175),
+      tlvTx: reserve(nxdnHasInstance ? 38300 : nxdnFallback?.tlvRxPort || 33100),
+      tlvRx: reserve(nxdnHasInstance ? 38303 : nxdnFallback?.tlvTxPort || 33103),
+      rptPort: reserve(nxdnHasInstance ? 32821 : 32021),
+      localPort: reserve(nxdnHasInstance ? 42821 : 42021),
+      networkPort: reserve(nxdnHasInstance ? 42825 : 42025),
+      remotePort: reserve(nxdnHasInstance ? 6175 : 6075),
     },
     p25: {
-      tlvTx: reserve(38400),
-      tlvRx: reserve(38403),
-      rptPort: reserve(32810),
-      localPort: reserve(42820),
-      networkPort: reserve(42810),
-      remotePort: reserve(6174),
+      tlvTx: reserve(p25HasInstance ? 38400 : p25Fallback?.tlvRxPort || 34100),
+      tlvRx: reserve(p25HasInstance ? 38403 : p25Fallback?.tlvTxPort || 34103),
+      rptPort: reserve(p25HasInstance ? 32810 : 32010),
+      localPort: reserve(p25HasInstance ? 42820 : 42020),
+      networkPort: reserve(p25HasInstance ? 42810 : 42010),
+      remotePort: reserve(p25HasInstance ? 6174 : 6074),
     },
     ysf: {
-      tlvTx: reserve(38500),
-      tlvRx: reserve(38503),
-      rptPort: reserve(3820),
-      localPort: reserve(4820),
-      networkPort: reserve(42801),
-      remotePort: reserve(6173),
+      tlvTx: reserve(ysfHasInstance ? 38500 : ysfFallback?.tlvRxPort || 35100),
+      tlvRx: reserve(ysfHasInstance ? 38503 : ysfFallback?.tlvTxPort || 35103),
+      rptPort: reserve(ysfHasInstance ? 3820 : 3200),
+      localPort: reserve(ysfHasInstance ? 4820 : 4200),
+      networkPort: reserve(ysfHasInstance ? 42801 : 42000),
+      remotePort: reserve(ysfHasInstance ? 6173 : 6073),
     },
     stfu: {
-      tlvTx: reserve(38600),
-      tlvRx: reserve(38603),
+      tlvTx: reserve(stfuHasInstance ? 38600 : stfuFallback?.tlvRxPort || 36100),
+      tlvRx: reserve(stfuHasInstance ? 38603 : stfuFallback?.tlvTxPort || 36103),
     },
   };
 }

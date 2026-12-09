@@ -2606,7 +2606,8 @@ function syncWebPyucAslNode1801(): {
     (n) =>
       n.id === WEB_PYUC_MANAGED_NODE_ID ||
       n.managedByBridgeId === WEB_PYUC_MANAGED_BRIDGE_ID ||
-      n.nodeNumber.replace(/\D/g, '').trim() === WEB_PYUC_ASL_NODE_NUMBER
+      (n.nodeNumber.replace(/\D/g, '').trim() === WEB_PYUC_ASL_NODE_NUMBER &&
+        n.managedByBridgeId !== 'qx18b-local-asl')
   );
   const prev = byNodeIdx >= 0 ? existingNodes[byNodeIdx] : null;
   const resolvedTxPort =
@@ -2666,7 +2667,7 @@ function syncWebPyucAslNode1801(): {
 
   state.allstar = { ...state.allstar, nodes: nextNodes };
 
-  // Route Analog_Reflector ASL audio bridge exclusively to local ASL3 node 1801 (crossed USRP ports)
+  // Keep Analog_Reflector ASL entry for local ASL3 node 1801 without overriding user-configured primary ASL bridges
   if (state.analogReflector) {
     const existingAslBridges = Array.isArray(state.analogReflector.aslBridges)
       ? state.analogReflector.aslBridges
@@ -2689,11 +2690,14 @@ function syncWebPyucAslNode1801(): {
     const nextAslBridges =
       arIdx >= 0
         ? existingAslBridges.map((b, i) => (i === arIdx ? { ...b, ...arBridgeEntry } : b))
-        : [arBridgeEntry, ...existingAslBridges];
+        : [...existingAslBridges, arBridgeEntry];
     state.analogReflector = {
       ...state.analogReflector,
       aslBridges: nextAslBridges,
-      activeAslNode: state.analogReflector.activeAslNode || WEB_PYUC_ASL_NODE_NUMBER,
+      activeAslNode:
+        state.analogReflector.activeAslNode ||
+        existingAslBridges[0]?.node ||
+        WEB_PYUC_ASL_NODE_NUMBER,
     };
   }
 
@@ -2722,8 +2726,54 @@ function shouldUseLiveMmdvmLogs(): boolean {
   return (
     hostEnv.mode === 'live-debian' ||
     Boolean(process.env.DVSWITCH_MMDVM_LOG_DIR) ||
-    fs.existsSync(MMDVM_LOG_DIR)
+    fs.existsSync(MMDVM_LOG_DIR) ||
+    fs.existsSync('/var/log/dvswitch') ||
+    fs.existsSync('/opt/dvswitch/instances')
   );
+}
+
+function readRecentStfuLogFiles(bridge: BridgeConfig): string {
+  const slug = getBridgeInstanceSlug(bridge);
+  const dirs = [
+    getBridgeInstanceLogDir(bridge),
+    '/var/log/dvswitch',
+    '/var/log/mmdvm',
+  ];
+  const chunks: string[] = [];
+  for (const dir of dirs) {
+    try {
+      if (!fs.existsSync(dir)) continue;
+      const files = fs
+        .readdirSync(dir)
+        .filter((f) => /^STFU.*\.log$/i.test(f))
+        .sort()
+        .slice(-2);
+      for (const fileName of files) {
+        const lower = fileName.toLowerCase();
+        if (dir === '/var/log/dvswitch' || dir === '/var/log/mmdvm') {
+          if (lower.includes('_') && !lower.includes(slug.toLowerCase())) continue;
+        }
+        const fullPath = path.join(dir, fileName);
+        const stat = fs.statSync(fullPath);
+        const maxBytes = 128 * 1024;
+        if (stat.size <= maxBytes) {
+          chunks.push(fs.readFileSync(fullPath, 'utf8'));
+        } else {
+          const fd = fs.openSync(fullPath, 'r');
+          try {
+            const buf = Buffer.alloc(maxBytes);
+            const read = fs.readSync(fd, buf, 0, maxBytes, stat.size - maxBytes);
+            chunks.push(buf.subarray(0, read).toString('utf8'));
+          } finally {
+            fs.closeSync(fd);
+          }
+        }
+      }
+    } catch {
+      // Non-fatal if STFU log directory is absent or unreadable
+    }
+  }
+  return chunks.join('\n');
 }
 
 async function refreshLiveStfuLogsAsync(): Promise<void> {
@@ -2743,20 +2793,27 @@ async function refreshLiveStfuLogsAsync(): Promise<void> {
     await Promise.all(
       stfuBridges.map(async (bridge) => {
         const unit = getStfuUnitName(bridge);
-        try {
-          const { stdout } = await execFileAsync(
-            'journalctl',
-            ['-u', unit, '-n', '150', '--no-pager', '-o', 'cat'],
-            { timeout: 3000, maxBuffer: 512 * 1024 }
-          );
-          if (!stdout) return;
-          const parsed = parseStfuLogLines(stdout, bridge, state.station);
-          combinedHeard.push(...parsed.heard);
-          if (parsed.activeStream) {
-            nextActive.set(bridge.id, parsed.activeStream);
+        const rawSources: string[] = [];
+        for (const candidateUnit of [unit, 'stfu.service']) {
+          try {
+            const { stdout } = await execFileAsync(
+              'journalctl',
+              ['-u', candidateUnit, '-n', '150', '--no-pager', '-o', 'cat'],
+              { timeout: 3000, maxBuffer: 512 * 1024 }
+            );
+            if (stdout) rawSources.push(stdout);
+          } catch {
+            // Non-fatal if journalctl is unavailable or unit has no logs yet
           }
-        } catch {
-          // Non-fatal if journalctl is unavailable or unit has no logs yet
+        }
+        const fileLogs = readRecentStfuLogFiles(bridge);
+        if (fileLogs) rawSources.push(fileLogs);
+        if (rawSources.length === 0) return;
+
+        const parsed = parseStfuLogLines(rawSources.join('\n'), bridge, state.station);
+        combinedHeard.push(...parsed.heard);
+        if (parsed.activeStream) {
+          nextActive.set(bridge.id, parsed.activeStream);
         }
       })
     );
@@ -2778,14 +2835,15 @@ function refreshLiveMmdvmLastHeard(): void {
     const parsed = parseMmdvmLogDirectory(MMDVM_LOG_DIR, state.bridges, state.station);
     const hasStfuData = stfuLogHeardCache.length > 0 || stfuLogActiveStreamsCache.size > 0;
     if (
-      hostEnv.mode === 'live-debian' ||
-      Boolean(process.env.DVSWITCH_MMDVM_LOG_DIR) ||
       parsed.filesScanned.length > 0 ||
-      hasStfuData
+      hasStfuData ||
+      Boolean(process.env.DVSWITCH_MMDVM_LOG_DIR)
     ) {
       const mergedHeard = [...parsed.heard, ...stfuLogHeardCache];
       mergedHeard.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
-      state.heard = mergedHeard.slice(0, 100);
+      if (mergedHeard.length > 0 || hostEnv.mode === 'live-debian') {
+        state.heard = mergedHeard.slice(0, 100);
+      }
 
       const mergedActive = new Map<string, LiveLogActiveStream>(parsed.activeStreams);
       for (const [bridgeId, stream] of stfuLogActiveStreamsCache.entries()) {
@@ -2794,7 +2852,7 @@ function refreshLiveMmdvmLastHeard(): void {
       liveLogActiveStreams = mergedActive;
     }
   } catch {
-    // Non-fatal if /var/log/mmdvm is temporarily unreadable
+    // Non-fatal if log directories are temporarily unreadable
   }
 }
 
@@ -6665,8 +6723,11 @@ try:
 except OSError:
     pass
 ${PYTHON_ATTACH_UDP_BPF}
+sys.stderr.write("READY\\n")
+sys.stderr.flush()
 
 last_emit = {}
+logged_first = False
 while True:
     pkt, addr = sock.recvfrom(65535)
     if len(pkt) < 62:
@@ -6725,6 +6786,11 @@ while True:
     step = n_samples / 48.0
     wf = [round(samples[min(n_samples - 1, int(i * step))] / 32768.0, 3) for i in range(48)]
     last_emit[key_port] = now
+    if not logged_first:
+        logged_first = True
+        iface = addr[0] if addr else 'unknown'
+        sys.stderr.write(f"FIRST_PKT iface={iface} {src_port}->{dst_port}\\n")
+        sys.stderr.flush()
     try:
         sys.stdout.write(json.dumps({"p": dst_port, "sp": src_port, "db": round(db, 1), "w": wf}, separators=(',', ':')) + "\\n")
         sys.stdout.flush()
@@ -6733,48 +6799,125 @@ while True:
 `;
 
 let activeSseClientCount = 0;
+let publicDashboardActiveUntil = 0;
 let usrpScopeTapProc: ChildProcess | null = null;
 let usrpScopeTapPortsKey = '';
 let usrpScopeTapStopTimer: ReturnType<typeof setTimeout> | null = null;
+let usrpScopeTapRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let usrpScopeTapBackoffUntil = 0;
 
-function collectAllMonitoredUsrpPorts(): number[] {
-  const ports = new Set<number>();
-  const addPort = (p: unknown) => {
-    const n = Number(p);
+interface CachedBridgePortEntry {
+  bridgeId: string;
+  rxPorts: Set<number>;
+  txPorts: Set<number>;
+}
+
+interface CachedAslNodePortEntry {
+  targetKey: string;
+  nodeNumber: string;
+  rxPort: number;
+  txPort: number;
+}
+
+interface UsrpPortMapCache {
+  updatedAt: number;
+  allPorts: number[];
+  bridges: CachedBridgePortEntry[];
+  arRxPorts: Set<number>;
+  arTxPorts: Set<number>;
+  aslNodes: CachedAslNodePortEntry[];
+}
+
+let usrpPortMapCache: UsrpPortMapCache | null = null;
+
+function invalidateUsrpPortMapCache() {
+  usrpPortMapCache = null;
+}
+
+function getUsrpPortMapCache(forceRefresh = false): UsrpPortMapCache {
+  const now = Date.now();
+  if (!forceRefresh && usrpPortMapCache && now - usrpPortMapCache.updatedAt < 5_000) {
+    return usrpPortMapCache;
+  }
+
+  const allPorts = new Set<number>();
+  const addValidPort = (target: Set<number>, val: unknown) => {
+    const n = Number(val);
     if (Number.isInteger(n) && n >= 1024 && n <= 65535) {
-      ports.add(n);
+      target.add(n);
+      allPorts.add(n);
     }
   };
+
+  const bridges: CachedBridgePortEntry[] = [];
   for (const b of state.bridges) {
-    addPort(b.usrpRxPort);
-    addPort(b.usrpTxPort);
+    const rxPorts = new Set<number>();
+    const txPorts = new Set<number>();
+    addValidPort(rxPorts, b.usrpRxPort);
+    addValidPort(txPorts, b.usrpTxPort);
     if (hostEnv.mode === 'live-debian') {
-      for (const lp of readLiveAnalogBridgeUsrpPorts(b)) {
-        addPort(lp);
+      const diskPorts = readLiveAnalogBridgeUsrpPorts(b);
+      // readLiveAnalogBridgeUsrpPorts returns [txPort, rxPort] when both exist
+      for (const lp of diskPorts) {
+        if (lp !== b.usrpRxPort && lp !== b.usrpTxPort) {
+          addValidPort(txPorts, lp);
+          addValidPort(rxPorts, lp);
+        }
       }
     }
+    bridges.push({ bridgeId: b.id, rxPorts, txPorts });
   }
+
+  const arRxPorts = new Set<number>();
+  const arTxPorts = new Set<number>();
   const ar = state.analogReflector;
   if (ar) {
-    addPort(ar.usrpRxPort);
-    addPort(ar.usrpTxPort);
+    addValidPort(arRxPorts, ar.usrpRxPort);
+    addValidPort(arTxPorts, ar.usrpTxPort);
     for (const ab of ar.abBridges ?? []) {
-      addPort(ab.rxPort);
-      addPort(ab.txPort);
+      addValidPort(arRxPorts, ab.rxPort);
+      addValidPort(arTxPorts, ab.txPort);
     }
     for (const asl of ar.aslBridges ?? []) {
-      addPort(asl.rxPort);
-      addPort(asl.txPort);
+      addValidPort(arRxPorts, asl.rxPort);
+      addValidPort(arTxPorts, asl.txPort);
     }
   }
+
+  const aslNodes: CachedAslNodePortEntry[] = [];
   for (const node of getAllStarNodes(state.allstar)) {
-    if (node.rxChannel === 'usrp') {
-      addPort(node.usrpRxPort);
-      addPort(node.usrpTxPort);
+    const cleanNum = (node.nodeNumber ?? '').replace(/\D/g, '').trim();
+    if (node.rxChannel === 'usrp' && cleanNum) {
+      const rxPort = Number(node.usrpRxPort || 0);
+      const txPort = Number(node.usrpTxPort || 0);
+      if (Number.isInteger(rxPort) && rxPort >= 1024 && rxPort <= 65535) allPorts.add(rxPort);
+      if (Number.isInteger(txPort) && txPort >= 1024 && txPort <= 65535) allPorts.add(txPort);
+      aslNodes.push({
+        targetKey: `local-asl-usrp-${cleanNum}`,
+        nodeNumber: cleanNum,
+        rxPort,
+        txPort,
+      });
     }
   }
-  return Array.from(ports).sort((a, b) => a - b);
+
+  usrpPortMapCache = {
+    updatedAt: now,
+    allPorts: Array.from(allPorts).sort((a, b) => a - b),
+    bridges,
+    arRxPorts,
+    arTxPorts,
+    aslNodes,
+  };
+  return usrpPortMapCache;
+}
+
+function isUsrpScopeDemandActive(): boolean {
+  return activeSseClientCount > 0 || publicDashboardActiveUntil > Date.now();
+}
+
+function collectAllMonitoredUsrpPorts(): number[] {
+  return getUsrpPortMapCache(true).allPorts;
 }
 
 function applyScopePacketTelemetry(
@@ -6784,6 +6927,7 @@ function applyScopePacketTelemetry(
   waveform: number[]
 ) {
   const now = Date.now();
+  const portMap = getUsrpPortMapCache();
   const updateTarget = (key: string, direction: 'rx' | 'tx') => {
     const prev = liveTapTelemetry.get(key);
     const prevFresh = Boolean(prev && now - prev.updatedAt < 650);
@@ -6796,42 +6940,33 @@ function applyScopePacketTelemetry(
     });
   };
 
-  for (const bridge of state.bridges) {
-    if (dstPort === bridge.usrpRxPort) {
-      updateTarget(bridge.id, 'tx');
-    } else if (dstPort === bridge.usrpTxPort || srcPort === bridge.usrpTxPort) {
-      updateTarget(bridge.id, 'rx');
-    } else if (srcPort === bridge.usrpRxPort) {
-      updateTarget(bridge.id, 'tx');
+  for (const b of portMap.bridges) {
+    if (b.rxPorts.has(dstPort) && !b.txPorts.has(dstPort)) {
+      updateTarget(b.bridgeId, 'tx');
+    } else if (b.txPorts.has(dstPort) || b.txPorts.has(srcPort)) {
+      updateTarget(b.bridgeId, 'rx');
+    } else if (b.rxPorts.has(srcPort)) {
+      updateTarget(b.bridgeId, 'tx');
     }
   }
 
-  const ar = state.analogReflector;
-  if (ar) {
-    const arRxPorts = new Set<number>();
-    const arTxPorts = new Set<number>();
-    const pushIfValid = (set: Set<number>, val: unknown) => {
-      const n = Number(val);
-      if (Number.isInteger(n) && n > 0 && n <= 65535) set.add(n);
-    };
-    pushIfValid(arRxPorts, ar.usrpRxPort);
-    pushIfValid(arTxPorts, ar.usrpTxPort);
-    for (const ab of ar.abBridges ?? []) {
-      pushIfValid(arRxPorts, ab.rxPort);
-      pushIfValid(arTxPorts, ab.txPort);
-    }
-    for (const asl of ar.aslBridges ?? []) {
-      pushIfValid(arRxPorts, asl.rxPort);
-      pushIfValid(arTxPorts, asl.txPort);
-    }
-    if (arRxPorts.has(dstPort)) {
+  if (portMap.arRxPorts.size > 0 || portMap.arTxPorts.size > 0) {
+    if (portMap.arRxPorts.has(dstPort)) {
       updateTarget('analog-reflector', 'rx');
-    } else if (arTxPorts.has(dstPort)) {
+    } else if (portMap.arTxPorts.has(dstPort)) {
       updateTarget('analog-reflector', 'tx');
-    } else if (arRxPorts.has(srcPort)) {
+    } else if (portMap.arRxPorts.has(srcPort)) {
       updateTarget('analog-reflector', 'tx');
-    } else if (arTxPorts.has(srcPort)) {
+    } else if (portMap.arTxPorts.has(srcPort)) {
       updateTarget('analog-reflector', 'rx');
+    }
+  }
+
+  for (const node of portMap.aslNodes) {
+    if (node.txPort > 0 && (dstPort === node.txPort || srcPort === node.txPort)) {
+      updateTarget(node.targetKey, 'rx');
+    } else if (node.rxPort > 0 && (dstPort === node.rxPort || srcPort === node.rxPort)) {
+      updateTarget(node.targetKey, 'tx');
     }
   }
 }
@@ -6840,6 +6975,10 @@ function stopUsrpScopeTapNow() {
   if (usrpScopeTapStopTimer) {
     clearTimeout(usrpScopeTapStopTimer);
     usrpScopeTapStopTimer = null;
+  }
+  if (usrpScopeTapRetryTimer) {
+    clearTimeout(usrpScopeTapRetryTimer);
+    usrpScopeTapRetryTimer = null;
   }
   if (usrpScopeTapProc && !usrpScopeTapProc.killed) {
     try {
@@ -6852,16 +6991,34 @@ function stopUsrpScopeTapNow() {
   usrpScopeTapPortsKey = '';
 }
 
+function scheduleUsrpScopeTapRetry(delayMs: number) {
+  if (usrpScopeTapRetryTimer) {
+    clearTimeout(usrpScopeTapRetryTimer);
+    usrpScopeTapRetryTimer = null;
+  }
+  if (!isUsrpScopeDemandActive()) return;
+  usrpScopeTapRetryTimer = setTimeout(() => {
+    usrpScopeTapRetryTimer = null;
+    if (isUsrpScopeDemandActive()) {
+      ensureUsrpScopeTapRunning();
+    }
+  }, delayMs);
+}
+
 function ensureUsrpScopeTapRunning() {
   if (usrpScopeTapStopTimer) {
     clearTimeout(usrpScopeTapStopTimer);
     usrpScopeTapStopTimer = null;
   }
-  if (activeSseClientCount <= 0) return;
+  if (!isUsrpScopeDemandActive()) return;
   if (process.platform !== 'linux' || typeof process.getuid !== 'function' || process.getuid() !== 0) {
     return;
   }
-  if (Date.now() < usrpScopeTapBackoffUntil) return;
+  const now = Date.now();
+  if (now < usrpScopeTapBackoffUntil) {
+    scheduleUsrpScopeTapRetry(Math.max(1000, usrpScopeTapBackoffUntil - now + 200));
+    return;
+  }
 
   const ports = collectAllMonitoredUsrpPorts();
   if (ports.length === 0) {
@@ -6882,6 +7039,7 @@ function ensureUsrpScopeTapRunning() {
     });
     usrpScopeTapProc = proc;
     let lineBuf = '';
+    let stderrBuf = '';
 
     proc.stdout?.on('data', (chunk: Buffer) => {
       lineBuf += chunk.toString('utf8');
@@ -6917,41 +7075,70 @@ function ensureUsrpScopeTapRunning() {
       }
     });
 
-    proc.on('error', () => {
-      if (usrpScopeTapProc === proc) {
-        usrpScopeTapProc = null;
-        usrpScopeTapPortsKey = '';
+    // Always drain stderr so the child process pipe can never block and diagnostics are captured
+    proc.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line === 'READY') continue;
+        if (line.startsWith('FIRST_PKT ')) continue;
+        stderrBuf = `${stderrBuf}${line}\n`.slice(-512);
       }
-      usrpScopeTapBackoffUntil = Date.now() + 30_000;
     });
 
-    proc.on('close', () => {
+    proc.on('error', (err) => {
       if (usrpScopeTapProc === proc) {
         usrpScopeTapProc = null;
         usrpScopeTapPortsKey = '';
       }
-      if (activeSseClientCount > 0) {
+      appendLog('dvswitch-webgui.service', 'WARN', `USRP scope tap spawn error: ${err.message}`);
+      usrpScopeTapBackoffUntil = Date.now() + 15_000;
+      scheduleUsrpScopeTapRetry(15_200);
+    });
+
+    proc.on('close', (code) => {
+      const wasCurrent = usrpScopeTapProc === proc;
+      if (wasCurrent) {
+        usrpScopeTapProc = null;
+        usrpScopeTapPortsKey = '';
+      }
+      if (wasCurrent && code && code !== 0 && stderrBuf.trim()) {
+        appendLog(
+          'dvswitch-webgui.service',
+          'WARN',
+          `USRP scope tap exited (${code}): ${stderrBuf.trim().slice(0, 200)}`
+        );
+      }
+      if (wasCurrent && isUsrpScopeDemandActive()) {
         usrpScopeTapBackoffUntil = Date.now() + 5_000;
+        scheduleUsrpScopeTapRetry(5_200);
       }
     });
-  } catch {
+  } catch (err) {
     usrpScopeTapProc = null;
     usrpScopeTapPortsKey = '';
-    usrpScopeTapBackoffUntil = Date.now() + 30_000;
+    appendLog(
+      'dvswitch-webgui.service',
+      'WARN',
+      `USRP scope tap exception: ${(err as Error).message}`
+    );
+    usrpScopeTapBackoffUntil = Date.now() + 15_000;
+    scheduleUsrpScopeTapRetry(15_200);
   }
 }
 
 function refreshUsrpScopeTapIfActive() {
-  if (activeSseClientCount > 0) {
+  invalidateUsrpPortMapCache();
+  if (isUsrpScopeDemandActive()) {
     ensureUsrpScopeTapRunning();
   }
 }
 
 function stopUsrpScopeTapIfIdle() {
-  if (activeSseClientCount > 0) return;
+  if (isUsrpScopeDemandActive()) return;
   if (usrpScopeTapStopTimer) clearTimeout(usrpScopeTapStopTimer);
   usrpScopeTapStopTimer = setTimeout(() => {
-    if (activeSseClientCount <= 0) {
+    if (!isUsrpScopeDemandActive()) {
       stopUsrpScopeTapNow();
     }
   }, 3000);
@@ -7321,6 +7508,82 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
       waveform: Array.from({ length: 48 }, () => Number(((Math.random() - 0.5) * 0.03).toFixed(3))),
       updatedAt: now,
     });
+  }
+
+  // Emit dedicated telemetry streams for local AllStar USRP nodes (including Web pyUC ASL3 Node 1801)
+  for (const node of getAllStarNodes(state.allstar)) {
+    const cleanNum = (node.nodeNumber ?? '').replace(/\D/g, '').trim();
+    if (node.rxChannel !== 'usrp' || !cleanNum) continue;
+    const targetKey = `local-asl-usrp-${cleanNum}`;
+    const nodeRt = ensureRuntimeStream(targetKey);
+    const nodeTap = liveTapTelemetry.get(targetKey);
+    const hasFreshNodeTap = Boolean(nodeTap && now - nodeTap.updatedAt < 850);
+    const activeNodePtt = activeUsrpTxSessions.get(targetKey);
+    const isNodeTx = Boolean(activeNodePtt && activeNodePtt.keyed);
+
+    if (hasFreshNodeTap && nodeTap) {
+      const rxDb = Number(Math.max(-60, Math.min(0, nodeTap.rxLevelDb)).toFixed(1));
+      const txDb = Number(Math.max(-60, Math.min(0, nodeTap.txLevelDb)).toFixed(1));
+      nodeRt.rxPeakDb = rxDb >= nodeRt.rxPeakDb ? rxDb : Number(Math.max(rxDb, nodeRt.rxPeakDb - 0.6).toFixed(1));
+      nodeRt.txPeakDb = txDb >= nodeRt.txPeakDb ? txDb : Number(Math.max(txDb, nodeRt.txPeakDb - 0.6).toFixed(1));
+      bridgeStreams.push({
+        bridgeId: targetKey,
+        state: isNodeTx ? 'tx' : nodeTap.direction,
+        rxLevelDb: rxDb,
+        txLevelDb: txDb,
+        rxPeakDb: nodeRt.rxPeakDb,
+        txPeakDb: nodeRt.txPeakDb,
+        clipping: rxDb > -1.2 || txDb > -1.2,
+        vocoderLatencyMs: 12.0,
+        jitterMs: 1.8,
+        packetLossPct: 0,
+        berPct: 0,
+        bitrateKbps: 128,
+        sampleRateHz: 8000,
+        activeCallsign: isNodeTx && activeNodePtt ? activeNodePtt.callsign : null,
+        activeDmrId: isNodeTx && activeNodePtt ? activeNodePtt.subscriberId : null,
+        activeOperator: isNodeTx ? 'Local Station TX' : null,
+        activeTalkgroup: `ASL Node ${cleanNum}`,
+        activeSlot: 1,
+        streamDurationSec:
+          isNodeTx && activeNodePtt
+            ? Number(Math.max(0, (now - activeNodePtt.keyedAt) / 1000).toFixed(1))
+            : 0,
+        codecPipeline: 'AllStarLink USRP PCM 8kHz 16-bit',
+        waveform: nodeTap.waveform,
+        updatedAt: now,
+      });
+    } else {
+      nodeRt.rxPeakDb = Number(Math.max(-60, nodeRt.rxPeakDb - 0.6).toFixed(1));
+      nodeRt.txPeakDb = Number(Math.max(-60, nodeRt.txPeakDb - 0.6).toFixed(1));
+      bridgeStreams.push({
+        bridgeId: targetKey,
+        state: isNodeTx ? 'tx' : 'idle',
+        rxLevelDb: -58,
+        txLevelDb: isNodeTx ? -18 : -58,
+        rxPeakDb: nodeRt.rxPeakDb,
+        txPeakDb: nodeRt.txPeakDb,
+        clipping: false,
+        vocoderLatencyMs: isNodeTx ? 12.0 : 0,
+        jitterMs: isNodeTx ? 1.8 : 0.4,
+        packetLossPct: 0,
+        berPct: 0,
+        bitrateKbps: isNodeTx ? 128 : 0,
+        sampleRateHz: 8000,
+        activeCallsign: isNodeTx && activeNodePtt ? activeNodePtt.callsign : null,
+        activeDmrId: isNodeTx && activeNodePtt ? activeNodePtt.subscriberId : null,
+        activeOperator: isNodeTx ? 'Local Station TX' : null,
+        activeTalkgroup: `ASL Node ${cleanNum}`,
+        activeSlot: 1,
+        streamDurationSec:
+          isNodeTx && activeNodePtt
+            ? Number(Math.max(0, (now - activeNodePtt.keyedAt) / 1000).toFixed(1))
+            : 0,
+        codecPipeline: 'AllStarLink USRP PCM 8kHz 16-bit',
+        waveform: Array.from({ length: 48 }, () => Number(((Math.random() - 0.5) * 0.03).toFixed(3))),
+        updatedAt: now,
+      });
+    }
   }
 
   return bridgeStreams;
@@ -7697,6 +7960,13 @@ async function startServer() {
         }
       }
     }
+    if (isUsrpScopeDemandActive()) {
+      if (!usrpScopeTapProc || usrpScopeTapProc.killed) {
+        ensureUsrpScopeTapRunning();
+      }
+    } else if (usrpScopeTapProc) {
+      stopUsrpScopeTapIfIdle();
+    }
   }, 5000);
 
   // Poll /var/log/mmdvm/ every 2 seconds (mtime+size cached) for live Last Heard Activity & Active Transmissions
@@ -8050,6 +8320,10 @@ async function startServer() {
     }
 
     try {
+      if (landing.showLiveBridges) {
+        publicDashboardActiveUntil = Date.now() + 30_000;
+        ensureUsrpScopeTapRunning();
+      }
       const telemetry = buildTelemetrySnapshot();
       const telemetryById = new Map(telemetry.map((t) => [t.bridgeId, t]));
       const allowedAudioSet = new Set(audioPolicy.allowedBridgeIds);
@@ -18077,6 +18351,7 @@ async function startServer() {
 
   const webPyucGroupState: {
     active: boolean;
+    managedByWatchdog: boolean;
     startedAtMs: number | null;
     lastActivityAtMs: number | null;
     lastActivityReason: string | null;
@@ -18085,6 +18360,7 @@ async function startServer() {
     transitioning: boolean;
   } = {
     active: false,
+    managedByWatchdog: false,
     startedAtMs: null,
     lastActivityAtMs: null,
     lastActivityReason: null,
@@ -18110,21 +18386,10 @@ async function startServer() {
     });
   }
 
-  function isAnyWebPyucUnitRunning(): boolean {
-    return WEB_PYUC_SERVICE_GROUP_UNITS.some((unit) => {
-      const svc = state.services.find((s) => s.unit === unit);
-      return Boolean(svc && svc.loadState !== 'not-found' && svc.status === 'running');
-    });
-  }
-
   function touchWebPyucActivity(reason: string): void {
     if (IS_DEMO_MODE) return;
-    if (!webPyucGroupState.active && !isAnyWebPyucUnitRunning()) return;
+    if (!webPyucGroupState.managedByWatchdog || !webPyucGroupState.active) return;
     const now = Date.now();
-    if (!webPyucGroupState.active) {
-      webPyucGroupState.active = true;
-      webPyucGroupState.startedAtMs = webPyucGroupState.startedAtMs ?? now;
-    }
     webPyucGroupState.lastActivityAtMs = now;
     webPyucGroupState.lastActivityReason = reason.slice(0, 120);
   }
@@ -18135,19 +18400,17 @@ async function startServer() {
     const runningCount = installedUnits.filter((u) => u.status === 'running').length;
     const isRunning = webPyucGroupState.active || runningCount > 0;
 
-    if (isRunning && webPyucGroupState.lastActivityAtMs === null) {
-      webPyucGroupState.active = true;
-      webPyucGroupState.startedAtMs = webPyucGroupState.startedAtMs ?? Date.now();
-      webPyucGroupState.lastActivityAtMs = Date.now();
-      webPyucGroupState.lastActivityReason = webPyucGroupState.lastActivityReason || 'Active services detected';
-    } else if (!isRunning && webPyucGroupState.active && !webPyucGroupState.transitioning) {
+    if (runningCount === 0 && webPyucGroupState.active && !webPyucGroupState.transitioning) {
       webPyucGroupState.active = false;
+      webPyucGroupState.managedByWatchdog = false;
       webPyucGroupState.startedAtMs = null;
       webPyucGroupState.lastActivityAtMs = null;
     }
 
     const remainingSec =
-      isRunning && webPyucGroupState.lastActivityAtMs !== null
+      webPyucGroupState.managedByWatchdog &&
+      webPyucGroupState.active &&
+      webPyucGroupState.lastActivityAtMs !== null
         ? Math.max(
             0,
             Math.ceil(
@@ -18222,7 +18485,7 @@ async function startServer() {
         }
       }
 
-      // Write isolated non-colliding Web pyUC INI configs so mmdvm_bridge.service and its gateways
+      // Write collision-safe INI configs so mmdvm_bridge.service and its gateways
       // never collide (err: 98 EADDRINUSE) with active per-bridge @<slug> instances.
       if (fs.existsSync('/opt/MMDVM_Bridge')) {
         safeWriteFileInDir(
@@ -18370,10 +18633,12 @@ async function startServer() {
 
       const now = Date.now();
       webPyucGroupState.active = true;
+      webPyucGroupState.managedByWatchdog = true;
       webPyucGroupState.startedAtMs = now;
       webPyucGroupState.lastActivityAtMs = now;
       webPyucGroupState.lastActivityReason = `Started by ${requestedBy}`;
       webPyucGroupState.lastStopReason = null;
+      refreshUsrpScopeTapIfActive();
 
       appendLog(
         'analog_reflector.service',
@@ -18434,6 +18699,7 @@ async function startServer() {
       }
 
       webPyucGroupState.active = false;
+      webPyucGroupState.managedByWatchdog = false;
       webPyucGroupState.startedAtMs = null;
       webPyucGroupState.lastActivityAtMs = null;
       webPyucGroupState.lastActivityReason = null;
@@ -18441,6 +18707,7 @@ async function startServer() {
       if (isAutoStop) {
         webPyucGroupState.lastAutoStoppedAt = new Date().toISOString();
       }
+      refreshUsrpScopeTapIfActive();
 
       appendLog(
         'analog_reflector.service',
@@ -18457,11 +18724,11 @@ async function startServer() {
     }
   }
 
-  // Server-authoritative 10-minute inactivity watchdog for Web pyUC service group
+  // Server-authoritative 10-minute inactivity watchdog — ONLY stops sessions explicitly started via Web pyUC
   if (!IS_DEMO_MODE) {
     setInterval(() => {
       if (webPyucGroupState.transitioning) return;
-      if (!webPyucGroupState.active && !isAnyWebPyucUnitRunning()) return;
+      if (!webPyucGroupState.managedByWatchdog || !webPyucGroupState.active) return;
 
       const now = Date.now();
       // Keep alive if any active USRP TX session or recent RX audio stream is active
@@ -19163,13 +19430,23 @@ async function startServer() {
           }
         } else if (unit === 'analog_reflector.service' && fs.existsSync('/opt/Analog_Reflector')) {
           await deployAnalogReflectorConfiguration(false);
-        } else if (
-          unit === 'mmdvm_bridge.service' ||
-          unit === 'ysfgateway.service' ||
-          unit === 'p25gateway.service' ||
-          unit === 'nxdngateway.service'
-        ) {
-          await provisionWebPyucServiceGroupFiles();
+        } else if (unit === 'mmdvm_bridge.service' && fs.existsSync('/opt/MMDVM_Bridge')) {
+          const w: string[] = [];
+          const f: string[] = [];
+          safeWriteFileInDir('/opt/MMDVM_Bridge', 'MMDVM_Bridge.ini', generateMmdvmBridgeIni(state.station, state.bridges), f, w);
+          safeWriteFileInDir('/opt/MMDVM_Bridge', 'DVSwitch.ini', generateDvswitchIni(state.bridges, state.station), f, w);
+        } else if (unit === 'ysfgateway.service' && fs.existsSync('/opt/YSFGateway')) {
+          const w: string[] = [];
+          const f: string[] = [];
+          safeWriteFileInDir('/opt/YSFGateway', 'YSFGateway.ini', generateYsfGatewayIni(state.station, state.bridges), f, w);
+        } else if (unit === 'p25gateway.service' && fs.existsSync('/opt/P25Gateway')) {
+          const w: string[] = [];
+          const f: string[] = [];
+          safeWriteFileInDir('/opt/P25Gateway', 'P25Gateway.ini', generateP25GatewayIni(state.station, state.bridges), f, w);
+        } else if (unit === 'nxdngateway.service' && fs.existsSync('/opt/NXDNGateway')) {
+          const w: string[] = [];
+          const f: string[] = [];
+          safeWriteFileInDir('/opt/NXDNGateway', 'NXDNGateway.ini', generateNxdnGatewayIni(state.station, state.bridges), f, w);
         } else if (matchedReflector) {
           const resolvedBin = resolveReflectorBinaryPath(matchedReflector.type);
           if (!resolvedBin) {
@@ -19198,6 +19475,9 @@ async function startServer() {
         );
       }
       await refreshLiveSystemdStatus();
+      if (action === 'start' || action === 'restart') {
+        refreshUsrpScopeTapIfActive();
+      }
       if (
         unit === 'analog_reflector.service' &&
         (action === 'start' || action === 'restart') &&
@@ -21999,34 +22279,69 @@ async function startServer() {
     }
   });
 
-  // Server-Sent Events (SSE) for real-time audio stream telemetry
+  // Server-Sent Events (SSE) for real-time audio stream telemetry, Last Heard, services, and logs
   app.get('/api/telemetry/stream', (req, res) => {
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
+    req.setTimeout(0);
+    res.setTimeout(0);
+    req.socket?.setNoDelay(true);
+    res.socket?.setNoDelay(true);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
+    try {
+      res.write(': connected\n\n');
+    } catch {
+      return;
+    }
 
     activeSseClientCount += 1;
     ensureUsrpScopeTapRunning();
 
-    const push = () => {
-      const payload = {
-        streams: buildTelemetrySnapshot(),
-        heard: state.heard.slice(0, 50),
-        logs: state.logs.slice(0, 40),
-        services: state.services,
-      };
-      res.write(`data: ${JSON.stringify(payload)}\n\n`);
-    };
+    let closed = false;
+    let tickCount = 0;
 
-    push();
-    const timer = setInterval(push, 120);
-
-    req.on('close', () => {
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
       clearInterval(timer);
       activeSseClientCount = Math.max(0, activeSseClientCount - 1);
       stopUsrpScopeTapIfIdle();
-    });
+    };
+
+    const push = () => {
+      if (closed || res.writableEnded || res.destroyed) {
+        cleanup();
+        return;
+      }
+      tickCount += 1;
+      // Periodically verify the background USRP scope tap is running if it exited or ports changed
+      if (tickCount % 40 === 0 && (!usrpScopeTapProc || usrpScopeTapProc.killed)) {
+        ensureUsrpScopeTapRunning();
+      }
+      if (res.writableLength > 131072) {
+        return;
+      }
+      try {
+        const payload = {
+          streams: buildTelemetrySnapshot(),
+          heard: state.heard.slice(0, 50),
+          logs: state.logs.slice(0, 40),
+          services: state.services,
+        };
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      } catch {
+        cleanup();
+      }
+    };
+
+    const timer = setInterval(push, 120);
+    push();
+
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
   });
 
   // Ensure unmatched /api/* requests always return JSON 404 instead of SPA index.html

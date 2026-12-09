@@ -401,9 +401,31 @@ const NXDN_START_RE =
 const NXDN_END_RE =
   /^NXDN, (?:received )?(?:(network|RF) end of transmission|(network) watchdog has expired|(RF) transmission lost)(?: from ([^\s,]+) to (TG\s+\d+|[^\s,]+))?,\s*([\d.]+)\s*seconds?(?:,\s*([\d.]+)%\s*packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i;
 
-// File name patterns in /var/log/mmdvm/
-const DEFAULT_LOG_FILE_RE = /^MMDVM_Bridge-(\d{4}-\d{2}-\d{2})\.log$/i;
-const INSTANCE_LOG_FILE_RE = /^MMDVM_Bridge[_-](.+)-(\d{4}-\d{2}-\d{2})\.log$/i;
+// File name patterns in /var/log/mmdvm/, /var/log/dvswitch/, and /opt/dvswitch/instances/<slug>/logs/
+const DEFAULT_LOG_FILE_RE = /^MMDVM_Bridge(?:-(\d{4}-\d{2}-\d{2}))?\.log$/i;
+const INSTANCE_LOG_FILE_RE = /^MMDVM_Bridge[_-](.+?)(?:-(\d{4}-\d{2}-\d{2}))?\.log$/i;
+
+function discoverInstanceLogDirs(): string[] {
+  const discovered: string[] = [];
+  const instancesRoot = '/opt/dvswitch/instances';
+  try {
+    if (!fs.existsSync(instancesRoot)) return discovered;
+    for (const entry of fs.readdirSync(instancesRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const logSubDir = path.join(instancesRoot, entry.name, 'logs');
+      try {
+        if (fs.existsSync(logSubDir)) {
+          discovered.push(logSubDir);
+        }
+      } catch {
+        // Ignore unreadable subdirectory
+      }
+    }
+  } catch {
+    // Non-fatal if /opt/dvswitch/instances does not exist
+  }
+  return discovered;
+}
 
 export function parseMmdvmLogDirectory(
   logDir: string,
@@ -417,9 +439,17 @@ export function parseMmdvmLogDirectory(
     activeStreams: new Map(),
   };
 
-  // Scan primary logDir plus each bridge's dedicated /opt/dvswitch/instances/<slug>/logs directory
+  // Scan primary logDir, standard DVSwitch/MMDVM directories, each bridge's instance log dir,
+  // and auto-discovered /opt/dvswitch/instances/*/logs folders so no active log file is missed.
   const dirsToScan = Array.from(
-    new Set([logDir, ...bridges.map((b) => getBridgeInstanceLogDir(b))])
+    new Set([
+      logDir,
+      '/var/log/mmdvm',
+      '/var/log/dvswitch',
+      '/opt/MMDVM_Bridge',
+      ...bridges.map((b) => getBridgeInstanceLogDir(b)),
+      ...discoverInstanceLogDirs(),
+    ])
   );
 
   // Group daily logs by instance slug (or __default__ for MMDVM_Bridge-YYYY-MM-DD.log)
@@ -427,6 +457,7 @@ export function parseMmdvmLogDirectory(
     string,
     { slug: string | null; fullPath: string; dateStr: string }[]
   >();
+  const seenPaths = new Set<string>();
 
   for (const dir of dirsToScan) {
     let entries: string[];
@@ -436,26 +467,35 @@ export function parseMmdvmLogDirectory(
       continue;
     }
 
+    // Extract folder slug if this directory is /opt/dvswitch/instances/<slug>/logs
+    const folderSlugMatch = dir.replace(/\\/g, '/').match(/\/instances\/([^/]+)\/logs\/?$/i);
+    const folderSlug = folderSlugMatch ? folderSlugMatch[1] : null;
+
     for (const fileName of entries) {
+      if (!/\.log$/i.test(fileName)) continue;
       let slug: string | null = null;
       let dateStr: string | null = null;
 
       const defaultMatch = DEFAULT_LOG_FILE_RE.exec(fileName);
       if (defaultMatch) {
-        slug = null;
-        dateStr = defaultMatch[1];
+        slug = folderSlug;
+        dateStr = defaultMatch[1] ?? '9999-99-99';
       } else {
         const instMatch = INSTANCE_LOG_FILE_RE.exec(fileName);
         if (instMatch) {
-          slug = instMatch[1];
-          dateStr = instMatch[2];
+          slug = instMatch[1] || folderSlug;
+          dateStr = instMatch[2] ?? '9999-99-99';
         }
       }
 
       if (!dateStr) continue;
+      const fullPath = path.join(dir, fileName);
+      if (seenPaths.has(fullPath)) continue;
+      seenPaths.add(fullPath);
+
       const key = slug ? slug.toLowerCase() : '__default__';
       const list = grouped.get(key) ?? [];
-      list.push({ slug, fullPath: path.join(dir, fileName), dateStr });
+      list.push({ slug, fullPath, dateStr });
       grouped.set(key, list);
     }
   }
@@ -703,8 +743,10 @@ export function parseMmdvmLogDirectory(
     }
 
     // Any still-open session within the last 180s represents an active live QSO
+    // (Also tolerate hosts where MMDVM_Bridge logs local time instead of UTC)
     for (const session of activeSessions.values()) {
-      if (nowMs - session.startedAtMs > ACTIVE_SESSION_MAX_AGE_MS || session.startedAtMs > nowMs + 60_000) {
+      const ageMs = nowMs - session.startedAtMs;
+      if (ageMs > ACTIVE_SESSION_MAX_AGE_MS || ageMs < -60_000) {
         continue;
       }
       const bridge = resolveBridgeForEvent(groupSlug, session.mode, bridges);

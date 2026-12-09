@@ -1407,10 +1407,15 @@ export function UsrpClientView({
     onNotice?.(`Restored default ${activeMode} quick-dial presets.`);
   };
 
-  const bridgeTelemetry = useMemo(
-    () => (activeBridge ? streams.find((s) => s.bridgeId === activeBridge.id) : undefined),
-    [activeBridge, streams]
-  );
+  const bridgeTelemetry = useMemo(() => {
+    if (isLocalAslSelection && localAslNodeNumber) {
+      return (
+        streams.find((s) => s.bridgeId === `local-asl-usrp-${localAslNodeNumber}`) ??
+        streams.find((s) => s.bridgeId === 'analog-reflector')
+      );
+    }
+    return activeBridge ? streams.find((s) => s.bridgeId === activeBridge.id) : undefined;
+  }, [activeBridge, isLocalAslSelection, localAslNodeNumber, streams]);
 
   // Merge live Web Audio RX/TX PCM waveform & dB meter into telemetry passed to AudioScopeCanvas
   const effectiveTelemetry = useMemo<AudioStreamTelemetry | undefined>(() => {

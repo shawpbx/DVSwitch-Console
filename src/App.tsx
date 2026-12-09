@@ -1332,13 +1332,27 @@ export default function App() {
     };
   }, []);
 
-  // Ensure Analog_Reflector starts disabled/stopped on initial load unless explicitly configured for boot
+  // Ensure Analog_Reflector starts disabled/stopped on initial load unless configured for boot or actively managed by Web pyUC
   useEffect(() => {
     if (!snapshot || arStartupCheckedRef.current) return;
     arStartupCheckedRef.current = true;
     const arService = snapshot.services.find((s) => s.unit === 'analog_reflector.service');
     if (arService && arService.status === 'running' && !snapshot.analogReflector.enableAtBoot) {
-      void runServiceAction('analog_reflector.service', 'stop', { silent: true });
+      void (async () => {
+        try {
+          const res = await authFetch('/api/usrp-client/service-group', { cache: 'no-store' });
+          if (res.ok) {
+            const group = (await res.json()) as { active?: boolean; remainingSec?: number | null };
+            // Never kill analog_reflector.service while a Web pyUC session is actively running
+            if (group.active && group.remainingSec !== null) {
+              return;
+            }
+          }
+        } catch {
+          // Proceed with stop check below if status probe fails
+        }
+        await runServiceAction('analog_reflector.service', 'stop', { silent: true });
+      })();
     }
   }, [snapshot, runServiceAction]);
 
