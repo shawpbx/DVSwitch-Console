@@ -5388,6 +5388,164 @@ async function linkAslNodesWithRetry(
   return { linked: false, error: lastErr };
 }
 
+function mergePermanentStartupMacro(
+  existingMacro: string | undefined,
+  targetNode: string
+): string {
+  const cleanTarget = targetNode.replace(/\D/g, '').slice(0, 7);
+  const cleaned = (existingMacro ?? '')
+    .replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '')
+    .trim();
+  if (!cleanTarget) return cleaned.slice(0, 64);
+
+  const permanentToken = `*813${cleanTarget}`;
+  const tokens = cleaned ? cleaned.split(/\s+/).filter(Boolean) : [];
+  const targetLinkRe = new RegExp(`^\\*(?:813|73|3|2)${cleanTarget}$`);
+
+  let replaced = false;
+  const nextTokens: string[] = [];
+  for (const tok of tokens) {
+    if (targetLinkRe.test(tok)) {
+      if (!replaced) {
+        nextTokens.push(permanentToken);
+        replaced = true;
+      }
+    } else {
+      nextTokens.push(tok);
+    }
+  }
+  if (!replaced) {
+    nextTokens.push(permanentToken);
+  }
+  return nextTokens.join(' ').slice(0, 64);
+}
+
+function removePermanentStartupMacroTarget(
+  existingMacro: string | undefined,
+  targetNode: string
+): string {
+  const cleanTarget = targetNode.replace(/\D/g, '').slice(0, 7);
+  const cleaned = (existingMacro ?? '')
+    .replace(/[\r\n\x00-\x1f\x7f;[\]]/g, '')
+    .trim();
+  if (!cleanTarget || !cleaned) return cleaned.slice(0, 64);
+
+  const targetLinkRe = new RegExp(`^\\*(?:813|73|3|2)${cleanTarget}$`);
+  return cleaned
+    .split(/\s+/)
+    .filter((tok) => Boolean(tok) && !targetLinkRe.test(tok))
+    .join(' ')
+    .slice(0, 64);
+}
+
+function collectCrossModePermanentLinkPairs(): Array<{
+  fromNode: string;
+  toNode: string;
+  kind: 'spoke-to-hub' | 'hub-to-remote';
+}> {
+  const pairs: Array<{
+    fromNode: string;
+    toNode: string;
+    kind: 'spoke-to-hub' | 'hub-to-remote';
+  }> = [];
+  const seen = new Set<string>();
+  const addPair = (
+    fromRaw: string | undefined,
+    toRaw: string | undefined,
+    kind: 'spoke-to-hub' | 'hub-to-remote'
+  ) => {
+    const fromNode = (fromRaw ?? '').replace(/\D/g, '').trim();
+    const toNode = (toRaw ?? '').replace(/\D/g, '').trim();
+    if (!fromNode || !toNode || fromNode === toNode) return;
+    const key = `${fromNode}->${toNode}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    pairs.push({ fromNode, toNode, kind });
+  };
+
+  const enabledXmodeBridges = state.bridges.filter(
+    (b) =>
+      b.enabled &&
+      (b.crossModeGroupId || b.endpointType === 'Cross-Mode Bridge') &&
+      b.crossModeLinkType !== 'direct-usrp'
+  );
+
+  for (const xb of enabledXmodeBridges) {
+    const legNum = (xb.aslNodeNumber ?? '').replace(/\D/g, '').trim();
+    const hubNum = (xb.crossModeHubNode ?? '').replace(/\D/g, '').trim();
+    const remoteNum = (xb.crossModeRemoteAslNode ?? '').replace(/\D/g, '').trim();
+    if (legNum && hubNum && legNum !== hubNum) {
+      addPair(legNum, hubNum, 'spoke-to-hub');
+    }
+    if (hubNum && remoteNum && hubNum !== remoteNum) {
+      addPair(hubNum, remoteNum, 'hub-to-remote');
+    }
+  }
+
+  return pairs;
+}
+
+async function isAslNodeAlreadyLinked(fromNode: string, toNode: string): Promise<boolean> {
+  if (hostEnv.mode !== 'live-debian') return false;
+  const cleanFrom = fromNode.replace(/\D/g, '').trim();
+  const cleanTo = toNode.replace(/\D/g, '').trim();
+  if (!cleanFrom || !cleanTo) return false;
+  try {
+    const { stdout: lstats } = await execFileAsync(
+      'asterisk',
+      ['-rx', `rpt lstats ${cleanFrom}`],
+      { timeout: 5000 }
+    );
+    const nodePattern = new RegExp(`(?:^|[\\s,T]|\\b)${cleanTo}(?:\\b|[\\s,])`);
+    return nodePattern.test(lstats);
+  } catch {
+    return false;
+  }
+}
+
+async function restoreCrossModePermanentAslLinks(
+  triggerLabel: string,
+  options?: { waitTimeoutMs?: number; retries?: number }
+): Promise<string[]> {
+  const warnings: string[] = [];
+  if (hostEnv.mode !== 'live-debian') return warnings;
+
+  const pairs = collectCrossModePermanentLinkPairs();
+  if (pairs.length === 0) return warnings;
+
+  const localNodesSet = new Set(
+    getAllStarNodes(state.allstar)
+      .map((n) => n.nodeNumber.replace(/\D/g, '').trim())
+      .filter(Boolean)
+  );
+  const waitTargets = Array.from(
+    new Set(
+      pairs
+        .flatMap((p) => [p.fromNode, localNodesSet.has(p.toNode) ? p.toNode : ''])
+        .filter(Boolean)
+    )
+  );
+  await waitForAsteriskNodesReady(waitTargets, options?.waitTimeoutMs ?? 20000);
+
+  const retries = options?.retries ?? 4;
+  for (const pair of pairs) {
+    const already = await isAslNodeAlreadyLinked(pair.fromNode, pair.toNode);
+    if (already) {
+      appendLog(
+        'asterisk.service',
+        'INFO',
+        `Cross-mode permanent ASL3 link already active (${triggerLabel}): Node ${pair.fromNode} ↔ Node ${pair.toNode}`
+      );
+      continue;
+    }
+    const linkRes = await linkAslNodesWithRetry(pair.fromNode, pair.toNode, retries, 13);
+    if (!linkRes.linked && linkRes.error) {
+      warnings.push(`XMode permanent ASL link ${pair.fromNode} → ${pair.toNode}: ${linkRes.error}`);
+    }
+  }
+  return warnings;
+}
+
 async function reloadAsteriskForLocalAsl(options?: {
   nodeNumber?: string;
   waitNodes?: string[];
@@ -6539,34 +6697,13 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         }
       }
 
-      // Verify and link enabled Cross-Mode (asl-hub) spoke -> hub ASL nodes once Asterisk finishes booting
-      const xmodeHubBridges = enabledBridges.filter(
-        (b) =>
-          (b.crossModeGroupId || b.endpointType === 'Cross-Mode Bridge') &&
-          b.crossModeLinkType !== 'direct-usrp' &&
-          b.crossModeHubNode &&
-          b.aslNodeNumber
-      );
-      if (xmodeHubBridges.length > 0) {
-        const waitTargets = Array.from(
-          new Set(
-            xmodeHubBridges.flatMap((b) => [
-              (b.crossModeHubNode || '').replace(/\D/g, ''),
-              (b.aslNodeNumber || '').replace(/\D/g, ''),
-            ]).filter(Boolean)
-          )
-        );
-        await waitForAsteriskNodesReady(waitTargets, 15000);
-        for (const xb of xmodeHubBridges) {
-          const legNum = (xb.aslNodeNumber || '').replace(/\D/g, '').trim();
-          const hubNum = (xb.crossModeHubNode || '').replace(/\D/g, '').trim();
-          if (legNum && hubNum && legNum !== hubNum) {
-            const linkRes = await linkAslNodesWithRetry(legNum, hubNum, 3);
-            if (!linkRes.linked && linkRes.error) {
-              warnings.push(`XMode ASL link ${legNum} → ${hubNum}: ${linkRes.error}`);
-            }
-          }
-        }
+      // Verify and permanently link enabled Cross-Mode (asl-hub) spoke -> hub & hub -> remote ASL nodes once Asterisk finishes booting
+      const xmodeLinkWarnings = await restoreCrossModePermanentAslLinks('config deploy', {
+        waitTimeoutMs: 15000,
+        retries: 3,
+      });
+      if (xmodeLinkWarnings.length > 0) {
+        warnings.push(...xmodeLinkWarnings);
       }
 
       // Auto-link enabled YSF, DMR, and P25 bridges after services start
@@ -12310,17 +12447,18 @@ async function startServer() {
             `Aligned crossed USRP ports on ASL node ${nodeNum} (${prevTx ?? 'unset'}/${prevRx ?? 'unset'} → TX ${bridge.usrpRxPort} / RX ${bridge.usrpTxPort}) to match "${bridge.name}".`
           );
         }
-        // Upgrade monitor-only *2<hub> startup macro to bidirectional permanent transceive *813<hub>
+        // Upgrade non-permanent *2<hub> or *3<hub> startup macro to bidirectional permanent transceive *813<hub>
         const macro = (pairedNode.startupMacro ?? '').trim();
-        const monitorMatch = macro.match(/^\*2(\d{3,7})$/);
-        if (monitorMatch?.[1]) {
-          pairedNode.startupMacro = `*813${monitorMatch[1]}`;
+        const nonPermMatch = macro.match(/^\*(2|3)(\d{3,7})$/);
+        if (nonPermMatch?.[2]) {
+          const prevPrefix = nonPermMatch[1] === '2' ? 'monitor-only *2' : 'non-permanent *3';
+          pairedNode.startupMacro = `*813${nonPermMatch[2]}`;
           repairs.push(
-            `Upgraded ASL node ${nodeNum} startup_macro from monitor-only *2${monitorMatch[1]} to bidirectional permanent transceive *813${monitorMatch[1]}.`
+            `Upgraded ASL node ${nodeNum} startup_macro from ${prevPrefix}${nonPermMatch[2]} to permanent transceive *813${nonPermMatch[2]} so it reconnects across reboots.`
           );
         }
 
-        // Determine hub target for live link verification
+        // Determine hub target for live permanent link verification
         const updatedMacro = (pairedNode.startupMacro ?? '').trim();
         const linkMatch = updatedMacro.match(/\*(?:813|73|3)(\d{3,7})/);
         const targetHub =
@@ -12328,13 +12466,32 @@ async function startServer() {
           linkMatch?.[1] ||
           (hubNodeNumbers.size === 1 ? Array.from(hubNodeNumbers)[0] : '');
         if (targetHub && targetHub !== nodeNum) {
-          if (!updatedMacro) {
-            pairedNode.startupMacro = `*813${targetHub}`;
+          const mergedSpokeMacro = mergePermanentStartupMacro(pairedNode.startupMacro, targetHub);
+          if (mergedSpokeMacro !== (pairedNode.startupMacro ?? '').trim()) {
+            pairedNode.startupMacro = mergedSpokeMacro;
             repairs.push(
-              `Added startup_macro = *813${targetHub} on ${bridge.mode} node ${nodeNum} for permanent transceive linking to hub ${targetHub}.`
+              `Ensured permanent startup_macro = ${mergedSpokeMacro} on ${bridge.mode} node ${nodeNum} for permanent transceive linking to hub ${targetHub}.`
             );
           }
           linkTargetsToVerify.push({ spoke: nodeNum, hub: targetHub });
+        }
+
+        // Ensure remote public ASL3 cross-mode targets are also stored permanently on the hub/gateway node
+        const remoteAsl = (bridge.crossModeRemoteAslNode ?? '').replace(/\D/g, '').trim();
+        if (targetHub && remoteAsl && targetHub !== remoteAsl) {
+          const hubNodeObj = nodes.find((n) => n.nodeNumber.replace(/\D/g, '').trim() === targetHub);
+          if (hubNodeObj) {
+            const mergedHubMacro = mergePermanentStartupMacro(hubNodeObj.startupMacro, remoteAsl);
+            if (mergedHubMacro !== (hubNodeObj.startupMacro ?? '').trim()) {
+              hubNodeObj.startupMacro = mergedHubMacro;
+              repairs.push(
+                `Added permanent startup_macro = ${mergedHubMacro} on ASL hub node ${targetHub} to auto-reconnect remote node ${remoteAsl} after reboot.`
+              );
+            }
+          }
+          if (!linkTargetsToVerify.some((p) => p.spoke === targetHub && p.hub === remoteAsl)) {
+            linkTargetsToVerify.push({ spoke: targetHub, hub: remoteAsl });
+          }
         }
       }
     }
@@ -16800,6 +16957,7 @@ async function startServer() {
 
   // Create & Link a Multi-Mode Cross-Mode Digital Bridge (2 to 6 digital modes bridged together)
   app.post('/api/bridges/cross-mode', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
     const ALLOWED_MODES: DigitalMode[] = ['DMR', 'STFU', 'YSF', 'P25', 'NXDN', 'DSTAR'];
     const body = req.body as {
       groupName?: string;
@@ -17107,6 +17265,8 @@ async function startServer() {
         crossModeGroupId: groupId,
         crossModeGroupName: groupName,
         crossModeHubNode: hubNodeNumber || undefined,
+        crossModeRemoteAslNode:
+          targetAslNode && !targetIsLocalAslNode ? targetAslNode : undefined,
         crossModeLinkType: linkType,
       };
 
@@ -17158,29 +17318,57 @@ async function startServer() {
       warnings.push(...prov.warnings);
     }
 
+    let hubUpdated = false;
     if (linkType === 'asl-hub' && hubNodeNumber) {
-      // Ensure existing local hub node (e.g. DAHDI/pseudo node 2060) uses duplex = 2 (or linktolink = yes if USRP)
-      // so incoming key-up & audio from P25/YSF/NXDN/DMR legs pass cleanly across all linked spokes
+      // 1) Ensure existing local hub node uses duplex = 2 (or linktolink = yes if USRP)
+      //    so incoming key-up & audio from P25/YSF/NXDN/DMR legs pass cleanly across all linked spokes.
+      // 2) When bridging to a remote ASL3 node through this hub/gateway node, persist permanent
+      //    transceive `startup_macro = *813<remote>` so the ASL3 link reconnects automatically after reboot.
+      const remotePermanentTarget =
+        targetAslNode && !targetIsLocalAslNode && targetAslNode !== hubNodeNumber
+          ? targetAslNode
+          : '';
       const allNodes = getAllStarNodes(state.allstar);
-      let hubUpdated = false;
       const updatedNodes: AllStarNodeConfig[] = allNodes.map((n) => {
         if (n.nodeNumber.replace(/\D/g, '').trim() !== hubNodeNumber) return n;
+        let nextNode = n;
         if (n.rxChannel === 'dahdi-pseudo' && n.duplex === 0 && !n.linkToLink) {
           hubUpdated = true;
-          return { ...n, duplex: 2 as const };
+          nextNode = { ...nextNode, duplex: 2 as const };
         }
         if (n.rxChannel === 'usrp' && !n.linkToLink) {
           hubUpdated = true;
-          return { ...n, linkToLink: true };
+          nextNode = { ...nextNode, linkToLink: true };
         }
-        return n;
+        if (remotePermanentTarget) {
+          const mergedMacro = mergePermanentStartupMacro(
+            nextNode.startupMacro,
+            remotePermanentTarget
+          );
+          if (mergedMacro !== (nextNode.startupMacro ?? '').trim()) {
+            hubUpdated = true;
+            nextNode = { ...nextNode, startupMacro: mergedMacro };
+          }
+        }
+        return nextNode;
       });
       if (hubUpdated) {
-        state.allstar = { ...state.allstar, nodes: updatedNodes };
+        const primaryNext = updatedNodes[0];
+        state.allstar = {
+          ...state.allstar,
+          nodes: updatedNodes,
+          ...(primaryNext &&
+          primaryNext.nodeNumber.replace(/\D/g, '').trim() === hubNodeNumber
+            ? {
+                duplex: primaryNext.duplex,
+                startupMacro: primaryNext.startupMacro ?? '',
+              }
+            : {}),
+        };
       }
     }
 
-    if (linkType === 'asl-hub' && createdNodes.length > 0) {
+    if (linkType === 'asl-hub' && (createdNodes.length > 0 || hubUpdated)) {
       try {
         await deployAllStarConfigurations(false);
       } catch (err) {
@@ -17207,14 +17395,16 @@ async function startServer() {
       `Created multi-mode cross-bridge "${groupName}" (${modeListLabel}, ${
         linkType === 'direct-usrp'
           ? `Direct USRP ${directPair?.usrpTxPort}/${directPair?.usrpRxPort}`
-          : `ASL3 Hub Node ${hubNodeNumber}${
-              targetAslNode && !targetIsLocalAslNode ? ` → Remote Public ASL ${targetAslNode}` : ''
+          : `ASL3 Permanent Hub Node ${hubNodeNumber} (*813)${
+              targetAslNode && !targetIsLocalAslNode
+                ? ` → Remote Public ASL ${targetAslNode} (*813 permanent)`
+                : ''
             }`
       })`
     );
     persistState();
 
-    // Run Asterisk restart + *813 permanent transceive linking asynchronously so the HTTP response never hangs
+    // Run Asterisk restart + *813 permanent transceive linking (ilink 13) asynchronously so the HTTP response never hangs
     if (isLive && linkType === 'asl-hub' && hubNodeNumber) {
       const bgHub = hubNodeNumber;
       const bgSpokes = [...spokeNodes];
@@ -17227,16 +17417,16 @@ async function startServer() {
             forceRestart: true,
           });
           for (const spoke of bgSpokes) {
-            await linkAslNodesWithRetry(spoke, bgHub, 4);
+            await linkAslNodesWithRetry(spoke, bgHub, 5, 13);
           }
           if (bgRemoteTarget) {
-            await linkAslNodesWithRetry(bgHub, bgRemoteTarget, 4);
+            await linkAslNodesWithRetry(bgHub, bgRemoteTarget, 5, 13);
           }
         } catch (err) {
           appendLog(
             'asterisk.service',
             'WARN',
-            `Cross-mode ASL3 post-create linking warning (${groupName}): ${(err as Error).message}`
+            `Cross-mode ASL3 post-create permanent linking warning (${groupName}): ${(err as Error).message}`
           );
         }
       })();
@@ -17617,6 +17807,16 @@ async function startServer() {
       );
       if (provision.isLive) {
         scheduleBridgeAutoTune(updated, restartTs);
+        if (
+          !existing.enabled &&
+          (updated.crossModeGroupId || updated.endpointType === 'Cross-Mode Bridge') &&
+          updated.crossModeLinkType !== 'direct-usrp'
+        ) {
+          void restoreCrossModePermanentAslLinks(`re-enabled ${updated.name}`, {
+            waitTimeoutMs: 15000,
+            retries: 4,
+          });
+        }
       }
     }
 
@@ -17727,6 +17927,49 @@ async function startServer() {
       }
     }
 
+    // If the deleted bridge was the last leg using a cross-mode permanent remote ASL3 link,
+    // remove the *813<remote> entry from the local hub node's startupMacro and release the permanent link.
+    let updatedHubNodeForCleanup: AllStarNodeConfig | null = null;
+    const removedHubNum = (removed.crossModeHubNode ?? '').replace(/\D/g, '').trim();
+    const removedRemoteNum = (removed.crossModeRemoteAslNode ?? '').replace(/\D/g, '').trim();
+    if (removedHubNum && removedRemoteNum && removedHubNum !== removedRemoteNum) {
+      const stillNeedsRemoteLink = state.bridges.some(
+        (b) =>
+          (b.crossModeHubNode ?? '').replace(/\D/g, '').trim() === removedHubNum &&
+          (b.crossModeRemoteAslNode ?? '').replace(/\D/g, '').trim() === removedRemoteNum
+      );
+      if (!stillNeedsRemoteLink) {
+        const curNodes = getAllStarNodes(state.allstar);
+        let changed = false;
+        const nextNodes = curNodes.map((n) => {
+          if (n.nodeNumber.replace(/\D/g, '').trim() !== removedHubNum) return n;
+          const cleanedMacro = removePermanentStartupMacroTarget(n.startupMacro, removedRemoteNum);
+          if (cleanedMacro !== (n.startupMacro ?? '').trim()) {
+            changed = true;
+            const updatedNode = { ...n, startupMacro: cleanedMacro };
+            updatedHubNodeForCleanup = updatedNode;
+            return updatedNode;
+          }
+          return n;
+        });
+        if (changed) {
+          const primaryAfter = nextNodes[0];
+          state.allstar = {
+            ...state.allstar,
+            nodes: nextNodes,
+            ...(primaryAfter ? { startupMacro: primaryAfter.startupMacro ?? '' } : {}),
+          };
+        }
+        if (hostEnv.mode === 'live-debian') {
+          await execFileAsync(
+            'asterisk',
+            ['-rx', `rpt cmd ${removedHubNum} ilink 11 ${removedRemoteNum}`],
+            { timeout: 6000 }
+          ).catch(() => undefined);
+        }
+      }
+    }
+
     // Purge in-memory WebGUI logs and Last Heard entries belonging to the deleted Analog_Bridge <slug>
     const deletedUnits = new Set([
       `analog_bridge@${removedSlug}.service`,
@@ -17760,12 +18003,31 @@ async function startServer() {
           'utf8'
         );
         if (fs.existsSync('/etc/asterisk/rpt.d')) {
-          const managedAslNums = getAllStarNodes(state.allstar).map((n) => n.nodeNumber.trim());
+          const allAslNodes = getAllStarNodes(state.allstar);
+          const managedAslNums = allAslNodes.map((n) => n.nodeNumber.trim());
           fs.writeFileSync(
             '/etc/asterisk/rpt.d/dvswitch-usrp.conf',
             generateLocalAslRptConf(state.station, state.bridges, managedAslNums),
             'utf8'
           );
+          if (updatedHubNodeForCleanup) {
+            const hubIdx = allAslNodes.findIndex(
+              (n) => n.nodeNumber.replace(/\D/g, '').trim() === removedHubNum
+            );
+            if (hubIdx >= 0) {
+              fs.writeFileSync(
+                path.join('/etc/asterisk/rpt.d', getAslNodeFileName(removedHubNum)),
+                generateSingleAslNodeRptConf(
+                  state.station,
+                  state.allstar,
+                  allAslNodes[hubIdx],
+                  state.bridges,
+                  hubIdx
+                ),
+                'utf8'
+              );
+            }
+          }
           if (removedAslNodeNumber) {
             const unlinkedAsl = safeUnlinkInDir('/etc/asterisk/rpt.d', getAslNodeFileName(removedAslNodeNumber));
             if (unlinkedAsl) removedFiles.push(unlinkedAsl);
@@ -23081,6 +23343,24 @@ async function startServer() {
       workbenchDir: path.join(DEPLOYED_CONFIG_DIR, 'asl-schedules'),
       onLog: (level, msg) => appendLog('asterisk.service', level, msg),
     });
+  }
+
+  // On live Debian boot/reboot, verify & restore all enabled Cross-Mode permanent ASL3 (*813 / ilink 13) links
+  // so nodes reliably reconnect even if Asterisk's startup_macro fired before network/DNS/IAX2 registration was ready.
+  if (hostEnv.mode === 'live-debian' && !IS_DEMO_MODE) {
+    const bootCrossModePairs = collectCrossModePermanentLinkPairs();
+    if (bootCrossModePairs.length > 0) {
+      setTimeout(() => {
+        void restoreCrossModePermanentAslLinks('server boot', {
+          waitTimeoutMs: 30000,
+          retries: 5,
+        }).then((bootWarnings) => {
+          for (const w of bootWarnings) {
+            appendLog('asterisk.service', 'WARN', `Boot permanent link warning: ${w}`);
+          }
+        });
+      }, 6000);
+    }
   }
 
   // Start automated 12-hour public host file sync (disabled in Demo Mode)

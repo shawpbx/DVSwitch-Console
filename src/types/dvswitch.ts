@@ -153,6 +153,7 @@ export interface BridgeConfig {
   crossModeGroupId?: string;
   crossModeGroupName?: string;
   crossModeHubNode?: string;
+  crossModeRemoteAslNode?: string;
   crossModeLinkType?: 'asl-hub' | 'direct-usrp';
 }
 

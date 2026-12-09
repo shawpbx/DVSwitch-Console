@@ -2214,8 +2214,9 @@ export function AnalogBridgeView({
                         <div className="w-full rounded-md border border-[#1E2734] bg-[#0B0F14] px-3 py-2 text-[11px] text-[#94A3B8]">
                           {Number(resolvedCrossAslNode) >= 2000 ? 'Public' : 'Local'} ASL node{' '}
                           <span className="font-mono text-[#86EFAC]">{resolvedCrossAslNode}</span>{' '}
-                          acts directly as the conference hub — every digital leg links straight to it via{' '}
-                          <span className="font-mono text-[#38BDF8]">*813{resolvedCrossAslNode}</span>.
+                          acts directly as the conference hub — every digital leg writes permanent{' '}
+                          <span className="font-mono text-[#38BDF8]">startup_macro = *813{resolvedCrossAslNode}</span>{' '}
+                          and auto-reconnects via <span className="font-mono text-[#CBD5E1]">ilink 13</span> after server reboots.
                         </div>
                       </div>
                     )}
@@ -2248,12 +2249,13 @@ export function AnalogBridgeView({
                         </div>
                         <div className="flex items-end">
                           <div className="w-full rounded-md border border-[#1E2734] bg-[#0B0F14] px-3 py-2 text-[11px] text-[#94A3B8]">
-                            Digital legs connect to local public node{' '}
+                            Digital legs permanently link to local public node{' '}
                             <span className="font-mono text-[#86EFAC]">{effectiveOutboundPublicNode}</span>{' '}
-                            (<span className="font-mono text-[#38BDF8]">*813{effectiveOutboundPublicNode}</span>) and{' '}
-                            <span className="font-mono text-[#86EFAC]">{effectiveOutboundPublicNode}</span> links out to public ASL node{' '}
-                            <span className="font-mono text-[#86EFAC]">{resolvedCrossAslNode}</span>{' '}
-                            (<span className="font-mono text-[#38BDF8]">*813{resolvedCrossAslNode}</span>).
+                            (<span className="font-mono text-[#38BDF8]">*813{effectiveOutboundPublicNode}</span>), and{' '}
+                            <span className="font-mono text-[#86EFAC]">{effectiveOutboundPublicNode}</span> saves permanent{' '}
+                            <span className="font-mono text-[#38BDF8]">startup_macro = *813{resolvedCrossAslNode}</span>{' '}
+                            so remote ASL node <span className="font-mono text-[#86EFAC]">{resolvedCrossAslNode}</span>{' '}
+                            reconnects automatically after a server reboot.
                           </div>
                         </div>
                       </div>
@@ -2265,14 +2267,16 @@ export function AnalogBridgeView({
                         <>
                           Local {Number(resolvedCrossAslNode) >= 2000 ? 'public ' : ''}ASL node{' '}
                           <span className="font-mono text-[#86EFAC]">{resolvedCrossAslNode}</span>{' '}
-                          will act directly as the conference hub for all selected digital modes (
-                          <span className="font-mono text-[#38BDF8]">*813{resolvedCrossAslNode}</span>).
+                          will act directly as the permanent conference hub for all selected digital modes (
+                          <span className="font-mono text-[#38BDF8]">startup_macro = *813{resolvedCrossAslNode}</span>{' '}
+                          with automatic reconnect on reboot).
                         </>
                       ) : effectiveOutboundPublicNode ? null : (
                         <>
-                          Leg 1&apos;s private ASL hub will attempt to link to remote ASL node{' '}
+                          Leg 1&apos;s private ASL hub will permanently link to remote ASL node{' '}
                           <span className="font-mono text-[#86EFAC]">{resolvedCrossAslNode}</span>{' '}
-                          via <span className="font-mono text-[#38BDF8]">*813{resolvedCrossAslNode}</span>. Note: linking to external public AllStarLink nodes requires a registered local public node (2000+) configured under ASL Configuration.
+                          via <span className="font-mono text-[#38BDF8]">startup_macro = *813{resolvedCrossAslNode}</span>{' '}
+                          (auto-reconnects on reboot). Note: linking to external public AllStarLink nodes requires a registered local public node (2000+) configured under ASL Configuration.
                         </>
                       )}
                     </div>
@@ -2282,7 +2286,7 @@ export function AnalogBridgeView({
 
               {!crossBridgeToAsl && crossLinkType === 'asl-hub' && (
                 <div className="rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2 text-[11px] text-[#94A3B8]">
-                  Creates one private USRP ASL node per digital mode and automatically connects all spoke modes to the hub leg via permanent transceive (<span className="font-mono text-[#38BDF8]">*813</span>). Toggle <span className="text-[#CBD5E1]">AllStarLink (ASL) Node</span> in Step 1 if you also want to bridge into an ASL node.
+                  Creates one private USRP ASL node per digital mode and saves permanent transceive links (<span className="font-mono text-[#38BDF8]">startup_macro = *813</span> + <span className="font-mono text-[#CBD5E1]">ilink 13</span>) from every spoke leg to the hub leg so all nodes automatically reconnect after a server reboot. Toggle <span className="text-[#CBD5E1]">AllStarLink (ASL) Node</span> in Step 1 if you also want to bridge into an ASL node.
                 </div>
               )}
 
@@ -2855,7 +2859,11 @@ export function AnalogBridgeView({
                                 {bridge.crossModeLinkType === 'direct-usrp'
                                   ? 'Cross-Mode · Direct USRP'
                                   : bridge.crossModeHubNode
-                                  ? `Cross-Mode · Hub ${bridge.crossModeHubNode}`
+                                  ? `Cross-Mode · Perm *813 → ${bridge.crossModeHubNode}${
+                                      bridge.crossModeRemoteAslNode
+                                        ? ` → ${bridge.crossModeRemoteAslNode}`
+                                        : ''
+                                    }`
                                   : 'Cross-Mode'}
                               </span>
                             </span>
