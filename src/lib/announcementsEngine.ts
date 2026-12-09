@@ -1660,18 +1660,147 @@ export function registerAnnouncementAndUserRoutes(
   let cachedKokoroPython: { path: string; verifiedAt: number } | null = null;
   const KOKORO_CACHE_TTL_MS = 60_000;
 
-  const formatPythonProbeError = (err: unknown): string => {
-    const e = err as { stderr?: string; stdout?: string; killed?: boolean; signal?: string; message?: string };
-    if (e?.killed || e?.signal === 'SIGTERM') {
-      return 'Timed out importing kokoro_onnx (cold import took >25s).';
+  const getCpuFeatureSummary = (): {
+    arch: string;
+    flagsText: string;
+    missingAvxOnX64: boolean;
+  } => {
+    const arch = process.arch;
+    try {
+      const cpuinfo = fs.readFileSync('/proc/cpuinfo', 'utf8');
+      const flagLine =
+        cpuinfo
+          .split(/\r?\n/)
+          .find((l) => /^(flags|Features)\s*:/i.test(l))
+          ?.split(':')[1] ?? '';
+      const flagSet = new Set(flagLine.trim().toLowerCase().split(/\s+/).filter(Boolean));
+      if (arch === 'x64') {
+        const sse42 = flagSet.has('sse4_2');
+        const avx = flagSet.has('avx');
+        const avx2 = flagSet.has('avx2');
+        return {
+          arch,
+          flagsText: `x64 (sse4_2=${sse42 ? 'yes' : 'no'}, avx=${avx ? 'yes' : 'no'}, avx2=${avx2 ? 'yes' : 'no'})`,
+          missingAvxOnX64: !avx || !avx2,
+        };
+      }
+      if (arch === 'arm64') {
+        const asimd = flagSet.has('asimd');
+        const dotprod = flagSet.has('asimddp');
+        const i8mm = flagSet.has('i8mm');
+        return {
+          arch,
+          flagsText: `arm64 (asimd=${asimd ? 'yes' : 'no'}, dotprod=${dotprod ? 'yes' : 'no'}, i8mm=${i8mm ? 'yes' : 'no'})`,
+          missingAvxOnX64: false,
+        };
+      }
+      return { arch, flagsText: arch, missingAvxOnX64: false };
+    } catch {
+      return { arch, flagsText: arch, missingAvxOnX64: false };
     }
-    const raw = (e?.stderr || e?.stdout || e?.message || 'Unknown Python import error').trim();
-    const lines = raw
+  };
+
+  const formatPythonProbeError = (err: unknown): {
+    summary: string;
+    signal: string | null;
+  } => {
+    const e = err as {
+      stderr?: string;
+      stdout?: string;
+      killed?: boolean;
+      signal?: string | null;
+      code?: number | string | null;
+      message?: string;
+    };
+    const signal = typeof e?.signal === 'string' && e.signal ? e.signal : null;
+    if (e?.killed && (!signal || signal === 'SIGTERM')) {
+      return {
+        summary: 'Timed out importing Python runtime (>25s).',
+        signal: signal || 'SIGTERM',
+      };
+    }
+
+    const rawOut = (e?.stderr || e?.stdout || '').trim();
+    const lines = rawOut
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
-    const tail = lines.length > 0 ? lines.slice(-2).join(' — ') : raw;
-    return tail.slice(0, 260);
+    const tail = lines.length > 0 ? lines.slice(-2).join(' — ').slice(0, 220) : '';
+
+    if (signal === 'SIGILL') {
+      return {
+        summary: `Killed by SIGILL (Illegal Instruction)${tail ? `: ${tail}` : ''}`,
+        signal,
+      };
+    }
+    if (signal === 'SIGKILL') {
+      return {
+        summary: `Killed by SIGKILL (likely out of memory / OOM)${tail ? `: ${tail}` : ''}`,
+        signal,
+      };
+    }
+    if (signal === 'SIGSEGV') {
+      return {
+        summary: `Killed by SIGSEGV (Segmentation fault)${tail ? `: ${tail}` : ''}`,
+        signal,
+      };
+    }
+    if (signal) {
+      return {
+        summary: `Terminated by signal ${signal}${tail ? `: ${tail}` : ''}`,
+        signal,
+      };
+    }
+    if (tail) {
+      return { summary: tail, signal: null };
+    }
+    const codePart = e?.code !== undefined && e?.code !== null ? `exit code ${String(e.code)}` : 'unknown error';
+    return {
+      summary: `${(e?.message || 'Python import failed').slice(0, 180)} (${codePart})`,
+      signal: null,
+    };
+  };
+
+  const diagnoseKokoroPython = async (
+    pythonBin: string
+  ): Promise<{
+    ok: boolean;
+    failedModule: 'numpy' | 'onnxruntime' | 'kokoro_onnx' | null;
+    signal: string | null;
+    detail: string | null;
+  }> => {
+    const checks: Array<{ mod: 'numpy' | 'onnxruntime' | 'kokoro_onnx'; code: string; timeout: number }> = [
+      { mod: 'numpy', code: 'import numpy', timeout: 15_000 },
+      { mod: 'onnxruntime', code: 'import onnxruntime', timeout: 20_000 },
+      { mod: 'kokoro_onnx', code: 'from kokoro_onnx import Kokoro', timeout: 25_000 },
+    ];
+    for (const check of checks) {
+      try {
+        await execFileAsync(pythonBin, ['-c', check.code], { timeout: check.timeout });
+      } catch (err) {
+        const parsed = formatPythonProbeError(err);
+        const cpu = getCpuFeatureSummary();
+        let hint = '';
+        if (parsed.signal === 'SIGILL') {
+          if (cpu.arch === 'x64' && cpu.missingAvxOnX64) {
+            hint =
+              ' Your CPU/VM does not expose AVX/AVX2. On Proxmox/KVM, set VM CPU type to "host" (or x86-64-v3) and reboot, or use Piper TTS.';
+          } else if (cpu.arch === 'arm64') {
+            hint =
+              ' Newer onnxruntime wheels can crash on older ARM64 cores (e.g. Raspberry Pi 4). Click Install Kokoro-82M to apply the onnxruntime 1.20.1 compatibility fallback, or use Piper TTS.';
+          } else {
+            hint = ' Prebuilt binary uses CPU instructions unsupported by this processor. Use Piper TTS instead.';
+          }
+        }
+        return {
+          ok: false,
+          failedModule: check.mod,
+          signal: parsed.signal,
+          detail: `import ${check.mod} failed [${cpu.flagsText}]: ${parsed.summary}.${hint}`,
+        };
+      }
+    }
+    return { ok: true, failedModule: null, signal: null, detail: null };
   };
 
   const detectKokoroRuntime = async (opts?: {
@@ -1738,10 +1867,11 @@ export function registerAnnouncementAndUserRoutes(
           cachedKokoroPython = { path: resolved, verifiedAt: Date.now() };
           runtimeError = null;
           break;
-        } catch (err) {
-          // Record diagnostic error from the dedicated venv interpreter if it exists
+        } catch {
+          // Run per-module diagnostic on the dedicated venv interpreter if it exists
           if ((candidate === venvPy3 || candidate === venvPy) && !runtimeError) {
-            runtimeError = formatPythonProbeError(err);
+            const diag = await diagnoseKokoroPython(resolved);
+            runtimeError = diag.detail;
           }
         }
       }
@@ -4535,21 +4665,60 @@ if __name__ == "__main__":
         logStep('kokoro-onnx Python runtime already installed and verified.');
       }
 
-      // Step 2b: Verify Python runtime imports cleanly right now
+      // Step 2b: Verify Python runtime imports cleanly; auto-fallback to onnxruntime==1.20.1 on SIGILL / compatibility issues
+      let verifiedOk = false;
       try {
         await execFileAsync(venvPy, ['-c', 'from kokoro_onnx import Kokoro; import numpy'], {
           timeout: 30_000,
         });
         cachedKokoroPython = { path: venvPy, verifiedAt: Date.now() };
         logStep('Verified kokoro_onnx Python runtime import.');
-      } catch (verifyErr) {
-        const reason = formatPythonProbeError(verifyErr);
-        logStep(`Runtime import verification failed: ${reason}`);
-        return {
-          ok: false,
-          steps,
-          error: `kokoro_onnx runtime failed to load in ${venvPy}: ${reason}`,
-        };
+        verifiedOk = true;
+      } catch {
+        const firstDiag = await diagnoseKokoroPython(venvPy);
+        logStep(`Initial runtime check failed: ${firstDiag.detail || 'Unknown error'}`);
+
+        // onnxruntime >= 1.21 triggers SIGILL on older ARM64 cores (e.g. Raspberry Pi 4) and some baseline x86-64 CPUs;
+        // try pinning onnxruntime==1.20.1 (Python 3.13 compatible) automatically before failing.
+        if (
+          firstDiag.failedModule === 'onnxruntime' ||
+          firstDiag.failedModule === 'kokoro_onnx' ||
+          firstDiag.signal === 'SIGILL'
+        ) {
+          logStep('Attempting compatibility fallback: installing onnxruntime==1.20.1...');
+          try {
+            await execFileAsync(
+              venvPip,
+              ['install', '--no-cache-dir', '--force-reinstall', '--no-deps', 'onnxruntime==1.20.1'],
+              { timeout: 300_000 }
+            );
+            await execFileAsync(venvPy, ['-c', 'from kokoro_onnx import Kokoro; import numpy'], {
+              timeout: 30_000,
+            });
+            cachedKokoroPython = { path: venvPy, verifiedAt: Date.now() };
+            logStep('Verified kokoro_onnx runtime with onnxruntime==1.20.1 compatibility build.');
+            verifiedOk = true;
+          } catch {
+            const fallbackDiag = await diagnoseKokoroPython(venvPy);
+            const finalReason = fallbackDiag.detail || firstDiag.detail || 'Runtime check failed.';
+            logStep(`Compatibility fallback also failed: ${finalReason}`);
+            return {
+              ok: false,
+              steps,
+              error: finalReason,
+            };
+          }
+        } else {
+          const finalReason = firstDiag.detail || 'Runtime check failed.';
+          return {
+            ok: false,
+            steps,
+            error: finalReason,
+          };
+        }
+      }
+      if (!verifiedOk) {
+        return { ok: false, steps, error: 'kokoro_onnx runtime verification failed.' };
       }
 
       // Step 3: Download Kokoro-82M v1.0 ONNX model (~310 MB) & voices pack (~27 MB)
