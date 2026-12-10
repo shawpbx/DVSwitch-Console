@@ -84,6 +84,7 @@ import { RemoteControlView, type RemoteControlSubTab } from './components/Remote
 import { FileManagerView } from './components/FileManagerView';
 import { PrivateHostsView } from './components/PrivateHostsView';
 import { SystemHealthBar } from './components/SystemHealthBar';
+import { HeaderClock } from './components/HeaderClock';
 import { UsrpClientView } from './components/UsrpClientView';
 import { WeatherAlertsView } from './components/WeatherAlertsView';
 import { PbxView } from './components/PbxView';
@@ -1782,6 +1783,10 @@ export default function App() {
             </span>
           </div>
           <div className="flex items-center gap-3 shrink-0">
+            <HeaderClock
+              station={snapshot.station}
+              hostSystemTimezone={snapshot.host.systemTimezone}
+            />
             {authStatus.username && (
               <span className="hidden sm:inline font-mono text-xs text-[#94A3B8]">
                 {authStatus.username}
@@ -1801,6 +1806,7 @@ export default function App() {
           <div className="mx-auto max-w-[1040px]">
             <StationIdView
               station={snapshot.station}
+              hostSystemTimezone={snapshot.host.systemTimezone}
               onSaveStation={handleSaveStation}
               onboardingMode
             />
@@ -2923,6 +2929,18 @@ export default function App() {
                   {notice}
                 </span>
               )}
+              <HeaderClock
+                station={snapshot?.station}
+                hostSystemTimezone={snapshot?.host.systemTimezone}
+                onClick={
+                  isAdmin
+                    ? () => {
+                        setActiveTab('advanced');
+                        setAdvancedSubTab('station-id');
+                      }
+                    : undefined
+                }
+              />
               {isAdmin &&
                 !(authStatus.demoMode || snapshot?.host.demoMode) &&
                 snapshot?.demoServer?.enabled &&
@@ -3472,6 +3490,7 @@ export default function App() {
                     {advancedSubTab === 'station-id' && (
                       <StationIdView
                         station={snapshot.station}
+                        hostSystemTimezone={snapshot.host.systemTimezone}
                         onSaveStation={handleSaveStation}
                       />
                     )}

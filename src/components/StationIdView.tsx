@@ -3,23 +3,28 @@ import {
   AlertCircle,
   BadgeCheck,
   CheckCircle2,
+  Clock,
   Loader2,
   MapPin,
   Radio,
   RotateCcw,
   Save,
   Search,
+  Server,
 } from 'lucide-react';
 import type {
   CallsignLookupResult,
   StationIdentity,
+  StationTimezoneMode,
   ZipLookupResult,
 } from '../types/dvswitch';
 import { authFetch } from '../lib/auth';
 import { formatConsoleTitle } from '../lib/consoleTitle';
+import { formatClockParts, resolveEffectiveTimezone } from '../lib/timezone';
 
 interface StationIdViewProps {
   station: StationIdentity;
+  hostSystemTimezone?: string;
   onSaveStation: (station: StationIdentity) => Promise<void>;
   onboardingMode?: boolean;
 }
@@ -43,6 +48,7 @@ const POSTAL_COUNTRIES: { code: string; label: string }[] = [
 
 export function StationIdView({
   station,
+  hostSystemTimezone,
   onSaveStation,
   onboardingMode = false,
 }: StationIdViewProps) {
@@ -52,11 +58,21 @@ export function StationIdView({
     nxdnId: station.nxdnId ?? '',
     ysfSuffix: station.ysfSuffix ?? 'RPT',
     zipCode: station.zipCode ?? '',
+    timezoneMode: station.timezoneMode ?? 'auto-zip',
+    timezone: station.timezone ?? '',
     brandmeisterPassword: station.brandmeisterPassword ?? '',
   });
   const [saving, setSaving] = useState(false);
   const [savedFeedback, setSavedFeedback] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [previewNow, setPreviewNow] = useState<Date>(() => new Date());
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setPreviewNow(new Date());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
 
   // RadioID Callsign -> DMR / NXDN lookup state
   const [lookingUpCallsign, setLookingUpCallsign] = useState(false);
@@ -83,6 +99,8 @@ export function StationIdView({
       nxdnId: station.nxdnId ?? '',
       ysfSuffix: station.ysfSuffix ?? 'RPT',
       zipCode: station.zipCode ?? '',
+      timezoneMode: station.timezoneMode ?? 'auto-zip',
+      timezone: station.timezone ?? '',
       brandmeisterPassword: station.brandmeisterPassword ?? '',
     });
     setZipInput(station.zipCode ?? '');
@@ -98,14 +116,24 @@ export function StationIdView({
       (draft.ysfSuffix ?? '') !== (station.ysfSuffix ?? '') ||
       draft.gridSquare !== station.gridSquare ||
       draft.location !== station.location ||
-      (draft.zipCode ?? '') !== (station.zipCode ?? '') ||
+      zipInput.trim() !== (station.zipCode ?? '').trim() ||
+      (draft.timezoneMode ?? 'auto-zip') !== (station.timezoneMode ?? 'auto-zip') ||
+      (draft.timezone ?? '') !== (station.timezone ?? '') ||
       (draft.brandmeisterPassword ?? '') !== (station.brandmeisterPassword ?? '') ||
       draft.latitude !== station.latitude ||
       draft.longitude !== station.longitude,
-    [draft, station]
+    [draft, station, zipInput]
   );
 
   const previewConsoleTitle = formatConsoleTitle(draft.clubName);
+  const resolvedTz = resolveEffectiveTimezone(draft, hostSystemTimezone);
+  const activeClockPreview = formatClockParts(previewNow, resolvedTz.timeZone);
+  const hostClockPreview = hostSystemTimezone
+    ? formatClockParts(previewNow, hostSystemTimezone)
+    : null;
+  const zipClockPreview = draft.timezone
+    ? formatClockParts(previewNow, draft.timezone)
+    : null;
   const cleanCallsign = draft.callsign.trim().toUpperCase() || 'N0CALL';
   const cleanYsfSuffix = (draft.ysfSuffix ?? '').trim().toUpperCase();
   const computedYsfCallsign = cleanYsfSuffix
@@ -226,11 +254,14 @@ export function StationIdView({
         location: body.location || prev.location,
         latitude: body.latitude,
         longitude: body.longitude,
+        timezone: body.timezone || prev.timezone,
       }));
       setSavedFeedback(false);
       setZipLookupStatus({
         kind: 'success',
-        text: `Resolved ${body.zipCode} (${body.location}) → Grid ${body.gridSquare} (${body.latitude.toFixed(4)}, ${body.longitude.toFixed(4)})`,
+        text: `Resolved ${body.zipCode} (${body.location}) → Grid ${body.gridSquare}${
+          body.timezone ? ` · TZ ${body.timezone}` : ''
+        } (${body.latitude.toFixed(4)}, ${body.longitude.toFixed(4)})`,
       });
     } catch {
       setZipLookupStatus({
@@ -265,6 +296,8 @@ export function StationIdView({
         nxdnId: (draft.nxdnId ?? '').replace(/\D/g, ''),
         ysfSuffix: (draft.ysfSuffix ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3),
         zipCode: zipInput.trim(),
+        timezoneMode: (draft.timezoneMode ?? 'auto-zip') as StationTimezoneMode,
+        timezone: (draft.timezone ?? '').trim(),
         brandmeisterPassword: (draft.brandmeisterPassword ?? '').trim(),
         configured: true,
       });
@@ -282,6 +315,8 @@ export function StationIdView({
       nxdnId: station.nxdnId ?? '',
       ysfSuffix: station.ysfSuffix ?? 'RPT',
       zipCode: station.zipCode ?? '',
+      timezoneMode: station.timezoneMode ?? 'auto-zip',
+      timezone: station.timezone ?? '',
       brandmeisterPassword: station.brandmeisterPassword ?? '',
     });
     setZipInput(station.zipCode ?? '');
@@ -740,6 +775,119 @@ export function StationIdView({
           </div>
         </div>
 
+        {/* Row 3: Application Timezone Configuration */}
+        <div className="border-t border-[#1E2734] pt-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span className="flex items-center gap-1.5 text-xs font-medium text-[#EEF2F6]">
+                <Clock className="h-3.5 w-3.5 text-[#38BDF8]" />
+                Application Timezone
+              </span>
+              <p className="mt-0.5 text-[11px] text-[#94A3B8]">
+                Controls the live header clock and Quiet Hours schedules. Automatically detected from your ZIP / Postal Code or synced to the host server clock.
+              </p>
+            </div>
+            <div className="inline-flex items-center gap-2 rounded-md border border-[#1E2734] bg-[#0B0F14] px-3 py-1.5 font-mono text-xs tabular-nums">
+              <span className="text-[#94A3B8]">{activeClockPreview.dateText}</span>
+              <span className="text-[#334155]">·</span>
+              <span className="font-semibold text-[#EEF2F6]">{activeClockPreview.timeText}</span>
+              <span className="text-[#38BDF8]">{activeClockPreview.tzShort}</span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <button
+              type="button"
+              onClick={() => {
+                setSavedFeedback(false);
+                setDraft((prev) => ({ ...prev, timezoneMode: 'auto-zip' }));
+              }}
+              className={`flex items-start gap-3 rounded-md border p-3 text-left transition-colors cursor-pointer ${
+                (draft.timezoneMode ?? 'auto-zip') === 'auto-zip'
+                  ? 'border-[#38BDF8] bg-[#38BDF8]/10'
+                  : 'border-[#222B38] bg-[#0B0F14] hover:border-[#334155]'
+              }`}
+            >
+              <MapPin
+                className={`mt-0.5 h-4 w-4 shrink-0 ${
+                  (draft.timezoneMode ?? 'auto-zip') === 'auto-zip'
+                    ? 'text-[#38BDF8]'
+                    : 'text-[#64748B]'
+                }`}
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#EEF2F6]">
+                    Automatic from ZIP / Postal Code
+                  </span>
+                  {(draft.timezoneMode ?? 'auto-zip') === 'auto-zip' && (
+                    <span className="font-mono text-[10px] font-semibold uppercase tracking-wide text-[#38BDF8]">
+                      Active
+                    </span>
+                  )}
+                </div>
+                <p className="mt-0.5 text-[11px] text-[#94A3B8]">
+                  Uses the timezone detected from your configured ZIP / Postal Code (auto-resolved on lookup or save).
+                </p>
+                <div className="mt-2 flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                  <span className="text-[#CBD5E1]">
+                    {draft.timezone || 'Will auto-detect on save'}
+                  </span>
+                  {zipClockPreview && (
+                    <span className="text-[#38BDF8] tabular-nums">
+                      ({zipClockPreview.timeText} {zipClockPreview.tzShort})
+                    </span>
+                  )}
+                </div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSavedFeedback(false);
+                setDraft((prev) => ({ ...prev, timezoneMode: 'host-system' }));
+              }}
+              className={`flex items-start gap-3 rounded-md border p-3 text-left transition-colors cursor-pointer ${
+                draft.timezoneMode === 'host-system'
+                  ? 'border-[#38BDF8] bg-[#38BDF8]/10'
+                  : 'border-[#222B38] bg-[#0B0F14] hover:border-[#334155]'
+              }`}
+            >
+              <Server
+                className={`mt-0.5 h-4 w-4 shrink-0 ${
+                  draft.timezoneMode === 'host-system' ? 'text-[#38BDF8]' : 'text-[#64748B]'
+                }`}
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#EEF2F6]">
+                    Match Host System Time
+                  </span>
+                  {draft.timezoneMode === 'host-system' && (
+                    <span className="font-mono text-[10px] font-semibold uppercase tracking-wide text-[#38BDF8]">
+                      Active
+                    </span>
+                  )}
+                </div>
+                <p className="mt-0.5 text-[11px] text-[#94A3B8]">
+                  Follows the Linux host&apos;s configured OS timezone directly.
+                </p>
+                <div className="mt-2 flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                  <span className="text-[#CBD5E1]">
+                    {hostSystemTimezone || 'Host OS Default'}
+                  </span>
+                  {hostClockPreview && (
+                    <span className="text-[#38BDF8] tabular-nums">
+                      ({hostClockPreview.timeText} {hostClockPreview.tzShort})
+                    </span>
+                  )}
+                </div>
+              </div>
+            </button>
+          </div>
+        </div>
+
         {/* Summary Strip */}
         <div className="flex flex-wrap items-center gap-x-6 gap-y-1.5 rounded-md border border-[#1E2734] bg-[#0B0F14] px-4 py-2.5 font-mono text-xs tabular-nums">
           <span className="text-[#94A3B8]">
@@ -762,6 +910,9 @@ export function StationIdView({
           </span>
           <span className="text-[#94A3B8]">
             QTH: <strong className="text-[#EEF2F6]">{draft.location || '—'}</strong>
+          </span>
+          <span className="text-[#94A3B8]">
+            TZ: <strong className="text-[#38BDF8]">{resolvedTz.timeZone}</strong>
           </span>
         </div>
       </form>

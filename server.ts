@@ -83,6 +83,7 @@ import type {
   ServiceUnit,
   SslProxyConfig,
   StationIdentity,
+  StationTimezoneMode,
   TlsStatusInfo,
   WebPyucConfig,
   WebPyucMode,
@@ -91,6 +92,11 @@ import type {
   YsfReflectorConfig,
   ZipLookupResult,
 } from './src/types/dvswitch.ts';
+import {
+  getRuntimeFallbackTimezone,
+  inferOfflineTimezoneFromLocation,
+  isValidIanaTimezone,
+} from './src/lib/timezone.ts';
 import {
   applyCaddySslConfig,
   buildPublicLandingPayload,
@@ -1344,6 +1350,126 @@ function latLonToGridSquare(lat: number, lon: number): string {
   return `${fieldLon}${fieldLat}${squareLon}${squareLat}${subLon}${subLat}`;
 }
 
+function detectHostSystemTimezone(): string {
+  const envTz = (process.env.TZ ?? '').trim();
+  if (envTz && isValidIanaTimezone(envTz)) {
+    return envTz;
+  }
+  try {
+    if (fs.existsSync('/etc/timezone')) {
+      const tzFile = fs.readFileSync('/etc/timezone', 'utf8').trim();
+      if (tzFile && isValidIanaTimezone(tzFile)) {
+        return tzFile;
+      }
+    }
+  } catch {
+    // ignore unreadable /etc/timezone
+  }
+  try {
+    const linkTarget = fs.readlinkSync('/etc/localtime');
+    const match = linkTarget.match(/zoneinfo\/([A-Za-z0-9_+\/-]+)$/);
+    if (match?.[1] && isValidIanaTimezone(match[1])) {
+      return match[1];
+    }
+  } catch {
+    // ignore missing or non-symlink /etc/localtime
+  }
+  return getRuntimeFallbackTimezone();
+}
+
+async function resolveTimezoneFromCoordinates(
+  lat: number,
+  lon: number,
+  country?: string,
+  state?: string
+): Promise<string> {
+  if (Number.isFinite(lat) && Number.isFinite(lon)) {
+    try {
+      const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}&timezone=auto&forecast_days=1`;
+      const response = await fetch(url, {
+        headers: { Accept: 'application/json', 'User-Agent': 'DVSwitch-Console/1.0' },
+        signal: AbortSignal.timeout(3000),
+      });
+      if (response.ok) {
+        const data = (await response.json()) as { timezone?: unknown };
+        if (typeof data?.timezone === 'string' && isValidIanaTimezone(data.timezone)) {
+          return data.timezone.trim();
+        }
+      }
+    } catch {
+      // Fallback cleanly to deterministic offline inference
+    }
+  }
+  return inferOfflineTimezoneFromLocation({ lat, lon, country, state });
+}
+
+function inferCountryCodeFromPostal(zip: string): string | null {
+  const trimmed = zip.trim();
+  if (/^\d{5}(?:-\d{4})?$/.test(trimmed)) return 'us';
+  if (/^[A-Za-z]\d[A-Za-z](?:[ -]?\d[A-Za-z]\d)?$/.test(trimmed)) return 'ca';
+  if (/^[A-Za-z]{1,2}\d[A-Za-z\d]?\s*\d[A-Za-z]{2}$/.test(trimmed)) return 'gb';
+  return null;
+}
+
+async function resolveTimezoneFromPostalCode(
+  rawZip: string,
+  fallbackLat?: number,
+  fallbackLon?: number
+): Promise<{ timezone: string; latitude?: number; longitude?: number } | null> {
+  const trimmed = rawZip.trim();
+  const country = inferCountryCodeFromPostal(trimmed);
+  if (country && /^[A-Za-z0-9 -]{3,12}$/.test(trimmed)) {
+    const normalizedZip =
+      country === 'ca'
+        ? trimmed.replace(/\s+/g, '').slice(0, 3).toUpperCase()
+        : country === 'us'
+          ? trimmed.slice(0, 5)
+          : trimmed;
+    try {
+      const endpoint = `https://api.zippopotam.us/${country}/${encodeURIComponent(normalizedZip)}`;
+      const response = await fetch(endpoint, {
+        headers: { Accept: 'application/json', 'User-Agent': 'DVSwitch-Console/1.0' },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (response.ok) {
+        const data = (await response.json()) as {
+          places?: Array<{
+            longitude?: string;
+            latitude?: string;
+            state?: string;
+            'state abbreviation'?: string;
+          }>;
+        };
+        const place = Array.isArray(data.places) ? data.places[0] : undefined;
+        const lat = Number(place?.latitude);
+        const lon = Number(place?.longitude);
+        if (Number.isFinite(lat) && Number.isFinite(lon)) {
+          const region = String(place?.['state abbreviation'] || place?.state || '').trim();
+          const timezone = await resolveTimezoneFromCoordinates(lat, lon, country, region);
+          return {
+            timezone,
+            latitude: Number(lat.toFixed(4)),
+            longitude: Number(lon.toFixed(4)),
+          };
+        }
+      }
+    } catch {
+      // Fall through to coordinate-based resolution
+    }
+  }
+  if (
+    typeof fallbackLat === 'number' &&
+    typeof fallbackLon === 'number' &&
+    Number.isFinite(fallbackLat) &&
+    Number.isFinite(fallbackLon) &&
+    !(fallbackLat === 0 && fallbackLon === 0)
+  ) {
+    const timezone = await resolveTimezoneFromCoordinates(fallbackLat, fallbackLon, country ?? undefined);
+    return { timezone };
+  }
+  return null;
+}
+
 function createInitialState(): {
   auth: StoredAuthRecord | null;
   station: StationIdentity;
@@ -1381,6 +1507,8 @@ function createInitialState(): {
       location: '',
       gridSquare: '',
       zipCode: '',
+      timezoneMode: 'auto-zip',
+      timezone: '',
       latitude: 41.7147,
       longitude: -72.7272,
       rxFrequency: 444550000,
@@ -2210,6 +2338,13 @@ function loadState() {
               ? parsed.station.ysfSuffix
               : defaults.station.ysfSuffix,
           zipCode: typeof parsed.station?.zipCode === 'string' ? parsed.station.zipCode : '',
+          timezoneMode:
+            parsed.station?.timezoneMode === 'host-system' ? 'host-system' : 'auto-zip',
+          timezone:
+            typeof parsed.station?.timezone === 'string' &&
+            isValidIanaTimezone(parsed.station.timezone)
+              ? parsed.station.timezone.trim()
+              : '',
           configured:
             typeof parsed.station?.configured === 'boolean'
               ? parsed.station.configured
@@ -9482,6 +9617,7 @@ async function startServer() {
     isDemoMode: () => IS_DEMO_MODE,
     isModuleEnabled: () => state.modules.weatherAlerts !== false,
     getStationIdentity: () => state.station,
+    getHostSystemTimezone: () => detectHostSystemTimezone(),
     getLocalAllStarConfig: () => state.allstar,
     getLocalBridgeAslNodes: () =>
       state.bridges
@@ -9793,6 +9929,7 @@ async function startServer() {
       const region = String(place['state abbreviation'] || place.state || '').trim();
       const location = [city, region || data.country || ''].filter(Boolean).join(', ');
       const gridSquare = latLonToGridSquare(lat, lon);
+      const timezone = await resolveTimezoneFromCoordinates(lat, lon, rawCountry, region);
 
       const payload: ZipLookupResult = {
         zipCode: rawZip,
@@ -9803,6 +9940,7 @@ async function startServer() {
         latitude: Number(lat.toFixed(4)),
         longitude: Number(lon.toFixed(4)),
         gridSquare,
+        timezone,
       };
       res.json(payload);
     } catch {
@@ -9816,6 +9954,7 @@ async function startServer() {
     const snapshot: ConsoleSnapshot = {
       host: {
         ...hostEnv,
+        systemTimezone: detectHostSystemTimezone(),
         qx18bInstalled: isQx18bComponentInstalled(),
         analogReflectorInstalled: isAnalogReflectorInstalled(),
         dvReflectorsInstalled: isDvReflectorsInstalled(),
@@ -16581,7 +16720,7 @@ async function startServer() {
     res.json(result);
   });
 
-  app.put('/api/station', (req, res) => {
+  app.put('/api/station', async (req, res) => {
     const body = req.body as Partial<StationIdentity>;
     if (!body || typeof body !== 'object') {
       res.status(400).json({ error: 'Invalid station payload' });
@@ -16601,6 +16740,68 @@ async function startServer() {
     if (!nextCallsign || !nextDmrId) {
       res.status(400).json({ error: 'Station Callsign and DMR / CCS7 ID are required.' });
       return;
+    }
+
+    const nextZipCode =
+      typeof body.zipCode === 'string'
+        ? body.zipCode.trim().slice(0, 16)
+        : state.station.zipCode ?? '';
+    const nextTimezoneMode: StationTimezoneMode =
+      body.timezoneMode === 'host-system'
+        ? 'host-system'
+        : body.timezoneMode === 'auto-zip'
+          ? 'auto-zip'
+          : state.station.timezoneMode === 'host-system'
+            ? 'host-system'
+            : 'auto-zip';
+
+    const requestedTimezone =
+      typeof body.timezone === 'string' && body.timezone.trim()
+        ? isValidIanaTimezone(body.timezone.trim())
+          ? body.timezone.trim()
+          : ''
+        : undefined;
+
+    let resolvedTimezone =
+      requestedTimezone !== undefined
+        ? requestedTimezone
+        : typeof state.station.timezone === 'string' && isValidIanaTimezone(state.station.timezone)
+          ? state.station.timezone.trim()
+          : '';
+
+    const nextLat =
+      typeof body.latitude === 'number' && Number.isFinite(body.latitude)
+        ? body.latitude
+        : state.station.latitude;
+    const nextLon =
+      typeof body.longitude === 'number' && Number.isFinite(body.longitude)
+        ? body.longitude
+        : state.station.longitude;
+
+    // Automatically detect IANA timezone from ZIP / Postal Code (or coordinates) when in auto-zip mode
+    if (nextTimezoneMode === 'auto-zip') {
+      const zipChanged = nextZipCode !== (prev.zipCode ?? '').trim();
+      const coordsChanged =
+        Math.abs(nextLat - prev.latitude) > 0.01 || Math.abs(nextLon - prev.longitude) > 0.01;
+      const explicitNewTz =
+        requestedTimezone !== undefined &&
+        requestedTimezone !== '' &&
+        requestedTimezone !== (prev.timezone ?? '').trim();
+
+      if (!explicitNewTz && (zipChanged || !resolvedTimezone || coordsChanged)) {
+        if (nextZipCode) {
+          const detected = await resolveTimezoneFromPostalCode(nextZipCode, nextLat, nextLon);
+          if (detected?.timezone) {
+            resolvedTimezone = detected.timezone;
+          }
+        } else if (
+          Number.isFinite(nextLat) &&
+          Number.isFinite(nextLon) &&
+          !(nextLat === 0 && nextLon === 0)
+        ) {
+          resolvedTimezone = await resolveTimezoneFromCoordinates(nextLat, nextLon);
+        }
+      }
     }
 
     const next: StationIdentity = {
@@ -16625,12 +16826,11 @@ async function startServer() {
           : state.station.ysfSuffix ?? 'RPT',
       location: typeof body.location === 'string' ? body.location.trim().slice(0, 64) : state.station.location,
       gridSquare: typeof body.gridSquare === 'string' ? body.gridSquare.trim().slice(0, 10) : state.station.gridSquare,
-      zipCode:
-        typeof body.zipCode === 'string'
-          ? body.zipCode.trim().slice(0, 16)
-          : state.station.zipCode ?? '',
-      latitude: typeof body.latitude === 'number' && Number.isFinite(body.latitude) ? body.latitude : state.station.latitude,
-      longitude: typeof body.longitude === 'number' && Number.isFinite(body.longitude) ? body.longitude : state.station.longitude,
+      zipCode: nextZipCode,
+      timezoneMode: nextTimezoneMode,
+      timezone: resolvedTimezone,
+      latitude: nextLat,
+      longitude: nextLon,
       rxFrequency:
         typeof body.rxFrequency === 'number' && Number.isFinite(body.rxFrequency)
           ? body.rxFrequency

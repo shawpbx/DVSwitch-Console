@@ -8,6 +8,8 @@ export type ServiceStatus = 'running' | 'stopped' | 'restarting' | 'error';
 
 export type StreamState = 'idle' | 'rx' | 'tx' | 'transcoding';
 
+export type StationTimezoneMode = 'auto-zip' | 'host-system';
+
 export interface StationIdentity {
   clubName?: string;
   callsign: string;
@@ -16,6 +18,8 @@ export interface StationIdentity {
   repeaterSuffix: string;
   ysfSuffix?: string;
   zipCode?: string;
+  timezoneMode?: StationTimezoneMode;
+  timezone?: string;
   location: string;
   gridSquare: string;
   latitude: number;
@@ -90,6 +94,7 @@ export interface ZipLookupResult {
   gridSquare: string;
   latitude: number;
   longitude: number;
+  timezone?: string;
 }
 
 export type AnalogAudioMode =
@@ -318,6 +323,7 @@ export interface HostEnvironment {
   ysfReflectorInstalled?: boolean;
   nxdnReflectorInstalled?: boolean;
   configWritable: boolean;
+  systemTimezone?: string;
   demoMode?: boolean;
   tls?: TlsStatusInfo;
 }

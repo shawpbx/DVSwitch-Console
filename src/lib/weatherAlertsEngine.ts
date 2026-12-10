@@ -23,6 +23,7 @@ import type {
   WeatherAlertsConfig,
   WeatherAlertsStateResponse,
 } from '../types/dvswitch.ts';
+import { getHourMinuteInTimezone, resolveEffectiveTimezone } from './timezone.ts';
 
 const NWS_API_ORIGIN = 'https://api.weather.gov';
 const USGS_API_ORIGIN = 'https://earthquake.usgs.gov';
@@ -135,6 +136,7 @@ export interface WeatherAlertsEngineDeps {
   isDemoMode: () => boolean;
   isModuleEnabled: () => boolean;
   getStationIdentity: () => StationIdentity;
+  getHostSystemTimezone?: () => string;
   getLocalAllStarConfig: () => AllStarConfig;
   getLocalBridgeAslNodes: () => WeatherAlertLocalNodeOption[];
   getAnnouncementsDir: () => string;
@@ -447,10 +449,12 @@ function parseHhMmToMinutes(hhmm: string): number {
 export function isTimeInQuietWindow(
   startHhMm: string,
   endHhMm: string,
-  now = new Date()
+  now = new Date(),
+  timeZone?: string | null
 ): boolean {
   if (!HHMM_RE.test(startHhMm) || !HHMM_RE.test(endHhMm)) return false;
-  const currentMin = now.getHours() * 60 + now.getMinutes();
+  const { hour, minute } = getHourMinuteInTimezone(now, timeZone);
+  const currentMin = hour * 60 + minute;
   const startMin = parseHhMmToMinutes(startHhMm);
   const endMin = parseHhMmToMinutes(endHhMm);
   if (startMin === endMin) return false;
@@ -461,20 +465,26 @@ export function isTimeInQuietWindow(
   return currentMin >= startMin || currentMin < endMin;
 }
 
-function isInQuietHoursNow(config: WeatherAlertsConfig, now = new Date()): boolean {
+function isInQuietHoursNow(
+  config: WeatherAlertsConfig,
+  now = new Date(),
+  timeZone?: string | null
+): boolean {
   if (!config.quietHoursEnabled) return false;
-  return isTimeInQuietWindow(config.quietHoursStart, config.quietHoursEnd, now);
+  return isTimeInQuietWindow(config.quietHoursStart, config.quietHoursEnd, now, timeZone);
 }
 
 export function isInTailmessageQuietHoursNow(
   config: WeatherAlertsConfig,
-  now = new Date()
+  now = new Date(),
+  timeZone?: string | null
 ): boolean {
   if (!config.tailmessageQuietHoursEnabled) return false;
   return isTimeInQuietWindow(
     config.tailmessageQuietHoursStart || '22:00',
     config.tailmessageQuietHoursEnd || '07:00',
-    now
+    now,
+    timeZone
   );
 }
 
@@ -970,8 +980,11 @@ export function registerWeatherAlertsRoutes(
     }
   };
 
+  const getActiveTimeZone = (): string =>
+    resolveEffectiveTimezone(deps.getStationIdentity(), deps.getHostSystemTimezone?.()).timeZone;
+
   const canTransmitAlertNow = (alerts: WeatherAlertItem[]): boolean => {
-    if (!isInQuietHoursNow(store.config)) return true;
+    if (!isInQuietHoursNow(store.config, new Date(), getActiveTimeZone())) return true;
     if (!store.config.overrideQuietHoursForExtreme) return false;
     return alerts.some((a) => {
       if (a.severity === 'Extreme') return true;
@@ -1077,7 +1090,7 @@ export function registerWeatherAlertsRoutes(
     playNow: boolean
   ): Promise<void> => {
     if (!store.config.tailmessageEnabled || alerts.length === 0) return;
-    if (playNow && isInTailmessageQuietHoursNow(store.config)) {
+    if (playNow && isInTailmessageQuietHoursNow(store.config, new Date(), getActiveTimeZone())) {
       const start = store.config.tailmessageQuietHoursStart || '22:00';
       const end = store.config.tailmessageQuietHoursEnd || '07:00';
       const now = new Date();
@@ -1684,7 +1697,7 @@ export function registerWeatherAlertsRoutes(
         merged.length === 0 &&
         store.config.sayAllClear
       ) {
-        if (!isInQuietHoursNow(store.config)) {
+        if (!isInQuietHoursNow(store.config, new Date(), getActiveTimeZone())) {
           const allClearNodes = opts?.allowedNodesFilter
             ? store.config.targetNodes.filter((n) => opts.allowedNodesFilter!.has(n))
             : store.config.targetNodes;
@@ -1887,8 +1900,8 @@ export function registerWeatherAlertsRoutes(
       lastTailmessageAt,
       tailmessageAudioFilename,
       lastBroadcastAudioFilename,
-      inQuietHours: isInQuietHoursNow(store.config),
-      inTailmessageQuietHours: isInTailmessageQuietHoursNow(store.config),
+      inQuietHours: isInQuietHoursNow(store.config, new Date(), getActiveTimeZone()),
+      inTailmessageQuietHours: isInTailmessageQuietHoursNow(store.config, new Date(), getActiveTimeZone()),
       hostMode: deps.isLiveMode() ? 'live-debian' : 'workbench',
       demoMode: deps.isDemoMode(),
       stationCallsign: station.callsign || 'N0CALL',
