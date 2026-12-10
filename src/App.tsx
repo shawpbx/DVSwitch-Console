@@ -353,6 +353,16 @@ export default function App() {
   const [publicLanding, setPublicLanding] = useState<PublicLandingResponse | null>(null);
   const [showLoginView, setShowLoginView] = useState(false);
   const [previewPublicLanding, setPreviewPublicLanding] = useState(false);
+  const [isHeaderScrolled, setIsHeaderScrolled] = useState(false);
+
+  useEffect(() => {
+    const onScroll = () => {
+      setIsHeaderScrolled(window.scrollY > 4);
+    };
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
 
   // Analog_Reflector lifecycle: disabled by default, persists across tabs with 10-min inactivity auto-disconnect
   const ANALOG_REFLECTOR_INACTIVITY_SEC = 10 * 60;
@@ -1777,7 +1787,13 @@ export default function App() {
   if (isAdmin && snapshot && !snapshot.station.configured) {
     return (
       <div className="min-h-screen bg-[#0B0F14] text-[#EEF2F6] flex flex-col">
-        <header className="flex h-14 items-center justify-between gap-4 border-b border-[#222B38] bg-[#0E131A] px-6 shrink-0">
+        <header
+          className={`sticky top-0 z-50 flex h-14 items-center justify-between gap-4 border-b px-6 shrink-0 backdrop-blur-md transition-[background-color,border-color,box-shadow] duration-200 ${
+            isHeaderScrolled
+              ? 'border-[#2B3749] bg-[#0E131A]/85 shadow-[0_6px_20px_-4px_rgba(0,0,0,0.55)]'
+              : 'border-[#222B38] bg-[#0E131A]/95 shadow-none'
+          }`}
+        >
           <div className="flex items-center gap-2 text-sm min-w-0">
             <span className="font-display font-bold text-[#EEF2F6] whitespace-nowrap">
               {consoleTitle}
@@ -2370,7 +2386,7 @@ export default function App() {
 
       {/* Mobile Navigation Drawer */}
       {mobileNavOpen && (
-        <div className="fixed inset-0 z-40 flex lg:hidden">
+        <div className="fixed inset-0 z-[60] flex lg:hidden">
           <div
             className="fixed inset-0 bg-black/60"
             onClick={() => setMobileNavOpen(false)}
@@ -2864,9 +2880,14 @@ export default function App() {
 
       {/* Main Content Column */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Contextual Top Bar (Breadcrumb on left + 1 Primary Action on right) + Live System Health Bar */}
-        <div className="shrink-0 border-b border-[#222B38] bg-[#0B0F14]">
-          <header className="flex h-14 items-center justify-between gap-8 px-6">
+        {/* Floating Sticky Top Header (Breadcrumb on left + Clock, Status & Primary Action on right) */}
+        <header
+          className={`sticky top-0 z-50 flex h-14 shrink-0 items-center justify-between gap-8 border-b px-6 backdrop-blur-md transition-[background-color,border-color,box-shadow] duration-200 ${
+            isHeaderScrolled
+              ? 'border-[#2B3749] bg-[#0B0F14]/85 shadow-[0_6px_20px_-4px_rgba(0,0,0,0.55)]'
+              : 'border-[#222B38] bg-[#0B0F14]/95 shadow-none'
+          }`}
+        >
             <div className="flex items-center gap-3 min-w-0">
               <button
                 type="button"
@@ -3021,7 +3042,10 @@ export default function App() {
                 </button>
               )}
             </div>
-          </header>
+        </header>
+
+        {/* Demo Banner & Live System Health Bar */}
+        <div className="shrink-0 border-b border-[#222B38] bg-[#0B0F14]">
           {(authStatus.demoMode || snapshot?.host.demoMode) && (
             <div className="flex items-center justify-between gap-3 border-b border-[#F59E0B]/30 bg-[#1F170A] px-6 py-2 text-xs text-[#FCD34D]">
               <div className="flex items-center gap-2 min-w-0">
