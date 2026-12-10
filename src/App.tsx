@@ -709,6 +709,7 @@ export default function App() {
       showNotice(body.error ?? 'Failed to save station identity');
       return;
     }
+    const tzSyncNotice = res.headers.get('X-DVSwitch-Timezone-Sync');
     const updated = (await res.json()) as StationIdentity;
     setSnapshot((prev) => (prev ? { ...prev, station: updated } : prev));
     setAuthStatus((prev) =>
@@ -716,7 +717,11 @@ export default function App() {
     );
     await fetchSnapshot();
     void fetchPublicLanding();
-    showNotice(`Saved station ${updated.callsign} (DMR ${updated.dmrId})`);
+    showNotice(
+      tzSyncNotice
+        ? `Saved station ${updated.callsign} · ${tzSyncNotice}`
+        : `Saved station ${updated.callsign} (DMR ${updated.dmrId})`
+    );
   };
 
   const handleAddBridge = async (bridge: AddBridgePayload) => {

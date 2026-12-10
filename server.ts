@@ -1350,10 +1350,118 @@ function latLonToGridSquare(lat: number, lon: number): string {
   return `${fieldLon}${fieldLat}${squareLon}${squareLat}${subLon}${subLat}`;
 }
 
+const STRICT_IANA_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+){0,2}$/;
+
+function isSafeSystemTimezone(tz: string): boolean {
+  const trimmed = tz.trim();
+  if (!trimmed || trimmed.length > 64 || trimmed.startsWith('-')) return false;
+  if (!STRICT_IANA_TZ_RE.test(trimmed) || !isValidIanaTimezone(trimmed)) return false;
+  const zoneinfoRoot = '/usr/share/zoneinfo';
+  if (fs.existsSync(zoneinfoRoot)) {
+    const resolved = path.resolve(zoneinfoRoot, trimmed);
+    if (!resolved.startsWith(zoneinfoRoot + path.sep) || !fs.existsSync(resolved)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function resolveTimedatectlBinary(): string {
+  for (const candidate of ['/usr/bin/timedatectl', '/bin/timedatectl']) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return 'timedatectl';
+}
+
+async function applyHostSystemTimezone(
+  timeZone: string,
+  opts: { isLiveDebian: boolean; isDemoMode: boolean }
+): Promise<{
+  applied: boolean;
+  skipped?: boolean;
+  command: string;
+  usedSudo?: boolean;
+  message: string;
+}> {
+  const safeTz = timeZone.trim();
+  if (!isSafeSystemTimezone(safeTz)) {
+    return {
+      applied: false,
+      command: 'timedatectl set-timezone',
+      message: `Rejected invalid IANA timezone "${safeTz}".`,
+    };
+  }
+
+  const command = `timedatectl set-timezone ${safeTz}`;
+  if (!opts.isLiveDebian || opts.isDemoMode) {
+    return {
+      applied: false,
+      skipped: true,
+      command,
+      message: `Workbench preview: would run "${command}" on a live Debian host.`,
+    };
+  }
+
+  const bin = resolveTimedatectlBinary();
+  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+
+  try {
+    await execFileAsync(bin, ['set-timezone', safeTz], { timeout: 10_000 });
+    if (process.env.TZ) {
+      process.env.TZ = safeTz;
+    }
+    return {
+      applied: true,
+      command,
+      usedSudo: false,
+      message: `Updated host OS timezone to ${safeTz} via ${command}.`,
+    };
+  } catch (primaryErr) {
+    if (!isRoot) {
+      try {
+        await execFileAsync('sudo', ['-n', bin, 'set-timezone', safeTz], { timeout: 10_000 });
+        if (process.env.TZ) {
+          process.env.TZ = safeTz;
+        }
+        return {
+          applied: true,
+          command: `sudo -n ${command}`,
+          usedSudo: true,
+          message: `Updated host OS timezone to ${safeTz} via sudo -n ${command}.`,
+        };
+      } catch (sudoErr) {
+        const errMsg =
+          (sudoErr as { stderr?: string })?.stderr?.trim() ||
+          (sudoErr as Error)?.message ||
+          'timedatectl failed';
+        return {
+          applied: false,
+          command,
+          message: `Could not update host OS timezone (${command}): ${errMsg}`,
+        };
+      }
+    }
+    const errMsg =
+      (primaryErr as { stderr?: string })?.stderr?.trim() ||
+      (primaryErr as Error)?.message ||
+      'timedatectl failed';
+    return {
+      applied: false,
+      command,
+      message: `Could not update host OS timezone (${command}): ${errMsg}`,
+    };
+  }
+}
+
 function detectHostSystemTimezone(): string {
-  const envTz = (process.env.TZ ?? '').trim();
-  if (envTz && isValidIanaTimezone(envTz)) {
-    return envTz;
+  try {
+    const linkTarget = fs.readlinkSync('/etc/localtime');
+    const match = linkTarget.match(/zoneinfo\/([A-Za-z0-9_+\/-]+)$/);
+    if (match?.[1] && isValidIanaTimezone(match[1])) {
+      return match[1];
+    }
+  } catch {
+    // ignore missing or non-symlink /etc/localtime
   }
   try {
     if (fs.existsSync('/etc/timezone')) {
@@ -1365,14 +1473,9 @@ function detectHostSystemTimezone(): string {
   } catch {
     // ignore unreadable /etc/timezone
   }
-  try {
-    const linkTarget = fs.readlinkSync('/etc/localtime');
-    const match = linkTarget.match(/zoneinfo\/([A-Za-z0-9_+\/-]+)$/);
-    if (match?.[1] && isValidIanaTimezone(match[1])) {
-      return match[1];
-    }
-  } catch {
-    // ignore missing or non-symlink /etc/localtime
+  const envTz = (process.env.TZ ?? '').trim();
+  if (envTz && isValidIanaTimezone(envTz)) {
+    return envTz;
   }
   return getRuntimeFallbackTimezone();
 }
@@ -16721,6 +16824,7 @@ async function startServer() {
   });
 
   app.put('/api/station', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
     const body = req.body as Partial<StationIdentity>;
     if (!body || typeof body !== 'object') {
       res.status(400).json({ error: 'Invalid station payload' });
@@ -16906,12 +17010,33 @@ async function startServer() {
       }
     }
 
+    let hostTzSyncHeader: string | null = null;
+    if (next.timezoneMode === 'auto-zip' && next.timezone) {
+      const currentHostTz = detectHostSystemTimezone();
+      if (next.timezone !== currentHostTz) {
+        const tzSync = await applyHostSystemTimezone(next.timezone, {
+          isLiveDebian: hostEnv.mode === 'live-debian',
+          isDemoMode: IS_DEMO_MODE,
+        });
+        if (tzSync.applied) {
+          appendLog('mmdvm_bridge.service', 'INFO', tzSync.message);
+          hostTzSyncHeader = `Host OS timezone set to ${next.timezone}`;
+        } else if (!tzSync.skipped) {
+          appendLog('mmdvm_bridge.service', 'WARN', tzSync.message);
+          hostTzSyncHeader = `Saved timezone ${next.timezone} (host timedatectl failed — check logs)`;
+        }
+      }
+    }
+
     appendLog(
       'mmdvm_bridge.service',
       'INFO',
       `Updated station identity: ${state.station.callsign} (DMR ${state.station.dmrId}${state.station.repeaterSuffix}${state.station.nxdnId ? `, NXDN ${state.station.nxdnId}` : ''}${state.station.ysfSuffix ? `, YSF -${state.station.ysfSuffix}` : ''}${nextBmPwd ? ', BrandMeister password set' : ''})`
     );
     persistState();
+    if (hostTzSyncHeader) {
+      res.setHeader('X-DVSwitch-Timezone-Sync', hostTzSyncHeader.replace(/[\r\n]+/g, ' '));
+    }
     res.json(state.station);
   });
 

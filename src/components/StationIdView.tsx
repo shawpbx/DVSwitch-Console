@@ -827,7 +827,7 @@ export function StationIdView({
                   )}
                 </div>
                 <p className="mt-0.5 text-[11px] text-[#94A3B8]">
-                  Uses the timezone detected from your configured ZIP / Postal Code (auto-resolved on lookup or save).
+                  Detects the timezone from your ZIP / Postal Code and updates the host OS timezone via <code className="font-mono text-[#CBD5E1]">timedatectl set-timezone</code> on save.
                 </p>
                 <div className="mt-2 flex flex-wrap items-center gap-2 font-mono text-[11px]">
                   <span className="text-[#CBD5E1]">
