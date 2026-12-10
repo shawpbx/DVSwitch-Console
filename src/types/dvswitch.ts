@@ -2217,6 +2217,9 @@ export interface WeatherAlertsConfig {
   alertSuffixText: string;
   tailmessageEnabled: boolean;
   tailmessageIntervalMin: number;
+  tailmessageQuietHoursEnabled?: boolean;
+  tailmessageQuietHoursStart?: string;
+  tailmessageQuietHoursEnd?: string;
   minSeverity: WeatherAlertSeverity;
   maxAlerts: number;
   blockedEvents: string[];
@@ -2272,6 +2275,7 @@ export interface WeatherAlertsStateResponse {
   tailmessageAudioFilename: string | null;
   lastBroadcastAudioFilename: string | null;
   inQuietHours: boolean;
+  inTailmessageQuietHours?: boolean;
   hostMode: 'live-debian' | 'workbench';
   demoMode: boolean;
   stationCallsign: string;

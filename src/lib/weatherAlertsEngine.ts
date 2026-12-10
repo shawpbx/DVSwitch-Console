@@ -81,6 +81,9 @@ export const DEFAULT_WEATHER_ALERTS_CONFIG: WeatherAlertsConfig = {
   alertSuffixText: 'Monitor local NOAA Weather Radio for updates.',
   tailmessageEnabled: true,
   tailmessageIntervalMin: 15,
+  tailmessageQuietHoursEnabled: false,
+  tailmessageQuietHoursStart: '22:00',
+  tailmessageQuietHoursEnd: '07:00',
   minSeverity: 'Moderate',
   maxAlerts: 5,
   blockedEvents: [
@@ -324,6 +327,16 @@ function sanitizeWeatherAlertsConfig(
     typeof obj.quietHoursEnd === 'string' && HHMM_RE.test(obj.quietHoursEnd.trim())
       ? obj.quietHoursEnd.trim()
       : fallback.quietHoursEnd;
+  const tailmessageQuietHoursStart =
+    typeof obj.tailmessageQuietHoursStart === 'string' &&
+    HHMM_RE.test(obj.tailmessageQuietHoursStart.trim())
+      ? obj.tailmessageQuietHoursStart.trim()
+      : (fallback.tailmessageQuietHoursStart ?? DEFAULT_WEATHER_ALERTS_CONFIG.tailmessageQuietHoursStart ?? '22:00');
+  const tailmessageQuietHoursEnd =
+    typeof obj.tailmessageQuietHoursEnd === 'string' &&
+    HHMM_RE.test(obj.tailmessageQuietHoursEnd.trim())
+      ? obj.tailmessageQuietHoursEnd.trim()
+      : (fallback.tailmessageQuietHoursEnd ?? DEFAULT_WEATHER_ALERTS_CONFIG.tailmessageQuietHoursEnd ?? '07:00');
 
   const courtesyTone: CourtesyToneType = VALID_COURTESY_TONES.includes(
     obj.courtesyTone as CourtesyToneType
@@ -386,6 +399,12 @@ function sanitizeWeatherAlertsConfig(
         ? obj.tailmessageEnabled
         : fallback.tailmessageEnabled,
     tailmessageIntervalMin: Math.max(1, Math.min(60, tailRaw)),
+    tailmessageQuietHoursEnabled:
+      typeof obj.tailmessageQuietHoursEnabled === 'boolean'
+        ? obj.tailmessageQuietHoursEnabled
+        : (fallback.tailmessageQuietHoursEnabled ?? false),
+    tailmessageQuietHoursStart,
+    tailmessageQuietHoursEnd,
     minSeverity: safeMinSeverity,
     maxAlerts: Math.max(1, Math.min(15, maxAlertsRaw)),
     blockedEvents: sanitizeStringList(obj.blockedEvents, fallback.blockedEvents, 50),
@@ -425,17 +444,38 @@ function parseHhMmToMinutes(hhmm: string): number {
   return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
 }
 
-function isInQuietHoursNow(config: WeatherAlertsConfig, now = new Date()): boolean {
-  if (!config.quietHoursEnabled) return false;
+export function isTimeInQuietWindow(
+  startHhMm: string,
+  endHhMm: string,
+  now = new Date()
+): boolean {
+  if (!HHMM_RE.test(startHhMm) || !HHMM_RE.test(endHhMm)) return false;
   const currentMin = now.getHours() * 60 + now.getMinutes();
-  const startMin = parseHhMmToMinutes(config.quietHoursStart);
-  const endMin = parseHhMmToMinutes(config.quietHoursEnd);
+  const startMin = parseHhMmToMinutes(startHhMm);
+  const endMin = parseHhMmToMinutes(endHhMm);
   if (startMin === endMin) return false;
   if (startMin < endMin) {
     return currentMin >= startMin && currentMin < endMin;
   }
-  // Wraps across midnight (e.g. 22:00 to 07:00)
+  // Overnight span crossing midnight (e.g. 22:00 to 07:00)
   return currentMin >= startMin || currentMin < endMin;
+}
+
+function isInQuietHoursNow(config: WeatherAlertsConfig, now = new Date()): boolean {
+  if (!config.quietHoursEnabled) return false;
+  return isTimeInQuietWindow(config.quietHoursStart, config.quietHoursEnd, now);
+}
+
+export function isInTailmessageQuietHoursNow(
+  config: WeatherAlertsConfig,
+  now = new Date()
+): boolean {
+  if (!config.tailmessageQuietHoursEnabled) return false;
+  return isTimeInQuietWindow(
+    config.tailmessageQuietHoursStart || '22:00',
+    config.tailmessageQuietHoursEnd || '07:00',
+    now
+  );
 }
 
 function formatSpokenArea(areaDesc: string): string {
@@ -1030,11 +1070,28 @@ export function registerWeatherAlertsRoutes(
     };
   };
 
+  let lastTailmessageQuietSuppressedKey: string | null = null;
+
   const refreshTailmessageAudio = async (
     alerts: WeatherAlertItem[],
     playNow: boolean
   ): Promise<void> => {
     if (!store.config.tailmessageEnabled || alerts.length === 0) return;
+    if (playNow && isInTailmessageQuietHoursNow(store.config)) {
+      const start = store.config.tailmessageQuietHoursStart || '22:00';
+      const end = store.config.tailmessageQuietHoursEnd || '07:00';
+      const now = new Date();
+      const windowKey = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}-${start}-${end}`;
+      if (lastTailmessageQuietSuppressedKey !== windowKey) {
+        lastTailmessageQuietSuppressedKey = windowKey;
+        addLog(
+          'INFO',
+          'tailmessage',
+          `Suppressed periodic tailmessage playback during Tailmessage Quiet Hours (${start}–${end}).`
+        );
+      }
+      return;
+    }
     if (playNow && !canTransmitAlertNow(alerts)) return;
     const script = buildAlertSpeechScript(alerts, store.config, 'tailmessage');
     try {
@@ -1831,6 +1888,7 @@ export function registerWeatherAlertsRoutes(
       tailmessageAudioFilename,
       lastBroadcastAudioFilename,
       inQuietHours: isInQuietHoursNow(store.config),
+      inTailmessageQuietHours: isInTailmessageQuietHoursNow(store.config),
       hostMode: deps.isLiveMode() ? 'live-debian' : 'workbench',
       demoMode: deps.isDemoMode(),
       stationCallsign: station.callsign || 'N0CALL',

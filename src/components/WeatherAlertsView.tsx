@@ -2357,56 +2357,148 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                 if (item.key === 'tailmessageEnabled') {
                   const standardIntervals = [15, 30, 60];
                   const isCustomInterval = !standardIntervals.includes(draft.tailmessageIntervalMin);
+                  const tailQuietEnabled = Boolean(draft.tailmessageQuietHoursEnabled);
+                  const tailQuietStart = draft.tailmessageQuietHoursStart || '22:00';
+                  const tailQuietEnd = draft.tailmessageQuietHoursEnd || '07:00';
+                  const tailQuietCrossesMidnight = tailQuietStart > tailQuietEnd;
                   return (
                     <div
                       key={item.key}
-                      className="flex items-start justify-between gap-3"
+                      className="space-y-2.5"
                     >
-                      <label
-                        htmlFor="wx-tailmessage-enabled"
-                        className="cursor-pointer flex-1"
-                      >
-                        <div className="font-medium text-[#EEF2F6]">{item.title}</div>
-                        <div className="text-[11px] text-[#64748B]">{item.desc}</div>
-                      </label>
-                      <div className="flex items-center gap-2 shrink-0 mt-0.5">
-                        <select
-                          aria-label="Tailmessage playback interval"
-                          value={draft.tailmessageIntervalMin}
-                          onChange={(e) =>
-                            updateDraft((prev) => ({
-                              ...prev,
-                              tailmessageIntervalMin: Math.max(
-                                1,
-                                Math.min(60, Number(e.target.value) || 15)
-                              ),
-                            }))
-                          }
-                          className={`rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1 text-[11px] text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none ${
-                            draft.tailmessageEnabled ? '' : 'opacity-60'
-                          }`}
+                      <div className="flex items-start justify-between gap-3">
+                        <label
+                          htmlFor="wx-tailmessage-enabled"
+                          className="cursor-pointer flex-1"
                         >
-                          {isCustomInterval && (
-                            <option value={draft.tailmessageIntervalMin}>
-                              Every {draft.tailmessageIntervalMin} min
-                            </option>
-                          )}
-                          <option value={15}>Every 15 minutes</option>
-                          <option value={30}>Every 30 minutes</option>
-                          <option value={60}>Once an hour</option>
-                        </select>
-                        <input
-                          id="wx-tailmessage-enabled"
-                          type="checkbox"
-                          checked={draft.tailmessageEnabled}
-                          onChange={(e) =>
-                            updateDraft((prev) => ({
-                              ...prev,
-                              tailmessageEnabled: e.target.checked,
-                            }))
-                          }
-                          className="h-4 w-4 accent-[#0284C7] shrink-0 cursor-pointer"
-                        />
+                          <div className="font-medium text-[#EEF2F6]">{item.title}</div>
+                          <div className="text-[11px] text-[#64748B]">{item.desc}</div>
+                        </label>
+                        <div className="flex items-center gap-2 shrink-0 mt-0.5">
+                          <select
+                            aria-label="Tailmessage playback interval"
+                            value={draft.tailmessageIntervalMin}
+                            onChange={(e) =>
+                              updateDraft((prev) => ({
+                                ...prev,
+                                tailmessageIntervalMin: Math.max(
+                                  1,
+                                  Math.min(60, Number(e.target.value) || 15)
+                                ),
+                              }))
+                            }
+                            className={`rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1 text-[11px] text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none ${
+                              draft.tailmessageEnabled ? '' : 'opacity-60'
+                            }`}
+                          >
+                            {isCustomInterval && (
+                              <option value={draft.tailmessageIntervalMin}>
+                                Every {draft.tailmessageIntervalMin} min
+                              </option>
+                            )}
+                            <option value={15}>Every 15 minutes</option>
+                            <option value={30}>Every 30 minutes</option>
+                            <option value={60}>Once an hour</option>
+                          </select>
+                          <input
+                            id="wx-tailmessage-enabled"
+                            type="checkbox"
+                            checked={draft.tailmessageEnabled}
+                            onChange={(e) =>
+                              updateDraft((prev) => ({
+                                ...prev,
+                                tailmessageEnabled: e.target.checked,
+                              }))
+                            }
+                            className="h-4 w-4 accent-[#0284C7] shrink-0 cursor-pointer"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Tailmessage Quiet Hours */}
+                      <div
+                        className={`rounded border border-[#1E2734] bg-[#0B0F14]/80 px-3 py-2.5 space-y-2 ${
+                          draft.tailmessageEnabled ? '' : 'opacity-60'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-3">
+                          <label
+                            htmlFor="wx-tailmessage-quiet-enabled"
+                            className="cursor-pointer flex-1"
+                          >
+                            <div className="flex items-center gap-2">
+                              <span className="font-medium text-[#CBD5E1]">Quiet Hours</span>
+                              {data?.inTailmessageQuietHours && tailQuietEnabled && (
+                                <span className="font-mono text-[10px] text-[#F59E0B]">
+                                  Active now ({tailQuietStart}–{tailQuietEnd})
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-[#64748B]">
+                              Suppress periodic tailmessage audio playback during the configured window (supports overnight spans across midnight).
+                            </div>
+                          </label>
+                          <input
+                            id="wx-tailmessage-quiet-enabled"
+                            type="checkbox"
+                            checked={tailQuietEnabled}
+                            onChange={(e) =>
+                              updateDraft((prev) => ({
+                                ...prev,
+                                tailmessageQuietHoursEnabled: e.target.checked,
+                                tailmessageQuietHoursStart:
+                                  prev.tailmessageQuietHoursStart || '22:00',
+                                tailmessageQuietHoursEnd:
+                                  prev.tailmessageQuietHoursEnd || '07:00',
+                              }))
+                            }
+                            className="h-4 w-4 accent-[#0284C7] shrink-0 cursor-pointer"
+                          />
+                        </div>
+
+                        {tailQuietEnabled && (
+                          <div className="pt-1 space-y-1.5">
+                            <div className="grid grid-cols-2 gap-3">
+                              <label className="space-y-1">
+                                <span className="text-[11px] text-[#94A3B8]">Quiet Start</span>
+                                <input
+                                  type="time"
+                                  aria-label="Tailmessage quiet hours start"
+                                  value={tailQuietStart}
+                                  onChange={(e) =>
+                                    updateDraft((prev) => ({
+                                      ...prev,
+                                      tailmessageQuietHoursStart: e.target.value,
+                                    }))
+                                  }
+                                  className="w-full rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                                />
+                              </label>
+                              <label className="space-y-1">
+                                <span className="text-[11px] text-[#94A3B8]">Quiet End</span>
+                                <input
+                                  type="time"
+                                  aria-label="Tailmessage quiet hours end"
+                                  value={tailQuietEnd}
+                                  onChange={(e) =>
+                                    updateDraft((prev) => ({
+                                      ...prev,
+                                      tailmessageQuietHoursEnd: e.target.value,
+                                    }))
+                                  }
+                                  className="w-full rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                                />
+                              </label>
+                            </div>
+                            <div className="text-[11px] text-[#64748B]">
+                              {tailQuietStart === tailQuietEnd
+                                ? 'Start and end times are identical — quiet window is inactive until different times are set.'
+                                : tailQuietCrossesMidnight
+                                ? `Overnight window: periodic tailmessages are silenced from ${tailQuietStart} until ${tailQuietEnd} the next morning.`
+                                : `Same-day window: periodic tailmessages are silenced from ${tailQuietStart} until ${tailQuietEnd}.`}
+                            </div>
+                          </div>
+                        )}
                       </div>
                     </div>
                   );
