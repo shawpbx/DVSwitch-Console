@@ -3,6 +3,7 @@ import {
   Activity,
   CalendarClock,
   Clock,
+  ExternalLink,
   Globe,
   Link2,
   Link2Off,
@@ -51,6 +52,18 @@ const DAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 
 function pad2(n: number): string {
   return String(Math.max(0, Math.floor(n))).padStart(2, '0');
+}
+
+function getPublicAslStatsUrl(
+  nodeNumber: string,
+  linkType?: 'AllStar' | 'EchoLink' | 'Private' | 'USRP'
+): string | null {
+  if (linkType === 'EchoLink' || linkType === 'Private' || linkType === 'USRP') return null;
+  const clean = String(nodeNumber ?? '').replace(/\D/g, '').trim();
+  if (!/^\d{4,7}$/.test(clean) || /^3\d{6}$/.test(clean)) return null;
+  const num = Number(clean);
+  if (!Number.isInteger(num) || num < 2000) return null;
+  return `https://stats.allstarlink.org/stats/${clean}`;
 }
 
 function formatDaysSummary(days: number[]): string {
@@ -881,6 +894,24 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                       <span className="font-mono text-base font-semibold text-[#E6EDF3] tabular-nums">
                         Node {node.nodeNumber}
                       </span>
+                      {(() => {
+                        const statsUrl = node.isPrivate
+                          ? null
+                          : getPublicAslStatsUrl(node.nodeNumber);
+                        if (!statsUrl) return null;
+                        return (
+                          <a
+                            href={statsUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title={`Open official AllStarLink stats for node ${node.nodeNumber} (${statsUrl})`}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] hover:border-[#38BDF8]/60 text-[11px] font-medium text-[#38BDF8] transition-colors"
+                          >
+                            <span>Stats</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        );
+                      })()}
                     </div>
                     <span className="text-xs text-[#8B98A5]">{node.label}</span>
                     {node.isRemoteSite ? (
@@ -1024,7 +1055,28 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                                 className="hover:bg-[#151C25]/70"
                               >
                                 <td className="py-2 px-3 font-mono font-semibold text-[#E6EDF3] tabular-nums">
-                                  {peer.nodeNumber}
+                                  <div className="inline-flex items-center gap-2">
+                                    <span>{peer.nodeNumber}</span>
+                                    {(() => {
+                                      const peerStatsUrl = getPublicAslStatsUrl(
+                                        peer.nodeNumber,
+                                        peer.linkType
+                                      );
+                                      if (!peerStatsUrl) return null;
+                                      return (
+                                        <a
+                                          href={peerStatsUrl}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          title={`Open official AllStarLink stats for node ${peer.nodeNumber} (${peerStatsUrl})`}
+                                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] hover:border-[#38BDF8]/60 text-[10px] font-sans font-medium text-[#38BDF8] transition-colors"
+                                        >
+                                          <span>Stats</span>
+                                          <ExternalLink className="w-2.5 h-2.5" />
+                                        </a>
+                                      );
+                                    })()}
+                                  </div>
                                 </td>
                                 <td className="py-2 px-3 text-[#8B98A5]">{peer.linkType}</td>
                                 <td className="py-2 px-3 font-mono text-[#8B98A5] tabular-nums">
