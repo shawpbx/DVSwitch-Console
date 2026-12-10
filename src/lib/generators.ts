@@ -2603,6 +2603,110 @@ export function patchRptConfNodeLookupMethod(
   return `${out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd()}\n`;
 }
 
+const RPT_CONF_PERMANENT_FUNCTIONS: ReadonlyArray<{
+  code: string;
+  ilinkNum: string;
+  canonical: string;
+}> = [
+  {
+    code: '811',
+    ilinkNum: '11',
+    canonical: '811 = ilink,11                    ; Disconnect a previously permanently connected link',
+  },
+  {
+    code: '812',
+    ilinkNum: '12',
+    canonical: '812 = ilink,12                    ; Permanently connect specified link -- monitor only',
+  },
+  {
+    code: '813',
+    ilinkNum: '13',
+    canonical: '813 = ilink,13                    ; Permanently connect specified link -- transceive',
+  },
+  {
+    code: '815',
+    ilinkNum: '15',
+    canonical: '815 = ilink,15                    ; Full system status (all nodes)',
+  },
+];
+
+export function uncommentRptConfPermanentFunctions(existingRptConf: string): string {
+  const lines = existingRptConf.split(/\r?\n/);
+  const out: string[] = [];
+  let inFunctions = false;
+  let isPrimaryFunctions = false;
+  let seenCodes = new Set<string>();
+  let changed = false;
+
+  const flushMissingPrimary = () => {
+    if (!inFunctions || !isPrimaryFunctions) return;
+    for (const entry of RPT_CONF_PERMANENT_FUNCTIONS) {
+      if (!seenCodes.has(entry.code)) {
+        out.push(entry.canonical);
+        seenCodes.add(entry.code);
+        changed = true;
+      }
+    }
+  };
+
+  for (const line of lines) {
+    const sectionMatch = line.match(/^\s*\[([^\]]+)\]/);
+    if (sectionMatch) {
+      flushMissingPrimary();
+      const rawHeader = sectionMatch[0].trim().toLowerCase();
+      const secName = sectionMatch[1].trim().toLowerCase();
+      inFunctions = secName === 'functions' || secName.startsWith('functions');
+      isPrimaryFunctions = secName === 'functions' || /^\[functions\]\s*\(!\)$/i.test(rawHeader);
+      seenCodes = new Set<string>();
+      out.push(line);
+      continue;
+    }
+
+    if (/^\s*#(?:try)?include\b/i.test(line)) {
+      flushMissingPrimary();
+      inFunctions = false;
+      isPrimaryFunctions = false;
+      out.push(line);
+      continue;
+    }
+
+    if (inFunctions) {
+      let handled = false;
+      for (const entry of RPT_CONF_PERMANENT_FUNCTIONS) {
+        const commentedRe = new RegExp(
+          `^\\s*;\\s*(${entry.code}\\s*=\\s*ilink\\s*,\\s*${entry.ilinkNum}\\b.*)$`,
+          'i'
+        );
+        const activeRe = new RegExp(
+          `^\\s*${entry.code}\\s*=\\s*ilink\\s*,\\s*${entry.ilinkNum}\\b`,
+          'i'
+        );
+        const commentedMatch = line.match(commentedRe);
+        if (commentedMatch) {
+          out.push(commentedMatch[1]);
+          seenCodes.add(entry.code);
+          changed = true;
+          handled = true;
+          break;
+        }
+        if (activeRe.test(line)) {
+          seenCodes.add(entry.code);
+          out.push(line);
+          handled = true;
+          break;
+        }
+      }
+      if (handled) continue;
+    }
+
+    out.push(line);
+  }
+
+  flushMissingPrimary();
+  if (!changed) return existingRptConf;
+  return `${out.join('\n').trimEnd()}\n`;
+}
+
 export function generateAslNodeRptConf(
   station: StationIdentity,
   allstar: AllStarConfig,
@@ -3682,16 +3786,34 @@ if method not in ('dns', 'both', 'file'):
 lines = p.read_text().splitlines()
 out, skipping = [], False
 in_general, seen_general, replaced_lookup = False, False, False
+in_functions, is_primary_functions = False, False
+seen_perm_funcs = set()
+perm_funcs = [
+    ('811', '11', '811 = ilink,11                    ; Disconnect a previously permanently connected link'),
+    ('812', '12', '812 = ilink,12                    ; Permanently connect specified link -- monitor only'),
+    ('813', '13', '813 = ilink,13                    ; Permanently connect specified link -- transceive'),
+    ('815', '15', '815 = ilink,15                    ; Full system status (all nodes)'),
+]
+def flush_perm_funcs():
+    if in_functions and is_primary_functions:
+        for code, _num, canonical in perm_funcs:
+            if code not in seen_perm_funcs:
+                out.append(canonical)
+                seen_perm_funcs.add(code)
 for line in lines:
     m = re.match(r'^\\s*\\[([^\\]]+)\\]', line)
     if m:
         if in_general and not replaced_lookup:
             out.append(f'node_lookup_method = {method}')
             replaced_lookup = True
+        flush_perm_funcs()
         sec = m.group(1).strip()
         in_general = (sec.lower() == 'general')
         if in_general:
             seen_general = True
+        in_functions = sec.lower().startswith('functions')
+        is_primary_functions = (sec.lower() == 'functions')
+        seen_perm_funcs = set()
         skipping = (sec == '1999')
         if skipping:
             continue
@@ -3699,7 +3821,10 @@ for line in lines:
         if in_general and not replaced_lookup:
             out.append(f'node_lookup_method = {method}')
             replaced_lookup = True
+        flush_perm_funcs()
         in_general = False
+        in_functions = False
+        is_primary_functions = False
         skipping = False
     if skipping:
         continue
@@ -3708,9 +3833,26 @@ for line in lines:
             out.append(f'node_lookup_method = {method}')
             replaced_lookup = True
         continue
+    if in_functions:
+        matched_perm = False
+        for code, num, _canonical in perm_funcs:
+            cm = re.match(rf'^\\s*;\\s*({code}\\s*=\\s*ilink\\s*,\\s*{num}\\b.*)$', line, re.I)
+            if cm:
+                out.append(cm.group(1))
+                seen_perm_funcs.add(code)
+                matched_perm = True
+                break
+            if re.match(rf'^\\s*{code}\\s*=\\s*ilink\\s*,\\s*{num}\\b', line, re.I):
+                seen_perm_funcs.add(code)
+                out.append(line)
+                matched_perm = True
+                break
+        if matched_perm:
+            continue
     out.append(line)
 if in_general and not replaced_lookup:
     out.append(f'node_lookup_method = {method}')
+flush_perm_funcs()
 text = '\\n'.join(out)
 if not seen_general:
     text = f'[general]\\nnode_lookup_method = {method}\\n\\n' + text.lstrip('\\n')
@@ -3719,7 +3861,7 @@ if not re.search(r'^#tryinclude\\s+rpt\\.d/\\*\\.conf', text, re.M):
     text = text.rstrip() + '\\n\\n#tryinclude rpt.d/*.conf\\n'
 p.write_text(text)
 PYEOF
-  echo "    Cleaned default [1999] stanza, set [general] node_lookup_method = \${NODE_LOOKUP_METHOD}, and ensured #tryinclude rpt.d/*.conf in /etc/asterisk/rpt.conf"
+  echo "    Cleaned default [1999] stanza, set [general] node_lookup_method = \${NODE_LOOKUP_METHOD}, uncommented 811/812/813/815 ilink functions, and ensured #tryinclude rpt.d/*.conf in /etc/asterisk/rpt.conf"
 fi
 
 if [[ -f /etc/asterisk/modules.conf ]]; then

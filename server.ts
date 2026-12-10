@@ -236,6 +236,7 @@ import {
   patchIaxBindPort,
   patchManagerAdminSecret,
   patchRptConfNodeLookupMethod,
+  uncommentRptConfPermanentFunctions,
   patchYsfGatewayIniCallsign,
   buildReflectorLogFileRoot,
   createDefaultReflectorInstance,
@@ -5095,7 +5096,9 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
           state.allstar.nodeLookupMethod ?? state.installer.aslNodeLookupMethod,
           'dns'
         );
-        const updatedRpt = patchRptConfNodeLookupMethod(withLocalNodes, lookupMethod);
+        const updatedRpt = uncommentRptConfPermanentFunctions(
+          patchRptConfNodeLookupMethod(withLocalNodes, lookupMethod)
+        );
         if (updatedRpt !== currentRpt) {
           writeFileSafe('/etc/asterisk/rpt.conf', updatedRpt);
         }
@@ -6460,7 +6463,9 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
             state.allstar.nodeLookupMethod ?? state.installer.aslNodeLookupMethod,
             'dns'
           );
-          const updatedRpt = patchRptConfNodeLookupMethod(withLocalNodes, lookupMethod);
+          const updatedRpt = uncommentRptConfPermanentFunctions(
+            patchRptConfNodeLookupMethod(withLocalNodes, lookupMethod)
+          );
           if (updatedRpt !== currentRpt) {
             writeFileSafe('/etc/asterisk/rpt.conf', updatedRpt);
           }
@@ -11348,6 +11353,13 @@ async function startServer() {
           idx
         );
         fs.writeFileSync(dropInFile, content, 'utf8');
+      }
+      if (hostEnv.mode === 'live-debian' && hostEnv.configWritable && fs.existsSync('/etc/asterisk/rpt.conf')) {
+        const currentRpt = fs.readFileSync('/etc/asterisk/rpt.conf', 'utf8');
+        const patchedRpt = uncommentRptConfPermanentFunctions(currentRpt);
+        if (patchedRpt !== currentRpt) {
+          fs.writeFileSync('/etc/asterisk/rpt.conf', patchedRpt, 'utf8');
+        }
       }
     } catch (syncErr) {
       appendLog(
@@ -20872,7 +20884,9 @@ async function startServer() {
     ) {
       try {
         const currentRpt = fs.readFileSync('/etc/asterisk/rpt.conf', 'utf8');
-        const patchedRpt = patchRptConfNodeLookupMethod(currentRpt, nextLookupMethod);
+        const patchedRpt = uncommentRptConfPermanentFunctions(
+          patchRptConfNodeLookupMethod(currentRpt, nextLookupMethod)
+        );
         if (patchedRpt !== currentRpt) {
           fs.writeFileSync('/etc/asterisk/rpt.conf', patchedRpt, 'utf8');
           appendLog(
@@ -21977,10 +21991,12 @@ async function startServer() {
           if (fs.existsSync('/etc/asterisk/rpt.conf')) {
             const currentRpt = fs.readFileSync('/etc/asterisk/rpt.conf', 'utf8');
             const lookupMethod = state.allstar.nodeLookupMethod ?? 'both';
-            const patchedRpt = patchRptConfNodeLookupMethod(currentRpt, lookupMethod);
+            const patchedRpt = uncommentRptConfPermanentFunctions(
+              patchRptConfNodeLookupMethod(currentRpt, lookupMethod)
+            );
             if (patchedRpt !== currentRpt) {
               fs.writeFileSync('/etc/asterisk/rpt.conf', patchedRpt, 'utf8');
-              pushLog(`Applied [general] node_lookup_method = ${lookupMethod} to /etc/asterisk/rpt.conf`);
+              pushLog(`Applied [general] node_lookup_method = ${lookupMethod} and uncommented 811/812/813/815 ilink functions in /etc/asterisk/rpt.conf`);
             }
           }
           await deployAllStarConfigurations(true);
