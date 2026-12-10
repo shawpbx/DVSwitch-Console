@@ -17441,6 +17441,7 @@ async function startServer() {
         typeof input.stfuTalkerAlias === 'string'
           ? input.stfuTalkerAlias.replace(/[\r\n]/g, '').trim().slice(0, 27) || undefined
           : undefined,
+      p25VoiceEnabled: mode === 'P25' ? input.p25VoiceEnabled !== false : undefined,
       timeslot: mode === 'DMR' || mode === 'STFU' ? 2 : input.timeslot === 1 ? 1 : 2,
       colorCode: mode === 'DMR' || mode === 'STFU' ? 1 : Number(input.colorCode ?? 1),
       tlvRxPort: Number(input.tlvRxPort ?? 36100),
@@ -17618,6 +17619,7 @@ async function startServer() {
         masterAddress?: string;
         masterPort?: number;
         masterPassword?: string;
+        p25VoiceEnabled?: boolean;
       }>;
     };
 
@@ -17882,6 +17884,7 @@ async function startServer() {
         talkgroupLabel: cleanTgLabel,
         rxFrequency: assignedFreq,
         txFrequency: assignedFreq,
+        p25VoiceEnabled: mode === 'P25' ? leg.p25VoiceEnabled !== false : undefined,
         timeslot: 2,
         colorCode: 1,
         tlvRxPort,
@@ -18178,6 +18181,10 @@ async function startServer() {
         patch.stfuTalkerAlias !== undefined
           ? patch.stfuTalkerAlias.replace(/[\r\n]/g, '').trim().slice(0, 27) || undefined
           : existing.stfuTalkerAlias,
+      p25VoiceEnabled:
+        typeof patch.p25VoiceEnabled === 'boolean'
+          ? patch.p25VoiceEnabled
+          : existing.p25VoiceEnabled,
       txAudioGain: Math.max(-18, Math.min(14, Number(patch.txAudioGain ?? existing.txAudioGain))),
       rxAudioGain: Math.max(-18, Math.min(14, Number(patch.rxAudioGain ?? existing.rxAudioGain))),
       ...((patch.mode ?? existing.mode) === 'DMR' || (patch.mode ?? existing.mode) === 'STFU'
@@ -18329,6 +18336,7 @@ async function startServer() {
       existing.rxFrequency !== updated.rxFrequency ||
       existing.txFrequency !== updated.txFrequency ||
       existing.stfuTalkerAlias !== updated.stfuTalkerAlias ||
+      (existing.p25VoiceEnabled !== false) !== (updated.p25VoiceEnabled !== false) ||
       existing.usrpAgc !== updated.usrpAgc ||
       existing.minTxTimeMs !== updated.minTxTimeMs ||
       existing.logLevel !== updated.logLevel ||

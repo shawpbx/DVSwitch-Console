@@ -128,6 +128,7 @@ export interface BridgeConfig {
   rxFrequency?: number; // Hz (per-instance unique amateur simplex frequency)
   txFrequency?: number; // Hz
   stfuTalkerAlias?: string; // Max 27 chars for BrandMeister STFU ODMRTP
+  p25VoiceEnabled?: boolean; // P25Gateway [Voice] Enabled=1/0 (defaults to true)
   timeslot: 1 | 2;
   colorCode: number;
   tlvRxPort: number;

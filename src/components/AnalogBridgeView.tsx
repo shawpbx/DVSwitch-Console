@@ -181,6 +181,7 @@ interface CrossModeLegDraft {
   masterPassword: string;
   selectedHostId: string;
   hostFilter: string;
+  p25VoiceEnabled?: boolean;
 }
 
 const USRP_AUDIO_MODES: AnalogAudioMode[] = [
@@ -276,6 +277,7 @@ export function AnalogBridgeView({
   const [createHostFilter, setCreateHostFilter] = useState('');
   const [createSelectedHostId, setCreateSelectedHostId] = useState('');
   const [createRemoteHost, setCreateRemoteHost] = useState('192.168.1.50');
+  const [createP25VoiceEnabled, setCreateP25VoiceEnabled] = useState(true);
   const [createError, setCreateError] = useState<string | null>(null);
   const [creatingBridge, setCreatingBridge] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -347,6 +349,7 @@ export function AnalogBridgeView({
         masterPassword: '',
         selectedHostId: '',
         hostFilter: '',
+        p25VoiceEnabled: true,
       },
       NXDN: {
         talkgroup: MODE_PORT_DEFAULTS.NXDN.tg,
@@ -811,6 +814,7 @@ export function AnalogBridgeView({
     setCreateConnectCustomNode('');
     setCreateConnectLinkMode('permanent');
     setCreateLinkToLink(true);
+    setCreateP25VoiceEnabled(true);
     setCreateName(defaultName);
     setCreateNameTouched(false);
     setCreateSlug(defaultSlug);
@@ -1038,6 +1042,7 @@ export function AnalogBridgeView({
         usrpRxPort: freeUsrp.usrpRxPort,
         aslNodeNumber: cleanNode,
         linkToLink: !isAnalogReflector && createLinkToLink,
+        ...(newInstanceMode === 'P25' ? { p25VoiceEnabled: createP25VoiceEnabled } : {}),
         dvswitchPublicIp:
           isLocal || isAnalogReflector
             ? ''
@@ -1674,6 +1679,27 @@ export function AnalogBridgeView({
                       </span>
                     </div>
                   )}
+                  {newInstanceMode === 'P25' && (
+                    <label className="mt-2.5 flex items-start gap-2.5 rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={createP25VoiceEnabled}
+                        onChange={(e) => setCreateP25VoiceEnabled(e.target.checked)}
+                        className="mt-0.5 h-3.5 w-3.5 rounded border-[#334155] bg-[#0B0F14] accent-[#38BDF8] cursor-pointer"
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-xs font-medium text-[#EEF2F6]">
+                          Enable P25Gateway Voice Announcements{' '}
+                          <span className="font-mono text-[11px] text-[#38BDF8]">
+                            ([Voice] Enabled={createP25VoiceEnabled ? '1' : '0'})
+                          </span>
+                        </span>
+                        <span className="mt-0.5 block text-[11px] text-[#94A3B8]">
+                          Disable to silence P25Gateway link/unlink voice prompts on bridged AllStarLink systems.
+                        </span>
+                      </span>
+                    </label>
+                  )}
                 </div>
               </div>
 
@@ -1933,6 +1959,7 @@ export function AnalogBridgeView({
                 ? leg.masterPort
                 : defaults.masterPort,
             masterPassword: leg.masterPassword.trim() || undefined,
+            ...(mode === 'P25' ? { p25VoiceEnabled: leg.p25VoiceEnabled !== false } : {}),
           };
         }),
       };
@@ -2558,6 +2585,25 @@ export function AnalogBridgeView({
                             </div>
                           )}
                         </div>
+
+                        {mode === 'P25' && (
+                          <label className="flex items-center gap-2 pt-1 text-[11px] text-[#CBD5E1] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={leg.p25VoiceEnabled !== false}
+                              onChange={(e) =>
+                                updateCrossLegDraft(mode, { p25VoiceEnabled: e.target.checked })
+                              }
+                              className="h-3.5 w-3.5 rounded border-[#334155] bg-[#0B0F14] accent-[#38BDF8] cursor-pointer"
+                            />
+                            <span>
+                              P25Gateway Voice Announcements{' '}
+                              <span className="font-mono text-[#38BDF8]">
+                                ([Voice] Enabled={leg.p25VoiceEnabled !== false ? '1' : '0'})
+                              </span>
+                            </span>
+                          </label>
+                        )}
                       </div>
                     );
                   })}
@@ -4047,20 +4093,56 @@ export function AnalogBridgeView({
               )}
 
               {effectiveDraft.mode === 'P25' && (
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E2734] pt-2.5 font-mono text-[11px]">
-                  <span className="text-[#94A3B8]">
-                    Writes{' '}
-                    <span className="text-[#38BDF8]">
-                      /opt/P25Gateway/{getP25GatewayFileName(effectiveDraft)}
-                    </span>{' '}
-                    with{' '}
-                    <span className="text-[#22C55E]">
-                      Startup={getP25StartupTalkgroup(effectiveDraft) || '<none>'}
+                <div className="space-y-2.5 border-t border-[#1E2734] pt-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#1E2734] bg-[#0B0F14] px-3 py-2">
+                    <label className="flex items-start gap-2.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={effectiveDraft.p25VoiceEnabled !== false}
+                        onChange={(e) =>
+                          setDraft({
+                            ...effectiveDraft,
+                            p25VoiceEnabled: e.target.checked,
+                          })
+                        }
+                        className="mt-0.5 h-3.5 w-3.5 rounded border-[#334155] bg-[#11161D] accent-[#38BDF8] cursor-pointer"
+                      />
+                      <span>
+                        <span className="block text-xs font-medium text-[#EEF2F6]">
+                          P25Gateway Voice Announcements
+                        </span>
+                        <span className="mt-0.5 block text-[11px] text-[#94A3B8]">
+                          Enable or disable spoken link/unlink prompts in{' '}
+                          <code className="font-mono text-[#CBD5E1]">
+                            {getP25GatewayFileName(effectiveDraft)}
+                          </code>
+                          .
+                        </span>
+                      </span>
+                    </label>
+                    <span className="font-mono text-[11px] text-[#38BDF8]">
+                      [Voice] Enabled={effectiveDraft.p25VoiceEnabled !== false ? '1' : '0'}
                     </span>
-                  </span>
-                  <span className="text-[#64748B]">
-                    {getP25GatewayUnitName(effectiveDraft)}
-                  </span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                    <span className="text-[#94A3B8]">
+                      Writes{' '}
+                      <span className="text-[#38BDF8]">
+                        /opt/P25Gateway/{getP25GatewayFileName(effectiveDraft)}
+                      </span>{' '}
+                      with{' '}
+                      <span className="text-[#22C55E]">
+                        Startup={getP25StartupTalkgroup(effectiveDraft) || '<none>'}
+                      </span>{' '}
+                      ·{' '}
+                      <span className="text-[#CBD5E1]">
+                        [Voice] Enabled={effectiveDraft.p25VoiceEnabled !== false ? '1' : '0'}
+                      </span>
+                    </span>
+                    <span className="text-[#64748B]">
+                      {getP25GatewayUnitName(effectiveDraft)}
+                    </span>
+                  </div>
                 </div>
               )}
 

@@ -1523,6 +1523,7 @@ export function generateP25GatewayInstanceIni(
   const ports = getP25InstancePorts(bridge, allBridges);
   const startupTg = getP25StartupTalkgroup(bridge);
   const tgLabel = sanitizeIniValue(bridge.talkgroupLabel);
+  const voiceEnabled = bridge.p25VoiceEnabled !== false;
 
   return `; ${fileName} — Dedicated Per-Instance P25Gateway for Debian 13 (Trixie)
 ; Bridge Profile : ${bridge.name} (P25 -> ASL Node ${bridge.aslNodeNumber?.trim() || '1999'})
@@ -1544,7 +1545,7 @@ Name=/var/lib/mmdvm/DMRIds.dat
 Time=24
 
 [Voice]
-Enabled=1
+Enabled=${voiceEnabled ? 1 : 0}
 Language=en_GB
 Directory=/opt/P25Gateway/Audio
 
@@ -1581,6 +1582,7 @@ export function generateP25GatewayIni(
   const resolved = resolveBridgeStation(station, p25Bridge);
   const startupTg = getP25StartupTalkgroup(p25Bridge);
   const pyucPorts = getWebPyucStackPorts(bridges);
+  const voiceEnabled = p25Bridge?.p25VoiceEnabled !== false;
 
   return `; P25Gateway.ini — Generated for Debian 13 (Trixie) — Web pyUC Service Group
 ; Target Path : /opt/P25Gateway/P25Gateway.ini
@@ -1598,7 +1600,7 @@ Name=/var/lib/mmdvm/DMRIds.dat
 Time=24
 
 [Voice]
-Enabled=1
+Enabled=${voiceEnabled ? 1 : 0}
 Language=en_GB
 Directory=/opt/P25Gateway/Audio
 
