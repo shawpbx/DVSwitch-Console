@@ -18,6 +18,7 @@ import type {
 } from '../types/dvswitch';
 import {
   DEFAULT_QX18B_CONFIG,
+  bridgeUsesMd380Emu,
   generateAllRemoteAslRptConf,
   generateAnalogBridgeIni,
   generateAnalogBridgeTemplateUnit,
@@ -184,7 +185,7 @@ export function ConfigFilesView({
           ? generateAnalogBridgeIni(station, selectedBridge)
           : '; No bridge profile configured\n',
       },
-      ...(selectedBridge && selectedBridge.vocoderEngine === 'md380-emu'
+      ...(selectedBridge && bridgeUsesMd380Emu(selectedBridge)
         ? [
             {
               id: 'md380-emu-instance-env',

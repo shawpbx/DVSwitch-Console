@@ -2977,7 +2977,9 @@ export function AnalogReflectorMonitorView({
               {isAslStandalone
                 ? 'chan_usrp'
                 : matchedBridge
-                ? matchedBridge.vocoderEngine
+                ? matchedBridge.mode === 'P25' && matchedBridge.vocoderEngine === 'md380-emu'
+                  ? 'IMBE Software'
+                  : matchedBridge.vocoderEngine
                 : 'dvswitch.sh'}
             </div>
           </div>

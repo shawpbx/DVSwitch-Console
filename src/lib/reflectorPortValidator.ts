@@ -130,7 +130,7 @@ export function collectConfiguredServicePorts(
     add(b.tlvTxPort, 'udp', 'dvswitch', `Bridge ${bName}`, 'Analog_Bridge TLV TX port');
     add(b.usrpRxPort, 'udp', 'dvswitch', `Bridge ${bName}`, 'AllStar USRP RX port');
     add(b.usrpTxPort, 'udp', 'dvswitch', `Bridge ${bName}`, 'AllStar USRP TX port');
-    if (b.vocoderEngine === 'md380-emu') {
+    if (b.mode !== 'P25' && b.vocoderEngine === 'md380-emu') {
       add(b.vocoderPort, 'udp', 'dvswitch', `Bridge ${bName}`, 'md380-emu vocoder port');
     }
     if (b.mode === 'YSF') {

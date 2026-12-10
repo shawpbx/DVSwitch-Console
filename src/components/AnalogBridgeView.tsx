@@ -35,6 +35,7 @@ import type {
 import {
   collectBridgeGatewayPorts,
   detectPortConflicts,
+  bridgeUsesMd380Emu,
   findNextFreeVocoderPort,
   getAllStarNodes,
   getAnalogBridgeFileName,
@@ -1053,7 +1054,7 @@ export function AnalogBridgeView({
         logLevel: newInstanceMode === 'STFU' ? 3 : 2,
         exportMetadata: true,
         vocoderEngine: 'md380-emu',
-        vocoderPort: findNextFreeVocoderPort(bridges),
+        vocoderPort: newInstanceMode === 'P25' ? 2460 : findNextFreeVocoderPort(bridges),
         vocoderBaud: 460800,
         ambeMode: newInstanceMode === 'YSF' ? 'YSFN' : newInstanceMode,
         ...(isLocal
@@ -4717,10 +4718,10 @@ export function AnalogBridgeView({
                   onChange={(e) => {
                     const nextEngine = e.target.value as VocoderEngine;
                     let nextPort = effectiveDraft.vocoderPort;
-                    if (nextEngine === 'md380-emu') {
+                    if (effectiveDraft.mode !== 'P25' && nextEngine === 'md380-emu') {
                       const otherPorts = new Set(
                         bridges
-                          .filter((b) => b.id !== effectiveDraft.id && b.vocoderEngine === 'md380-emu')
+                          .filter((b) => b.id !== effectiveDraft.id && bridgeUsesMd380Emu(b))
                           .map((b) => b.vocoderPort)
                       );
                       if (
@@ -4740,53 +4741,66 @@ export function AnalogBridgeView({
                   }}
                   className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                 >
-                  <option value="md380-emu">md380-emu (Dedicated Per-Instance)</option>
+                  <option value="md380-emu">
+                    {effectiveDraft.mode === 'P25'
+                      ? 'Built-in IMBE Software (No md380-emu)'
+                      : 'md380-emu (Dedicated Per-Instance)'}
+                  </option>
                   <option value="ambe3000-usb">DV3000 / ThumbDV USB</option>
                   <option value="ambe3000-server">AMBEserver UDP</option>
                 </select>
               </div>
-              <div>
-                <label className="block text-xs text-[#94A3B8]">
-                  {effectiveDraft.vocoderEngine === 'ambe3000-usb'
-                    ? '[DV3000] address (USB Device)'
-                    : 'emulatorAddress / rxPort'}
-                </label>
-                {effectiveDraft.vocoderEngine === 'ambe3000-usb' ? (
-                  <input
-                    type="text"
-                    value={effectiveDraft.vocoderDevice}
-                    onChange={(e) => setDraft({ ...effectiveDraft, vocoderDevice: e.target.value })}
-                    className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
-                  />
-                ) : (
-                  <div className="mt-1.5 flex items-center gap-1.5">
-                    <input
-                      type="number"
-                      value={effectiveDraft.vocoderPort}
-                      onChange={(e) =>
-                        setDraft({ ...effectiveDraft, vocoderPort: Number(e.target.value) })
-                      }
-                      className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
-                    />
-                    {effectiveDraft.vocoderEngine === 'md380-emu' && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setDraft({
-                            ...effectiveDraft,
-                            vocoderPort: findNextFreeVocoderPort(bridges, effectiveDraft.id),
-                          })
-                        }
-                        title="Assign next free md380-emu UDP port"
-                        className="inline-flex items-center gap-1 rounded-md border border-[#222B38] bg-[#181F29] px-2.5 py-2 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] shrink-0 cursor-pointer"
-                      >
-                        <Shuffle className="h-3 w-3 text-[#38BDF8]" />
-                        <span>Auto</span>
-                      </button>
-                    )}
+              {effectiveDraft.mode === 'P25' && effectiveDraft.vocoderEngine === 'md380-emu' ? (
+                <div>
+                  <label className="block text-xs text-[#94A3B8]">P25 Software Vocoder</label>
+                  <div className="mt-1.5 rounded-md border border-[#1E2734] bg-[#0D1219] px-3 py-2 font-mono text-xs text-[#22C55E]">
+                    Built-in IMBE (useEmulator = false)
                   </div>
-                )}
-              </div>
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-xs text-[#94A3B8]">
+                    {effectiveDraft.vocoderEngine === 'ambe3000-usb'
+                      ? '[DV3000] address (USB Device)'
+                      : 'emulatorAddress / rxPort'}
+                  </label>
+                  {effectiveDraft.vocoderEngine === 'ambe3000-usb' ? (
+                    <input
+                      type="text"
+                      value={effectiveDraft.vocoderDevice}
+                      onChange={(e) => setDraft({ ...effectiveDraft, vocoderDevice: e.target.value })}
+                      className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  ) : (
+                    <div className="mt-1.5 flex items-center gap-1.5">
+                      <input
+                        type="number"
+                        value={effectiveDraft.vocoderPort}
+                        onChange={(e) =>
+                          setDraft({ ...effectiveDraft, vocoderPort: Number(e.target.value) })
+                        }
+                        className="w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
+                      />
+                      {bridgeUsesMd380Emu(effectiveDraft) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDraft({
+                              ...effectiveDraft,
+                              vocoderPort: findNextFreeVocoderPort(bridges, effectiveDraft.id),
+                            })
+                          }
+                          title="Assign next free md380-emu UDP port"
+                          className="inline-flex items-center gap-1 rounded-md border border-[#222B38] bg-[#181F29] px-2.5 py-2 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] shrink-0 cursor-pointer"
+                        >
+                          <Shuffle className="h-3 w-3 text-[#38BDF8]" />
+                          <span>Auto</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
               <div>
                 <label className="block text-xs text-[#94A3B8]">
                   {effectiveDraft.vocoderEngine === 'ambe3000-usb' ? 'Serial Baud' : 'logLevel'}
@@ -4820,14 +4834,20 @@ export function AnalogBridgeView({
               </div>
             </div>
 
-            {effectiveDraft.vocoderEngine === 'md380-emu' && (
+            {bridgeUsesMd380Emu(effectiveDraft) ? (
               <div className="rounded border border-[#1E2734] bg-[#0D1219] px-3 py-2 font-mono text-[11px] text-[#94A3B8]">
                 Dedicated Vocoder Service:{' '}
                 <span className="text-[#38BDF8]">{getMd380EmuUnitName(effectiveDraft)}</span> ·{' '}
                 <span className="text-[#CBD5E1]">/etc/default/{getMd380EmuEnvFileName(effectiveDraft)}</span>{' '}
                 (UDP 127.0.0.1:{effectiveDraft.vocoderPort}) — automatically removed when this instance is deleted.
               </div>
-            )}
+            ) : effectiveDraft.mode === 'P25' && effectiveDraft.vocoderEngine === 'md380-emu' ? (
+              <div className="rounded border border-[#1E2734] bg-[#0D1219] px-3 py-2 font-mono text-[11px] text-[#94A3B8]">
+                P25 IMBE Mode:{' '}
+                <span className="text-[#22C55E]">decoderFallBack = true · useEmulator = false</span> — no{' '}
+                <span className="text-[#CBD5E1]">md380-emu</span> service is created or started for P25 instances.
+              </div>
+            ) : null}
 
             <label className="inline-flex items-center gap-2.5 text-xs text-[#CBD5E1] cursor-pointer">
               <input

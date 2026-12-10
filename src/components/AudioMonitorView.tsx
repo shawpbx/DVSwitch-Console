@@ -1645,10 +1645,14 @@ function BridgeAudioMonitorPanel({
           <div className="md:col-span-1 border-t border-[#222B38] pt-2.5 md:border-t-0 md:pt-0">
             <div className="text-xs text-[#94A3B8]">3. Vocoder</div>
             <div className="mt-1 font-mono text-xs text-[#EEF2F6]">
-              {bridge.vocoderEngine}
+              {bridge.mode === 'P25' && bridge.vocoderEngine === 'md380-emu'
+                ? 'IMBE Software'
+                : bridge.vocoderEngine}
             </div>
             <div className="mt-0.5 font-mono text-[11px] text-[#64748B] tabular-nums">
-              {bridge.vocoderEngine === 'ambe3000-usb'
+              {bridge.mode === 'P25' && bridge.vocoderEngine === 'md380-emu'
+                ? 'Built-in (no md380-emu)'
+                : bridge.vocoderEngine === 'ambe3000-usb'
                 ? bridge.vocoderDevice
                 : `UDP ${bridge.vocoderPort}`}
             </div>

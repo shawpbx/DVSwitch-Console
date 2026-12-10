@@ -194,6 +194,7 @@ import {
   generateYsfGatewayInstanceIni,
   generateYsfGatewayTemplateUnit,
   generateYsfReflectorIni,
+  bridgeUsesMd380Emu,
   getAllStarNodes,
   getSimpleUsbProfile,
   getAnalogBridgeFileName,
@@ -2261,7 +2262,7 @@ function loadState() {
         const seenMd380Ports = new Set<number>();
         const seenBridgeFreqs = new Set<number>();
         for (const b of bridges) {
-          if (b.vocoderEngine === 'md380-emu') {
+          if (bridgeUsesMd380Emu(b)) {
             const validPort =
               Number.isInteger(b.vocoderPort) && b.vocoderPort >= 1024 && b.vocoderPort <= 65535;
             if (!validPort || seenMd380Ports.has(b.vocoderPort)) {
@@ -3242,7 +3243,7 @@ let installerJob: InstallerRunState = {
 
 function syncAnalogBridgeServices() {
   const existingByUnit = new Map(state.services.map((s) => [s.unit, s]));
-  const hasPerInstanceMd380 = state.bridges.some((b) => b.vocoderEngine === 'md380-emu');
+  const hasPerInstanceMd380 = state.bridges.some((b) => bridgeUsesMd380Emu(b));
   const nonManaged = state.services.filter(
     (s) =>
       s.unit !== 'analog_bridge.service' &&
@@ -3411,7 +3412,7 @@ function syncAnalogBridgeServices() {
   });
 
   const md380InstanceUnits: ServiceUnit[] = state.bridges
-    .filter((bridge) => bridge.vocoderEngine === 'md380-emu')
+    .filter((bridge) => bridgeUsesMd380Emu(bridge))
     .map((bridge, idx) => {
       const slug = getBridgeInstanceSlug(bridge);
       const unit = getMd380EmuUnitName(bridge);
@@ -3598,7 +3599,7 @@ syncAnalogBridgeServices();
 
 function getBridgeManagedUnits(bridge: BridgeConfig): string[] {
   const units: string[] = [];
-  if (bridge.vocoderEngine === 'md380-emu') {
+  if (bridgeUsesMd380Emu(bridge)) {
     units.push(getMd380EmuUnitName(bridge));
   }
   if (bridge.mode === 'STFU') {
@@ -3774,7 +3775,7 @@ function provisionBridgeInstanceFiles(
       );
     }
 
-    if (bridge.vocoderEngine === 'md380-emu') {
+    if (bridgeUsesMd380Emu(bridge)) {
       const md380Cmd = resolveMd380EmuCommand();
       safeWriteFileInDir(instanceDir, `${md380EnvFile}.env`, md380EnvContent, writtenFiles, warnings);
       safeWriteFileInDir('/etc/default', md380EnvFile, md380EnvContent, writtenFiles, warnings);
@@ -3920,7 +3921,7 @@ function provisionBridgeInstanceFiles(
         warnings
       );
     }
-    if (bridge.vocoderEngine === 'md380-emu') {
+    if (bridgeUsesMd380Emu(bridge)) {
       const md380Cmd = resolveMd380EmuCommand();
       safeWriteFileInDir(stagedDir, `${md380EnvFile}.env`, md380EnvContent, writtenFiles, warnings);
       safeWriteFileInDir(
@@ -4069,7 +4070,7 @@ async function startBridgeInstanceServices(bridge: BridgeConfig): Promise<string
       // Non-fatal
     }
     const legacyUnitsToDisable = ['mmdvm_bridge.service', 'analog_bridge.service'];
-    if (bridge.vocoderEngine === 'md380-emu' && bridge.vocoderPort === 2470) {
+    if (bridgeUsesMd380Emu(bridge) && bridge.vocoderPort === 2470) {
       legacyUnitsToDisable.push('md380-emu.service');
     }
     if (bridge.mode === 'STFU') {
@@ -6573,7 +6574,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
     if (state.bridges.some((b) => b.mode === 'STFU')) {
       writeSystemdUnitIfChanged('stfu@.service', stfuTemplateUnitContent, writtenFiles, warnings);
     }
-    if (state.bridges.some((b) => b.vocoderEngine === 'md380-emu')) {
+    if (state.bridges.some((b) => bridgeUsesMd380Emu(b))) {
       writeSystemdUnitIfChanged('md380-emu@.service', md380TemplateUnitContent, writtenFiles, warnings);
     }
     if (state.bridges.some((b) => b.mode === 'YSF')) {
@@ -6769,7 +6770,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
         path.join(DEPLOYED_CONFIG_DIR, abFile),
         generateAnalogBridgeIni(state.station, bridge)
       );
-      if (bridge.vocoderEngine === 'md380-emu') {
+      if (bridgeUsesMd380Emu(bridge)) {
         writeFileSafe(
           path.join(DEPLOYED_CONFIG_DIR, getMd380EmuEnvFileName(bridge)),
           generateMd380EmuEnvFile(bridge)
@@ -6810,7 +6811,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
   syncAnalogBridgeServices();
 
   if (restartServices) {
-    const enabledMd380Bridges = enabledBridges.filter((b) => b.vocoderEngine === 'md380-emu');
+    const enabledMd380Bridges = enabledBridges.filter((b) => bridgeUsesMd380Emu(b));
     const enabledMmdvmBridges = enabledBridges.filter((b) => b.mode !== 'STFU');
     const enabledStfuBridges = enabledBridges.filter((b) => b.mode === 'STFU');
     const enabledYsfBridges = enabledBridges.filter((b) => b.mode === 'YSF');
@@ -6835,6 +6836,13 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
 
     // Always stop and disable all disabled Analog_Bridge instances
     await stopAllDisabledInstances();
+
+    // Ensure P25 bridges never have a stray md380-emu@<slug>.service running
+    if (isLive) {
+      for (const p25Bridge of state.bridges.filter((b) => b.mode === 'P25')) {
+        await stopAndRemoveBridgeArtifacts(getBridgeInstanceSlug(p25Bridge), { md380Only: true });
+      }
+    }
 
     if (isLive) {
       if (enabledStfuBridges.length > 0) {
@@ -7751,7 +7759,7 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
       bridge.enabled &&
       mmdvmRunning &&
       analogRunning &&
-      (bridge.vocoderEngine !== 'md380-emu' || vocoderRunning);
+      (!bridgeUsesMd380Emu(bridge) || vocoderRunning);
 
     if (!bridgeOperational) {
       rt.state = 'idle';
@@ -17335,14 +17343,15 @@ async function startServer() {
         : input.masterPassword ?? '';
 
     const resolvedVocoderEngine = input.vocoderEngine ?? 'md380-emu';
+    const needsMd380Emu = mode !== 'P25' && resolvedVocoderEngine === 'md380-emu';
     const requestedVocoderPort = Number(input.vocoderPort);
     const usedMd380Ports = new Set(
       state.bridges
-        .filter((b) => b.vocoderEngine === 'md380-emu')
+        .filter((b) => bridgeUsesMd380Emu(b))
         .map((b) => b.vocoderPort)
     );
     const resolvedVocoderPort =
-      resolvedVocoderEngine === 'md380-emu'
+      needsMd380Emu
         ? Number.isInteger(requestedVocoderPort) &&
           requestedVocoderPort >= 1024 &&
           requestedVocoderPort <= 65535 &&
@@ -17844,7 +17853,7 @@ async function startServer() {
 
       const assignedFreq = pickRandomBridgeFrequencyHz(usedBridgeFreqs);
       usedBridgeFreqs.add(assignedFreq);
-      const vocoderPort = findNextFreeVocoderPort(state.bridges);
+      const vocoderPort = mode === 'P25' ? 2460 : findNextFreeVocoderPort(state.bridges);
 
       const cleanTg =
         typeof leg.talkgroup === 'string' && leg.talkgroup.trim()
@@ -18210,7 +18219,7 @@ async function startServer() {
 
     const newSlug = getBridgeInstanceSlug(updated);
     if (
-      updated.vocoderEngine === 'md380-emu' &&
+      bridgeUsesMd380Emu(updated) &&
       (!Number.isInteger(updated.vocoderPort) || updated.vocoderPort < 1024 || updated.vocoderPort > 65535)
     ) {
       updated.vocoderPort = findNextFreeVocoderPort(state.bridges, existing.id);
@@ -18290,7 +18299,10 @@ async function startServer() {
       if (existing.mode === 'NXDN' && updated.mode !== 'NXDN') {
         await stopAndRemoveBridgeArtifacts(oldSlug, { nxdnOnly: true });
       }
-      if (existing.vocoderEngine === 'md380-emu' && updated.vocoderEngine !== 'md380-emu') {
+      if (
+        updated.mode === 'P25' ||
+        (bridgeUsesMd380Emu(existing) && !bridgeUsesMd380Emu(updated))
+      ) {
         await stopAndRemoveBridgeArtifacts(oldSlug, { md380Only: true });
       }
     }
@@ -18479,7 +18491,7 @@ async function startServer() {
       getAnalogBridgeUnitName(updated),
       provision.warnings.length > 0 ? 'WARN' : 'INFO',
       `Saved ${getMmdvmBridgeFileName(updated)}, ${getDvswitchInstanceFileName(updated)}, ${getAnalogBridgeFileName(updated)}${
-        updated.vocoderEngine === 'md380-emu' ? `, ${getMd380EmuEnvFileName(updated)}` : ''
+        bridgeUsesMd380Emu(updated) ? `, ${getMd380EmuEnvFileName(updated)}` : ''
       }${
         updated.mode === 'YSF'
           ? `, and ${getYsfGatewayFileName(updated)}`
@@ -22670,8 +22682,8 @@ async function startServer() {
         return;
       }
       case 'md380-emu-instance.env': {
-        if (!targetBridge) {
-          res.status(404).send('# No bridge configured\n');
+        if (!targetBridge || !bridgeUsesMd380Emu(targetBridge)) {
+          res.status(404).send('# No md380-emu service is configured for this bridge\n');
           return;
         }
         const envFile = getMd380EmuEnvFileName(targetBridge);

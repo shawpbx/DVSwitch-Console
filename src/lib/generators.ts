@@ -116,7 +116,7 @@ export function detectPortConflicts(bridges: BridgeConfig[]): PortConflict[] {
     register(bridge.tlvTxPort, bridge, 'TLV TX');
     register(bridge.usrpRxPort, bridge, 'USRP RX');
     register(bridge.usrpTxPort, bridge, 'USRP TX');
-    if (bridge.vocoderEngine === 'md380-emu') {
+    if (bridgeUsesMd380Emu(bridge)) {
       register(bridge.vocoderPort, bridge, 'md380-emu UDP');
     }
     if (bridge.mode === 'YSF') {
@@ -576,6 +576,12 @@ WantedBy=multi-user.target
 `;
 }
 
+export function bridgeUsesMd380Emu(
+  bridge: Pick<BridgeConfig, 'mode' | 'vocoderEngine'> | null | undefined
+): boolean {
+  return Boolean(bridge && bridge.mode !== 'P25' && bridge.vocoderEngine === 'md380-emu');
+}
+
 export function getMd380EmuUnitName(bridge: BridgeConfig): string {
   return `md380-emu@${getBridgeInstanceSlug(bridge)}.service`;
 }
@@ -592,7 +598,9 @@ export function findNextFreeVocoderPort(
   const used = new Set<number>();
   for (const b of bridges) {
     if (excludeBridgeId && b.id === excludeBridgeId) continue;
-    if (b.vocoderPort > 0) used.add(b.vocoderPort);
+    if ((bridgeUsesMd380Emu(b) || b.vocoderEngine === 'ambe3000-server') && b.vocoderPort > 0) {
+      used.add(b.vocoderPort);
+    }
     if (b.tlvRxPort > 0) used.add(b.tlvRxPort);
     if (b.tlvTxPort > 0) used.add(b.tlvTxPort);
     if (b.usrpRxPort > 0) used.add(b.usrpRxPort);
@@ -735,7 +743,7 @@ export function generateAnalogBridgeIni(
   bridge: BridgeConfig
 ): string {
   const resolved = resolveBridgeStation(station, bridge);
-  const useEmulator = bridge.vocoderEngine === 'md380-emu';
+  const useEmulator = bridgeUsesMd380Emu(bridge);
   const useSerial = bridge.vocoderEngine === 'ambe3000-usb';
   const ambeAudioGain = dbToAnalogGain(bridge.rxAudioGain);
   const usrpAudioGain = dbToAnalogGain(bridge.txAudioGain);
@@ -751,7 +759,7 @@ export function generateAnalogBridgeIni(
   const fileName = getAnalogBridgeFileName(bridge);
   const unitName = getAnalogBridgeUnitName(bridge);
 
-  const dv3000Port = useEmulator ? 2460 : bridge.vocoderPort;
+  const dv3000Port = useEmulator || bridge.mode === 'P25' ? 2460 : bridge.vocoderPort;
   const dv3000Block = useSerial
     ? `address = ${vocoderDevice}\nbaud = ${vocoderBaud}\nserial = true`
     : `address = 127.0.0.1\nrxPort = ${dv3000Port}\nserial = false`;
@@ -771,7 +779,7 @@ exportMetadata = ${exportMetadata ? 'true' : 'false'}
 transferRootDir = /tmp
 decoderFallBack = ${useEmulator || bridge.mode === 'P25' ? 'true' : 'false'}
 useEmulator = ${useEmulator ? 'true' : 'false'}
-emulatorAddress = 127.0.0.1:${bridge.vocoderPort}
+${useEmulator ? `emulatorAddress = 127.0.0.1:${bridge.vocoderPort}` : `; emulatorAddress = 127.0.0.1:${bridge.vocoderPort} (unused: ${bridge.mode === 'P25' ? 'P25 uses built-in IMBE vocoder' : bridge.vocoderEngine})`}
 
 [AMBE_AUDIO]
 address = 127.0.0.1
@@ -3228,7 +3236,7 @@ export function generateDebian13InstallerScript(
   const enabledYsfBridges = enabledBridges.filter((b) => b.mode === 'YSF');
   const enabledP25Bridges = enabledBridges.filter((b) => b.mode === 'P25');
   const enabledNxdnBridges = enabledBridges.filter((b) => b.mode === 'NXDN');
-  const enabledMd380Bridges = enabledBridges.filter((b) => b.vocoderEngine === 'md380-emu');
+  const enabledMd380Bridges = enabledBridges.filter((b) => bridgeUsesMd380Emu(b));
 
   const enabledUnits: string[] = [];
   if (options.installMd380Emu) {
@@ -3236,7 +3244,7 @@ export function generateDebian13InstallerScript(
       for (const b of enabledMd380Bridges) {
         enabledUnits.push(getMd380EmuUnitName(b));
       }
-    } else {
+    } else if (enabledBridges.length === 0) {
       enabledUnits.push('md380-emu.service');
     }
   }
