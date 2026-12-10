@@ -1,5 +1,9 @@
 # DVSwitch Debian 13 Console
 
+> [!IMPORTANT]
+> ### TERMS OF USE & DISCLAIMER
+> This software is licensed free of charge strictly for non-commercial amateur radio purposes. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY CLAIM, DAMAGES, LOSS OF DATA, OR OTHER LIABILITY ARISING FROM THE USE, MISUSE, OR INABILITY TO USE THIS SOFTWARE. Users are solely responsible for ensuring their operation complies with all applicable amateur radio regulations.
+
 > [!TIP]
 > ### Try Before You Buy — Live Demo
 > Want to explore the interface before installing? Test drive the live, read-only sandbox at **[https://demo.ke6upi.com](https://demo.ke6upi.com)** — browse the Public Dashboard or sign into the read-only Admin Console with one click (RF linking, talkgroup tuning, and server edits are safely disabled in demo mode).
