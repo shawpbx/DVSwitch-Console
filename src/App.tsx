@@ -32,6 +32,7 @@ import {
   Terminal,
   TerminalSquare,
   Users,
+  Wifi,
   X,
 } from 'lucide-react';
 import type {
@@ -80,6 +81,7 @@ import { AnnouncementsView } from './components/AnnouncementsView';
 import { UsersRolesView } from './components/UsersRolesView';
 import { BackupRestoreView } from './components/BackupRestoreView';
 import { UfwFirewallView } from './components/UfwFirewallView';
+import { NetworkConfigView } from './components/NetworkConfigView';
 import { RemoteControlView, type RemoteControlSubTab } from './components/RemoteControlView';
 import { FileManagerView } from './components/FileManagerView';
 import { PrivateHostsView } from './components/PrivateHostsView';
@@ -124,6 +126,7 @@ type AdvancedSubTab =
   | 'backup-restore'
   | 'analog-reflector'
   | 'services'
+  | 'network'
   | 'ufw-firewall'
   | 'config-files'
   | 'private-hosts'
@@ -292,6 +295,12 @@ const ADVANCED_SUB_TABS: {
     label: 'Services & Logs',
     breadcrumb: 'Systemd Daemons & Journal',
     icon: Server,
+  },
+  {
+    id: 'network',
+    label: 'Networking & WiFi',
+    breadcrumb: 'Host Networking, Static IP & WiFi Configuration',
+    icon: Wifi,
   },
   {
     id: 'ufw-firewall',
@@ -3564,6 +3573,13 @@ export default function App() {
                         onServiceAction={handleServiceAction}
                         onRefreshSnapshot={fetchSnapshot}
                         onNotice={showNotice}
+                      />
+                    )}
+
+                    {advancedSubTab === 'network' && (
+                      <NetworkConfigView
+                        onNotice={showNotice}
+                        onRefreshSnapshot={fetchSnapshot}
                       />
                     )}
 

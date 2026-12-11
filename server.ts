@@ -142,6 +142,17 @@ import {
   type RemoteControlHandle,
 } from './src/lib/remoteControlEngine.ts';
 import {
+  configureNetworkInterface,
+  connectWifiNetwork,
+  deleteWifiProfile,
+  disconnectWifi,
+  inspectNetworkStatus,
+  scanWifiNetworks,
+  setSystemHostname,
+  setWifiCountry,
+  setWifiRadio,
+} from './src/lib/networkEngine.ts';
+import {
   buildSa818CliArgs,
   dbToAnalogGain,
   DEFAULT_ALLMON3_SYSCMDS,
@@ -10822,6 +10833,146 @@ async function startServer() {
       'dvswitch-webgui.service',
       result.ok ? 'INFO' : 'ERROR',
       `UFW toggle: ${result.message}`
+    );
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  // Advanced Settings: Host Networking & WiFi Configuration (admin-only)
+  const isLiveNetworkHost = () => !IS_DEMO_MODE && hostEnv.mode === 'live-debian';
+  const canRunLiveNetwork = () => !IS_DEMO_MODE && canRunLiveUfw();
+
+  app.get('/api/network/status', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const status = await inspectNetworkStatus(isLiveNetworkHost(), canRunLiveNetwork());
+    res.json(status);
+  });
+
+  app.post('/api/network/wifi/scan', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const result = await scanWifiNetworks(isLiveNetworkHost(), canRunLiveNetwork());
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/network/wifi/connect', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const result = await connectWifiNetwork(isLiveNetworkHost(), canRunLiveNetwork(), {
+      ssid: req.body?.ssid,
+      password: req.body?.password,
+      security: req.body?.security,
+      hidden: req.body?.hidden,
+      iface: req.body?.iface,
+      autoconnect: req.body?.autoconnect,
+      priority: req.body?.priority,
+      ipMethod: req.body?.ipMethod,
+      ipv4Address: req.body?.ipv4Address,
+      ipv4Prefix: req.body?.ipv4Prefix,
+      ipv4Gateway: req.body?.ipv4Gateway,
+      dnsServers: req.body?.dnsServers,
+    });
+    if (result.ok && result.status?.primaryIp && isLiveNetworkHost()) {
+      hostEnv.localIp = result.status.primaryIp;
+    }
+    appendLog(
+      'dvswitch-webgui.service',
+      result.ok ? 'INFO' : 'ERROR',
+      `Network WiFi connect: ${result.message}`
+    );
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/network/wifi/disconnect', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const result = await disconnectWifi(
+      isLiveNetworkHost(),
+      canRunLiveNetwork(),
+      req.body?.iface
+    );
+    appendLog(
+      'dvswitch-webgui.service',
+      result.ok ? 'INFO' : 'ERROR',
+      `Network WiFi disconnect: ${result.message}`
+    );
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/network/wifi/radio', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const enabled = Boolean(req.body?.enabled);
+    const result = await setWifiRadio(isLiveNetworkHost(), canRunLiveNetwork(), enabled);
+    appendLog(
+      'dvswitch-webgui.service',
+      result.ok ? 'INFO' : 'ERROR',
+      `Network WiFi radio: ${result.message}`
+    );
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/network/wifi/country', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const result = await setWifiCountry(
+      isLiveNetworkHost(),
+      canRunLiveNetwork(),
+      req.body?.country
+    );
+    appendLog(
+      'dvswitch-webgui.service',
+      result.ok ? 'INFO' : 'ERROR',
+      `Network WiFi country: ${result.message}`
+    );
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.delete('/api/network/wifi/profiles/:name', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const result = await deleteWifiProfile(
+      isLiveNetworkHost(),
+      canRunLiveNetwork(),
+      req.params.name
+    );
+    appendLog(
+      'dvswitch-webgui.service',
+      result.ok ? 'INFO' : 'ERROR',
+      `Network WiFi profile delete: ${result.message}`
+    );
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/network/interface', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const result = await configureNetworkInterface(isLiveNetworkHost(), canRunLiveNetwork(), {
+      iface: req.body?.iface,
+      method: req.body?.method,
+      ipv4Address: req.body?.ipv4Address,
+      ipv4Prefix: req.body?.ipv4Prefix,
+      ipv4Gateway: req.body?.ipv4Gateway,
+      dnsServers: req.body?.dnsServers,
+      autoconnect: req.body?.autoconnect,
+    });
+    if (result.ok && result.status?.primaryIp && isLiveNetworkHost()) {
+      hostEnv.localIp = result.status.primaryIp;
+    }
+    appendLog(
+      'dvswitch-webgui.service',
+      result.ok ? 'INFO' : 'ERROR',
+      `Network interface config: ${result.message}`
+    );
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/network/hostname', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const result = await setSystemHostname(
+      isLiveNetworkHost(),
+      canRunLiveNetwork(),
+      req.body?.hostname
+    );
+    if (result.ok && result.status?.hostname && isLiveNetworkHost()) {
+      hostEnv.hostname = result.status.hostname;
+    }
+    appendLog(
+      'dvswitch-webgui.service',
+      result.ok ? 'INFO' : 'ERROR',
+      `Network hostname update: ${result.message}`
     );
     res.status(result.ok ? 200 : 400).json(result);
   });

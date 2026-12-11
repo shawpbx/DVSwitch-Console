@@ -2395,3 +2395,86 @@ export interface PbxStateResponse {
     rtpConf: string;
   };
 }
+
+// ============================================================================
+// Advanced Settings: Host Networking & WiFi Configuration
+// ============================================================================
+
+export type NetworkBackend =
+  | 'networkmanager'
+  | 'wpa_supplicant'
+  | 'iproute2'
+  | 'workbench';
+
+export type NetworkInterfaceType = 'ethernet' | 'wifi' | 'bridge' | 'other';
+
+export type NetworkIpMethod = 'dhcp' | 'static' | 'disabled';
+
+export interface NetworkInterfaceInfo {
+  name: string;
+  type: NetworkInterfaceType;
+  state: 'connected' | 'disconnected' | 'unavailable' | 'unmanaged';
+  macAddress: string;
+  ipv4Address: string | null;
+  ipv4Prefix: number | null;
+  ipv4Gateway: string | null;
+  dnsServers: string[];
+  ipv6Address: string | null;
+  method: NetworkIpMethod;
+  connectionName: string | null;
+  ssid: string | null;
+  signal: number | null;
+  frequencyMhz: number | null;
+  speedMbps: number | null;
+  autoconnect: boolean;
+}
+
+export interface WifiAccessPoint {
+  ssid: string;
+  bssid: string;
+  signal: number;
+  frequencyMhz: number | null;
+  channel: number | null;
+  band: '2.4 GHz' | '5 GHz' | '6 GHz' | 'Unknown';
+  security: string;
+  inUse: boolean;
+  saved: boolean;
+}
+
+export interface WifiSavedProfile {
+  name: string;
+  ssid: string;
+  iface: string | null;
+  autoconnect: boolean;
+  priority: number;
+  active: boolean;
+  security: string;
+}
+
+export interface NetworkStatusResponse {
+  hostMode: 'live-debian' | 'workbench';
+  canApply: boolean;
+  backend: NetworkBackend;
+  backendVersion: string | null;
+  hostname: string;
+  defaultGateway: string | null;
+  primaryIp: string | null;
+  dnsServers: string[];
+  wifiSupported: boolean;
+  wifiRadioEnabled: boolean;
+  wifiCountry: string | null;
+  wifiInterface: string | null;
+  interfaces: NetworkInterfaceInfo[];
+  savedWifiProfiles: WifiSavedProfile[];
+  availableNetworks: WifiAccessPoint[];
+  lastScannedAt: string | null;
+  warning: string | null;
+}
+
+export interface NetworkActionResult {
+  ok: boolean;
+  message: string;
+  error?: string;
+  status?: NetworkStatusResponse;
+}
+
