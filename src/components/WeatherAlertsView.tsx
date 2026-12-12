@@ -71,6 +71,7 @@ const FALLBACK_DAILY_FORECAST: DailyWeatherForecastConfig = {
   daysOfWeek: [0, 1, 2, 3, 4, 5, 6],
   courtesyToneEnabled: true,
   courtesyTone: 'soft_two_tone',
+  prefixText: '',
 };
 
 type WeatherSubTab = 'alerts' | 'zones' | 'audio' | 'logs';
@@ -399,6 +400,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
           latitude: lat ?? df.latitude,
           longitude: lon ?? df.longitude,
           target: df.target,
+          prefixText: df.prefixText ?? '',
         }),
       });
       const body = (await res.json().catch(() => ({}))) as {
@@ -470,6 +472,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
           latitude: lat ?? df.latitude,
           longitude: lon ?? df.longitude,
           target: df.target,
+          prefixText: df.prefixText ?? '',
           courtesyToneEnabled: df.courtesyToneEnabled,
           courtesyTone: df.courtesyTone,
           nodes: draft.targetNodes,
@@ -3476,6 +3479,26 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                         </div>
                       </div>
                     </div>
+
+                    <label className="block space-y-1">
+                      <span className="text-[#94A3B8]">Forecast Prefix Text (Optional)</span>
+                      <input
+                        type="text"
+                        maxLength={240}
+                        value={df.prefixText ?? ''}
+                        onChange={(e) =>
+                          updateDailyForecast((prev) => ({
+                            ...prev,
+                            prefixText: e.target.value,
+                          }))
+                        }
+                        placeholder="e.g. This is the W6XYZ repeater with your daily weather update."
+                        className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                      />
+                      <span className="block text-[10px] text-[#64748B]">
+                        Spoken at the very beginning before &ldquo;Here is tomorrow&apos;s weather forecast for…&rdquo;
+                      </span>
+                    </label>
                   </div>
 
                   {/* Right 6 cols: Schedule Time, Days of Week, ASL3 Routing Summary & Actions */}

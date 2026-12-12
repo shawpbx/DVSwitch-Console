@@ -2245,6 +2245,8 @@ export interface DailyWeatherForecastConfig {
   courtesyToneEnabled: boolean;
   /** Soft intro chime style (distinct from severe weather NWS emergency attention tone) */
   courtesyTone: 'soft_two_tone' | 'repeater_beep' | 'none';
+  /** Optional custom spoken prefix prepended before the daily forecast intro */
+  prefixText: string;
 }
 
 export interface DailyForecastPeriodSummary {

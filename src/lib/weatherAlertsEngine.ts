@@ -81,6 +81,7 @@ export const DEFAULT_DAILY_FORECAST_CONFIG: DailyWeatherForecastConfig = {
   daysOfWeek: [0, 1, 2, 3, 4, 5, 6],
   courtesyToneEnabled: true,
   courtesyTone: 'soft_two_tone',
+  prefixText: '',
 };
 
 export const DEFAULT_WEATHER_ALERTS_CONFIG: WeatherAlertsConfig = {
@@ -606,6 +607,14 @@ function sanitizeDailyForecastConfig(
     ''
   );
 
+  const prefixText = cleanText(
+    Object.prototype.hasOwnProperty.call(obj, 'prefixText')
+      ? obj.prefixText
+      : fallback.prefixText,
+    240,
+    ''
+  );
+
   return {
     enabled: typeof obj.enabled === 'boolean' ? obj.enabled : (fallback.enabled ?? false),
     latitude,
@@ -621,6 +630,7 @@ function sanitizeDailyForecastConfig(
     daysOfWeek,
     courtesyToneEnabled,
     courtesyTone,
+    prefixText,
   };
 }
 
@@ -838,9 +848,14 @@ export function selectNextDayForecastPeriods(
 
 export function buildDailyForecastSpeechScript(
   locationName: string,
-  periods: DailyForecastPeriodSummary[]
+  periods: DailyForecastPeriodSummary[],
+  prefixText?: string
 ): string {
   const cleanLoc = cleanText(locationName, 80, 'your area') || 'your area';
+  const cleanPrefix = normalizeForecastTextForSpeech(cleanText(prefixText, 240, ''));
+  const prefixSegment = cleanPrefix
+    ? `${/[.!?]$/.test(cleanPrefix) ? cleanPrefix : `${cleanPrefix}.`} `
+    : '';
   const periodSentences = periods
     .map((p) => {
       const rawBody = p.detailedForecast?.trim() || p.shortForecast?.trim() || '';
@@ -852,11 +867,11 @@ export function buildDailyForecastSpeechScript(
     .filter(Boolean);
 
   if (periodSentences.length === 0) {
-    return `Here is tomorrow's weather forecast for ${cleanLoc}. Forecast details are currently unavailable.`;
+    return `${prefixSegment}Here is tomorrow's weather forecast for ${cleanLoc}. Forecast details are currently unavailable.`;
   }
 
   return normalizeForecastTextForSpeech(
-    `Here is tomorrow's weather forecast for ${cleanLoc}. ${periodSentences.join(' ')}`
+    `${prefixSegment}Here is tomorrow's weather forecast for ${cleanLoc}. ${periodSentences.join(' ')}`
   ).slice(0, 2600);
 }
 
@@ -2805,6 +2820,7 @@ export function registerWeatherAlertsRoutes(
     latitude: number;
     longitude: number;
     target: DailyForecastTarget;
+    overridePrefixText?: string;
     forcePointLookup?: boolean;
     persistCache?: boolean;
   }): Promise<{
@@ -2946,7 +2962,9 @@ export function registerWeatherAlertsRoutes(
     const selectedPeriods = selectNextDayForecastPeriods(parsedPeriods, opts.target, activeTz);
     const effectiveLoc =
       locationLabel || deps.getStationIdentity().location || `${latStr}, ${lonStr}`;
-    const script = buildDailyForecastSpeechScript(effectiveLoc, selectedPeriods);
+    const effectivePrefix =
+      opts.overridePrefixText !== undefined ? opts.overridePrefixText : df.prefixText;
+    const script = buildDailyForecastSpeechScript(effectiveLoc, selectedPeriods, effectivePrefix);
     const gridLabel = gridId ? `${gridId}/${gridX},${gridY}` : forecastPath;
 
     dailyForecastLastGridLabel = gridLabel;
@@ -2973,6 +2991,7 @@ export function registerWeatherAlertsRoutes(
     overrideLatitude?: number;
     overrideLongitude?: number;
     overrideTarget?: DailyForecastTarget;
+    overridePrefixText?: string;
     overrideCourtesyTone?: CourtesyToneType;
     overrideNodes?: string[];
     isRetry?: boolean;
@@ -3032,6 +3051,7 @@ export function registerWeatherAlertsRoutes(
         latitude: lat,
         longitude: lon,
         target,
+        overridePrefixText: opts.overridePrefixText,
         persistCache: opts.trigger === 'scheduled',
       });
 
@@ -4145,12 +4165,15 @@ export function registerWeatherAlertsRoutes(
         : body.target === 'next_day_full'
         ? 'next_day_full'
         : df.target;
+    const overridePrefixText =
+      typeof body.prefixText === 'string' ? cleanText(body.prefixText, 240, '') : undefined;
 
     try {
       const result = await resolveAndFetchDailyForecast({
         latitude: lat,
         longitude: lon,
         target,
+        overridePrefixText,
         forcePointLookup: true,
         persistCache: false,
       });
@@ -4240,6 +4263,9 @@ export function registerWeatherAlertsRoutes(
       return;
     }
 
+    const overridePrefixText =
+      typeof body.prefixText === 'string' ? cleanText(body.prefixText, 240, '') : undefined;
+
     try {
       const result = await runDailyForecastBroadcast({
         trigger: 'manual',
@@ -4247,6 +4273,7 @@ export function registerWeatherAlertsRoutes(
         overrideLatitude: lat,
         overrideLongitude: lon,
         overrideTarget: target,
+        overridePrefixText,
         overrideCourtesyTone: courtesyToneOverride,
         overrideNodes: effectiveNodes,
       });
