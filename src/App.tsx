@@ -232,6 +232,18 @@ const ADVANCED_SUB_TABS: {
   icon: typeof Activity;
 }[] = [
   {
+    id: 'station-id',
+    label: 'Station ID',
+    breadcrumb: 'Station Identity & Defaults',
+    icon: BadgeCheck,
+  },
+  {
+    id: 'users',
+    label: 'Users & Roles',
+    breadcrumb: 'User Management & Role-Based Access Control',
+    icon: Users,
+  },
+  {
     id: 'modules',
     label: 'Modules & Portal',
     breadcrumb: 'Modules (1–7), Port-443 SSL & Public Dashboard',
@@ -256,34 +268,22 @@ const ADVANCED_SUB_TABS: {
     icon: Server,
   },
   {
+    id: 'analog-reflector',
+    label: 'Analog_Reflector',
+    breadcrumb: 'Analog_Reflector (WebRTC & DVSwitch Mobile)',
+    icon: Radio,
+  },
+  {
     id: 'remote-control',
     label: 'Remote Control',
     breadcrumb: 'Remote Control & Node Sync',
     icon: Terminal,
   },
   {
-    id: 'station-id',
-    label: 'Station ID',
-    breadcrumb: 'Station Identity & Defaults',
-    icon: BadgeCheck,
-  },
-  {
-    id: 'users',
-    label: 'Users & Roles',
-    breadcrumb: 'User Management & Role-Based Access Control',
-    icon: Users,
-  },
-  {
     id: 'backup-restore',
     label: 'Backup & Restore',
     breadcrumb: 'Backup & Restore (Local Disk, FAT32 USB & Google Drive)',
     icon: Archive,
-  },
-  {
-    id: 'analog-reflector',
-    label: 'Analog_Reflector',
-    breadcrumb: 'Analog_Reflector (WebRTC & DVSwitch Mobile)',
-    icon: Radio,
   },
   {
     id: 'services',
@@ -338,7 +338,7 @@ export default function App() {
   const [aslConfigSubTab, setAslConfigSubTab] = useState<AslConfigSubTab>('nodes');
   const [advancedSubTab, setAdvancedSubTab] = useState<AdvancedSubTab>('station-id');
   const [remoteControlSubTab, setRemoteControlSubTab] = useState<RemoteControlSubTab>('remote');
-  const [expandedNavSections, setExpandedNavSections] = useState<Partial<Record<PrimaryTab, boolean>>>({
+  const [expandedNavSections, setExpandedNavSections] = useState<Partial<Record<WorkspaceTab, boolean>>>({
     monitor: true,
   });
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -1497,7 +1497,7 @@ export default function App() {
     return false;
   };
 
-  const toggleNavSection = (tabId: PrimaryTab) => {
+  const toggleNavSection = (tabId: WorkspaceTab) => {
     setExpandedNavSections((prev) => ({
       ...prev,
       [tabId]: !prev[tabId],
@@ -1529,9 +1529,21 @@ export default function App() {
     }
   };
 
+  const handleAdvancedNavClick = () => {
+    if (activeTab === 'advanced') {
+      toggleNavSection('advanced');
+      return;
+    }
+    setActiveTab('advanced');
+    setExpandedNavSections({ advanced: true });
+  };
+
   useEffect(() => {
-    if (activeTab === 'advanced') return;
-    if (activeTab === 'monitor' || activeTab === 'asl-config') {
+    if (
+      activeTab === 'monitor' ||
+      activeTab === 'asl-config' ||
+      activeTab === 'advanced'
+    ) {
       setExpandedNavSections((prev) =>
         prev[activeTab] ? prev : { [activeTab]: true }
       );
@@ -1915,76 +1927,100 @@ export default function App() {
               </div>
             );
           })}
-        </nav>
-
-        {/* Lower Left Panel: Admin-only Modules, Users & Roles, Backup & Restore, GitHub Updates & Advanced Settings */}
-        {isAdmin && (
-          <div className="border-t border-[#222B38] px-3 py-3 space-y-1">
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab('advanced');
-                setAdvancedSubTab('modules');
-              }}
-              className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                activeTab === 'advanced' && advancedSubTab === 'modules'
-                  ? 'bg-[#17202D] text-[#EEF2F6]'
-                  : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
-              }`}
-            >
-              <Layers
-                className={`h-4 w-4 shrink-0 ${
-                  activeTab === 'advanced' && advancedSubTab === 'modules'
-                    ? 'text-[#38BDF8]'
-                    : 'text-[#64748B]'
-                }`}
-              />
-              <span>Modules &amp; Portal</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab('advanced');
-                setAdvancedSubTab('users');
-              }}
-              className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                activeTab === 'advanced' && advancedSubTab === 'users'
-                  ? 'bg-[#17202D] text-[#EEF2F6]'
-                  : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
-              }`}
-            >
-              <Users
-                className={`h-4 w-4 shrink-0 ${
-                  activeTab === 'advanced' && advancedSubTab === 'users'
-                    ? 'text-[#38BDF8]'
-                    : 'text-[#64748B]'
-                }`}
-              />
-              <span>Users &amp; Roles</span>
-            </button>
-            {activeModules.backupRestore && (
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab('advanced');
-                  setAdvancedSubTab('backup-restore');
-                }}
-                className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                  activeTab === 'advanced' && advancedSubTab === 'backup-restore'
+          {isAdmin && (
+            <div className="pt-2 mt-2 border-t border-[#222B38]">
+              <div
+                className={`flex w-full items-center rounded-md transition-colors ${
+                  activeTab === 'advanced'
                     ? 'bg-[#17202D] text-[#EEF2F6]'
                     : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
                 }`}
               >
-                <Archive
-                  className={`h-4 w-4 shrink-0 ${
-                    activeTab === 'advanced' && advancedSubTab === 'backup-restore'
-                      ? 'text-[#38BDF8]'
-                      : 'text-[#64748B]'
-                  }`}
-                />
-                <span>Backup &amp; Restore</span>
-              </button>
-            )}
+                <button
+                  type="button"
+                  aria-expanded={Boolean(expandedNavSections.advanced)}
+                  onClick={handleAdvancedNavClick}
+                  className="flex flex-1 min-w-0 items-center gap-3 py-2.5 pl-3 pr-1 text-sm font-medium whitespace-nowrap cursor-pointer"
+                >
+                  <Settings
+                    className={`h-4 w-4 shrink-0 ${
+                      activeTab === 'advanced' ? 'text-[#38BDF8]' : 'text-[#64748B]'
+                    }`}
+                  />
+                  <span className="truncate">Advanced Settings</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label={`${expandedNavSections.advanced ? 'Collapse' : 'Expand'} Advanced Settings submenu`}
+                  aria-expanded={Boolean(expandedNavSections.advanced)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleNavSection('advanced');
+                  }}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[#64748B] hover:text-[#EEF2F6] transition-colors cursor-pointer mr-1"
+                >
+                  <ChevronRight
+                    className={`h-3.5 w-3.5 transition-transform duration-200 motion-reduce:transition-none ${
+                      expandedNavSections.advanced ? 'rotate-90 text-[#38BDF8]' : 'rotate-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div
+                aria-hidden={!expandedNavSections.advanced}
+                className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
+                  expandedNavSections.advanced
+                    ? 'grid-rows-[1fr] opacity-100'
+                    : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+                }`}
+              >
+                <div className="overflow-hidden">
+                  <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5 pb-0.5">
+                    {visibleAdvancedSubTabs.map((sub) => {
+                      const SubIcon = sub.icon;
+                      const isSubDisabled = isAdvancedSubTabDisabled(sub.id);
+                      const isSubActive =
+                        activeTab === 'advanced' && advancedSubTab === sub.id;
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          disabled={isSubDisabled}
+                          tabIndex={expandedNavSections.advanced && !isSubDisabled ? 0 : -1}
+                          title={
+                            isSubDisabled
+                              ? `${sub.label} is not installed. Install it from Systems Installer.`
+                              : sub.breadcrumb
+                          }
+                          onClick={() => {
+                            if (isSubDisabled) return;
+                            setActiveTab('advanced');
+                            setAdvancedSubTab(sub.id);
+                          }}
+                          className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors ${
+                            isSubDisabled
+                              ? 'text-[#475569] opacity-50 cursor-not-allowed'
+                              : isSubActive
+                              ? 'bg-[#17202D] text-[#38BDF8] font-medium cursor-pointer'
+                              : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6] cursor-pointer'
+                          }`}
+                        >
+                          <SubIcon className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">{sub.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </nav>
+
+        {/* Lower Left Panel: GitHub Updates Quick Check */}
+        {isAdmin && (
+          <div className="border-t border-[#222B38] px-3 py-2.5">
             <button
               type="button"
               onClick={() => {
@@ -1997,39 +2033,6 @@ export default function App() {
             >
               <GitBranch className="h-4 w-4 shrink-0 text-[#38BDF8]" />
               <span>GitHub Updates</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab('advanced');
-                if (
-                  advancedSubTab === 'modules' ||
-                  advancedSubTab === 'users' ||
-                  advancedSubTab === 'backup-restore'
-                ) {
-                  setAdvancedSubTab('station-id');
-                }
-              }}
-              className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                activeTab === 'advanced' &&
-                advancedSubTab !== 'modules' &&
-                advancedSubTab !== 'users' &&
-                advancedSubTab !== 'backup-restore'
-                  ? 'bg-[#17202D] text-[#EEF2F6]'
-                  : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
-              }`}
-            >
-              <Settings
-                className={`h-4 w-4 shrink-0 ${
-                  activeTab === 'advanced' &&
-                  advancedSubTab !== 'modules' &&
-                  advancedSubTab !== 'users' &&
-                  advancedSubTab !== 'backup-restore'
-                    ? 'text-[#38BDF8]'
-                    : 'text-[#64748B]'
-                }`}
-              />
-              <span>Advanced Settings</span>
             </button>
           </div>
         )}
@@ -2330,108 +2333,112 @@ export default function App() {
                   </div>
                 );
               })}
+              {isAdmin && (
+                <div className="pt-2 mt-2 border-t border-[#222B38]">
+                  <div
+                    className={`flex w-full items-center rounded-md transition-colors ${
+                      activeTab === 'advanced'
+                        ? 'bg-[#17202D] text-[#EEF2F6]'
+                        : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      aria-expanded={Boolean(expandedNavSections.advanced)}
+                      onClick={handleAdvancedNavClick}
+                      className="flex flex-1 min-w-0 items-center gap-3 py-2.5 pl-3 pr-1 text-sm font-medium whitespace-nowrap cursor-pointer"
+                    >
+                      <Settings
+                        className={`h-4 w-4 shrink-0 ${
+                          activeTab === 'advanced' ? 'text-[#38BDF8]' : 'text-[#64748B]'
+                        }`}
+                      />
+                      <span className="truncate">Advanced Settings</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`${expandedNavSections.advanced ? 'Collapse' : 'Expand'} Advanced Settings submenu`}
+                      aria-expanded={Boolean(expandedNavSections.advanced)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleNavSection('advanced');
+                      }}
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[#64748B] hover:text-[#EEF2F6] transition-colors cursor-pointer mr-1"
+                    >
+                      <ChevronRight
+                        className={`h-3.5 w-3.5 transition-transform duration-200 motion-reduce:transition-none ${
+                          expandedNavSections.advanced ? 'rotate-90 text-[#38BDF8]' : 'rotate-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  <div
+                    aria-hidden={!expandedNavSections.advanced}
+                    className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
+                      expandedNavSections.advanced
+                        ? 'grid-rows-[1fr] opacity-100'
+                        : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+                    }`}
+                  >
+                    <div className="overflow-hidden">
+                      <div className="mt-1 ml-4 border-l border-[#222B38] pl-2.5 space-y-0.5 pb-0.5">
+                        {visibleAdvancedSubTabs.map((sub) => {
+                          const SubIcon = sub.icon;
+                          const isSubDisabled = isAdvancedSubTabDisabled(sub.id);
+                          const isSubActive =
+                            activeTab === 'advanced' && advancedSubTab === sub.id;
+                          return (
+                            <button
+                              key={sub.id}
+                              type="button"
+                              disabled={isSubDisabled}
+                              tabIndex={expandedNavSections.advanced && !isSubDisabled ? 0 : -1}
+                              title={
+                                isSubDisabled
+                                  ? `${sub.label} is not installed. Install it from Systems Installer.`
+                                  : sub.breadcrumb
+                              }
+                              onClick={() => {
+                                if (isSubDisabled) return;
+                                setActiveTab('advanced');
+                                setAdvancedSubTab(sub.id);
+                                setMobileNavOpen(false);
+                              }}
+                              className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs ${
+                                isSubDisabled
+                                  ? 'text-[#475569] opacity-50 cursor-not-allowed'
+                                  : isSubActive
+                                  ? 'bg-[#17202D] text-[#38BDF8] font-medium cursor-pointer'
+                                  : 'text-[#94A3B8] hover:text-[#EEF2F6] cursor-pointer'
+                              }`}
+                            >
+                              <SubIcon className="h-3.5 w-3.5 shrink-0" />
+                              <span className="truncate">{sub.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
             </nav>
             <div className="border-t border-[#222B38] px-3 py-3 space-y-1">
               {isAdmin && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveTab('advanced');
-                      setAdvancedSubTab('modules');
-                      setMobileNavOpen(false);
-                    }}
-                    className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium cursor-pointer ${
-                      activeTab === 'advanced' && advancedSubTab === 'modules'
-                        ? 'bg-[#17202D] text-[#EEF2F6]'
-                        : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
-                    }`}
-                  >
-                    <Layers className="h-4 w-4 text-[#64748B]" />
-                    <span>Modules &amp; Portal</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveTab('advanced');
-                      setAdvancedSubTab('users');
-                      setMobileNavOpen(false);
-                    }}
-                    className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium cursor-pointer ${
-                      activeTab === 'advanced' && advancedSubTab === 'users'
-                        ? 'bg-[#17202D] text-[#EEF2F6]'
-                        : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
-                    }`}
-                  >
-                    <Users className="h-4 w-4 text-[#64748B]" />
-                    <span>Users &amp; Roles</span>
-                  </button>
-                  {activeModules.backupRestore && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActiveTab('advanced');
-                        setAdvancedSubTab('backup-restore');
-                        setMobileNavOpen(false);
-                      }}
-                      className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium cursor-pointer ${
-                        activeTab === 'advanced' && advancedSubTab === 'backup-restore'
-                          ? 'bg-[#17202D] text-[#EEF2F6]'
-                          : 'text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6]'
-                      }`}
-                    >
-                      <Archive className="h-4 w-4 text-[#64748B]" />
-                      <span>Backup &amp; Restore</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveTab('advanced');
-                      setAdvancedSubTab('services');
-                      setGithubCheckTrigger((n) => n + 1);
-                      setMobileNavOpen(false);
-                    }}
-                    className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6] cursor-pointer"
-                  >
-                    <GitBranch className="h-4 w-4 text-[#38BDF8]" />
-                    <span>GitHub Updates</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveTab('advanced');
-                      if (
-                        advancedSubTab === 'modules' ||
-                        advancedSubTab === 'users' ||
-                        advancedSubTab === 'backup-restore'
-                      ) {
-                        setAdvancedSubTab('station-id');
-                      }
-                      setMobileNavOpen(false);
-                    }}
-                    className={`flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm font-medium cursor-pointer ${
-                      activeTab === 'advanced' &&
-                      advancedSubTab !== 'modules' &&
-                      advancedSubTab !== 'users' &&
-                      advancedSubTab !== 'backup-restore'
-                        ? 'bg-[#17202D] text-[#EEF2F6]'
-                        : 'text-[#94A3B8] hover:text-[#EEF2F6]'
-                    }`}
-                  >
-                    <Settings
-                      className={`h-4 w-4 ${
-                        activeTab === 'advanced' &&
-                        advancedSubTab !== 'modules' &&
-                        advancedSubTab !== 'users' &&
-                        advancedSubTab !== 'backup-restore'
-                          ? 'text-[#38BDF8]'
-                          : 'text-[#64748B]'
-                      }`}
-                    />
-                    <span>Advanced Settings</span>
-                  </button>
-                </>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('advanced');
+                    setAdvancedSubTab('services');
+                    setGithubCheckTrigger((n) => n + 1);
+                    setMobileNavOpen(false);
+                  }}
+                  className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-xs font-medium text-[#94A3B8] hover:bg-[#131922] hover:text-[#EEF2F6] cursor-pointer"
+                >
+                  <GitBranch className="h-4 w-4 text-[#38BDF8]" />
+                  <span>GitHub Updates</span>
+                </button>
               )}
               <button
                 type="button"
