@@ -4,6 +4,10 @@
 # DVSwitch Server Suite, and DVSwitch Console (WebGUI)
 #
 # Target OS : Debian 13 (Trixie) & Debian 12 (Bookworm) — amd64 / arm64 / armhf
+# Important : This installer is intended strictly for a fresh installation on a
+#             Raspberry Pi 4/5, PC, or cloud server running Debian 12/13. Do not
+#             run it over an existing AllStarLink 3 (ASL3) and/or DVSwitch
+#             installation. HamVoIP is not supported.
 # Usage     : sudo bash install.sh [options]
 # ==============================================================================
 set -euo pipefail

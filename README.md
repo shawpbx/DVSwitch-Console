@@ -8,9 +8,10 @@
 > ### Try Before You Buy — Live Demo
 > Want to explore the interface before installing? Test drive the live, read-only sandbox at **[https://demo.ke6upi.com](https://demo.ke6upi.com)** — browse the Public Dashboard or sign into the read-only Admin Console with one click (RF linking, talkgroup tuning, and server edits are safely disabled in demo mode).
 
-A modular web-based configuration console, public live dashboard, USRP audio stream monitor, and one-click **Debian 13 (Trixie)** installer for **AllStarLink 3 (ASL3)**, **DVSwitch** (`MMDVM_Bridge`, multi-instance `Analog_Bridge`, `md380-emu`, `YSFGateway`, `P25Gateway`, `NXDNGateway`, `Analog_Reflector`), **DVReflectors** (`YSFReflector`, `P25Reflector`, `NXDNReflector`), and **Piper / Kokoro-82M TTS** announcements.
+> [!IMPORTANT]
+> **Important:** This installer is intended strictly for a fresh installation on a Raspberry Pi 4/5, PC, or cloud server running Debian 12/13. Do not run it over an existing AllStarLink 3 (ASL3) and/or DVSwitch installation. HamVoIP is not supported.
 
-Works equally well on a **fresh Debian 13 server** or on a host that **already has AllStarLink 3 and/or DVSwitch installed**.
+A modular web-based configuration console, public live dashboard, USRP audio stream monitor, and one-click **Debian 13 (Trixie)** installer for **AllStarLink 3 (ASL3)**, **DVSwitch** (`MMDVM_Bridge`, multi-instance `Analog_Bridge`, `md380-emu`, `YSFGateway`, `P25Gateway`, `NXDNGateway`, `Analog_Reflector`), **DVReflectors** (`YSFReflector`, `P25Reflector`, `NXDNReflector`), and **Piper / Kokoro-82M TTS** announcements.
 
 - Default local backend port: **`8081`**
 - Standard HTTPS (no port in URL): **`443`** via built-in **1.a Caddy SSL** (FQDN with automatic Let's Encrypt, or IP Address HTTPS)
