@@ -1006,15 +1006,25 @@ export function generateMmdvmBridgeIni(
   const mmdvmCallsign = sanitizeIniValue(webPyuc?.callsignOverride?.trim() || station.callsign || 'N0CALL').toUpperCase();
   const pyucPorts = getWebPyucStackPorts(bridges);
 
+  const fallbackDmrBridge =
+    bridges.find((b) => b.mode === 'DMR' && b.enabled && b.masterPassword?.trim()) ??
+    bridges.find((b) => b.mode === 'DMR' && b.masterPassword?.trim()) ??
+    bridges.find((b) => b.mode === 'DMR');
+
   const dmrAddress = sanitizeIniValue(
-    webPyuc?.dmrMasterAddress?.trim() || '3102.master.brandmeister.network'
+    webPyuc?.dmrMasterAddress?.trim() ||
+      fallbackDmrBridge?.masterAddress?.trim() ||
+      '3102.master.brandmeister.network'
   );
   const dmrPort =
     Number.isInteger(webPyuc?.dmrMasterPort) && (webPyuc?.dmrMasterPort ?? 0) > 0
       ? Number(webPyuc!.dmrMasterPort)
-      : 62031;
+      : fallbackDmrBridge?.masterPort || 62031;
   const dmrPassword = sanitizeIniValue(
-    webPyuc?.dmrMasterPassword?.trim() || station.brandmeisterPassword?.trim() || 'passw0rd'
+    webPyuc?.dmrMasterPassword?.trim() ||
+      station.brandmeisterPassword?.trim() ||
+      fallbackDmrBridge?.masterPassword?.trim() ||
+      'passw0rd'
   );
   const dmrColorCode =
     Number.isInteger(webPyuc?.dmrColorCode) &&
@@ -1408,12 +1418,21 @@ export function generateDvswitchIni(
   const nxdn = { rx: pyucPorts.nxdn.tlvRx, tx: pyucPorts.nxdn.tlvTx, tg: webPyuc?.activeMode === 'NXDN' && webPyuc.activeTalkgroup ? sanitizeIniValue(webPyuc.activeTalkgroup) : '65000' };
   const stfu = { rx: pyucPorts.stfu.tlvRx, tx: pyucPorts.stfu.tlvTx, tg: '91' };
 
+  const fallbackDmrBridge =
+    bridges.find((b) => b.mode === 'DMR' && b.enabled && b.masterPassword?.trim()) ??
+    bridges.find((b) => b.mode === 'DMR' && b.masterPassword?.trim()) ??
+    bridges.find((b) => b.mode === 'DMR');
   const stfuBmAddress = sanitizeIniValue(
-    webPyuc?.dmrMasterAddress?.trim() || '3102.repeater.net'
+    webPyuc?.dmrMasterAddress?.trim() ||
+      fallbackDmrBridge?.masterAddress?.trim() ||
+      '3102.repeater.net'
   );
   const stfuBmPort = 54006;
   const stfuPassword = sanitizeIniValue(
-    webPyuc?.dmrMasterPassword?.trim() || station?.brandmeisterPassword?.trim() || 'passw0rd'
+    webPyuc?.dmrMasterPassword?.trim() ||
+      station?.brandmeisterPassword?.trim() ||
+      fallbackDmrBridge?.masterPassword?.trim() ||
+      'passw0rd'
   );
   const stfuUserId =
     webPyuc?.dmrIdOverride?.replace(/\D/g, '').slice(0, 7) ||
@@ -6190,6 +6209,7 @@ export const WEB_PYUC_MANAGED_BRIDGE_ID = 'web-pyuc-service-group';
 export const WEB_PYUC_INACTIVITY_TIMEOUT_SEC = 600; // 10 minutes
 
 export const WEB_PYUC_SERVICE_GROUP_UNITS = [
+  'md380-emu@web_pyuc.service',
   'analog_reflector.service',
   'analog_bridge.service',
   'mmdvm_bridge.service',
@@ -6202,6 +6222,11 @@ export const WEB_PYUC_SERVICE_GROUP_META: Record<
   (typeof WEB_PYUC_SERVICE_GROUP_UNITS)[number],
   { label: string; shortLabel: string; description: string }
 > = {
+  'md380-emu@web_pyuc.service': {
+    label: 'md380-emu (Web pyUC)',
+    shortLabel: 'EMU',
+    description: 'Dedicated AMBE software vocoder for Web pyUC Analog_Bridge (UDP 2480)',
+  },
   'analog_reflector.service': {
     label: 'Analog_Reflector',
     shortLabel: 'AR',
@@ -6289,6 +6314,8 @@ export function generateWebPyucAnalogBridgeIni(
   const txTg =
     webPyuc.activeMode === 'YSF'
       ? '9'
+      : webPyuc.activeMode === 'ASL'
+      ? '91'
       : sanitizeIniValue(webPyuc.activeTalkgroup || '91').replace(/\D/g, '') || '91';
   const useEmulator = webPyuc.vocoderEngine === 'md380-emu';
   const useSerial = webPyuc.vocoderEngine === 'ambe3000-usb';
@@ -6355,7 +6382,7 @@ export function generateWebPyucTargetUnit(webPyuc?: Partial<WebPyucConfig>): str
 [Unit]
 Description=DVSwitch USRP Client (Web pyUC) Dedicated Service Group (ASL3 Node ${aslNode})
 After=network-online.target asterisk.service
-Wants=mmdvm_bridge.service analog_bridge.service ysfgateway.service p25gateway.service nxdngateway.service analog_reflector.service
+Wants=md380-emu@web_pyuc.service mmdvm_bridge.service analog_bridge.service ysfgateway.service p25gateway.service nxdngateway.service analog_reflector.service
 StopWhenUnneeded=no
 
 [Install]

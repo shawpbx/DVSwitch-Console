@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Clock,
@@ -178,6 +178,56 @@ function formatDurationMmSs(seconds: number): string {
   return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
 }
 
+// Isolated 1-second countdown badge so ticking does NOT re-render the entire 2,600-line UsrpClientView
+const InactivityCountdownBadge = memo(function InactivityCountdownBadge({
+  remainingSec,
+  syncKey,
+  onReset,
+}: {
+  remainingSec: number;
+  syncKey: string;
+  onReset: () => void;
+}) {
+  const [displaySec, setDisplaySec] = useState<number>(remainingSec);
+
+  useEffect(() => {
+    setDisplaySec(remainingSec);
+  }, [remainingSec, syncKey]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setDisplaySec((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  return (
+    <div className="flex items-center gap-2">
+      <span
+        className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] tabular-nums ${
+          displaySec <= 30
+            ? 'border-[#EF4444]/60 bg-[#2A1215] text-[#FCA5A5]'
+            : displaySec <= 120
+            ? 'border-[#F59E0B]/60 bg-[#241B0D] text-[#FCD34D]'
+            : 'border-[#222B38] bg-[#11161D] text-[#CBD5E1]'
+        }`}
+      >
+        <Clock className="h-3 w-3" />
+        <span>Auto-stop in {formatDurationMmSs(displaySec)}</span>
+      </span>
+      <button
+        type="button"
+        onClick={onReset}
+        title="Reset 10-minute inactivity timeout"
+        className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#11161D] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+      >
+        <RotateCcw className="h-3 w-3" />
+        <span>Reset 10m</span>
+      </button>
+    </div>
+  );
+});
+
 interface UsrpClientViewProps {
   station: StationIdentity;
   allstar?: AllStarConfig;
@@ -211,7 +261,9 @@ export function UsrpClientView({
 }: UsrpClientViewProps) {
   const config: WebPyucConfig = webPyuc ?? DEFAULT_WEB_PYUC_CONFIG;
   const assignedAslNodeNumber = (config.aslNodeNumber || WEB_PYUC_ASL_NODE_NUMBER).replace(/\D/g, '') || WEB_PYUC_ASL_NODE_NUMBER;
-  const activeMode: PyucModeTab = config.activeMode || 'ASL';
+  const [optimisticMode, setOptimisticMode] = useState<PyucModeTab | null>(null);
+  const modeSwitchSeqRef = useRef<number>(0);
+  const activeMode: PyucModeTab = optimisticMode ?? config.activeMode ?? 'ASL';
 
   // Dedicated ASL3 node entry for Web pyUC (completely independent of cross-mode bridges)
   const assignedAslNode = useMemo(() => {
@@ -232,6 +284,7 @@ export function UsrpClientView({
   );
   const [tuningTarget, setTuningTarget] = useState<string | null>(null);
   const [tuneError, setTuneError] = useState<string | null>(null);
+  const [tuneWarning, setTuneWarning] = useState<string | null>(null);
 
   // Connected peers for Web pyUC's assigned ASL3 node
   const [aslConnectedPeers, setAslConnectedPeers] = useState<AslConnectedPeer[]>([]);
@@ -241,9 +294,10 @@ export function UsrpClientView({
   const [serviceGroup, setServiceGroup] = useState<WebPyucServiceGroupStatus | null>(null);
   const [serviceGroupBusy, setServiceGroupBusy] = useState<'starting' | 'stopping' | null>(null);
   const [serviceGroupError, setServiceGroupError] = useState<string | null>(null);
-  const [localRemainingSec, setLocalRemainingSec] = useState<number | null>(null);
   const prevGroupActiveRef = useRef<boolean>(false);
   const lastActivityPingAtRef = useRef<number>(0);
+  const serviceGroupInFlightRef = useRef<boolean>(false);
+  const aslPeersInFlightRef = useRef<boolean>(false);
 
   // Standalone Web pyUC Settings drawer state
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -271,13 +325,19 @@ export function UsrpClientView({
   useEffect(() => {
     if (activeMode === 'ASL') {
       setTgInput('');
-    } else {
+    } else if (activeMode === config.activeMode) {
       setTgInput(config.activeTalkgroup || '');
+    } else {
+      const firstPreset = presetBank[activeMode]?.find((p) => !p.isUnlink);
+      setTgInput(firstPreset?.target || '');
     }
     setTuneError(null);
-  }, [activeMode, config.activeTalkgroup]);
+  }, [activeMode, config.activeMode, config.activeTalkgroup, presetBank]);
 
-  const fetchServiceGroup = useCallback(async () => {
+  const fetchServiceGroup = useCallback(async (force = false) => {
+    if (!force && document.hidden) return;
+    if (serviceGroupInFlightRef.current) return;
+    serviceGroupInFlightRef.current = true;
     try {
       const res = await authFetch('/api/usrp-client/service-group', { cache: 'no-store' });
       if (!res.ok) return;
@@ -287,31 +347,27 @@ export function UsrpClientView({
       }
       prevGroupActiveRef.current = data.active;
       setServiceGroup(data);
-      setLocalRemainingSec(data.active ? data.remainingSec : null);
     } catch {
       // Non-fatal
+    } finally {
+      serviceGroupInFlightRef.current = false;
     }
   }, [onNotice]);
 
   useEffect(() => {
-    void fetchServiceGroup();
+    void fetchServiceGroup(true);
     const pollId = window.setInterval(() => {
-      void fetchServiceGroup();
-    }, 5000);
-    return () => window.clearInterval(pollId);
+      void fetchServiceGroup(false);
+    }, 8000);
+    const onVisible = () => {
+      if (!document.hidden) void fetchServiceGroup(true);
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearInterval(pollId);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [fetchServiceGroup]);
-
-  // Smooth 1-second local countdown synced to server remainingSec
-  useEffect(() => {
-    if (!serviceGroup?.active) {
-      setLocalRemainingSec(null);
-      return;
-    }
-    const tickId = window.setInterval(() => {
-      setLocalRemainingSec((prev) => (prev === null ? null : Math.max(0, prev - 1)));
-    }, 1000);
-    return () => window.clearInterval(tickId);
-  }, [serviceGroup?.active]);
 
   const reportServiceGroupActivity = useCallback(
     async (reason: string, force = false) => {
@@ -328,7 +384,6 @@ export function UsrpClientView({
         if (!res.ok) return;
         const data = (await res.json()) as WebPyucServiceGroupStatus;
         setServiceGroup(data);
-        setLocalRemainingSec(data.active ? data.remainingSec : null);
         if (force) {
           onNotice?.('Reset Web pyUC 10-minute inactivity timer.');
         }
@@ -338,6 +393,10 @@ export function UsrpClientView({
     },
     [onNotice, serviceGroup?.active]
   );
+
+  const handleManualResetTimer = useCallback(() => {
+    void reportServiceGroupActivity('Manual 10m timer reset', true);
+  }, [reportServiceGroupActivity]);
 
   // Preset editor state
   const [editingPresets, setEditingPresets] = useState(false);
@@ -400,9 +459,12 @@ export function UsrpClientView({
     txMicGainRef.current = txMicGain;
   }, [txMicGain]);
 
-  // Poll live ASL connections for Web pyUC's assigned ASL3 node
-  const fetchAssignedAslPeers = useCallback(async () => {
+  // Poll live ASL connections ONLY when ASL mode is active (avoids running asterisk -rx in digital modes)
+  const fetchAssignedAslPeers = useCallback(async (force = false) => {
     if (!assignedAslNodeNumber) return;
+    if (!force && document.hidden) return;
+    if (aslPeersInFlightRef.current) return;
+    aslPeersInFlightRef.current = true;
     try {
       const res = await authFetch('/api/allstar/connections', { cache: 'no-store' });
       if (!res.ok) return;
@@ -415,16 +477,19 @@ export function UsrpClientView({
       setAslNodeKeyed(peers.some((peer) => peer.isKeyed));
     } catch {
       // Non-fatal
+    } finally {
+      aslPeersInFlightRef.current = false;
     }
   }, [assignedAslNodeNumber]);
 
   useEffect(() => {
-    void fetchAssignedAslPeers();
+    if (activeMode !== 'ASL') return;
+    void fetchAssignedAslPeers(true);
     const timer = window.setInterval(() => {
-      void fetchAssignedAslPeers();
-    }, 5000);
+      void fetchAssignedAslPeers(false);
+    }, 6000);
     return () => window.clearInterval(timer);
-  }, [fetchAssignedAslPeers]);
+  }, [activeMode, fetchAssignedAslPeers]);
 
   // Persist customized pyUC presets to localStorage
   useEffect(() => {
@@ -952,13 +1017,18 @@ export function UsrpClientView({
       if (payload.status) {
         prevGroupActiveRef.current = payload.status.active;
         setServiceGroup(payload.status);
-        setLocalRemainingSec(payload.status.active ? payload.status.remainingSec : null);
       } else {
-        await fetchServiceGroup();
+        await fetchServiceGroup(true);
       }
       if (currentlyActive) {
+        setTuneWarning(null);
         onNotice?.('Stopped Web pyUC Service Group — isolated services and ports freed.');
       } else {
+        if (payload.warnings && payload.warnings.length > 0) {
+          setTuneWarning(payload.warnings.join(' · '));
+        } else {
+          setTuneWarning(null);
+        }
         const warnSuffix =
           payload.warnings && payload.warnings.length > 0
             ? ` (${payload.warnings.length} warning${payload.warnings.length === 1 ? '' : 's'})`
@@ -969,7 +1039,7 @@ export function UsrpClientView({
           } — auto-stops after 10 min of inactivity${warnSuffix}.`
         );
       }
-      await onRefreshSnapshot?.();
+      void onRefreshSnapshot?.();
     } catch (err) {
       setServiceGroupError((err as Error).message || 'Unable to toggle Web pyUC Service Group.');
     } finally {
@@ -1067,29 +1137,46 @@ export function UsrpClientView({
     }
   };
 
-  // Switch standalone Web pyUC mode (100% decoupled from Analog_Bridge cross-modes)
+  // Switch standalone Web pyUC mode (instant optimistic UI switch, non-blocking modeOnly API call)
   const handleSelectModeTab = async (modeTab: PyucModeTab) => {
+    const seq = ++modeSwitchSeqRef.current;
+    setOptimisticMode(modeTab);
     setTuneError(null);
+    setTuneWarning(null);
     void reportServiceGroupActivity(`Switched Web pyUC mode to ${modeTab}`);
     try {
       const res = await authFetch('/api/usrp-client/tune', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: modeTab }),
+        body: JSON.stringify({ mode: modeTab, modeOnly: true }),
       });
       const payload = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         webPyuc?: WebPyucConfig;
+        serviceGroup?: WebPyucServiceGroupStatus;
+        warnings?: string[];
         message?: string;
         error?: string;
       };
+      if (seq !== modeSwitchSeqRef.current) return;
       if (!res.ok || !payload.webPyuc) {
+        setOptimisticMode(null);
         setTuneError(payload.error || `Failed to switch mode to ${modeTab}`);
         return;
       }
       onWebPyucUpdated?.(payload.webPyuc);
+      setOptimisticMode(null);
+      if (payload.serviceGroup) {
+        prevGroupActiveRef.current = payload.serviceGroup.active;
+        setServiceGroup(payload.serviceGroup);
+      }
+      if (payload.warnings && payload.warnings.length > 0) {
+        setTuneWarning(payload.warnings.join(' · '));
+      }
       onNotice?.(payload.message || `Switched Web pyUC to ${modeTab} mode.`);
     } catch (err) {
+      if (seq !== modeSwitchSeqRef.current) return;
+      setOptimisticMode(null);
       setTuneError((err as Error).message || `Unable to switch mode to ${modeTab}.`);
     }
   };
@@ -1110,6 +1197,7 @@ export function UsrpClientView({
         return;
       }
       setTuneError(null);
+      setTuneWarning(null);
       setTuningTarget(targetNodeDigits);
       try {
         const res = await authFetch('/api/allstar/connections/action', {
@@ -1135,7 +1223,7 @@ export function UsrpClientView({
         onNotice?.(
           body.message || `Linked Web pyUC ASL3 Node ${assignedAslNodeNumber} → ${label || `Node ${targetNodeDigits}`}`
         );
-        void fetchAssignedAslPeers();
+        void fetchAssignedAslPeers(true);
       } catch (err) {
         setTuneError((err as Error).message || 'Unable to execute ASL connect command.');
       } finally {
@@ -1149,6 +1237,7 @@ export function UsrpClientView({
       return;
     }
     setTuneError(null);
+    setTuneWarning(null);
     setTuningTarget(clean);
     try {
       const res = await authFetch('/api/usrp-client/tune', {
@@ -1163,6 +1252,8 @@ export function UsrpClientView({
       const body = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         webPyuc?: WebPyucConfig;
+        serviceGroup?: WebPyucServiceGroupStatus;
+        warnings?: string[];
         message?: string;
         error?: string;
       };
@@ -1172,6 +1263,13 @@ export function UsrpClientView({
       }
       setTgInput(body.webPyuc.activeTalkgroup || clean);
       onWebPyucUpdated?.(body.webPyuc);
+      if (body.serviceGroup) {
+        prevGroupActiveRef.current = body.serviceGroup.active;
+        setServiceGroup(body.serviceGroup);
+      }
+      if (body.warnings && body.warnings.length > 0) {
+        setTuneWarning(body.warnings.join(' · '));
+      }
       onNotice?.(body.message || `Tuned Web pyUC → ${body.webPyuc.activeTalkgroupLabel || clean}`);
     } catch (err) {
       setTuneError((err as Error).message || 'Unable to send Web pyUC tune command.');
@@ -1211,7 +1309,7 @@ export function UsrpClientView({
             ? `Disconnected Node ${cleanPeer} from Web pyUC ASL3 Node ${assignedAslNodeNumber}`
             : `Disconnected all links on Web pyUC ASL3 Node ${assignedAslNodeNumber}`)
       );
-      void fetchAssignedAslPeers();
+      void fetchAssignedAslPeers(true);
     } catch (err) {
       setTuneError((err as Error).message || 'Unable to disconnect ASL node.');
     } finally {
@@ -1809,7 +1907,7 @@ export function UsrpClientView({
       )}
 
       {/* ===================================================================== */}
-      {/* DEDICATED WEB pyUC SERVICE GROUP STRIP (6 ISOLATED UNITS + ASL3 NODE) */}
+      {/* DEDICATED WEB pyUC SERVICE GROUP STRIP (7 ISOLATED UNITS + ASL3 NODE) */}
       {/* ===================================================================== */}
       <div className="rounded-md border border-[#222B38] bg-[#0F141B] px-4 py-3 space-y-2.5">
         <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
@@ -1860,31 +1958,11 @@ export function UsrpClientView({
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             {serviceGroup?.active ? (
-              <div className="flex items-center gap-2">
-                <span
-                  className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] tabular-nums ${
-                    localRemainingSec !== null && localRemainingSec <= 30
-                      ? 'border-[#EF4444]/60 bg-[#2A1215] text-[#FCA5A5]'
-                      : localRemainingSec !== null && localRemainingSec <= 120
-                      ? 'border-[#F59E0B]/60 bg-[#241B0D] text-[#FCD34D]'
-                      : 'border-[#222B38] bg-[#11161D] text-[#CBD5E1]'
-                  }`}
-                >
-                  <Clock className="h-3 w-3" />
-                  <span>
-                    Auto-stop in {formatDurationMmSs(localRemainingSec ?? serviceGroup.remainingSec ?? 600)}
-                  </span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void reportServiceGroupActivity('Manual 10m timer reset', true)}
-                  title="Reset 10-minute inactivity timeout"
-                  className="inline-flex items-center gap-1 rounded border border-[#222B38] bg-[#11161D] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  <span>Reset 10m</span>
-                </button>
-              </div>
+              <InactivityCountdownBadge
+                remainingSec={serviceGroup.remainingSec ?? 600}
+                syncKey={`${serviceGroup.lastActivityAt || ''}:${serviceGroup.remainingSec}`}
+                onReset={handleManualResetTimer}
+              />
             ) : (
               <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[#94A3B8]">
                 <Clock className="h-3 w-3 text-[#64748B]" />
@@ -1901,6 +1979,7 @@ export function UsrpClientView({
         {/* Dedicated Isolated Member Services Row */}
         <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
           {(serviceGroup?.units ?? [
+            { unit: 'md380-emu@web_pyuc.service', label: 'MD380 Vocoder (Web pyUC)', shortLabel: 'EMU', status: 'stopped', uptimeSec: 0, memoryMb: 0 },
             { unit: 'analog_reflector.service', label: 'Analog_Reflector', shortLabel: 'AR', status: 'stopped', uptimeSec: 0, memoryMb: 0 },
             { unit: 'analog_bridge.service', label: 'Analog_Bridge (Web pyUC)', shortLabel: 'AB', status: 'stopped', uptimeSec: 0, memoryMb: 0 },
             { unit: 'mmdvm_bridge.service', label: 'MMDVM_Bridge', shortLabel: 'MMDVM', status: 'stopped', uptimeSec: 0, memoryMb: 0 },
@@ -2094,6 +2173,39 @@ export function UsrpClientView({
               <span>Open HTTPS Settings</span>
             </button>
           )}
+        </div>
+      )}
+
+      {/* Non-fatal warnings (e.g., missing BrandMeister hotspot password or dvswitch.sh fallback) */}
+      {tuneWarning && !tuneError && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#F59E0B]/50 bg-[#241B0D] px-4 py-2.5 text-xs text-[#FCD34D]"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-[#F59E0B]" />
+            <span>{tuneWarning}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {tuneWarning.toLowerCase().includes('password') && (
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded border border-[#F59E0B]/60 bg-[#0B0F14] px-2.5 py-1 text-[11px] font-medium text-[#FEF3C7] hover:border-[#FBBF24] cursor-pointer"
+              >
+                <Settings2 className="h-3 w-3" />
+                <span>Open Module Settings</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setTuneWarning(null)}
+              className="opacity-75 hover:opacity-100 cursor-pointer"
+              aria-label="Dismiss warning"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
       )}
 
