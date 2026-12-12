@@ -108,13 +108,16 @@ type PrimaryTab =
   | 'analog-bridge'
   | 'reflectors'
   | 'asl-config'
-  | 'asl-connections'
-  | 'pbx'
   | 'announcements'
   | 'weather-alerts'
   | 'remote-control';
 
-type AslConfigSubTab = AslConfigSection | 'sa818' | 'qx18b';
+type AslConfigSubTab =
+  | AslConfigSection
+  | 'asl-connections'
+  | 'sa818'
+  | 'qx18b'
+  | 'pbx';
 
 type AdvancedSubTab =
   | 'modules'
@@ -170,18 +173,6 @@ const PRIMARY_NAV_ITEMS: {
     icon: PhoneCall,
   },
   {
-    id: 'asl-connections',
-    label: 'ASL Connections',
-    breadcrumb: 'AllStarLink Active Node Connections',
-    icon: Link2,
-  },
-  {
-    id: 'pbx',
-    label: 'PBX',
-    breadcrumb: 'Internal PBX (Phone Extensions — No PSTN)',
-    icon: Phone,
-  },
-  {
     id: 'announcements',
     label: 'Announcements',
     breadcrumb: 'Announcement Manager (AllStarLink 3)',
@@ -215,6 +206,12 @@ const ASL_CONFIG_SUB_TABS: {
     icon: PhoneCall,
   },
   {
+    id: 'asl-connections',
+    label: 'ASL Connections',
+    breadcrumb: 'AllStarLink Active Node Connections',
+    icon: Link2,
+  },
+  {
     id: 'echolink',
     label: 'EchoLink',
     breadcrumb: 'EchoLink Integration (chan_echolink.so)',
@@ -237,6 +234,12 @@ const ASL_CONFIG_SUB_TABS: {
     label: 'QX18b (USRP)',
     breadcrumb: 'QX-18B USB Speaker-Mic (Python USRP Client)',
     icon: Mic,
+  },
+  {
+    id: 'pbx',
+    label: 'PBX',
+    breadcrumb: 'Internal PBX (Phone Extensions — No PSTN)',
+    icon: Phone,
   },
 ];
 
@@ -1385,9 +1388,11 @@ export default function App() {
     existingStackMode: false,
   };
 
-  const visibleAslConfigSubTabs = ASL_CONFIG_SUB_TABS.filter(
-    (item) => item.id !== 'qx18b' || isQx18bInstalled
-  );
+  const visibleAslConfigSubTabs = ASL_CONFIG_SUB_TABS.filter((item) => {
+    if (item.id === 'pbx') return activeModules.pbx !== false;
+    if (item.id === 'qx18b') return activeModules.asl3 && isQx18bInstalled;
+    return activeModules.asl3;
+  });
 
   const isPrimaryTabVisibleByModule = (tabId: PrimaryTab): boolean => {
     if (tabId === 'usrp-client') {
@@ -1399,11 +1404,8 @@ export default function App() {
     if (tabId === 'reflectors') {
       return activeModules.dvswitchReflectors;
     }
-    if (tabId === 'asl-config' || tabId === 'asl-connections') {
-      return activeModules.asl3;
-    }
-    if (tabId === 'pbx') {
-      return activeModules.pbx !== false;
+    if (tabId === 'asl-config') {
+      return activeModules.asl3 || activeModules.pbx !== false;
     }
     if (tabId === 'announcements') {
       return activeModules.ttsAnnouncements;
@@ -1457,7 +1459,8 @@ export default function App() {
     PRIMARY_NAV_ITEMS[0];
   const currentAslSub =
     visibleAslConfigSubTabs.find((item) => item.id === aslConfigSubTab) ??
-    visibleAslConfigSubTabs[0];
+    visibleAslConfigSubTabs[0] ??
+    ASL_CONFIG_SUB_TABS[0];
   const currentAdvancedSub =
     visibleAdvancedSubTabs.find((item) => item.id === advancedSubTab) ??
     visibleAdvancedSubTabs[0] ??
@@ -1479,10 +1482,13 @@ export default function App() {
   }, [consoleTitle]);
 
   useEffect(() => {
-    if (aslConfigSubTab === 'qx18b' && !isQx18bInstalled) {
-      setAslConfigSubTab('nodes');
+    if (
+      visibleAslConfigSubTabs.length > 0 &&
+      !visibleAslConfigSubTabs.some((item) => item.id === aslConfigSubTab)
+    ) {
+      setAslConfigSubTab(visibleAslConfigSubTabs[0].id);
     }
-  }, [aslConfigSubTab, isQx18bInstalled]);
+  }, [aslConfigSubTab, visibleAslConfigSubTabs]);
 
   const hasNestedNavItems = (tabId: PrimaryTab): boolean => {
     if (tabId === 'monitor' || tabId === 'analog-bridge') {
@@ -2945,16 +2951,6 @@ export default function App() {
                   <WeatherAlertsView onNotice={showNotice} />
                 )}
 
-                {activeTab === 'pbx' && (
-                  <PbxView
-                    onNotice={showNotice}
-                    onOpenUfwFirewall={() => {
-                      setActiveTab('advanced');
-                      setAdvancedSubTab('ufw-firewall');
-                    }}
-                  />
-                )}
-
                 {activeTab === 'usrp-client' && (
                   <UsrpClientView
                     station={snapshot.station}
@@ -3140,6 +3136,19 @@ export default function App() {
                       />
                     )}
 
+                    {aslConfigSubTab === 'asl-connections' && (
+                      <AslConnectionsView
+                        allstar={snapshot.allstar}
+                        bridges={snapshot.bridges}
+                        isLiveHost={snapshot.host.mode === 'live-debian'}
+                        syncEnabled={activeModules.masterRemoteSync}
+                        onAllStarUpdated={(nextAllstar) =>
+                          setSnapshot((prev) => (prev ? { ...prev, allstar: nextAllstar } : prev))
+                        }
+                        onNotify={(msg) => showNotice(msg)}
+                      />
+                    )}
+
                     {aslConfigSubTab === 'qx18b' && isQx18bInstalled && (
                       <Qx18bView
                         station={snapshot.station}
@@ -3153,20 +3162,17 @@ export default function App() {
                         onServiceAction={handleServiceAction}
                       />
                     )}
-                  </div>
-                )}
 
-                {activeTab === 'asl-connections' && (
-                  <AslConnectionsView
-                    allstar={snapshot.allstar}
-                    bridges={snapshot.bridges}
-                    isLiveHost={snapshot.host.mode === 'live-debian'}
-                    syncEnabled={activeModules.masterRemoteSync}
-                    onAllStarUpdated={(nextAllstar) =>
-                      setSnapshot((prev) => (prev ? { ...prev, allstar: nextAllstar } : prev))
-                    }
-                    onNotify={(msg) => showNotice(msg)}
-                  />
+                    {aslConfigSubTab === 'pbx' && activeModules.pbx !== false && (
+                      <PbxView
+                        onNotice={showNotice}
+                        onOpenUfwFirewall={() => {
+                          setActiveTab('advanced');
+                          setAdvancedSubTab('ufw-firewall');
+                        }}
+                      />
+                    )}
+                  </div>
                 )}
 
                 {activeTab === 'remote-control' && (
