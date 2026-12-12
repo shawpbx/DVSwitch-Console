@@ -16547,9 +16547,74 @@ async function startServer() {
     };
   };
 
+  const detectRaspberryPiModel = (): string | null => {
+    for (const modelPath of ['/proc/device-tree/model', '/sys/firmware/devicetree/base/model']) {
+      try {
+        if (fs.existsSync(modelPath)) {
+          const raw = fs.readFileSync(modelPath, 'utf8').replace(/\0/g, '').trim();
+          if (raw) return raw;
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+    return null;
+  };
+
+  const getKernelConsoleSerialDevices = (): Set<string> => {
+    const claimed = new Set<string>();
+    try {
+      if (fs.existsSync('/proc/cmdline')) {
+        const cmdline = fs.readFileSync('/proc/cmdline', 'utf8');
+        const matches = cmdline.matchAll(/\bconsole=([a-zA-Z0-9_-]+)(?:,[^\s]+)?/g);
+        for (const match of matches) {
+          const dev = match[1]?.trim();
+          if (dev && /^(serial\d+|ttyAMA\d+|ttyS\d+|ttyUSB\d+|ttyACM\d+)$/.test(dev)) {
+            claimed.add(dev);
+          }
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+    return claimed;
+  };
+
+  const readSysfsTtyDriver = (ttyName: string): string | null => {
+    try {
+      const driverLink = `/sys/class/tty/${ttyName}/device/driver`;
+      if (fs.existsSync(driverLink)) {
+        return path.basename(fs.realpathSync(driverLink));
+      }
+    } catch {
+      // Non-fatal
+    }
+    return null;
+  };
+
+  const isHardwareBackedTtyS = (ttyName: string): boolean => {
+    try {
+      const sysDir = `/sys/class/tty/${ttyName}`;
+      if (!fs.existsSync(sysDir)) return true;
+      const typePath = `${sysDir}/type`;
+      if (fs.existsSync(typePath)) {
+        const rawType = fs.readFileSync(typePath, 'utf8').trim();
+        // Linux 8250 driver reports type "0" (PORT_UNKNOWN) for unbacked placeholder ttyS* nodes
+        if (rawType === '0') return false;
+      }
+      return fs.existsSync(`${sysDir}/device`);
+    } catch {
+      return false;
+    }
+  };
+
   app.get('/api/sa818/ports', (_req, res) => {
     const ports: Sa818SerialPort[] = [];
+    const seenPaths = new Set<string>();
     const byIdLabels = new Map<string, string>();
+    const piModel = detectRaspberryPiModel();
+    const isRaspberryPi = Boolean(piModel && /raspberry\s*pi/i.test(piModel));
+    const consoleDevs = getKernelConsoleSerialDevices();
 
     try {
       if (fs.existsSync('/dev/serial/by-id')) {
@@ -16557,7 +16622,11 @@ async function startServer() {
           try {
             const resolved = fs.realpathSync(path.join('/dev/serial/by-id', entry));
             if (SA818_DEVICE_REGEX.test(resolved)) {
-              byIdLabels.set(resolved, `${resolved} — ${entry}`);
+              const cleanedId = entry
+                .replace(/^usb-/, '')
+                .replace(/-if\d+(?:-port\d+)?$/, '')
+                .replace(/_/g, ' ');
+              byIdLabels.set(resolved, `${resolved} — USB (${cleanedId})`);
             }
           } catch {
             // Skip unreadable symlink
@@ -16568,29 +16637,190 @@ async function startServer() {
       // /dev/serial/by-id may not exist
     }
 
+    // Resolve Raspberry Pi primary/secondary GPIO serial symlinks (/dev/serial0, /dev/serial1)
+    const serialSymlinkTargets = new Map<string, string>();
+    const reverseSymlinkMap = new Map<string, string>();
+    for (const alias of ['serial0', 'serial1']) {
+      const aliasPath = `/dev/${alias}`;
+      try {
+        if (fs.existsSync(aliasPath)) {
+          const target = fs.realpathSync(aliasPath);
+          serialSymlinkTargets.set(aliasPath, target);
+          if (!reverseSymlinkMap.has(target)) {
+            reverseSymlinkMap.set(target, aliasPath);
+          }
+        }
+      } catch {
+        // Ignore broken symlink
+      }
+    }
+
+    const isConsoleClaimed = (devPath: string, targetPath?: string | null): boolean => {
+      const base = path.basename(devPath);
+      if (consoleDevs.has(base)) return true;
+      if (targetPath && consoleDevs.has(path.basename(targetPath))) return true;
+      const alias = reverseSymlinkMap.get(devPath);
+      if (alias && consoleDevs.has(path.basename(alias))) return true;
+      return false;
+    };
+
+    const devNames = new Set<string>();
     try {
       if (fs.existsSync('/dev')) {
-        const names = fs.readdirSync('/dev').sort();
-        for (const name of names) {
-          if (!/^(ttyUSB\d+|ttyACM\d+|ttyAMA\d+|ttyS[0-3]|serial\d+)$/.test(name)) continue;
-          const fullPath = `/dev/${name}`;
-          ports.push({
-            path: fullPath,
-            label: byIdLabels.get(fullPath) ?? fullPath,
-          });
+        for (const name of fs.readdirSync('/dev')) {
+          devNames.add(name);
         }
       }
     } catch {
       // Non-fatal
     }
+    // Explicitly check canonical Raspberry Pi GPIO UART paths in case symlinks/nodes are present
+    for (const candidate of ['serial0', 'serial1', 'ttyAMA0', 'ttyAMA1', 'ttyAMA2', 'ttyAMA3', 'ttyAMA4', 'ttyAMA10', 'ttyS0']) {
+      try {
+        if (fs.existsSync(`/dev/${candidate}`)) {
+          devNames.add(candidate);
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    const sortedNames = Array.from(devNames).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+    for (const name of sortedNames) {
+      const fullPath = `/dev/${name}`;
+      if (seenPaths.has(fullPath)) continue;
+
+      // 1. USB-to-Serial adapters (/dev/ttyUSB*, /dev/ttyACM*)
+      if (/^(ttyUSB\d+|ttyACM\d+)$/.test(name)) {
+        seenPaths.add(fullPath);
+        const driver = readSysfsTtyDriver(name);
+        ports.push({
+          path: fullPath,
+          label:
+            byIdLabels.get(fullPath) ??
+            `${fullPath} — USB Serial Adapter${driver ? ` (${driver})` : ''}`,
+          kind: 'usb-serial',
+          driver,
+          consoleConflict: isConsoleClaimed(fullPath),
+        });
+        continue;
+      }
+
+      // 2. Raspberry Pi GPIO UART symlinks (/dev/serial0, /dev/serial1, ...)
+      if (/^serial\d+$/.test(name)) {
+        seenPaths.add(fullPath);
+        let target = serialSymlinkTargets.get(fullPath) ?? null;
+        if (!target) {
+          try {
+            target = fs.realpathSync(fullPath);
+          } catch {
+            target = null;
+          }
+        }
+        const targetSuffix = target && target !== fullPath ? ` → ${target}` : '';
+        const conflict = isConsoleClaimed(fullPath, target);
+        const role =
+          name === 'serial0'
+            ? 'Raspberry Pi GPIO UART (Pins 8/10)'
+            : name === 'serial1'
+            ? 'Raspberry Pi Aux/BT UART'
+            : 'Raspberry Pi Serial Alias';
+        ports.push({
+          path: fullPath,
+          label: `${fullPath} — ${role}${targetSuffix}${conflict ? ' [Console Active]' : ''}`,
+          kind: 'gpio-uart',
+          target,
+          driver: target ? readSysfsTtyDriver(path.basename(target)) : null,
+          consoleConflict: conflict,
+        });
+        continue;
+      }
+
+      // 3. ARM / Raspberry Pi PL011 / RP1 Hardware UARTs (/dev/ttyAMA*)
+      if (/^ttyAMA\d+$/.test(name)) {
+        seenPaths.add(fullPath);
+        const driver = readSysfsTtyDriver(name);
+        const alias = reverseSymlinkMap.get(fullPath) ?? null;
+        const conflict = isConsoleClaimed(fullPath);
+        const isPi5Debug = isRaspberryPi && name === 'ttyAMA10';
+        const role = isPi5Debug
+          ? 'Raspberry Pi 5 Debug UART'
+          : isRaspberryPi || driver?.includes('pl011') || driver?.includes('amba')
+          ? `Raspberry Pi GPIO UART (${driver ?? 'PL011'}${alias ? ` · ${alias}` : ''})`
+          : `Hardware UART (${driver ?? 'AMBA PL011'})`;
+        ports.push({
+          path: fullPath,
+          label: `${fullPath} — ${role}${conflict ? ' [Console Active]' : ''}`,
+          kind: isRaspberryPi || driver?.includes('pl011') || driver?.includes('amba') ? 'gpio-uart' : 'hardware-serial',
+          target: alias,
+          driver,
+          consoleConflict: conflict,
+        });
+        continue;
+      }
+
+      // 4. Onboard 8250 / Raspberry Pi Mini-UART (/dev/ttyS0..ttyS3 or serial* target)
+      if (/^ttyS\d+$/.test(name)) {
+        const alias = reverseSymlinkMap.get(fullPath) ?? null;
+        const isStandardMiniUart = isRaspberryPi && name === 'ttyS0';
+        const isLowPort = /^ttyS[0-3]$/.test(name);
+        if (!isStandardMiniUart && !alias && !(isLowPort && isHardwareBackedTtyS(name))) {
+          continue;
+        }
+        seenPaths.add(fullPath);
+        const driver = readSysfsTtyDriver(name);
+        const conflict = isConsoleClaimed(fullPath);
+        const isPiMiniUart = isRaspberryPi || Boolean(alias);
+        const role = isPiMiniUart
+          ? `Raspberry Pi GPIO Mini-UART (${alias ? `Pins 8/10 · ${alias}` : 'GPIO UART'})`
+          : `Onboard Hardware UART${driver ? ` (${driver})` : ''}`;
+        ports.push({
+          path: fullPath,
+          label: `${fullPath} — ${role}${conflict ? ' [Console Active]' : ''}`,
+          kind: isPiMiniUart ? 'gpio-uart' : 'hardware-serial',
+          target: alias,
+          driver,
+          consoleConflict: conflict,
+        });
+      }
+    }
+
+    // Sort clearly: USB-to-Serial adapters first, then primary Pi GPIO UART (/dev/serial0, /dev/ttyAMA0, /dev/ttyS0), then remaining hardware UARTs
+    const portPriority = (p: Sa818SerialPort): number => {
+      if (p.path.startsWith('/dev/ttyUSB')) return 10;
+      if (p.path.startsWith('/dev/ttyACM')) return 15;
+      if (p.path === '/dev/serial0') return 20;
+      if (p.path === '/dev/ttyAMA0') return 25;
+      if (p.path === '/dev/ttyS0') return 30;
+      if (p.path.startsWith('/dev/ttyAMA')) return 35;
+      if (p.path.startsWith('/dev/serial')) return 40;
+      return 50;
+    };
+    ports.sort((a, b) => {
+      const diff = portPriority(a) - portPriority(b);
+      if (diff !== 0) return diff;
+      return a.path.localeCompare(b.path, undefined, { numeric: true });
+    });
+
+    const usbSerialCount = ports.filter((p) => p.kind === 'usb-serial').length;
+    const gpioUartCount = ports.filter((p) => p.kind === 'gpio-uart' || p.kind === 'hardware-serial').length;
+    const consoleConflictPorts = ports.filter((p) => p.consoleConflict).map((p) => p.path);
 
     const sa818Bin = findSa818Binary();
     res.json({
       available: Boolean(sa818Bin),
       ports,
+      isRaspberryPi,
+      piModel,
+      usbSerialCount,
+      gpioUartCount,
+      consoleConflictPorts,
       message:
         ports.length === 0
-          ? 'No matching serial devices detected under /dev (ttyUSB*, ttyACM*, ttyAMA*, ttyS0–3, serial*).'
+          ? isRaspberryPi
+            ? 'No USB or Raspberry Pi GPIO UART devices detected. Enable the Pi hardware UART via raspi-config (or enable_uart=1 / dtparam=uart0=on on Pi 5) and reboot.'
+            : 'No matching serial devices detected under /dev (USB: /dev/ttyUSB*, /dev/ttyACM*; Pi GPIO UART: /dev/serial0, /dev/ttyAMA*, /dev/ttyS0).'
           : undefined,
     });
   });
@@ -16860,6 +17090,20 @@ async function startServer() {
       if (errOut) {
         lines.push(...errOut.split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
       }
+      const consoleDevs = getKernelConsoleSerialDevices();
+      const basePort = path.basename(port);
+      let resolvedBase = basePort;
+      try {
+        resolvedBase = path.basename(fs.realpathSync(port));
+      } catch {
+        // Ignore
+      }
+      const hasConsoleConflict = consoleDevs.has(basePort) || consoleDevs.has(resolvedBase);
+      if (hasConsoleConflict) {
+        lines.push(
+          `[HINT] Linux serial console is currently bound to ${port}. Disable the serial login shell via raspi-config (Interface Options -> Serial Port) while keeping hardware serial enabled, then reboot.`
+        );
+      }
       const result: Sa818CommandResult & { radios: Sa818RadioConfig[] } = {
         ok: false,
         executedAt: new Date().toISOString(),
@@ -16868,7 +17112,9 @@ async function startServer() {
         output: lines,
         version: null,
         radios: state.sa818Radios,
-        error: (err as Error).message,
+        error: hasConsoleConflict
+          ? `${(err as Error).message} (Linux serial console is active on ${port})`
+          : (err as Error).message,
       };
       res.status(500).json(result);
     }

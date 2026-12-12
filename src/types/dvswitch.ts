@@ -1108,9 +1108,15 @@ export interface Sa818RadioConfig extends Sa818Config {
   lastProgrammedAt?: string | null;
 }
 
+export type Sa818PortKind = 'usb-serial' | 'gpio-uart' | 'hardware-serial';
+
 export interface Sa818SerialPort {
   path: string;
   label: string;
+  kind?: Sa818PortKind;
+  target?: string | null;
+  driver?: string | null;
+  consoleConflict?: boolean;
 }
 
 export interface Sa818CommandResult {

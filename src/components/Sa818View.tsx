@@ -167,6 +167,9 @@ export function Sa818View({
   const [ports, setPorts] = useState<Sa818SerialPort[]>([]);
   const [sa818Available, setSa818Available] = useState<boolean | null>(null);
   const [portsMessage, setPortsMessage] = useState<string | null>(null);
+  const [isRaspberryPi, setIsRaspberryPi] = useState<boolean>(false);
+  const [piModel, setPiModel] = useState<string | null>(null);
+  const [lastScannedAt, setLastScannedAt] = useState<string | null>(null);
   const [scanningPorts, setScanningPorts] = useState(false);
 
   const [saving, setSaving] = useState(false);
@@ -210,10 +213,15 @@ export function Sa818View({
       const data = (await res.json()) as {
         available: boolean;
         ports: Sa818SerialPort[];
+        isRaspberryPi?: boolean;
+        piModel?: string | null;
         message?: string;
       };
       setSa818Available(Boolean(data.available));
       setPorts(Array.isArray(data.ports) ? data.ports : []);
+      setIsRaspberryPi(Boolean(data.isRaspberryPi));
+      setPiModel(typeof data.piModel === 'string' ? data.piModel : null);
+      setLastScannedAt(new Date().toLocaleTimeString());
       if (data.message) setPortsMessage(data.message);
     } catch {
       setPortsMessage('Failed to query serial ports from backend.');
@@ -244,7 +252,7 @@ export function Sa818View({
       return 'Associated ASL Node must be numeric (1–7 digits) or left unassigned.';
     }
     if (!/^\/dev\/(ttyUSB\d+|ttyACM\d+|ttyAMA\d+|ttyS\d+|serial\d+)$/.test(draft.port.trim())) {
-      return 'Serial port must be a valid device path (e.g. /dev/ttyUSB0, /dev/ttyAMA0, /dev/ttyS0).';
+      return 'Serial port must be a valid device path (e.g. /dev/ttyUSB0, /dev/ttyACM0, /dev/serial0, /dev/ttyAMA0, /dev/ttyS0).';
     }
     if (!txCalc.valid) {
       return 'Enter valid numeric RX frequency and TX offset in MHz.';
@@ -482,16 +490,37 @@ export function Sa818View({
 
   const detectedPortSet = useMemo(() => new Set(ports.map((p) => p.path)), [ports]);
 
-  const portOptions = useMemo(() => {
-    const map = new Map<string, Sa818SerialPort>();
-    for (const p of ports) {
-      map.set(p.path, p);
-    }
-    if (draft.port && !map.has(draft.port)) {
-      map.set(draft.port, { path: draft.port, label: `${draft.port} (Configured)` });
-    }
-    return Array.from(map.values());
-  }, [ports, draft.port]);
+  const usbPorts = useMemo(
+    () =>
+      ports.filter(
+        (p) =>
+          p.kind === 'usb-serial' ||
+          p.path.startsWith('/dev/ttyUSB') ||
+          p.path.startsWith('/dev/ttyACM')
+      ),
+    [ports]
+  );
+
+  const gpioUartPorts = useMemo(
+    () =>
+      ports.filter(
+        (p) =>
+          p.kind === 'gpio-uart' ||
+          p.kind === 'hardware-serial' ||
+          (!p.kind &&
+            (p.path.startsWith('/dev/ttyAMA') ||
+              p.path.startsWith('/dev/ttyS') ||
+              p.path.startsWith('/dev/serial')))
+      ),
+    [ports]
+  );
+
+  const selectedDetectedPort = useMemo(
+    () => ports.find((p) => p.path === draft.port) ?? null,
+    [ports, draft.port]
+  );
+
+  const hasCustomConfiguredPort = Boolean(draft.port && !detectedPortSet.has(draft.port));
 
   const programming = programmingId !== null;
   const activeFirmware = draft.firmwareVersion ?? selectedRadio?.firmwareVersion ?? null;
@@ -902,19 +931,43 @@ export function Sa818View({
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div className="sm:col-span-2">
-                <label className="block text-xs text-[#94A3B8]">
-                  Detected Serial Port (SHARI USB-UART / Pi GPIO UART)
-                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="block text-xs text-[#94A3B8]">
+                    Detected Serial Port (USB-Serial &amp; Raspberry Pi GPIO UART)
+                  </label>
+                  <span className="font-mono text-[10.5px] text-[#64748B] tabular-nums">
+                    {usbPorts.length} USB · {gpioUartPorts.length} GPIO/UART
+                    {lastScannedAt ? ` · ${lastScannedAt}` : ''}
+                  </span>
+                </div>
                 <select
                   value={draft.port}
                   onChange={(e) => updateDraft({ port: e.target.value })}
                   className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                 >
-                  {portOptions.map((p) => (
-                    <option key={p.path} value={p.path}>
-                      {p.label}
-                    </option>
-                  ))}
+                  {usbPorts.length > 0 && (
+                    <optgroup label="USB-to-Serial Adapters (/dev/ttyUSB*, /dev/ttyACM*)">
+                      {usbPorts.map((p) => (
+                        <option key={p.path} value={p.path}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {gpioUartPorts.length > 0 && (
+                    <optgroup label="Raspberry Pi GPIO / Hardware UART (/dev/serial0, /dev/ttyAMA*, /dev/ttyS0)">
+                      {gpioUartPorts.map((p) => (
+                        <option key={p.path} value={p.path}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {hasCustomConfiguredPort && (
+                    <optgroup label="Configured / Manual Device">
+                      <option value={draft.port}>{draft.port} (Configured)</option>
+                    </optgroup>
+                  )}
                 </select>
               </div>
               <div>
@@ -933,6 +986,109 @@ export function Sa818View({
               </div>
             </div>
 
+            {/* Scanned Ports Quick-Select List */}
+            {ports.length > 0 ? (
+              <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span className="font-medium text-[#CBD5E1]">
+                    Detected Serial Devices{piModel ? ` · ${piModel}` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void scanSerialPorts()}
+                    disabled={scanningPorts}
+                    className="inline-flex items-center gap-1 font-mono text-[11px] text-[#38BDF8] hover:text-[#7DD3FC] disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${scanningPorts ? 'animate-spin' : ''}`} />
+                    <span>{scanningPorts ? 'Scanning...' : 'Rescan'}</span>
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {ports.map((p) => {
+                    const active = draft.port === p.path;
+                    const isGpio = p.kind === 'gpio-uart' || p.kind === 'hardware-serial';
+                    return (
+                      <button
+                        key={p.path}
+                        type="button"
+                        onClick={() => updateDraft({ port: p.path })}
+                        title={p.label}
+                        className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 font-mono text-[11px] transition-colors cursor-pointer ${
+                          active
+                            ? 'border-[#38BDF8] bg-[#0C2438] text-[#EEF2F6]'
+                            : 'border-[#222B38] bg-[#11161D] text-[#CBD5E1] hover:border-[#334155]'
+                        }`}
+                      >
+                        <span
+                          className={`text-[10px] font-semibold uppercase ${
+                            isGpio ? 'text-[#22C55E]' : 'text-[#38BDF8]'
+                          }`}
+                        >
+                          {isGpio ? 'GPIO UART' : 'USB'}
+                        </span>
+                        <span>{p.path}</span>
+                        {p.target && p.path.startsWith('/dev/serial') && (
+                          <span className="text-[10px] text-[#64748B]">→ {p.target.replace('/dev/', '')}</span>
+                        )}
+                        {p.consoleConflict && (
+                          <span className="text-[10px] text-[#F59E0B]">!Console</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div className="rounded-md border border-[#1E2734] bg-[#0B0F14] px-3 py-2.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span className="text-[#94A3B8]">
+                    Quick-pick common Raspberry Pi GPIO UART &amp; USB paths:
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { path: '/dev/serial0', tag: 'GPIO UART' },
+                    { path: '/dev/ttyAMA0', tag: 'GPIO UART' },
+                    { path: '/dev/ttyS0', tag: 'GPIO UART' },
+                    { path: '/dev/ttyUSB0', tag: 'USB' },
+                    { path: '/dev/ttyACM0', tag: 'USB' },
+                  ].map((preset) => (
+                    <button
+                      key={preset.path}
+                      type="button"
+                      onClick={() => updateDraft({ port: preset.path })}
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
+                        draft.port === preset.path
+                          ? 'border-[#38BDF8] bg-[#0C2438] text-[#EEF2F6]'
+                          : 'border-[#222B38] bg-[#11161D] text-[#94A3B8] hover:border-[#334155] hover:text-[#EEF2F6]'
+                      }`}
+                    >
+                      <span
+                        className={`text-[10px] font-semibold uppercase ${
+                          preset.tag === 'GPIO UART' ? 'text-[#22C55E]' : 'text-[#38BDF8]'
+                        }`}
+                      >
+                        {preset.tag}
+                      </span>
+                      <span>{preset.path}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {selectedDetectedPort?.consoleConflict && (
+              <div className="flex items-start gap-2 rounded-md border border-[#F59E0B]/40 bg-[#241B0D] px-3 py-2 text-xs text-[#FDE68A]">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#F59E0B]" />
+                <div>
+                  <span className="font-semibold">Serial Console Conflict on {selectedDetectedPort.path}:</span>{' '}
+                  Linux kernel boot arguments currently bind a serial console to this GPIO UART. Run{' '}
+                  <span className="font-mono text-[#FEF3C7]">sudo raspi-config</span> →{' '}
+                  <span className="font-medium">Interface Options → Serial Port</span>, disable the login shell over serial, keep serial hardware enabled, and reboot so the SA818 module has exclusive UART access.
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 items-end">
               <div>
                 <label className="block text-xs text-[#94A3B8]">
@@ -942,7 +1098,7 @@ export function Sa818View({
                   type="text"
                   value={draft.port}
                   onChange={(e) => updateDraft({ port: e.target.value.trim() })}
-                  placeholder="/dev/ttyUSB0 or /dev/ttyAMA0"
+                  placeholder="/dev/serial0, /dev/ttyAMA0, /dev/ttyS0, or /dev/ttyUSB0"
                   className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                 />
               </div>
@@ -955,7 +1111,12 @@ export function Sa818View({
             </div>
 
             {portsMessage && (
-              <div className="font-mono text-[11px] text-[#94A3B8]">{portsMessage}</div>
+              <div className="font-mono text-[11px] text-[#94A3B8]">
+                {portsMessage}
+                {isRaspberryPi && gpioUartPorts.length === 0
+                  ? ' (Ensure enable_uart=1 or dtparam=uart0=on on Pi 5 is set in /boot/firmware/config.txt.)'
+                  : ''}
+              </div>
             )}
           </section>
 
@@ -1449,11 +1610,17 @@ export function Sa818View({
             <div className="font-semibold text-[#EEF2F6]">SHARI Programming Checklist</div>
             <ul className="list-disc pl-4 space-y-1 text-[11px]">
               <li>
-                For <span className="font-mono text-[#CBD5E1]">SHARI PiHat</span>, select{' '}
-                <span className="font-mono text-[#CBD5E1]">/dev/ttyAMA0</span> or{' '}
-                <span className="font-mono text-[#CBD5E1]">/dev/ttyS0</span>; for{' '}
-                <span className="font-mono text-[#CBD5E1]">SHARI Pi3U / Pi4U</span> USB models,
-                select <span className="font-mono text-[#CBD5E1]">/dev/ttyUSB0</span>.
+                For <span className="font-mono text-[#CBD5E1]">Raspberry Pi GPIO Header / SHARI PiHat</span>{' '}
+                (Pins 8 TXD / 10 RXD), select{' '}
+                <span className="font-mono text-[#CBD5E1]">/dev/serial0</span>,{' '}
+                <span className="font-mono text-[#CBD5E1]">/dev/ttyAMA0</span>, or{' '}
+                <span className="font-mono text-[#CBD5E1]">/dev/ttyS0</span> (disable the serial
+                login shell in <span className="font-mono text-[#CBD5E1]">raspi-config</span> while
+                keeping hardware serial enabled; on Pi 5 set{' '}
+                <span className="font-mono text-[#CBD5E1]">dtparam=uart0=on</span>). For USB models
+                (<span className="font-mono text-[#CBD5E1]">SHARI Pi3U / Pi4U</span>), select{' '}
+                <span className="font-mono text-[#CBD5E1]">/dev/ttyUSB0</span> or{' '}
+                <span className="font-mono text-[#CBD5E1]">/dev/ttyACM0</span>.
               </li>
               <li>
                 Standard SHARI simplex setup uses{' '}
