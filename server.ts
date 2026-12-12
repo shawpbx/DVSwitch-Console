@@ -160,12 +160,9 @@ import {
   buildSa818CliArgs,
   dbToAnalogGain,
   DEFAULT_ALLMON3_SYSCMDS,
-  DEFAULT_QX18B_ASL_NODE,
   DEFAULT_QX18B_CONFIG,
   DEFAULT_SA818_CONFIG,
   isQx18bManagedNode,
-  QX18B_MANAGED_BRIDGE_ID,
-  QX18B_MANAGED_NODE_ID,
   findNextFreeVocoderPort,
   generateAllmon3Ini,
   generateAllmon3MenuIni,
@@ -2849,39 +2846,7 @@ function isDvReflectorsInstalled(): boolean {
   );
 }
 
-// Ensure existing installs with QX-18B installed that haven't provisioned a dedicated ASL node yet get node 1801 (34801/32801)
-if (isQx18bComponentInstalled()) {
-  const bootNodes = getAllStarNodes(state.allstar);
-  const hasManagedQx = bootNodes.some((n) => isQx18bManagedNode(n));
-  const currentTarget = (state.qx18b.targetNodeNumber ?? '').replace(/\D/g, '').trim();
-  const collidesWithOther =
-    currentTarget !== '' &&
-    bootNodes.some((n) => !isQx18bManagedNode(n) && n.nodeNumber.replace(/\D/g, '').trim() === currentTarget);
-  const default1801Free = !bootNodes.some(
-    (n) => !isQx18bManagedNode(n) && n.nodeNumber.replace(/\D/g, '').trim() === DEFAULT_QX18B_ASL_NODE
-  );
-  if (
-    !hasManagedQx &&
-    default1801Free &&
-    (currentTarget === '' || currentTarget === '1001' || collidesWithOther)
-  ) {
-    state.qx18b = {
-      ...state.qx18b,
-      targetType: 'asl-usrp',
-      usrpHost: state.qx18b.usrpHost || '127.0.0.1',
-      targetNodeNumber: DEFAULT_QX18B_ASL_NODE,
-      usrpTxPort:
-        state.qx18b.usrpTxPort === 34001 || state.qx18b.usrpTxPort === 32001
-          ? DEFAULT_QX18B_CONFIG.usrpTxPort
-          : state.qx18b.usrpTxPort,
-      usrpRxPort:
-        state.qx18b.usrpRxPort === 32001 || state.qx18b.usrpRxPort === 34001
-          ? DEFAULT_QX18B_CONFIG.usrpRxPort
-          : state.qx18b.usrpRxPort,
-    };
-  }
-}
-
+// QX-18B links strictly to a single user-selected ASL node and never auto-adds or auto-provisions an ASL node.
 function syncQx18bAslNode(): {
   syncedNode: AllStarNodeConfig | null;
   removedNodeNumber: string | null;
@@ -2891,70 +2856,15 @@ function syncQx18bAslNode(): {
   const prevManaged = managedIdx >= 0 ? existingNodes[managedIdx] : null;
   const prevNodeNum = prevManaged?.nodeNumber.replace(/\D/g, '').trim() || '';
 
-  const cleanNode = (state.qx18b.targetNodeNumber ?? '').replace(/\D/g, '').trim();
-  const wantsDedicatedAslNode =
-    isQx18bComponentInstalled() && state.qx18b.targetType === 'asl-usrp' && cleanNode !== '';
-
-  if (!wantsDedicatedAslNode) {
-    if (managedIdx >= 0) {
-      const nextNodes = existingNodes.filter((_, i) => i !== managedIdx);
-      state.allstar = { ...state.allstar, nodes: nextNodes };
-      return { syncedNode: null, removedNodeNumber: prevNodeNum || null };
-    }
-    return { syncedNode: null, removedNodeNumber: null };
+  // If QX-18B is removed and a legacy auto-created QX-18B node existed from an older version, clean it up.
+  if (!isQx18bComponentInstalled() && managedIdx >= 0) {
+    const nextNodes = existingNodes.filter((_, i) => i !== managedIdx);
+    state.allstar = { ...state.allstar, nodes: nextNodes };
+    return { syncedNode: null, removedNodeNumber: prevNodeNum || null };
   }
 
-  // If another non-QX18B ASL node already owns this node number, do not overwrite it
-  const otherOwner = existingNodes.find(
-    (n, i) => i !== managedIdx && n.nodeNumber.replace(/\D/g, '').trim() === cleanNode
-  );
-  if (otherOwner) {
-    if (managedIdx >= 0) {
-      const nextNodes = existingNodes.filter((_, i) => i !== managedIdx);
-      state.allstar = { ...state.allstar, nodes: nextNodes };
-      return { syncedNode: null, removedNodeNumber: prevNodeNum || null };
-    }
-    return { syncedNode: null, removedNodeNumber: null };
-  }
-
-  const numVal = Number(cleanNode);
-  const isPrivate = Number.isInteger(numVal) && numVal > 0 && numVal < 2000;
-  const qxNode: AllStarNodeConfig = {
-    id: QX18B_MANAGED_NODE_ID,
-    label: 'QX-18B USB Speaker-Mic',
-    nodeNumber: cleanNode,
-    nodePassword: prevManaged?.nodePassword ?? '',
-    registrationServer: prevManaged?.registrationServer || 'register.allstarlink.org',
-    enableHttpRegistration: isPrivate ? false : (prevManaged?.enableHttpRegistration ?? false),
-    rxChannel: 'usrp',
-    // Crossed USRP ports: Asterisk TX -> QX18B RX; Asterisk RX <- QX18B TX
-    usrpTxPort: state.qx18b.usrpRxPort,
-    usrpRxPort: state.qx18b.usrpTxPort,
-    duplex: 0,
-    idRecording: prevManaged?.idRecording || `|i${(state.station.callsign || 'N0CALL').toUpperCase()}`,
-    disableId: prevManaged?.disableId ?? false,
-    idTimeSec: prevManaged?.idTimeSec ?? 540,
-    politeIdMs: prevManaged?.politeIdMs ?? 30000,
-    hangTimeMs: prevManaged?.hangTimeMs ?? 100,
-    txTimeoutSec: state.qx18b.txTimeoutSec || 180,
-    statpostEnabled: isPrivate ? false : (prevManaged?.statpostEnabled ?? false),
-    statpostUrl: prevManaged?.statpostUrl || 'http://stats.allstarlink.org/uhandler',
-    startupMacro: prevManaged?.startupMacro ?? '',
-    lnkActEnable: prevManaged?.lnkActEnable,
-    lnkActTime: prevManaged?.lnkActTime,
-    lnkActMacro: prevManaged?.lnkActMacro,
-    lnkActTimerWarn: prevManaged?.lnkActTimerWarn,
-    managedByBridgeId: QX18B_MANAGED_BRIDGE_ID,
-  };
-
-  const nextNodes =
-    managedIdx >= 0
-      ? existingNodes.map((n, i) => (i === managedIdx ? qxNode : n))
-      : [...existingNodes, qxNode];
-
-  state.allstar = { ...state.allstar, nodes: nextNodes };
-  const removedNodeNumber = prevNodeNum && prevNodeNum !== cleanNode ? prevNodeNum : null;
-  return { syncedNode: qxNode, removedNodeNumber };
+  // Never auto-add or auto-provision a dedicated ASL node (e.g. 1801/1802) for QX-18B.
+  return { syncedNode: null, removedNodeNumber: null };
 }
 
 function sanitizeWebPyucConfig(
@@ -15345,27 +15255,34 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid QX18b configuration payload.' });
       return;
     }
-    state.qx18b = normalizeQx18bConfig({ ...state.qx18b, ...body }, state.station);
-    const { syncedNode, removedNodeNumber } = syncQx18bAslNode();
-    // Clean up stale rpt_<old>.conf file on live Debian when the assigned QX-18B ASL node changes
-    if (removedNodeNumber && hostEnv.mode === 'live-debian' && hostEnv.configWritable) {
-      const stillUsed = getAllStarNodes(state.allstar).some(
-        (n) => n.nodeNumber.replace(/\D/g, '').trim() === removedNodeNumber
+    const nextConfig = normalizeQx18bConfig(
+      { ...state.qx18b, ...body, targetType: 'asl-usrp', targetBridgeId: '' },
+      state.station
+    );
+    const configuredNodes = getAllStarNodes(state.allstar);
+    if (nextConfig.targetNodeNumber) {
+      const matchedNode = configuredNodes.find(
+        (n) => n.nodeNumber.replace(/\D/g, '').trim() === nextConfig.targetNodeNumber
       );
-      if (!stillUsed) {
-        const oldConfPath = path.join('/etc/asterisk/rpt.d', getAslNodeFileName(removedNodeNumber));
-        try {
-          if (fs.existsSync(oldConfPath)) fs.unlinkSync(oldConfPath);
-        } catch {
-          // Non-fatal
-        }
+      if (!matchedNode) {
+        res.status(400).json({
+          error: `ASL Node ${nextConfig.targetNodeNumber} is not configured. Select a single existing ASL node under ASL Configuration.`,
+        });
+        return;
       }
+    } else if (nextConfig.enabled) {
+      res.status(400).json({
+        error: 'Select a single ASL node before enabling the QX-18B USB Speaker-Mic client.',
+      });
+      return;
     }
+
+    state.qx18b = nextConfig;
     syncAnalogBridgeServices();
     appendLog(
       'qx18b-usrp.service',
       'INFO',
-      `Saved QX18b Python USRP Client config (ASL Node ${state.qx18b.targetNodeNumber}${syncedNode ? ' auto-synced' : ''}, ${state.qx18b.usrpHost}:${state.qx18b.usrpTxPort}/${state.qx18b.usrpRxPort}, PTT=${state.qx18b.pttMode})`
+      `Saved QX18b Python USRP Client config (${state.qx18b.targetNodeNumber ? `ASL Node ${state.qx18b.targetNodeNumber}` : 'No ASL node selected'}, ${state.qx18b.usrpHost}:${state.qx18b.usrpTxPort}/${state.qx18b.usrpRxPort}, PTT=${state.qx18b.pttMode})`
     );
     persistState();
     res.json({ ...state.qx18b, allstar: state.allstar });
@@ -15373,13 +15290,18 @@ async function startServer() {
 
   app.post('/api/qx18b/deploy', async (req, res) => {
     const restartService = req.body?.restartService !== false;
+    if (state.qx18b.enabled && !state.qx18b.targetNodeNumber) {
+      res.status(400).json({
+        error: 'Select a single ASL node before deploying the QX-18B USRP client.',
+      });
+      return;
+    }
     refreshHostEnv();
     const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
     const writtenFiles: string[] = [];
     const warnings: string[] = [];
     const restartedServices: string[] = [];
 
-    const { syncedNode } = syncQx18bAslNode();
     const pyUcIni = generateQx18bPyUcIni(state.station, state.qx18b);
     const pyScript = generateQx18bPythonScript(state.station, state.qx18b);
     const unitContent = generateQx18bSystemdUnit();
@@ -15407,24 +15329,6 @@ async function startServer() {
         writtenFiles,
         warnings
       );
-
-      // Also write & reload the dedicated QX-18B ASL3 node stanza (e.g. rpt_1801.conf)
-      if (syncedNode) {
-        try {
-          const aslDeploy = await deployAllStarConfigurations(false);
-          for (const f of aslDeploy.writtenFiles) {
-            if (!writtenFiles.includes(f)) writtenFiles.push(f);
-          }
-          for (const w of aslDeploy.warnings) {
-            if (!warnings.includes(w)) warnings.push(w);
-          }
-          for (const svc of aslDeploy.restartedServices) {
-            if (!restartedServices.includes(svc)) restartedServices.push(svc);
-          }
-        } catch (err) {
-          warnings.push(`ASL3 node ${syncedNode.nodeNumber} deploy warning: ${(err as Error).message}`);
-        }
-      }
 
       try {
         await execFileAsync('systemctl', ['daemon-reload']);
@@ -15461,30 +15365,13 @@ async function startServer() {
       safeWriteFileInDir(DEPLOYED_CONFIG_DIR, 'pyUC.ini', pyUcIni, writtenFiles, warnings);
       safeWriteFileInDir(DEPLOYED_CONFIG_DIR, 'qx18b_usrp.py', pyScript, writtenFiles, warnings);
       safeWriteFileInDir(DEPLOYED_CONFIG_DIR, 'qx18b-usrp.service', unitContent, writtenFiles, warnings);
-      if (syncedNode) {
-        const nodeIdx = getAllStarNodes(state.allstar).findIndex((n) => n.id === syncedNode.id);
-        const nodeConf = generateSingleAslNodeRptConf(
-          state.station,
-          state.allstar,
-          syncedNode,
-          state.bridges,
-          Math.max(0, nodeIdx)
-        );
-        safeWriteFileInDir(
-          DEPLOYED_CONFIG_DIR,
-          getAslNodeFileName(syncedNode.nodeNumber),
-          nodeConf,
-          writtenFiles,
-          warnings
-        );
-      }
     }
 
     syncAnalogBridgeServices();
     appendLog(
       'qx18b-usrp.service',
       warnings.length > 0 ? 'WARN' : 'INFO',
-      `Deployed QX18b Python USRP Client${syncedNode ? ` & ASL Node ${syncedNode.nodeNumber}` : ''} (${writtenFiles.length} file(s))${restartedServices.length > 0 ? ` · restarted ${restartedServices.join(', ')}` : ''}`
+      `Deployed QX18b Python USRP Client${state.qx18b.targetNodeNumber ? ` (ASL Node ${state.qx18b.targetNodeNumber})` : ''} (${writtenFiles.length} file(s))${restartedServices.length > 0 ? ` · restarted ${restartedServices.join(', ')}` : ''}`
     );
     persistState();
 
@@ -23318,15 +23205,7 @@ async function startServer() {
 
       state.installer.installQx18b = true;
       hostEnv.qx18bInstalled = true;
-      const { syncedNode } = syncQx18bAslNode();
-      if (syncedNode && fs.existsSync('/etc/asterisk/rpt.d')) {
-        try {
-          await deployAllStarConfigurations(false);
-          pushLog(`Provisioned dedicated QX-18B ASL3 node ${syncedNode.nodeNumber} (USRP ${syncedNode.usrpTxPort}/${syncedNode.usrpRxPort})`);
-        } catch (err) {
-          pushLog(`[WARN] ASL3 node ${syncedNode.nodeNumber} sync warning: ${(err as Error).message}`);
-        }
-      }
+      pushLog('Installed QX-18B USB Speaker-Mic (Python USRP). Open ASL Configuration → QX18b (USRP) to select a single ASL node and deploy.');
       syncAnalogBridgeServices();
       await refreshLiveSystemdStatus();
       persistState();

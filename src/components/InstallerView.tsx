@@ -150,7 +150,7 @@ const OPTIONAL_ADDON_COMPONENTS: ComponentRowDef[] = [
     optionKey: 'installQx18b',
     label: 'QX-18B USB Speaker-Mic (Python USRP)',
     description:
-      'Optional USB speaker-mic USRP client (python3-pyaudio + alsa-utils) with dedicated ASL node (default 1801). Installing adds the QX18b (USRP) tab under ASL Configuration.',
+      'Optional USB speaker-mic USRP client (python3-pyaudio and alsa-utils) linked to a single dedicated ASL node. Installing adds the QX18b (USRP) tab under ASL Configuration.',
     pkg: 'qx18b-usrp',
   },
 ];

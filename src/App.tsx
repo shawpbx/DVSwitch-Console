@@ -1271,7 +1271,7 @@ export default function App() {
         : prev
     );
     showNotice(
-      `Saved QX-18B config (ASL Node ${qxConfig.targetNodeNumber} · ${qxConfig.usrpHost}:${qxConfig.usrpTxPort}/${qxConfig.usrpRxPort})`
+      `Saved QX-18B config (${qxConfig.targetNodeNumber ? `ASL Node ${qxConfig.targetNodeNumber}` : 'No ASL node selected'} · ${qxConfig.usrpHost}:${qxConfig.usrpTxPort}/${qxConfig.usrpRxPort})`
     );
   };
 
@@ -1282,7 +1282,8 @@ export default function App() {
       body: JSON.stringify({ restartService: true }),
     });
     if (!res.ok) {
-      showNotice('Failed to deploy QX18b USRP client files');
+      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      showNotice(body.error ?? 'Failed to deploy QX18b USRP client files');
       return null;
     }
     const result = (await res.json()) as DeployConfigResult;

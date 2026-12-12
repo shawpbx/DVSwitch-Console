@@ -5594,7 +5594,7 @@ export const DEFAULT_QX18B_CONFIG: Qx18bConfig = {
   enabled: false,
   enableAtBoot: false,
   targetType: 'asl-usrp',
-  targetNodeNumber: DEFAULT_QX18B_ASL_NODE,
+  targetNodeNumber: '',
   targetBridgeId: '',
   usrpHost: '127.0.0.1',
   usrpTxPort: 34802,
@@ -5678,8 +5678,8 @@ export function normalizeQx18bConfig(
     targetType,
     targetNodeNumber:
       typeof input?.targetNodeNumber === 'string'
-        ? input.targetNodeNumber.replace(/\D/g, '').slice(0, 7) || DEFAULT_QX18B_CONFIG.targetNodeNumber
-        : DEFAULT_QX18B_CONFIG.targetNodeNumber,
+        ? input.targetNodeNumber.replace(/\D/g, '').slice(0, 7)
+        : '',
     targetBridgeId:
       typeof input?.targetBridgeId === 'string'
         ? input.targetBridgeId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)
@@ -5793,7 +5793,7 @@ Worldwide = 10200
 [ASL]
 DisconnectAll = *76
 Status = *70
-ConnectNode = *3${cfg.targetNodeNumber}
+ConnectNode = ${cfg.targetNodeNumber ? `*3${cfg.targetNodeNumber}` : ''}
 `;
 }
 

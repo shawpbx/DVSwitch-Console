@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Cpu,
   Download,
@@ -25,13 +26,10 @@ import type {
 } from '../types/dvswitch';
 import { authFetch } from '../lib/auth';
 import {
-  DEFAULT_QX18B_ASL_NODE,
   generateQx18bPyUcIni,
   generateQx18bPythonScript,
   generateQx18bSystemdUnit,
   getAllStarNodes,
-  getBridgeInstanceSlug,
-  isQx18bManagedNode,
 } from '../lib/generators';
 
 interface Qx18bViewProps {
@@ -137,7 +135,6 @@ interface DetectedPttEvent {
 export const Qx18bView: React.FC<Qx18bViewProps> = ({
   station,
   allstar,
-  bridges,
   qx18b,
   services,
   isLiveHost,
@@ -258,10 +255,14 @@ export const Qx18bView: React.FC<Qx18bViewProps> = ({
   }, [form.pttKeyCode, detectedPtt?.evdevKeyCode]);
 
   const qxService = services.find((s) => s.unit === 'qx18b-usrp.service');
-  const aslUsrpNodes = useMemo(
-    () => getAllStarNodes(allstar).filter((n) => n.rxChannel === 'usrp'),
-    [allstar]
-  );
+  const configuredAslNodes = useMemo(() => getAllStarNodes(allstar), [allstar]);
+  const selectedAslNode = useMemo(() => {
+    const clean = (form.targetNodeNumber ?? '').replace(/\D/g, '').trim();
+    if (!clean) return null;
+    return (
+      configuredAslNodes.find((n) => n.nodeNumber.replace(/\D/g, '').trim() === clean) ?? null
+    );
+  }, [configuredAslNodes, form.targetNodeNumber]);
 
   const previewText = useMemo(() => {
     if (previewTab === 'pyUC.ini') return generateQx18bPyUcIni(station, form);
@@ -297,32 +298,34 @@ export const Qx18bView: React.FC<Qx18bViewProps> = ({
     }
   };
 
-  const applyAslNodePreset = (nodeNumber: string) => {
-    const node = aslUsrpNodes.find((n) => n.nodeNumber === nodeNumber);
+  const handleSelectAslNode = (nodeNumber: string) => {
+    const clean = nodeNumber.replace(/\D/g, '').trim();
+    if (!clean) {
+      setForm((prev) => ({
+        ...prev,
+        targetType: 'asl-usrp',
+        targetBridgeId: '',
+        targetNodeNumber: '',
+      }));
+      return;
+    }
+    const node = configuredAslNodes.find(
+      (n) => n.nodeNumber.replace(/\D/g, '').trim() === clean
+    );
     if (!node) return;
     // Crossed USRP ports: QX18b TX -> ASL Node RX; QX18b RX <- ASL Node TX
     setForm((prev) => ({
       ...prev,
       targetType: 'asl-usrp',
+      targetBridgeId: '',
       targetNodeNumber: node.nodeNumber,
       usrpHost: '127.0.0.1',
-      usrpTxPort: node.usrpRxPort ?? prev.usrpTxPort,
-      usrpRxPort: node.usrpTxPort ?? prev.usrpRxPort,
-    }));
-  };
-
-  const applyBridgePreset = (bridgeId: string) => {
-    const bridge = bridges.find((b) => b.id === bridgeId);
-    if (!bridge) return;
-    // Crossed USRP ports with Analog_Bridge
-    setForm((prev) => ({
-      ...prev,
-      targetType: 'analog-bridge',
-      targetBridgeId: bridge.id,
-      targetNodeNumber: bridge.aslNodeNumber || prev.targetNodeNumber,
-      usrpHost: '127.0.0.1',
-      usrpTxPort: bridge.usrpRxPort,
-      usrpRxPort: bridge.usrpTxPort,
+      ...(node.rxChannel === 'usrp'
+        ? {
+            usrpTxPort: node.usrpRxPort ?? prev.usrpTxPort,
+            usrpRxPort: node.usrpTxPort ?? prev.usrpRxPort,
+          }
+        : {}),
     }));
   };
 
@@ -378,9 +381,8 @@ export const Qx18bView: React.FC<Qx18bViewProps> = ({
               </h2>
             </div>
             <p className="text-xs text-[#8B98A5] mt-1 max-w-2xl">
-              Configure a QX-18B USB handheld speaker-microphone (USB audio + USB HID PTT) to operate directly against a local AllStarLink 3{' '}
-              <code className="font-mono text-[#E6EDF3]">chan_usrp</code> node or DVSwitch{' '}
-              <code className="font-mono text-[#E6EDF3]">Analog_Bridge</code> via Python USRP (<code className="font-mono text-[#E6EDF3]">qx18b_usrp.py</code> &amp; <code className="font-mono text-[#E6EDF3]">pyUC.ini</code>).
+              Configure a QX-18B USB handheld speaker-microphone (USB audio + USB HID PTT) linked to a single dedicated AllStarLink 3{' '}
+              <code className="font-mono text-[#E6EDF3]">chan_usrp</code> node via Python USRP (<code className="font-mono text-[#E6EDF3]">qx18b_usrp.py</code> &amp; <code className="font-mono text-[#E6EDF3]">pyUC.ini</code>).
             </p>
           </div>
 
@@ -501,60 +503,75 @@ export const Qx18bView: React.FC<Qx18bViewProps> = ({
                 QX-18B ASL Node &amp; Identity
               </h3>
             </div>
-            <span className="text-[11px] font-mono text-[#22C55E]">
-              Node {form.targetNodeNumber || DEFAULT_QX18B_ASL_NODE}
+            <span
+              className={`text-[11px] font-mono ${
+                selectedAslNode ? 'text-[#22C55E]' : 'text-[#F59E0B]'
+              }`}
+            >
+              {selectedAslNode ? `Node ${selectedAslNode.nodeNumber}` : 'No node selected'}
             </span>
           </div>
 
-          {/* Dedicated QX-18B ASL Node Assignment */}
-          <div className="rounded-lg border border-[#222B38] bg-[#0B0F14] p-3.5 space-y-2">
-            <div className="flex flex-wrap items-end justify-between gap-3">
-              <div className="flex-1 min-w-[180px]">
-                <label className="block text-[11px] font-medium text-[#E6EDF3] mb-1">
-                  Assigned QX-18B Local ASL Node # (default {DEFAULT_QX18B_ASL_NODE})
-                </label>
-                <input
-                  type="text"
-                  value={form.targetNodeNumber}
-                  onChange={(e) =>
-                    setForm({
-                      ...form,
-                      targetType: 'asl-usrp',
-                      usrpHost: '127.0.0.1',
-                      targetNodeNumber: e.target.value.replace(/\D/g, '').slice(0, 7),
-                    })
-                  }
-                  placeholder={DEFAULT_QX18B_ASL_NODE}
-                  className="w-full px-3 py-2 rounded-lg bg-[#11161D] border border-[#2D3848] text-sm font-mono font-semibold text-[#38BDF8] tabular-nums focus:outline-none focus:border-[#38BDF8]"
-                />
-              </div>
-              {form.targetNodeNumber !== DEFAULT_QX18B_ASL_NODE && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setForm((prev) => ({
-                      ...prev,
-                      targetType: 'asl-usrp',
-                      usrpHost: '127.0.0.1',
-                      targetNodeNumber: DEFAULT_QX18B_ASL_NODE,
-                      usrpTxPort: 34801,
-                      usrpRxPort: 32801,
-                    }))
-                  }
-                  className="px-2.5 py-2 rounded-lg bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] font-mono text-[#CBD5E1] cursor-pointer"
-                >
-                  Reset to {DEFAULT_QX18B_ASL_NODE}
-                </button>
-              )}
+          {/* Single Dedicated ASL Node Selection */}
+          <div className="rounded-lg border border-[#222B38] bg-[#0B0F14] p-3.5 space-y-2.5">
+            <div>
+              <label className="block text-[11px] font-medium text-[#E6EDF3] mb-1">
+                Linked ASL Node (Select One Node)
+              </label>
+              <select
+                value={selectedAslNode ? selectedAslNode.nodeNumber : ''}
+                onChange={(e) => handleSelectAslNode(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-[#11161D] border border-[#2D3848] text-xs font-mono text-[#E6EDF3] focus:outline-none focus:border-[#38BDF8]"
+              >
+                <option value="">— Select an ASL node —</option>
+                {configuredAslNodes.map((n) => {
+                  const channelLabel =
+                    n.rxChannel === 'usrp'
+                      ? `USRP ${n.usrpTxPort ?? 34001}/${n.usrpRxPort ?? 32001}`
+                      : n.rxChannel;
+                  return (
+                    <option key={n.id} value={n.nodeNumber}>
+                      Node {n.nodeNumber}
+                      {n.label ? ` — ${n.label}` : ''} ({channelLabel})
+                    </option>
+                  );
+                })}
+              </select>
             </div>
-            <p className="text-[11px] text-[#8B98A5] leading-relaxed">
-              Automatically provisions private local <code className="font-mono text-[#CBD5E1]">chan_usrp</code>{' '}
-              node <span className="font-mono text-[#E6EDF3]">{form.targetNodeNumber || DEFAULT_QX18B_ASL_NODE}</span>{' '}
-              in Asterisk (<code className="font-mono text-[#CBD5E1]">rpt_{form.targetNodeNumber || DEFAULT_QX18B_ASL_NODE}.conf</code>)
-              with crossed USRP ports. Once saved, you can pick{' '}
-              <span className="text-[#E6EDF3]">QX-18B USB Speaker-Mic (Node {form.targetNodeNumber || DEFAULT_QX18B_ASL_NODE})</span>{' '}
-              when creating Analog_Bridges, configuring Analog_Reflector, or linking nodes in ASL Connections.
-            </p>
+
+            {configuredAslNodes.length === 0 ? (
+              <div className="flex items-start gap-2 rounded-md border border-[#423215] bg-[#1F180A] px-2.5 py-2 text-[11px] text-[#FBBF24]">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>
+                  No ASL3 nodes are configured yet. Add a local <code className="font-mono">chan_usrp</code> node under{' '}
+                  <strong className="font-semibold">ASL Configuration → Nodes</strong> first, then select it here.
+                </span>
+              </div>
+            ) : !selectedAslNode ? (
+              <p className="text-[11px] text-[#8B98A5] leading-relaxed">
+                Choose a single existing ASL node from your configured nodes. QX-18B will not auto-create a node; selecting a{' '}
+                <code className="font-mono text-[#CBD5E1]">chan_usrp</code> node automatically populates its crossed USRP ports below.
+              </p>
+            ) : selectedAslNode.rxChannel !== 'usrp' ? (
+              <div className="flex items-start gap-2 rounded-md border border-[#423215] bg-[#1F180A] px-2.5 py-2 text-[11px] text-[#FBBF24]">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>
+                  Node <span className="font-mono">{selectedAslNode.nodeNumber}</span> currently uses{' '}
+                  <code className="font-mono">{selectedAslNode.rxChannel}</code>. Switch its channel driver to{' '}
+                  <code className="font-mono">usrp</code> (chan_usrp) under ASL Configuration for direct USRP audio.
+                </span>
+              </div>
+            ) : (
+              <p className="text-[11px] text-[#8B98A5] leading-relaxed">
+                Linked exclusively to ASL Node{' '}
+                <span className="font-mono text-[#22C55E]">{selectedAslNode.nodeNumber}</span>
+                {selectedAslNode.label ? ` (${selectedAslNode.label})` : ''}. Crossed USRP ports: QX-18B TX{' '}
+                <span className="font-mono text-[#E6EDF3]">{form.usrpTxPort}</span> → ASL RX{' '}
+                <span className="font-mono text-[#E6EDF3]">{selectedAslNode.usrpRxPort ?? form.usrpTxPort}</span> · ASL TX{' '}
+                <span className="font-mono text-[#E6EDF3]">{selectedAslNode.usrpTxPort ?? form.usrpRxPort}</span> → QX-18B RX{' '}
+                <span className="font-mono text-[#E6EDF3]">{form.usrpRxPort}</span>.
+              </p>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -616,40 +633,6 @@ export const Qx18bView: React.FC<Qx18bViewProps> = ({
               />
             </div>
           </div>
-
-          {/* Optional direct USRP override presets */}
-          {(aslUsrpNodes.filter((n) => !isQx18bManagedNode(n)).length > 0 || bridges.length > 0) && (
-            <div className="space-y-2 bg-[#0B0F14] border border-[#1E2631] rounded-lg p-3">
-              <div className="text-[11px] text-[#8B98A5] font-medium">
-                Advanced: bind directly to another existing USRP endpoint instead of Node{' '}
-                {form.targetNodeNumber || DEFAULT_QX18B_ASL_NODE}:
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {aslUsrpNodes
-                  .filter((n) => !isQx18bManagedNode(n))
-                  .map((n) => (
-                    <button
-                      key={n.id}
-                      type="button"
-                      onClick={() => applyAslNodePreset(n.nodeNumber)}
-                      className="px-2 py-1 rounded bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] font-mono text-[#E6EDF3] cursor-pointer"
-                    >
-                      ASL {n.nodeNumber} (TX {n.usrpRxPort}/RX {n.usrpTxPort})
-                    </button>
-                  ))}
-                {bridges.map((b) => (
-                  <button
-                    key={b.id}
-                    type="button"
-                    onClick={() => applyBridgePreset(b.id)}
-                    className="px-2 py-1 rounded bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] font-mono text-[#38BDF8] cursor-pointer"
-                  >
-                    AB-{getBridgeInstanceSlug(b)} (TX {b.usrpRxPort}/RX {b.usrpTxPort})
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
         </div>
 
         {/* USB Audio & Hardware PTT */}
