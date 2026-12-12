@@ -1449,7 +1449,7 @@ export default function App() {
     if (sub.id === 'backup-restore') return activeModules.backupRestore;
     if (sub.id === 'analog-reflector') return activeModules.dvswitchAnalogBridges;
     if (sub.id === 'asl-connections-list' || sub.id === 'command-list') {
-      return activeModules.asl3;
+      return activeModules.asl3 !== false;
     }
     return true;
   }).map((sub) =>

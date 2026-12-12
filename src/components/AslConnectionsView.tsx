@@ -987,6 +987,185 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
         )}
       </div>
 
+      {/* ===================================================================== */}
+      {/* Command List & Execute (Asterisk CLI)                                 */}
+      {/* ===================================================================== */}
+      <section className="bg-[#11161D] border border-[#222B38] rounded-xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-[#222B38] bg-[#151C25] flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Terminal className="w-4 h-4 text-[#38BDF8]" />
+              <h3 className="text-sm font-semibold text-[#E6EDF3]">
+                Command List &amp; Execute
+              </h3>
+            </div>
+            <p className="text-xs text-[#8B98A5] mt-0.5">
+              Pick a saved command from your <strong className="text-[#CBD5E1]">Command List</strong> or enter an
+              Asterisk CLI command to execute via{' '}
+              <code className="font-mono text-[#CBD5E1]">asterisk -rx &quot;&lt;command&gt;&quot;</code>.
+            </p>
+          </div>
+          {onOpenCommandListManager && (
+            <button
+              type="button"
+              onClick={onOpenCommandListManager}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-xs font-medium text-[#CBD5E1] cursor-pointer"
+            >
+              <Settings className="w-3.5 h-3.5 text-[#38BDF8]" />
+              Manage Command List ({savedCommands.length})
+            </button>
+          )}
+        </div>
+
+        <div className="p-4 space-y-3">
+          <form onSubmit={handleExecuteCliCommand} className="space-y-3">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+              {/* Saved Command List Picker */}
+              <div className={configuredNodes.length > 0 ? 'lg:col-span-4' : 'lg:col-span-5'}>
+                <label className="block text-[11px] font-medium text-[#94A3B8] mb-1">
+                  Command List
+                </label>
+                <select
+                  value={selectedCommandId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setSelectedCommandId(id);
+                    const found = savedCommands.find((c) => c.id === id);
+                    if (found) {
+                      setCliCommandInput(found.command);
+                      setCliError(null);
+                    }
+                  }}
+                  aria-label="Select saved Asterisk command"
+                  className="w-full px-3 py-2 rounded-lg bg-[#0B0F14] border border-[#222B38] text-xs text-[#E6EDF3] focus:outline-none focus:border-[#38BDF8]"
+                >
+                  <option value="">
+                    {savedCommands.length > 0
+                      ? 'Choose a saved command…'
+                      : 'No saved commands yet (add in Advanced Settings → Command List)'}
+                  </option>
+                  {savedCommands.map((cmd) => (
+                    <option key={cmd.id} value={cmd.id}>
+                      {cmd.label} — {cmd.command}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Optional Local Node Selector for <node> placeholder substitution */}
+              {configuredNodes.length > 0 && (
+                <div className="lg:col-span-2">
+                  <label className="block text-[11px] font-medium text-[#94A3B8] mb-1">
+                    Node (<code className="font-mono text-[#38BDF8]">&lt;node&gt;</code>)
+                  </label>
+                  <select
+                    value={cliTargetNode}
+                    onChange={(e) => setCliTargetNode(e.target.value)}
+                    aria-label="Target node for placeholder substitution"
+                    className="w-full px-3 py-2 rounded-lg bg-[#0B0F14] border border-[#222B38] text-xs font-mono text-[#E6EDF3] focus:outline-none focus:border-[#38BDF8]"
+                  >
+                    {configuredNodes.map((cn) => {
+                      const num = cn.nodeNumber.replace(/\D/g, '').trim();
+                      return (
+                        <option key={`cli-node-${num}`} value={num}>
+                          {num} — {cn.label || `Node ${num}`}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              )}
+
+              {/* Direct Command Input + Execute Button */}
+              <div className={configuredNodes.length > 0 ? 'lg:col-span-6' : 'lg:col-span-7'}>
+                <label className="block text-[11px] font-medium text-[#94A3B8] mb-1">
+                  Asterisk CLI Command
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <div className="flex-1 flex items-center rounded-lg bg-[#0B0F14] border border-[#222B38] focus-within:border-[#38BDF8] overflow-hidden">
+                    <span className="px-2.5 py-2 text-xs font-mono text-[#64748B] bg-[#0F141B] border-r border-[#222B38] select-none whitespace-nowrap">
+                      asterisk -rx
+                    </span>
+                    <input
+                      type="text"
+                      value={cliCommandInput}
+                      onChange={(e) => {
+                        setCliCommandInput(e.target.value.slice(0, 240));
+                        setCliError(null);
+                      }}
+                      placeholder="rpt fun <node> *722"
+                      className="w-full px-3 py-2 bg-transparent text-xs font-mono text-[#E6EDF3] placeholder:text-[#64748B] focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={cliRunning || !cliCommandInput.trim()}
+                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#0B0F14] text-xs font-semibold disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    {cliRunning ? 'Executing…' : 'Execute'}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {cliCommandInput.trim() && /<node>/i.test(cliCommandInput) && cliTargetNode && (
+              <div className="text-[11px] font-mono text-[#8B98A5] bg-[#0B0F14] border border-[#1E2631] rounded-md px-3 py-1.5">
+                Resolved command:{' '}
+                <span className="text-[#38BDF8]">
+                  asterisk -rx &quot;{resolvedCliCommand}&quot;
+                </span>
+              </div>
+            )}
+
+            {cliError && (
+              <div className="text-xs text-[#F87171] bg-[#2A1519] border border-[#5B212A] rounded-lg px-3 py-2">
+                {cliError}
+              </div>
+            )}
+          </form>
+
+          {cliResult && (
+            <div className="bg-[#0B0F14] border border-[#222B38] rounded-lg overflow-hidden">
+              <div className="px-3.5 py-2 border-b border-[#1E2631] bg-[#0F141B] flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[11px] font-mono">
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      cliResult.ok ? 'bg-[#22C55E]' : 'bg-[#F87171]'
+                    }`}
+                  />
+                  <span className="text-[#CBD5E1]">
+                    $ asterisk -rx &quot;{cliResult.command}&quot;
+                  </span>
+                </div>
+                <div className="flex items-center gap-3 text-[11px] text-[#64748B]">
+                  <span className="font-mono">
+                    {new Date(cliResult.executedAt).toLocaleTimeString()}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCliResult(null);
+                      setCliError(null);
+                    }}
+                    className="text-[#8B98A5] hover:text-[#E6EDF3] cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+              <pre
+                className={`p-3.5 text-xs font-mono whitespace-pre-wrap break-words max-h-72 overflow-y-auto ${
+                  cliResult.ok ? 'text-[#CBD5E1]' : 'text-[#FCA5A5]'
+                }`}
+              >
+                {cliResult.output}
+              </pre>
+            </div>
+          )}
+        </div>
+      </section>
+
       {/* Live Nodes List (Local & Remote Satellite Sites) */}
       {(() => {
         const renderNodeCard = (node: AslNodeConnectionStatus) => {
@@ -1562,185 +1741,6 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
           </div>
         );
       })()}
-
-      {/* ===================================================================== */}
-      {/* Asterisk CLI Execute Box                                              */}
-      {/* ===================================================================== */}
-      <section className="bg-[#11161D] border border-[#222B38] rounded-xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-[#222B38] bg-[#151C25] flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <Terminal className="w-4 h-4 text-[#38BDF8]" />
-              <h3 className="text-sm font-semibold text-[#E6EDF3]">
-                Execute Asterisk Command
-              </h3>
-            </div>
-            <p className="text-xs text-[#8B98A5] mt-1">
-              Pick a saved command from your <strong className="text-[#CBD5E1]">Command List</strong> or enter any
-              Asterisk CLI command to execute via{' '}
-              <code className="font-mono text-[#CBD5E1]">asterisk -rx &quot;&lt;command&gt;&quot;</code>.
-            </p>
-          </div>
-          {onOpenCommandListManager && (
-            <button
-              type="button"
-              onClick={onOpenCommandListManager}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-xs font-medium text-[#CBD5E1] cursor-pointer"
-            >
-              <Settings className="w-3.5 h-3.5 text-[#38BDF8]" />
-              Manage Command List ({savedCommands.length})
-            </button>
-          )}
-        </div>
-
-        <div className="p-5 space-y-4">
-          <form onSubmit={handleExecuteCliCommand} className="space-y-3">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
-              {/* Saved Command Picker */}
-              <div className={configuredNodes.length > 0 ? 'lg:col-span-5' : 'lg:col-span-6'}>
-                <label className="block text-[11px] font-medium text-[#94A3B8] mb-1">
-                  Saved Command List
-                </label>
-                <select
-                  value={selectedCommandId}
-                  onChange={(e) => {
-                    const id = e.target.value;
-                    setSelectedCommandId(id);
-                    const found = savedCommands.find((c) => c.id === id);
-                    if (found) {
-                      setCliCommandInput(found.command);
-                      setCliError(null);
-                    }
-                  }}
-                  aria-label="Select saved Asterisk command"
-                  className="w-full px-3 py-2 rounded-lg bg-[#0B0F14] border border-[#222B38] text-xs text-[#E6EDF3] focus:outline-none focus:border-[#38BDF8]"
-                >
-                  <option value="">
-                    {savedCommands.length > 0
-                      ? 'Choose a saved command…'
-                      : 'No saved commands yet (add in Advanced Settings → Command List)'}
-                  </option>
-                  {savedCommands.map((cmd) => (
-                    <option key={cmd.id} value={cmd.id}>
-                      {cmd.label} — {cmd.command}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {/* Optional Local Node Selector for <node> placeholder substitution */}
-              {configuredNodes.length > 0 && (
-                <div className="lg:col-span-3">
-                  <label className="block text-[11px] font-medium text-[#94A3B8] mb-1">
-                    Node for <code className="font-mono text-[#38BDF8]">&lt;node&gt;</code>
-                  </label>
-                  <select
-                    value={cliTargetNode}
-                    onChange={(e) => setCliTargetNode(e.target.value)}
-                    aria-label="Target node for placeholder substitution"
-                    className="w-full px-3 py-2 rounded-lg bg-[#0B0F14] border border-[#222B38] text-xs font-mono text-[#E6EDF3] focus:outline-none focus:border-[#38BDF8]"
-                  >
-                    {configuredNodes.map((cn) => {
-                      const num = cn.nodeNumber.replace(/\D/g, '').trim();
-                      return (
-                        <option key={`cli-node-${num}`} value={num}>
-                          {num} — {cn.label || `Node ${num}`}
-                        </option>
-                      );
-                    })}
-                  </select>
-                </div>
-              )}
-
-              {/* Direct Command Input + Execute Button */}
-              <div className={configuredNodes.length > 0 ? 'lg:col-span-12' : 'lg:col-span-6'}>
-                <label className="block text-[11px] font-medium text-[#94A3B8] mb-1">
-                  Asterisk CLI Command
-                </label>
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <div className="flex-1 flex items-center rounded-lg bg-[#0B0F14] border border-[#222B38] focus-within:border-[#38BDF8] overflow-hidden">
-                    <span className="px-3 py-2 text-xs font-mono text-[#64748B] bg-[#0F141B] border-r border-[#222B38] select-none whitespace-nowrap">
-                      asterisk -rx
-                    </span>
-                    <input
-                      type="text"
-                      value={cliCommandInput}
-                      onChange={(e) => {
-                        setCliCommandInput(e.target.value.slice(0, 240));
-                        setCliError(null);
-                      }}
-                      placeholder="rpt fun <node> *722"
-                      className="w-full px-3 py-2 bg-transparent text-xs font-mono text-[#E6EDF3] placeholder:text-[#64748B] focus:outline-none"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={cliRunning || !cliCommandInput.trim()}
-                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#0B0F14] text-xs font-semibold disabled:opacity-40 cursor-pointer whitespace-nowrap"
-                  >
-                    <Play className="w-3.5 h-3.5" />
-                    {cliRunning ? 'Executing…' : 'Execute'}
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {cliCommandInput.trim() && /<node>/i.test(cliCommandInput) && cliTargetNode && (
-              <div className="text-[11px] font-mono text-[#8B98A5] bg-[#0B0F14] border border-[#1E2631] rounded-md px-3 py-1.5">
-                Resolved command:{' '}
-                <span className="text-[#38BDF8]">
-                  asterisk -rx &quot;{resolvedCliCommand}&quot;
-                </span>
-              </div>
-            )}
-
-            {cliError && (
-              <div className="text-xs text-[#F87171] bg-[#2A1519] border border-[#5B212A] rounded-lg px-3 py-2">
-                {cliError}
-              </div>
-            )}
-          </form>
-
-          {cliResult && (
-            <div className="bg-[#0B0F14] border border-[#222B38] rounded-lg overflow-hidden">
-              <div className="px-3.5 py-2 border-b border-[#1E2631] bg-[#0F141B] flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-[11px] font-mono">
-                  <span
-                    className={`w-2 h-2 rounded-full ${
-                      cliResult.ok ? 'bg-[#22C55E]' : 'bg-[#F87171]'
-                    }`}
-                  />
-                  <span className="text-[#CBD5E1]">
-                    $ asterisk -rx &quot;{cliResult.command}&quot;
-                  </span>
-                </div>
-                <div className="flex items-center gap-3 text-[11px] text-[#64748B]">
-                  <span className="font-mono">
-                    {new Date(cliResult.executedAt).toLocaleTimeString()}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCliResult(null);
-                      setCliError(null);
-                    }}
-                    className="text-[#8B98A5] hover:text-[#E6EDF3] cursor-pointer"
-                  >
-                    Clear
-                  </button>
-                </div>
-              </div>
-              <pre
-                className={`p-3.5 text-xs font-mono whitespace-pre-wrap break-words max-h-72 overflow-y-auto ${
-                  cliResult.ok ? 'text-[#CBD5E1]' : 'text-[#FCA5A5]'
-                }`}
-              >
-                {cliResult.output}
-              </pre>
-            </div>
-          )}
-        </div>
-      </section>
 
       {/* ===================================================================== */}
       {/* Scheduled Node Connections (Crontab & Satellite Sync)                 */}
