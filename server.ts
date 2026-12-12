@@ -13639,6 +13639,19 @@ async function startServer() {
     }
 
     const syncResult = await syncSchedulesNow();
+    const toggledEnabled = prev.enabled !== updated.enabled;
+    const statusMsg = syncResult.syncedToHostCrontab
+      ? toggledEnabled
+        ? updated.enabled
+          ? 'Scheduled connection enabled and active in system crontab.'
+          : 'Scheduled connection paused (commented out in system crontab).'
+        : 'Scheduled connection updated and synced to crontab.'
+      : syncResult.warning ||
+        (toggledEnabled
+          ? updated.enabled
+            ? 'Scheduled connection enabled.'
+            : 'Scheduled connection paused.'
+          : 'Scheduled connection updated.');
     res.json({
       ok: true,
       schedule: updated,
@@ -13647,9 +13660,7 @@ async function startServer() {
       crontabPreview: syncResult.cronLines,
       syncedToHostCrontab: syncResult.syncedToHostCrontab,
       warning: syncResult.warning,
-      message: syncResult.syncedToHostCrontab
-        ? 'Scheduled connection updated and synced to crontab.'
-        : syncResult.warning || 'Scheduled connection updated.',
+      message: statusMsg,
     });
   });
 

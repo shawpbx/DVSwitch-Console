@@ -183,6 +183,7 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
   );
   const [crontabPreview, setCrontabPreview] = useState<string[]>([]);
   const [schedBusy, setSchedBusy] = useState<string | null>(null);
+  const [confirmDeleteSchedId, setConfirmDeleteSchedId] = useState<string | null>(null);
 
   const configuredNodes = useMemo(() => getAllStarNodes(allstar), [allstar]);
   const defaultLocalNode = configuredNodes[0]?.nodeNumber ?? allstar.nodeNumber ?? '';
@@ -496,6 +497,7 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
       if (!res.ok) throw new Error(payload.error || 'Failed to delete schedule');
       if (Array.isArray(payload.schedules)) setSchedules(payload.schedules);
       if (Array.isArray(payload.crontabPreview)) setCrontabPreview(payload.crontabPreview);
+      setConfirmDeleteSchedId((prev) => (prev === sched.id ? null : prev));
       onNotify?.(payload.message || 'Scheduled connection deleted from crontab.', 'success');
     } catch (err) {
       onNotify?.((err as Error).message, 'error');
@@ -1718,6 +1720,9 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
             <div className="space-y-2.5">
               {schedules.map((sched) => {
                 const isBusy = schedBusy?.includes(sched.id) ?? false;
+                const isToggling = schedBusy === `toggle:${sched.id}`;
+                const isDeleting = schedBusy === `delete:${sched.id}`;
+                const isConfirmingDelete = confirmDeleteSchedId === sched.id;
                 const isRemoteSched = Boolean(sched.siteId && sched.siteId !== 'local');
                 const endLabel =
                   sched.durationMinutes > 0 && sched.afterDurationAction !== 'none'
@@ -1730,11 +1735,11 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                     className={`rounded-lg border p-3.5 transition-colors ${
                       sched.enabled
                         ? 'bg-[#0B0F14] border-[#1E2631]'
-                        : 'bg-[#0B0F14]/50 border-[#1A222E] opacity-70'
+                        : 'bg-[#0B0F14]/60 border-[#1A222E]'
                     }`}
                   >
                     <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="space-y-1">
+                      <div className={`space-y-1 transition-opacity ${sched.enabled ? '' : 'opacity-65'}`}>
                         <div className="flex flex-wrap items-center gap-2">
                           {isRemoteSched && (
                             <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#38BDF8] border-r border-[#222B38] pr-2">
@@ -1758,11 +1763,13 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                               {sched.label}
                             </span>
                           )}
-                          {!sched.enabled && (
-                            <span className="text-[10px] font-mono uppercase text-[#F59E0B] border-l border-[#222B38] pl-2">
-                              Paused
-                            </span>
-                          )}
+                          <span
+                            className={`text-[10px] font-mono uppercase border-l border-[#222B38] pl-2 ${
+                              sched.enabled ? 'text-[#22C55E]' : 'text-[#F59E0B]'
+                            }`}
+                          >
+                            {sched.enabled ? 'Active' : 'Paused'}
+                          </span>
                         </div>
                         <div className="text-xs text-[#94A3B8] flex flex-wrap items-center gap-x-3 gap-y-1">
                           <span>
@@ -1794,7 +1801,40 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {/* Enable / Disable Crontab Toggle Switch */}
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={sched.enabled}
+                          aria-label={`${sched.enabled ? 'Disable' : 'Enable'} scheduled connection Node ${sched.localNode} to ${sched.targetNode}`}
+                          disabled={isBusy}
+                          onClick={() => void handleToggleSchedule(sched)}
+                          title={
+                            sched.pushedFromPrimary
+                              ? `${sched.enabled ? 'Pause' : 'Enable'} locally in this host's crontab (synced from Primary — edit on Primary to persist across syncs)`
+                              : sched.enabled
+                              ? 'Pause this scheduled connection (comments out entry in crontab)'
+                              : 'Enable this scheduled connection in crontab'
+                          }
+                          className="inline-flex items-center gap-2 rounded bg-[#151C25] hover:bg-[#1C2532] border border-[#263140] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] disabled:opacity-50 transition-colors cursor-pointer"
+                        >
+                          <span
+                            className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                              sched.enabled ? 'bg-[#22C55E]' : 'bg-[#334155]'
+                            }`}
+                          >
+                            <span
+                              className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-sm transition-transform ${
+                                sched.enabled ? 'translate-x-3.5' : 'translate-x-0.5'
+                              }`}
+                            />
+                          </span>
+                          <span className={sched.enabled ? 'text-[#86EFAC]' : 'text-[#FCD34D]'}>
+                            {isToggling ? 'Saving...' : sched.enabled ? 'Enabled' : 'Paused'}
+                          </span>
+                        </button>
+
                         <button
                           type="button"
                           disabled={isBusy}
@@ -1825,27 +1865,42 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                             {sched.afterDurationAction === 'enable_lat' ? 'Test LAT' : 'Test Disc'}
                           </button>
                         )}
-                        {!sched.pushedFromPrimary && (
-                          <>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => void handleToggleSchedule(sched)}
-                              className="px-2 py-1 rounded bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] text-[#CBD5E1] disabled:opacity-50 cursor-pointer"
-                            >
-                              {sched.enabled ? 'Pause' : 'Enable'}
-                            </button>
+
+                        {isConfirmingDelete ? (
+                          <div className="inline-flex items-center gap-1">
                             <button
                               type="button"
                               disabled={isBusy}
                               onClick={() => void handleDeleteSchedule(sched)}
-                              title="Delete this scheduled connection"
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#2A1519] hover:bg-[#3A1C22] border border-[#5B212A] text-[11px] text-[#FCA5A5] disabled:opacity-50 cursor-pointer"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#DC2626] hover:bg-[#B91C1C] border border-[#EF4444] text-[11px] font-medium text-white disabled:opacity-50 cursor-pointer"
                             >
                               <Trash2 className="w-3 h-3" />
-                              Delete
+                              {isDeleting ? 'Deleting...' : 'Confirm Delete'}
                             </button>
-                          </>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => setConfirmDeleteSchedId(null)}
+                              className="px-2 py-1 rounded bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-[11px] text-[#CBD5E1] disabled:opacity-50 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => setConfirmDeleteSchedId(sched.id)}
+                            title={
+                              sched.pushedFromPrimary
+                                ? 'Remove this scheduled connection from local crontab (edit on Primary to remove permanently across syncs)'
+                                : 'Delete this scheduled connection and remove it from crontab'
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#2A1519] hover:bg-[#3A1C22] border border-[#5B212A] text-[11px] text-[#FCA5A5] disabled:opacity-50 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            Delete
+                          </button>
                         )}
                       </div>
                     </div>
