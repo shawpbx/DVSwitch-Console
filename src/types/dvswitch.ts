@@ -2222,6 +2222,12 @@ export interface WeatherAlertsConfig {
   sayCountyNames: boolean;
   sayAlertSuffix: boolean;
   alertSuffixText: string;
+  /** Group multiple new alerts for the same area/zone into one combined TTS broadcast (default: true) */
+  groupAlertsByArea: boolean;
+  /** When true, read full alert descriptions sequentially in grouped broadcasts; when false, read concise event, severity, and expiration time */
+  includeFullDescriptionsInGrouped: boolean;
+  /** Optional debounce buffer in seconds (0 = immediate, default 15) to batch staggered NWS CAP updates before broadcasting */
+  groupDebounceSec: number;
   tailmessageEnabled: boolean;
   tailmessageIntervalMin: number;
   tailmessageQuietHoursEnabled?: boolean;

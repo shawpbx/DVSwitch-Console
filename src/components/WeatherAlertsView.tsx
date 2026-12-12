@@ -2324,6 +2324,11 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                   desc: 'Speaks newly issued NWS alerts upon detection and repeats per the schedule above.',
                 },
                 {
+                  key: 'groupAlertsByArea' as const,
+                  title: 'Group multiple alerts for the same area into one announcement',
+                  desc: 'Combines newly detected alerts for the same zone/area into a single severity-ordered broadcast with one attention tone.',
+                },
+                {
                   key: 'sayAllClear' as const,
                   title: 'SayAllClear — Announce when all alerts expire',
                   desc: 'Transmits the All-Clear message once active alert count returns to 0.',
@@ -2331,7 +2336,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                 {
                   key: 'tailmessageEnabled' as const,
                   title: 'Tailmessage — Periodic active-alert reminder & audio file',
-                  desc: 'Keeps wx_tailmessage.ulaw updated and plays reminders at the configured interval.',
+                  desc: 'Keeps wx_tailmessage.ulaw updated with all active alerts per area and plays reminders at the configured interval.',
                 },
                 {
                   key: 'sayCountyNames' as const,
@@ -2354,6 +2359,98 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                   desc: 'Allows external Asterisk scripts or Allmon3 widgets to read active alert state.',
                 },
               ].map((item) => {
+                if (item.key === 'groupAlertsByArea') {
+                  const groupEnabled = draft.groupAlertsByArea !== false;
+                  const includeFullDesc = Boolean(draft.includeFullDescriptionsInGrouped);
+                  const debounceSec =
+                    typeof draft.groupDebounceSec === 'number' ? draft.groupDebounceSec : 15;
+                  const standardDebounces = [0, 15, 30];
+                  const isCustomDebounce = !standardDebounces.includes(debounceSec);
+                  return (
+                    <div key={item.key} className="space-y-2.5">
+                      <div className="flex items-start justify-between gap-3">
+                        <label htmlFor="wx-group-alerts-by-area" className="cursor-pointer flex-1">
+                          <div className="font-medium text-[#EEF2F6]">{item.title}</div>
+                          <div className="text-[11px] text-[#64748B]">{item.desc}</div>
+                        </label>
+                        <div className="flex items-center gap-2 shrink-0 mt-0.5">
+                          <select
+                            aria-label="Staggered CAP alert debounce buffer"
+                            value={debounceSec}
+                            disabled={!groupEnabled}
+                            onChange={(e) =>
+                              updateDraft((prev) => ({
+                                ...prev,
+                                groupDebounceSec: Math.max(
+                                  0,
+                                  Math.min(60, Number(e.target.value) || 0)
+                                ),
+                              }))
+                            }
+                            className={`rounded border border-[#222B38] bg-[#0B0F14] px-2 py-1 text-[11px] text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none ${
+                              groupEnabled ? '' : 'opacity-60'
+                            }`}
+                          >
+                            {isCustomDebounce && (
+                              <option value={debounceSec}>{debounceSec}s debounce</option>
+                            )}
+                            <option value={0}>No wait (0s)</option>
+                            <option value={15}>15s CAP buffer</option>
+                            <option value={30}>30s CAP buffer</option>
+                          </select>
+                          <input
+                            id="wx-group-alerts-by-area"
+                            type="checkbox"
+                            checked={groupEnabled}
+                            onChange={(e) =>
+                              updateDraft((prev) => ({
+                                ...prev,
+                                groupAlertsByArea: e.target.checked,
+                              }))
+                            }
+                            className="h-4 w-4 accent-[#0284C7] shrink-0 cursor-pointer"
+                          />
+                        </div>
+                      </div>
+
+                      <div
+                        className={`rounded border border-[#1E2734] bg-[#0B0F14]/80 px-3 py-2.5 space-y-1.5 ${
+                          groupEnabled ? '' : 'opacity-60'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <label
+                            htmlFor="wx-group-full-descriptions"
+                            className="cursor-pointer flex-1"
+                          >
+                            <div className="font-medium text-[#CBD5E1]">
+                              Include full descriptions in grouped alerts
+                            </div>
+                            <div className="text-[11px] text-[#64748B]">
+                              {includeFullDesc
+                                ? 'Reads each grouped alert sequentially with its full description (sorted Extreme → Severe → Moderate → Minor).'
+                                : 'Concise mode: on 2+ grouped alerts, reads each alert’s event title, severity, and expiration time.'}
+                            </div>
+                          </label>
+                          <input
+                            id="wx-group-full-descriptions"
+                            type="checkbox"
+                            disabled={!groupEnabled}
+                            checked={includeFullDesc}
+                            onChange={(e) =>
+                              updateDraft((prev) => ({
+                                ...prev,
+                                includeFullDescriptionsInGrouped: e.target.checked,
+                              }))
+                            }
+                            className="mt-0.5 h-4 w-4 accent-[#0284C7] shrink-0 cursor-pointer disabled:cursor-not-allowed"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
+
                 if (item.key === 'tailmessageEnabled') {
                   const standardIntervals = [15, 30, 60];
                   const isCustomInterval = !standardIntervals.includes(draft.tailmessageIntervalMin);

@@ -80,6 +80,9 @@ export const DEFAULT_WEATHER_ALERTS_CONFIG: WeatherAlertsConfig = {
   sayCountyNames: true,
   sayAlertSuffix: true,
   alertSuffixText: 'Monitor local NOAA Weather Radio for updates.',
+  groupAlertsByArea: true,
+  includeFullDescriptionsInGrouped: false,
+  groupDebounceSec: 15,
   tailmessageEnabled: true,
   tailmessageIntervalMin: 15,
   tailmessageQuietHoursEnabled: false,
@@ -126,6 +129,7 @@ interface PersistedWeatherAlertsStore {
   config: WeatherAlertsConfig;
   injectedAlerts: WeatherAlertItem[];
   announcedAlertIds: string[];
+  announcedAlertVersions?: Record<string, string>;
   alertBroadcastState: Record<string, AlertBroadcastTracker>;
   logs: WeatherAlertLogEntry[];
 }
@@ -294,6 +298,10 @@ function sanitizeWeatherAlertsConfig(
     typeof obj.tailmessageIntervalMin === 'number' && Number.isFinite(obj.tailmessageIntervalMin)
       ? Math.round(obj.tailmessageIntervalMin)
       : fallback.tailmessageIntervalMin;
+  const groupDebounceRaw =
+    typeof obj.groupDebounceSec === 'number' && Number.isFinite(obj.groupDebounceSec)
+      ? Math.round(obj.groupDebounceSec)
+      : (fallback.groupDebounceSec ?? DEFAULT_WEATHER_ALERTS_CONFIG.groupDebounceSec);
   const maxAlertsRaw =
     typeof obj.maxAlerts === 'number' && Number.isFinite(obj.maxAlerts)
       ? Math.round(obj.maxAlerts)
@@ -396,6 +404,15 @@ function sanitizeWeatherAlertsConfig(
     sayAlertSuffix:
       typeof obj.sayAlertSuffix === 'boolean' ? obj.sayAlertSuffix : fallback.sayAlertSuffix,
     alertSuffixText: cleanText(obj.alertSuffixText, 240, fallback.alertSuffixText),
+    groupAlertsByArea:
+      typeof obj.groupAlertsByArea === 'boolean'
+        ? obj.groupAlertsByArea
+        : (fallback.groupAlertsByArea ?? true),
+    includeFullDescriptionsInGrouped:
+      typeof obj.includeFullDescriptionsInGrouped === 'boolean'
+        ? obj.includeFullDescriptionsInGrouped
+        : (fallback.includeFullDescriptionsInGrouped ?? false),
+    groupDebounceSec: Math.max(0, Math.min(60, groupDebounceRaw)),
     tailmessageEnabled:
       typeof obj.tailmessageEnabled === 'boolean'
         ? obj.tailmessageEnabled
@@ -488,6 +505,40 @@ export function isInTailmessageQuietHoursNow(
   );
 }
 
+export interface AlertAreaGroup {
+  areaKey: string;
+  areaLabel: string;
+  alerts: WeatherAlertItem[];
+  highestSeverityRank: number;
+}
+
+export function buildAlertVersionSignature(alert: WeatherAlertItem): string {
+  return [
+    alert.severity,
+    alert.messageType || 'Alert',
+    alert.effective || '',
+    alert.expires || '',
+  ].join('|');
+}
+
+export function sortAlertsBySeverity(
+  alerts: WeatherAlertItem[],
+  priorityEvents: string[] = []
+): WeatherAlertItem[] {
+  const priorityLower = new Set(priorityEvents.map((p) => p.toLowerCase()));
+  return [...alerts].sort((a, b) => {
+    const sevDiff = (SEVERITY_RANK[b.severity] ?? 0) - (SEVERITY_RANK[a.severity] ?? 0);
+    if (sevDiff !== 0) return sevDiff;
+    const aPri = priorityLower.has(a.event.toLowerCase()) ? 1 : 0;
+    const bPri = priorityLower.has(b.event.toLowerCase()) ? 1 : 0;
+    if (aPri !== bPri) return bPri - aPri;
+    return (
+      (Date.parse(b.effective || b.firstSeenAt) || 0) -
+      (Date.parse(a.effective || a.firstSeenAt) || 0)
+    );
+  });
+}
+
 function formatSpokenArea(areaDesc: string): string {
   const parts = areaDesc
     .split(';')
@@ -496,6 +547,154 @@ function formatSpokenArea(areaDesc: string): string {
   if (parts.length === 0) return '';
   if (parts.length <= 3) return parts.join(', ');
   return `${parts.slice(0, 3).join(', ')}, and ${parts.length - 3} additional areas`;
+}
+
+export function formatSpokenExpiry(
+  iso: string | null | undefined,
+  timeZone?: string | null,
+  now = new Date()
+): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  try {
+    const tzOpt = timeZone ? { timeZone } : {};
+    const timeStr = new Intl.DateTimeFormat('en-US', {
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+      ...tzOpt,
+    }).format(dt);
+    const dayKeyFmt = new Intl.DateTimeFormat('en-US', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      ...tzOpt,
+    });
+    if (dayKeyFmt.format(dt) !== dayKeyFmt.format(now)) {
+      const weekday = new Intl.DateTimeFormat('en-US', {
+        weekday: 'long',
+        ...tzOpt,
+      }).format(dt);
+      return `${weekday} at ${timeStr}`;
+    }
+    return timeStr;
+  } catch {
+    return dt.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+  }
+}
+
+export function cleanDescriptionForSpeech(raw: string, maxLen = 450): string {
+  if (!raw) return '';
+  const cleaned = raw
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/^\s*\*\s*/gm, '')
+    .replace(/\.{2,}/g, '. ')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  const slice = cleaned.slice(0, maxLen);
+  const lastPeriod = slice.lastIndexOf('.');
+  if (lastPeriod > maxLen * 0.55) {
+    return slice.slice(0, lastPeriod + 1).trim();
+  }
+  return `${slice.trim()}...`;
+}
+
+function joinNaturalList(items: string[], separator = ', ', finalConjunction = 'and '): string {
+  if (items.length === 0) return '';
+  if (items.length === 1) return items[0];
+  if (items.length === 2) {
+    return separator.includes(';')
+      ? `${items[0]}; ${finalConjunction}${items[1]}`
+      : `${items[0]} ${finalConjunction}${items[1]}`;
+  }
+  return `${items.slice(0, -1).join(separator)}${separator}${finalConjunction}${items[items.length - 1]}`;
+}
+
+export function groupAlertsByTargetArea(
+  alerts: WeatherAlertItem[],
+  configuredZones: WeatherAlertZone[] = [],
+  priorityEvents: string[] = []
+): AlertAreaGroup[] {
+  const enabledZoneMap = new Map<string, WeatherAlertZone>();
+  for (const z of configuredZones) {
+    if (z.enabled) {
+      enabledZoneMap.set(z.code.toUpperCase(), z);
+    }
+  }
+
+  const buckets = new Map<string, { areaLabel: string; alerts: WeatherAlertItem[] }>();
+
+  for (const alert of alerts) {
+    const src = alert.source ?? 'nws';
+    let areaKey = '';
+    let areaLabel = '';
+
+    if (!alert.injected && src === 'nws' && Array.isArray(alert.affectedZones) && alert.affectedZones.length > 0) {
+      const matchedCodes = Array.from(
+        new Set(
+          alert.affectedZones
+            .map((code) => code.trim().toUpperCase())
+            .filter((code) => enabledZoneMap.has(code))
+        )
+      ).sort();
+
+      if (matchedCodes.length > 0) {
+        areaKey = `zones:${matchedCodes.join(',')}`;
+        const uniqueZoneNames = Array.from(
+          new Set(
+            matchedCodes
+              .map((code) => enabledZoneMap.get(code)?.name?.trim() || '')
+              .filter(Boolean)
+          )
+        );
+        areaLabel =
+          uniqueZoneNames.length > 0
+            ? formatSpokenArea(uniqueZoneNames.join('; '))
+            : formatSpokenArea(alert.areaDesc);
+      }
+    }
+
+    if (!areaKey) {
+      const spokenArea = formatSpokenArea(alert.areaDesc || '');
+      const normalized = spokenArea.toLowerCase().replace(/\s+/g, ' ').trim();
+      areaKey = normalized ? `area:${normalized}` : 'area:default';
+      areaLabel = spokenArea || 'our coverage area';
+    }
+
+    const existing = buckets.get(areaKey);
+    if (existing) {
+      existing.alerts.push(alert);
+    } else {
+      buckets.set(areaKey, { areaLabel, alerts: [alert] });
+    }
+  }
+
+  const groups: AlertAreaGroup[] = [];
+  for (const [areaKey, bucket] of buckets.entries()) {
+    const sortedAlerts = sortAlertsBySeverity(bucket.alerts, priorityEvents);
+    const highestSeverityRank = sortedAlerts.reduce(
+      (max, a) => Math.max(max, SEVERITY_RANK[a.severity] ?? 0),
+      0
+    );
+    groups.push({
+      areaKey,
+      areaLabel: bucket.areaLabel,
+      alerts: sortedAlerts,
+      highestSeverityRank,
+    });
+  }
+
+  groups.sort((a, b) => {
+    if (b.highestSeverityRank !== a.highestSeverityRank) {
+      return b.highestSeverityRank - a.highestSeverityRank;
+    }
+    return a.areaLabel.localeCompare(b.areaLabel);
+  });
+
+  return groups;
 }
 
 function normalizeSpokenTextForRadio(raw: string): string {
@@ -518,7 +717,8 @@ function normalizeSpokenTextForRadio(raw: string): string {
 
 function describeSingleAlertForSpeech(
   alert: WeatherAlertItem,
-  config: WeatherAlertsConfig
+  config: WeatherAlertsConfig,
+  timeZone?: string | null
 ): string {
   const src = alert.source ?? 'nws';
   if (src === 'usgs') {
@@ -560,26 +760,102 @@ function describeSingleAlertForSpeech(
     config.sayCountyNames && alert.areaDesc
       ? ` for ${formatSpokenArea(alert.areaDesc)}`
       : '';
-  return `The National Weather Service has issued a ${alert.event}${areaPart}.`;
+  const spokenExp = formatSpokenExpiry(alert.expires, timeZone);
+  const expPart = spokenExp ? ` until ${spokenExp}` : '';
+  return `The National Weather Service has issued a ${alert.event}${areaPart}${expPart}.`;
 }
 
-function buildAlertSpeechScript(
+function formatConciseGroupedAlertItem(
+  alert: WeatherAlertItem,
+  timeZone?: string | null
+): string {
+  const src = alert.source ?? 'nws';
+  const severityPart =
+    alert.severity && alert.severity !== 'Unknown' ? `, ${alert.severity} severity` : '';
+  const spokenExp = formatSpokenExpiry(alert.expires, timeZone);
+  const expPart = spokenExp ? `, until ${spokenExp}` : '';
+
+  if (src === 'usgs') {
+    const dist =
+      typeof alert.distanceMiles === 'number' && Number.isFinite(alert.distanceMiles)
+        ? `, ${Math.round(alert.distanceMiles)} miles from station`
+        : '';
+    return `${alert.event}${severityPart}${dist}${expPart}`;
+  }
+  if (src === 'nifc') {
+    const acres =
+      typeof alert.acres === 'number' && Number.isFinite(alert.acres) && alert.acres > 0
+        ? `, ${Math.round(alert.acres).toLocaleString()} acres`
+        : '';
+    return `${alert.event}${severityPart}${acres}${expPart}`;
+  }
+  return `${alert.event}${severityPart}${expPart}`;
+}
+
+function formatGroupedAreaSection(
+  group: AlertAreaGroup,
+  config: WeatherAlertsConfig,
+  timeZone?: string | null
+): string {
+  const anyTest = group.alerts.some((a) => a.injected);
+  const testTag = anyTest ? 'This is a test. ' : '';
+  const areaPhrase =
+    config.sayCountyNames && group.areaLabel && group.areaLabel !== 'our coverage area'
+      ? `for ${group.areaLabel}`
+      : 'for our area';
+
+  if (group.alerts.length === 1) {
+    const single = group.alerts[0];
+    const parts = [`${testTag}${describeSingleAlertForSpeech(single, config, timeZone)}`];
+    if (
+      (single.source ?? 'nws') === 'nws' &&
+      single.headline &&
+      !single.headline.toLowerCase().includes(single.event.toLowerCase())
+    ) {
+      parts.push(single.headline);
+    }
+    return parts.join(' ');
+  }
+
+  if (config.includeFullDescriptionsInGrouped) {
+    const header = `${testTag}Multiple weather alerts are in effect ${areaPhrase}.`;
+    const details = group.alerts.map((alert, idx) => {
+      const summary = formatConciseGroupedAlertItem(alert, timeZone);
+      const rawBody = alert.description?.trim() || alert.headline?.trim() || '';
+      const cleanedBody = cleanDescriptionForSpeech(rawBody, 420);
+      return cleanedBody
+        ? `Alert ${idx + 1}: ${summary}. ${cleanedBody}`
+        : `Alert ${idx + 1}: ${summary}.`;
+    });
+    return `${header} ${details.join(' ')}`;
+  }
+
+  const conciseItems = group.alerts.map((alert) => formatConciseGroupedAlertItem(alert, timeZone));
+  return `${testTag}Multiple weather alerts are in effect ${areaPhrase}: ${joinNaturalList(conciseItems, '; ', 'and ')}.`;
+}
+
+export function buildAlertSpeechScript(
   alerts: WeatherAlertItem[],
   config: WeatherAlertsConfig,
-  kind: 'sayalert' | 'tailmessage'
+  kind: 'sayalert' | 'tailmessage',
+  opts?: { timeZone?: string | null; areaLabel?: string | null }
 ): string {
   if (alerts.length === 0) {
     return normalizeSpokenTextForRadio(config.allClearText);
   }
+  const sorted = sortAlertsBySeverity(alerts, config.priorityEvents);
+  const timeZone = opts?.timeZone ?? null;
   const segments: string[] = [];
+
   if (kind === 'sayalert') {
     if (config.alertPrefixText.trim()) {
       segments.push(config.alertPrefixText.trim());
     }
-    const lead = alerts[0];
-    if (alerts.length === 1) {
+
+    if (sorted.length === 1) {
+      const lead = sorted[0];
       const testTag = lead.injected ? 'This is a test. ' : '';
-      segments.push(`${testTag}${describeSingleAlertForSpeech(lead, config)}`);
+      segments.push(`${testTag}${describeSingleAlertForSpeech(lead, config, timeZone)}`);
       if (
         (lead.source ?? 'nws') === 'nws' &&
         lead.headline &&
@@ -587,50 +863,87 @@ function buildAlertSpeechScript(
       ) {
         segments.push(lead.headline);
       }
-    } else {
-      const anyTest = alerts.some((a) => a.injected);
-      const testTag = anyTest ? 'This is a test. ' : '';
-      const listText = alerts
-        .slice(0, 4)
-        .map((a) => {
-          const src = a.source ?? 'nws';
-          if (src === 'usgs') {
-            const dist =
-              typeof a.distanceMiles === 'number' ? `, ${Math.round(a.distanceMiles)} miles away` : '';
-            return `${a.event}${dist}${a.areaDesc ? `, ${a.areaDesc}` : ''}`;
-          }
-          if (src === 'nifc') {
-            const acres =
-              typeof a.acres === 'number' && a.acres > 0 ? `, ${Math.round(a.acres)} acres` : '';
-            return `${a.event}${acres}`;
-          }
-          const areaPart =
-            config.sayCountyNames && a.areaDesc
-              ? ` for ${formatSpokenArea(a.areaDesc)}`
-              : '';
-          return `${a.event}${areaPart}`;
-        })
-        .join('. ');
+    } else if (opts?.areaLabel) {
       segments.push(
-        `${testTag}There are ${alerts.length} active emergency alerts. ${listText}.`
+        formatGroupedAreaSection(
+          {
+            areaKey: 'explicit',
+            areaLabel: opts.areaLabel,
+            alerts: sorted,
+            highestSeverityRank: SEVERITY_RANK[sorted[0].severity] ?? 0,
+          },
+          config,
+          timeZone
+        )
       );
+    } else {
+      const groups = groupAlertsByTargetArea(sorted, config.zones, config.priorityEvents);
+      for (const group of groups) {
+        segments.push(formatGroupedAreaSection(group, config, timeZone));
+      }
     }
+
     if (config.sayAlertSuffix && config.alertSuffixText.trim()) {
       segments.push(config.alertSuffixText.trim());
     }
   } else {
-    // Concise SkywarnPlus-NG Tailmessage format
-    const eventList = alerts
-      .slice(0, 3)
-      .map((a) => a.event)
-      .join(', ');
-    const anyTest = alerts.some((a) => a.injected);
-    segments.push(
-      `${anyTest ? 'Test hazard alert active. ' : 'Skywarn active alert. '}${eventList}.`
-    );
+    // Combined SkywarnPlus-NG Tailmessage summarizing ALL active alerts per area in one reminder
+    const anyTest = sorted.some((a) => a.injected);
+    const groups = groupAlertsByTargetArea(sorted, config.zones, config.priorityEvents);
+
+    if (!config.sayCountyNames) {
+      const uniqueEvents = Array.from(new Set(sorted.map((a) => a.event)));
+      const leadLabel = anyTest
+        ? uniqueEvents.length > 1
+          ? 'Test weather alerts active'
+          : 'Test weather alert active'
+        : uniqueEvents.length > 1
+        ? 'Skywarn active alerts'
+        : 'Skywarn active alert';
+      segments.push(`${leadLabel}: ${joinNaturalList(uniqueEvents, ', ', 'and ')}.`);
+    } else if (groups.length === 1) {
+      const group = groups[0];
+      const areaPhrase =
+        group.areaLabel && group.areaLabel !== 'our coverage area'
+          ? ` for ${group.areaLabel}`
+          : '';
+      const uniqueEvents = Array.from(new Set(group.alerts.map((a) => a.event)));
+      const leadLabel = anyTest
+        ? uniqueEvents.length > 1
+          ? 'Test weather alerts active'
+          : 'Test weather alert active'
+        : uniqueEvents.length > 1
+        ? 'Skywarn active alerts'
+        : 'Skywarn active alert';
+      if (group.alerts.length === 1) {
+        const exp = formatSpokenExpiry(group.alerts[0].expires, timeZone);
+        segments.push(
+          `${leadLabel}${areaPhrase}: ${group.alerts[0].event}${exp ? ` until ${exp}` : ''}.`
+        );
+      } else {
+        segments.push(
+          `${leadLabel}${areaPhrase}: ${joinNaturalList(uniqueEvents, ', ', 'and ')}.`
+        );
+      }
+    } else {
+      const leadLabel = anyTest ? 'Test weather alerts active' : 'Skywarn active alerts';
+      const areaSummaries = groups.map((group) => {
+        const uniqueEvents = Array.from(new Set(group.alerts.map((a) => a.event)));
+        const areaText =
+          group.areaLabel && group.areaLabel !== 'our coverage area'
+            ? `for ${group.areaLabel}, `
+            : '';
+        return `${areaText}${joinNaturalList(uniqueEvents, ', ', 'and ')}`;
+      });
+      segments.push(`${leadLabel}: ${areaSummaries.join('; ')}.`);
+    }
   }
 
-  return normalizeSpokenTextForRadio(segments.join(' ')).slice(0, 900);
+  const maxChars =
+    kind === 'sayalert' && sorted.length >= 2 && config.includeFullDescriptionsInGrouped
+      ? 3200
+      : 1400;
+  return normalizeSpokenTextForRadio(segments.join(' ')).slice(0, maxChars);
 }
 
 function distanceMilesBetween(
@@ -718,6 +1031,7 @@ export function registerWeatherAlertsRoutes(
     config: { ...DEFAULT_WEATHER_ALERTS_CONFIG },
     injectedAlerts: [],
     announcedAlertIds: [],
+    announcedAlertVersions: {},
     alertBroadcastState: {},
     logs: [],
   });
@@ -733,6 +1047,14 @@ export function registerWeatherAlertsRoutes(
       const announcedAlertIds = Array.isArray(raw.announcedAlertIds)
         ? raw.announcedAlertIds.filter((id): id is string => typeof id === 'string').slice(-200)
         : [];
+      const announcedAlertVersions: Record<string, string> = {};
+      if (raw.announcedAlertVersions && typeof raw.announcedAlertVersions === 'object') {
+        for (const [id, sig] of Object.entries(raw.announcedAlertVersions)) {
+          if (typeof id === 'string' && typeof sig === 'string') {
+            announcedAlertVersions[id] = sig;
+          }
+        }
+      }
       const alertBroadcastState: Record<string, AlertBroadcastTracker> = {};
       if (raw.alertBroadcastState && typeof raw.alertBroadcastState === 'object') {
         for (const [id, entry] of Object.entries(raw.alertBroadcastState)) {
@@ -753,7 +1075,14 @@ export function registerWeatherAlertsRoutes(
         }
       }
       const logs = Array.isArray(raw.logs) ? raw.logs.slice(0, 120) : [];
-      return { config, injectedAlerts, announcedAlertIds, alertBroadcastState, logs };
+      return {
+        config,
+        injectedAlerts,
+        announcedAlertIds,
+        announcedAlertVersions,
+        alertBroadcastState,
+        logs,
+      };
     } catch {
       return createDefaultStore();
     }
@@ -783,6 +1112,9 @@ export function registerWeatherAlertsRoutes(
   let pollTimer: NodeJS.Timeout | null = null;
   let repeatTimer: NodeJS.Timeout | null = null;
   let tailTimer: NodeJS.Timeout | null = null;
+  const pendingDebounceAlerts = new Map<string, WeatherAlertItem>();
+  let debounceTimer: NodeJS.Timeout | null = null;
+  let pendingDebounceAllowedNodes: Set<string> | null = null;
 
   // In-memory 15-min cache for NWS zones by 2-letter US state code
   const stateZonesCache = new Map<
@@ -1106,7 +1438,9 @@ export function registerWeatherAlertsRoutes(
       return;
     }
     if (playNow && !canTransmitAlertNow(alerts)) return;
-    const script = buildAlertSpeechScript(alerts, store.config, 'tailmessage');
+    const script = buildAlertSpeechScript(alerts, store.config, 'tailmessage', {
+      timeZone: getActiveTimeZone(),
+    });
     try {
       await synthesizeAndOptionallyPlay({
         text: script,
@@ -1622,9 +1956,149 @@ export function registerWeatherAlertsRoutes(
       lastPollStatus = errorMessages.length > 0 && feedSummaryParts.length === 0 ? 'error' : 'ok';
       lastPollError = errorMessages.length > 0 ? errorMessages.join(' | ') : null;
 
+      const isAlertUnannouncedOrUpgraded = (alert: WeatherAlertItem): boolean => {
+        if (!store.announcedAlertIds.includes(alert.id)) return true;
+        const prevSig = store.announcedAlertVersions?.[alert.id];
+        if (!prevSig) return false;
+        return prevSig !== buildAlertVersionSignature(alert);
+      };
+
+      const markAlertsAnnounced = (alertsToMark: WeatherAlertItem[]) => {
+        if (alertsToMark.length === 0) return;
+        const announcedSet = new Set(store.announcedAlertIds);
+        const versions: Record<string, string> = { ...(store.announcedAlertVersions ?? {}) };
+        for (const alert of alertsToMark) {
+          announcedSet.add(alert.id);
+          versions[alert.id] = buildAlertVersionSignature(alert);
+        }
+        const trimmedIds = Array.from(announcedSet).slice(-250);
+        const trimmedSet = new Set(trimmedIds);
+        for (const id of Object.keys(versions)) {
+          if (!trimmedSet.has(id)) {
+            delete versions[id];
+          }
+        }
+        store.announcedAlertIds = trimmedIds;
+        store.announcedAlertVersions = versions;
+      };
+
+      const broadcastPerAreaBatches = async (
+        alertsBatch: WeatherAlertItem[],
+        batchOpts: {
+          allowedNodesFilter?: Set<string> | null;
+          markAnnounced: boolean;
+          isRepeat?: boolean;
+        }
+      ) => {
+        if (alertsBatch.length === 0) return;
+        const activeTz = getActiveTimeZone();
+        const manualNodes = batchOpts.allowedNodesFilter
+          ? store.config.targetNodes.filter((n) => batchOpts.allowedNodesFilter!.has(n))
+          : store.config.targetNodes;
+        const maxCap = store.config.maxBroadcastsPerAlert;
+
+        const groups: AlertAreaGroup[] = store.config.groupAlertsByArea
+          ? groupAlertsByTargetArea(alertsBatch, store.config.zones, store.config.priorityEvents)
+          : sortAlertsBySeverity(alertsBatch, store.config.priorityEvents).map((single) => ({
+              areaKey: `single:${single.id}`,
+              areaLabel: formatSpokenArea(single.areaDesc || '') || 'our coverage area',
+              alerts: [single],
+              highestSeverityRank: SEVERITY_RANK[single.severity] ?? 0,
+            }));
+
+        for (const group of groups) {
+          if (!canTransmitAlertNow(group.alerts)) {
+            addLog(
+              'INFO',
+              'sayalert',
+              `Suppressed on-air SayAlert for "${group.alerts[0].event}"${
+                group.alerts.length > 1 ? ` (+${group.alerts.length - 1} grouped for ${group.areaLabel})` : ''
+              } during Quiet Hours (${store.config.quietHoursStart}–${store.config.quietHoursEnd}).`
+            );
+            if (batchOpts.markAnnounced) {
+              markAlertsAnnounced(group.alerts);
+            }
+            continue;
+          }
+
+          const script = buildAlertSpeechScript(group.alerts, store.config, 'sayalert', {
+            timeZone: activeTz,
+            areaLabel: group.areaLabel,
+          });
+          const lead = group.alerts[0];
+          const nextCount = (store.alertBroadcastState[lead.id]?.count ?? 0) + 1;
+          const countTag = batchOpts.isRepeat
+            ? group.alerts.length === 1
+              ? ` (alert ${nextCount}${maxCap > 0 ? ` of ${maxCap}` : ''})`
+              : ` (${group.alerts.length} grouped for ${group.areaLabel}, scheduled repeat)`
+            : group.alerts.length === 1
+            ? maxCap > 0
+              ? ` (alert 1 of ${maxCap})`
+              : ' (alert 1)'
+            : ` (${group.alerts.length} grouped for ${group.areaLabel})`;
+          const baseLabel =
+            group.alerts.length === 1
+              ? lead.event
+              : `${group.alerts.map((a) => a.event).slice(0, 2).join(', ')}`;
+
+          try {
+            const synthResult = await synthesizeAndOptionallyPlay({
+              text: script,
+              outputBaseName: `${batchOpts.isRepeat ? 'wx_repeat' : 'wx_sayalert'}_${Date.now().toString(36)}`,
+              kind: 'sayalert',
+              eventLabel: `${baseLabel}${countTag}`,
+              playOnNodes: manualNodes.length > 0,
+              overrideNodes: manualNodes,
+            });
+            // Mark every individual alert ID in the batch as announced ONLY once the combined broadcast finishes
+            if (batchOpts.markAnnounced) {
+              markAlertsAnnounced(group.alerts);
+            }
+            if (synthResult.playedNodes.length > 0) {
+              recordAlertBroadcasts(group.alerts, new Date().toISOString());
+            }
+          } catch (err) {
+            addLog('ERROR', 'sayalert', `SayAlert synthesis failed: ${(err as Error).message}`);
+          }
+        }
+      };
+
+      const flushPendingDebouncedAlerts = async () => {
+        if (debounceTimer) {
+          clearTimeout(debounceTimer);
+          debounceTimer = null;
+        }
+        const queued = Array.from(pendingDebounceAlerts.values());
+        const allowedNodes = pendingDebounceAllowedNodes;
+        pendingDebounceAlerts.clear();
+        pendingDebounceAllowedNodes = null;
+        if (queued.length === 0 || deps.isDemoMode() || !store.config.sayAlert) return;
+
+        // Refresh queued alerts against latest merged active alerts so any updated CAP fields are used
+        const activeById = new Map(getMergedActiveAlerts().map((a) => [a.id, a]));
+        const readyAlerts: WeatherAlertItem[] = [];
+        for (const item of queued) {
+          const latest = activeById.get(item.id) ?? item;
+          if (isAlertUnannouncedOrUpgraded(latest)) {
+            readyAlerts.push(latest);
+          }
+        }
+        if (readyAlerts.length === 0) return;
+
+        await broadcastPerAreaBatches(readyAlerts, {
+          allowedNodesFilter: allowedNodes,
+          markAnnounced: true,
+        });
+
+        if (store.config.tailmessageEnabled) {
+          await refreshTailmessageAudio(getMergedActiveAlerts(), false);
+        }
+        writeStatusJsonFile(getMergedActiveAlerts());
+        persistStore({ triggerAutoBackup: false });
+      };
+
       const merged = getMergedActiveAlerts();
-      const announcedSet = new Set(store.announcedAlertIds);
-      const newlyArrived = merged.filter((a) => !announcedSet.has(a.id));
+      const newlyArrived = merged.filter((a) => isAlertUnannouncedOrUpgraded(a));
 
       if (opts?.manual || newlyArrived.length > 0) {
         addLog(
@@ -1641,52 +2115,63 @@ export function registerWeatherAlertsRoutes(
         newlyArrived.length > 0 &&
         store.config.sayAlert
       ) {
-        for (const alert of newlyArrived) {
-          announcedSet.add(alert.id);
-        }
-        store.announcedAlertIds = Array.from(announcedSet).slice(-200);
-
-        if (canTransmitAlertNow(newlyArrived)) {
-          const script = buildAlertSpeechScript(newlyArrived, store.config, 'sayalert');
-          const manualNodes = opts?.allowedNodesFilter
-            ? store.config.targetNodes.filter((n) => opts.allowedNodesFilter!.has(n))
-            : store.config.targetNodes;
-          const maxCap = store.config.maxBroadcastsPerAlert;
-          const baseLabel = newlyArrived.map((a) => a.event).slice(0, 2).join(', ');
-          const countTag = maxCap > 0 ? ` (alert 1 of ${maxCap})` : ' (alert 1)';
-          try {
-            const synthResult = await synthesizeAndOptionallyPlay({
-              text: script,
-              outputBaseName: `wx_sayalert_${Date.now().toString(36)}`,
-              kind: 'sayalert',
-              eventLabel: `${baseLabel}${countTag}`,
-              playOnNodes: manualNodes.length > 0,
-              overrideNodes: manualNodes,
-            });
-            if (synthResult.playedNodes.length > 0) {
-              recordAlertBroadcasts(newlyArrived, new Date().toISOString());
+        const debounceSec = store.config.groupAlertsByArea ? store.config.groupDebounceSec : 0;
+        if (!opts?.manual && debounceSec > 0) {
+          let newlyQueuedCount = 0;
+          for (const alert of newlyArrived) {
+            if (!pendingDebounceAlerts.has(alert.id)) {
+              newlyQueuedCount += 1;
             }
-          } catch (err) {
-            addLog('ERROR', 'sayalert', `SayAlert synthesis failed: ${(err as Error).message}`);
+            pendingDebounceAlerts.set(alert.id, alert);
+          }
+          if (opts?.allowedNodesFilter) {
+            pendingDebounceAllowedNodes = opts.allowedNodesFilter;
+          }
+          if (!debounceTimer) {
+            addLog(
+              'INFO',
+              'sayalert',
+              `Holding ${pendingDebounceAlerts.size} new alert(s) for ${debounceSec}s debounce buffer to batch staggered updates by area.`
+            );
+            debounceTimer = setTimeout(() => {
+              void flushPendingDebouncedAlerts();
+            }, debounceSec * 1000);
+          } else if (newlyQueuedCount > 0) {
+            addLog(
+              'INFO',
+              'sayalert',
+              `Added ${newlyQueuedCount} staggered alert(s) into active ${debounceSec}s area-grouping batch (${pendingDebounceAlerts.size} total).`
+            );
           }
         } else {
-          addLog(
-            'INFO',
-            'sayalert',
-            `Suppressed on-air SayAlert for "${newlyArrived[0].event}" during Quiet Hours (${store.config.quietHoursStart}–${store.config.quietHoursEnd}).`
-          );
+          // Immediate broadcast (manual poll, debounce=0, or grouping disabled): include any pending debounced items too
+          if (debounceTimer) {
+            clearTimeout(debounceTimer);
+            debounceTimer = null;
+          }
+          const combinedById = new Map<string, WeatherAlertItem>();
+          for (const item of pendingDebounceAlerts.values()) {
+            combinedById.set(item.id, item);
+          }
+          pendingDebounceAlerts.clear();
+          pendingDebounceAllowedNodes = null;
+          for (const alert of newlyArrived) {
+            combinedById.set(alert.id, alert);
+          }
+
+          await broadcastPerAreaBatches(Array.from(combinedById.values()), {
+            allowedNodesFilter: opts?.allowedNodesFilter,
+            markAnnounced: true,
+          });
         }
 
-        // Refresh tailmessage audio whenever alerts change
+        // Refresh combined tailmessage audio whenever alerts change
         if (store.config.tailmessageEnabled) {
           await refreshTailmessageAudio(merged, false);
         }
       } else if (newlyArrived.length > 0) {
         // Still record seen IDs when SayAlert is off so enabling later doesn't replay stale ones
-        for (const alert of newlyArrived) {
-          announcedSet.add(alert.id);
-        }
-        store.announcedAlertIds = Array.from(announcedSet).slice(-200);
+        markAlertsAnnounced(newlyArrived);
       }
 
       // Trigger SkywarnPlus-NG SayAllClear when transitioning from active alerts -> 0 alerts
@@ -1765,24 +2250,45 @@ export function registerWeatherAlertsRoutes(
 
     repeatInFlight = true;
     try {
-      const script = buildAlertSpeechScript(dueAlerts, store.config, 'sayalert');
-      const lead = dueAlerts[0];
-      const nextCount = (store.alertBroadcastState[lead.id]?.count ?? 0) + 1;
-      const eventLabel =
-        dueAlerts.length === 1
-          ? `${lead.event} (alert ${nextCount}${maxLimit > 0 ? ` of ${maxLimit}` : ''})`
-          : `${dueAlerts.length} Active Weather Alerts (scheduled repeat)`;
+      const activeTz = getActiveTimeZone();
+      const groups: AlertAreaGroup[] = store.config.groupAlertsByArea
+        ? groupAlertsByTargetArea(dueAlerts, store.config.zones, store.config.priorityEvents)
+        : sortAlertsBySeverity(dueAlerts, store.config.priorityEvents).map((single) => ({
+            areaKey: `single:${single.id}`,
+            areaLabel: formatSpokenArea(single.areaDesc || '') || 'our coverage area',
+            alerts: [single],
+            highestSeverityRank: SEVERITY_RANK[single.severity] ?? 0,
+          }));
 
-      const result = await synthesizeAndOptionallyPlay({
-        text: script,
-        outputBaseName: `wx_repeat_${Date.now().toString(36)}`,
-        kind: 'sayalert',
-        eventLabel,
-        playOnNodes: true,
-      });
+      let anyPlayed = false;
+      for (const group of groups) {
+        if (!canTransmitAlertNow(group.alerts)) continue;
+        const script = buildAlertSpeechScript(group.alerts, store.config, 'sayalert', {
+          timeZone: activeTz,
+          areaLabel: group.areaLabel,
+        });
+        const lead = group.alerts[0];
+        const nextCount = (store.alertBroadcastState[lead.id]?.count ?? 0) + 1;
+        const eventLabel =
+          group.alerts.length === 1
+            ? `${lead.event} (alert ${nextCount}${maxLimit > 0 ? ` of ${maxLimit}` : ''})`
+            : `${group.alerts.length} Active Weather Alerts for ${group.areaLabel} (scheduled repeat)`;
 
-      if (result.playedNodes.length > 0) {
-        recordAlertBroadcasts(dueAlerts, new Date().toISOString());
+        const result = await synthesizeAndOptionallyPlay({
+          text: script,
+          outputBaseName: `wx_repeat_${Date.now().toString(36)}`,
+          kind: 'sayalert',
+          eventLabel,
+          playOnNodes: true,
+        });
+
+        if (result.playedNodes.length > 0) {
+          recordAlertBroadcasts(group.alerts, new Date().toISOString());
+          anyPlayed = true;
+        }
+      }
+
+      if (anyPlayed) {
         writeStatusJsonFile(getMergedActiveAlerts());
         persistStore({ triggerAutoBackup: false });
       }
@@ -1809,6 +2315,12 @@ export function registerWeatherAlertsRoutes(
     }
 
     if (!store.config.enabled || !deps.isModuleEnabled() || deps.isDemoMode()) {
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      pendingDebounceAlerts.clear();
+      pendingDebounceAllowedNodes = null;
       nextPollAt = null;
       return;
     }
@@ -2313,7 +2825,11 @@ export function registerWeatherAlertsRoutes(
     store.injectedAlerts = [injectedItem, ...store.injectedAlerts].slice(0, 10);
     store.announcedAlertIds = Array.from(
       new Set([...store.announcedAlertIds, injectedItem.id])
-    ).slice(-200);
+    ).slice(-250);
+    store.announcedAlertVersions = {
+      ...(store.announcedAlertVersions ?? {}),
+      [injectedItem.id]: buildAlertVersionSignature(injectedItem),
+    };
     previousTotalAlertCount = getMergedActiveAlerts().length;
 
     addLog('WARN', 'inject', `Injected test alert (${sess.username}): ${injectedItem.event} (${injectedItem.severity}) for ${areaDesc}.`, {
@@ -2329,7 +2845,9 @@ export function registerWeatherAlertsRoutes(
     } | null = null;
 
     try {
-      const script = buildAlertSpeechScript([injectedItem], store.config, 'sayalert');
+      const script = buildAlertSpeechScript([injectedItem], store.config, 'sayalert', {
+        timeZone: getActiveTimeZone(),
+      });
       const maxCap = store.config.maxBroadcastsPerAlert;
       const countSuffix = broadcastNow
         ? maxCap > 0
@@ -2437,13 +2955,16 @@ export function registerWeatherAlertsRoutes(
       ? merged.filter((a) => a.id === alertId)
       : merged;
 
+    const activeTz = getActiveTimeZone();
     let script = '';
     let eventLabel = '';
     if (kindParam === 'allclear') {
       script = normalizeSpokenTextForRadio(store.config.allClearText);
       eventLabel = 'All Clear Announcement';
     } else if (targetAlerts.length > 0) {
-      script = buildAlertSpeechScript(targetAlerts, store.config, kindParam);
+      script = buildAlertSpeechScript(targetAlerts, store.config, kindParam, {
+        timeZone: activeTz,
+      });
       eventLabel =
         targetAlerts.length === 1
           ? targetAlerts[0].event
@@ -2452,30 +2973,86 @@ export function registerWeatherAlertsRoutes(
       // Sample preview when no live alert is active so operator can test TTS voice & courtesy tone
       const sampleZone =
         store.config.zones[0]?.name || deps.getStationIdentity().location || 'Local County';
-      const sampleAlert: WeatherAlertItem = {
-        id: 'sample-preview',
-        event: 'Severe Thunderstorm Warning',
-        severity: 'Severe',
-        urgency: 'Immediate',
-        certainty: 'Observed',
-        headline: '',
-        description: '',
-        instruction: '',
-        areaDesc: sampleZone,
-        affectedZones: [],
-        senderName: 'National Weather Service',
-        onset: null,
-        effective: null,
-        expires: null,
-        ends: null,
-        status: 'Test',
-        messageType: 'Alert',
-        injected: true,
-        firstSeenAt: new Date().toISOString(),
-        lastAnnouncedAt: null,
-      };
-      script = buildAlertSpeechScript([sampleAlert], store.config, kindParam);
-      eventLabel = 'Sample Weather Alert Preview';
+      const nowMs = Date.now();
+      const sampleAlerts: WeatherAlertItem[] = store.config.groupAlertsByArea
+        ? [
+            {
+              id: 'sample-preview-1',
+              event: 'Tornado Warning',
+              severity: 'Extreme',
+              urgency: 'Immediate',
+              certainty: 'Observed',
+              headline: 'Doppler radar indicated a severe thunderstorm capable of producing a tornado.',
+              description:
+                'A severe thunderstorm capable of producing a tornado was located near the station moving northeast at 35 miles per hour. Take cover now in an interior room on the lowest floor.',
+              instruction: 'Take cover now.',
+              areaDesc: sampleZone,
+              affectedZones: [],
+              senderName: 'National Weather Service',
+              onset: new Date(nowMs).toISOString(),
+              effective: new Date(nowMs).toISOString(),
+              expires: new Date(nowMs + 45 * 60_000).toISOString(),
+              ends: new Date(nowMs + 45 * 60_000).toISOString(),
+              status: 'Test',
+              messageType: 'Alert',
+              injected: true,
+              firstSeenAt: new Date(nowMs).toISOString(),
+              lastAnnouncedAt: null,
+            },
+            {
+              id: 'sample-preview-2',
+              event: 'Flash Flood Warning',
+              severity: 'Severe',
+              urgency: 'Immediate',
+              certainty: 'Observed',
+              headline: 'Heavy rainfall is causing rapid creek and roadway flooding.',
+              description:
+                'Between 1.5 and 2.5 inches of rain have fallen. Flash flooding is ongoing or expected to begin shortly across low-lying roads and small streams.',
+              instruction: 'Turn around, do not drown.',
+              areaDesc: sampleZone,
+              affectedZones: [],
+              senderName: 'National Weather Service',
+              onset: new Date(nowMs).toISOString(),
+              effective: new Date(nowMs).toISOString(),
+              expires: new Date(nowMs + 90 * 60_000).toISOString(),
+              ends: new Date(nowMs + 90 * 60_000).toISOString(),
+              status: 'Test',
+              messageType: 'Alert',
+              injected: true,
+              firstSeenAt: new Date(nowMs).toISOString(),
+              lastAnnouncedAt: null,
+            },
+          ]
+        : [
+            {
+              id: 'sample-preview',
+              event: 'Severe Thunderstorm Warning',
+              severity: 'Severe',
+              urgency: 'Immediate',
+              certainty: 'Observed',
+              headline: '',
+              description: '',
+              instruction: '',
+              areaDesc: sampleZone,
+              affectedZones: [],
+              senderName: 'National Weather Service',
+              onset: null,
+              effective: null,
+              expires: new Date(nowMs + 45 * 60_000).toISOString(),
+              ends: null,
+              status: 'Test',
+              messageType: 'Alert',
+              injected: true,
+              firstSeenAt: new Date(nowMs).toISOString(),
+              lastAnnouncedAt: null,
+            },
+          ];
+      script = buildAlertSpeechScript(sampleAlerts, store.config, kindParam, {
+        timeZone: activeTz,
+      });
+      eventLabel = store.config.groupAlertsByArea
+        ? 'Sample Grouped Weather Alerts Preview'
+        : 'Sample Weather Alert Preview';
     } else {
       res.status(400).json({
         error: 'No active weather alerts to broadcast. Inject a test alert or preview the All Clear announcement.',
@@ -2499,17 +3076,61 @@ export function registerWeatherAlertsRoutes(
         kindParam === 'tailmessage'
           ? 'wx_tailmessage'
           : `wx_manual_${Date.now().toString(36)}`;
-      const result = await synthesizeAndOptionallyPlay({
-        text: script,
-        outputBaseName,
-        kind: kindParam === 'allclear' ? 'allclear' : kindParam === 'tailmessage' ? 'tailmessage' : 'broadcast',
-        eventLabel,
-        playOnNodes: !previewOnly,
-        overrideNodes: effectiveNodes,
-      });
-      if (!previewOnly && result.playedNodes.length > 0 && kindParam !== 'allclear') {
-        recordAlertBroadcasts(targetAlerts, new Date().toISOString());
+      let result: Awaited<ReturnType<typeof synthesizeAndOptionallyPlay>>;
+
+      if (!previewOnly && kindParam === 'sayalert' && !alertId && targetAlerts.length > 1) {
+        const groups: AlertAreaGroup[] = store.config.groupAlertsByArea
+          ? groupAlertsByTargetArea(targetAlerts, store.config.zones, store.config.priorityEvents)
+          : sortAlertsBySeverity(targetAlerts, store.config.priorityEvents).map((single) => ({
+              areaKey: `single:${single.id}`,
+              areaLabel: formatSpokenArea(single.areaDesc || '') || 'our coverage area',
+              alerts: [single],
+              highestSeverityRank: SEVERITY_RANK[single.severity] ?? 0,
+            }));
+
+        const scripts: string[] = [];
+        let lastResult: Awaited<ReturnType<typeof synthesizeAndOptionallyPlay>> | null = null;
+        for (let i = 0; i < groups.length; i += 1) {
+          const group = groups[i];
+          const groupScript = buildAlertSpeechScript(group.alerts, store.config, 'sayalert', {
+            timeZone: activeTz,
+            areaLabel: group.areaLabel,
+          });
+          scripts.push(groupScript);
+          lastResult = await synthesizeAndOptionallyPlay({
+            text: groupScript,
+            outputBaseName:
+              groups.length === 1
+                ? outputBaseName
+                : `wx_manual_${Date.now().toString(36)}_${i + 1}`,
+            kind: 'broadcast',
+            eventLabel:
+              group.alerts.length === 1
+                ? group.alerts[0].event
+                : `${group.alerts.length} Grouped Alerts (${group.areaLabel})`,
+            playOnNodes: true,
+            overrideNodes: effectiveNodes,
+          });
+          if (lastResult.playedNodes.length > 0) {
+            recordAlertBroadcasts(group.alerts, new Date().toISOString());
+          }
+        }
+        script = scripts.join('\n\n');
+        result = lastResult!;
         writeStatusJsonFile(getMergedActiveAlerts());
+      } else {
+        result = await synthesizeAndOptionallyPlay({
+          text: script,
+          outputBaseName,
+          kind: kindParam === 'allclear' ? 'allclear' : kindParam === 'tailmessage' ? 'tailmessage' : 'broadcast',
+          eventLabel,
+          playOnNodes: !previewOnly,
+          overrideNodes: effectiveNodes,
+        });
+        if (!previewOnly && result.playedNodes.length > 0 && kindParam !== 'allclear') {
+          recordAlertBroadcasts(targetAlerts, new Date().toISOString());
+          writeStatusJsonFile(getMergedActiveAlerts());
+        }
       }
       persistStore({ triggerAutoBackup: false });
       res.json({
