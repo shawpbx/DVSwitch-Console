@@ -83,6 +83,7 @@ import { UfwFirewallView } from './components/UfwFirewallView';
 import { NetworkConfigView } from './components/NetworkConfigView';
 import { RemoteControlView, type RemoteControlSubTab } from './components/RemoteControlView';
 import { FileManagerView } from './components/FileManagerView';
+import { CaddyProxyView } from './components/CaddyProxyView';
 import { PrivateHostsView } from './components/PrivateHostsView';
 import { SystemHealthBar } from './components/SystemHealthBar';
 import { HeaderClock } from './components/HeaderClock';
@@ -119,6 +120,7 @@ type AslConfigSubTab =
 type AdvancedSubTab =
   | 'modules'
   | 'landing-page'
+  | 'caddy-proxy'
   | 'analog-bridge'
   | 'reflectors'
   | 'remote-control'
@@ -256,6 +258,12 @@ const ADVANCED_SUB_TABS: {
     icon: Globe,
   },
   {
+    id: 'caddy-proxy',
+    label: 'Caddy / Reverse Proxy',
+    breadcrumb: 'Caddy / Reverse Proxy & Public Websites',
+    icon: Network,
+  },
+  {
     id: 'analog-bridge',
     label: 'Analog_Bridge',
     breadcrumb: 'Analog_Bridge & AllStarLink (Local / Remote)',
@@ -337,6 +345,7 @@ export default function App() {
   const [monitorViewMode, setMonitorViewMode] = useState<'all' | 'single'>('all');
   const [aslConfigSubTab, setAslConfigSubTab] = useState<AslConfigSubTab>('nodes');
   const [advancedSubTab, setAdvancedSubTab] = useState<AdvancedSubTab>('station-id');
+  const [fileManagerInitialPath, setFileManagerInitialPath] = useState<string | null>(null);
   const [remoteControlSubTab, setRemoteControlSubTab] = useState<RemoteControlSubTab>('remote');
   const [expandedNavSections, setExpandedNavSections] = useState<Partial<Record<WorkspaceTab, boolean>>>({
     monitor: true,
@@ -1995,6 +2004,7 @@ export default function App() {
                           }
                           onClick={() => {
                             if (isSubDisabled) return;
+                            if (sub.id === 'file-manager') setFileManagerInitialPath(null);
                             setActiveTab('advanced');
                             setAdvancedSubTab(sub.id);
                           }}
@@ -2401,6 +2411,7 @@ export default function App() {
                               }
                               onClick={() => {
                                 if (isSubDisabled) return;
+                                if (sub.id === 'file-manager') setFileManagerInitialPath(null);
                                 setActiveTab('advanced');
                                 setAdvancedSubTab(sub.id);
                                 setMobileNavOpen(false);
@@ -2852,7 +2863,10 @@ export default function App() {
                                 : undefined
                             }
                             onClick={() => {
-                              if (!disabled) setAdvancedSubTab(sub.id);
+                              if (!disabled) {
+                                if (sub.id === 'file-manager') setFileManagerInitialPath(null);
+                                setAdvancedSubTab(sub.id);
+                              }
                             }}
                             className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-medium transition-colors whitespace-nowrap -mb-px ${
                               disabled
@@ -3189,8 +3203,22 @@ export default function App() {
                       <PrivateHostsView onNotice={showNotice} />
                     )}
 
+                    {advancedSubTab === 'caddy-proxy' && (
+                      <CaddyProxyView
+                        onNotice={showNotice}
+                        onOpenFolder={(folderPath) => {
+                          setFileManagerInitialPath(folderPath);
+                          setActiveTab('advanced');
+                          setAdvancedSubTab('file-manager');
+                        }}
+                      />
+                    )}
+
                     {advancedSubTab === 'file-manager' && (
-                      <FileManagerView onNotice={showNotice} />
+                      <FileManagerView
+                        initialPath={fileManagerInitialPath}
+                        onNotice={showNotice}
+                      />
                     )}
 
                     {advancedSubTab === 'installer' && (

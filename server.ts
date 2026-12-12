@@ -137,6 +137,7 @@ import {
 } from './src/lib/aslScheduler.ts';
 import { registerSimpleUsbTuneRoutes } from './src/lib/simpleUsbTuneEngine.ts';
 import { registerFileManagerRoutes } from './src/lib/fileManagerEngine.ts';
+import { registerCaddySitesRoutes } from './src/lib/caddySitesEngine.ts';
 import {
   registerRemoteControlRoutes,
   type RemoteControlHandle,
@@ -10129,6 +10130,14 @@ async function startServer() {
     rootDir: __dirname,
     deployedConfigDir: DEPLOYED_CONFIG_DIR,
     isLiveMode: () => hostEnv.mode === 'live-debian',
+    requireAdmin: requireAdminSession,
+    appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
+  });
+
+  // Caddy / Reverse Proxy & Public Websites Manager (Advanced Settings) — Admin only
+  registerCaddySitesRoutes(app, {
+    rootDir: __dirname,
+    dataDir: __dirname,
     requireAdmin: requireAdminSession,
     appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
   });

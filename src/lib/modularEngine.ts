@@ -713,6 +713,8 @@ export function generateCaddyfile(
     );
   }
 
+  lines.push('', '# Managed Caddy / Reverse Proxy & Public Websites', 'import /etc/caddy/sites-enabled/*');
+
   return `${lines.join('\n')}\n`;
 }
 

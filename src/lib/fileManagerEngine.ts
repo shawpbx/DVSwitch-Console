@@ -132,13 +132,37 @@ function buildApprovedRootSpecs(options: FileManagerOptions): ApprovedRootSpec[]
     {
       id: 'caddy',
       label: '/etc/caddy',
-      description: 'Caddy reverse-proxy Caddyfile configuration',
+      description: 'Caddy reverse-proxy Caddyfile & sites-available / sites-enabled configurations',
       path: '/etc/caddy',
+    },
+    {
+      id: 'var-www',
+      label: '/var/www',
+      description: 'Caddy hosted public website root directories (Static & PHP sites)',
+      path: '/var/www',
     },
   ];
 
-  // In non-live workbench/preview mode, also expose the staged config directory if present
+  // In non-live workbench/preview mode, also expose staged configs and local mock Caddy/WWW roots
   if (!options.isLiveMode()) {
+    const mockWwwPath = path.resolve(options.rootDir, 'mock-www');
+    if (fs.existsSync(mockWwwPath)) {
+      specs.push({
+        id: 'mock-www',
+        label: 'Public Websites (mock-www)',
+        description: 'Preview/mock web root folders for Caddy public websites',
+        path: mockWwwPath,
+      });
+    }
+    const mockCaddyPath = path.resolve(options.rootDir, 'mock-caddy');
+    if (fs.existsSync(mockCaddyPath)) {
+      specs.push({
+        id: 'mock-caddy',
+        label: 'Caddy Configs (mock-caddy)',
+        description: 'Preview/mock Caddyfile, sites-available, and sites-enabled',
+        path: mockCaddyPath,
+      });
+    }
     const stagedPath = path.resolve(options.deployedConfigDir);
     if (fs.existsSync(stagedPath)) {
       specs.push({

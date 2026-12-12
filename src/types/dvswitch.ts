@@ -2478,3 +2478,62 @@ export interface NetworkActionResult {
   status?: NetworkStatusResponse;
 }
 
+// ============================================================================
+// Caddy / Reverse Proxy & Public Websites Management
+// ============================================================================
+
+export type CaddySiteType = 'static' | 'php' | 'reverse-proxy' | 'redirect';
+export type CaddyTlsMode = 'auto' | 'http';
+export type CaddyRedirectCode = 301 | 302;
+export type CaddyServiceStatus = 'active' | 'inactive' | 'mock';
+
+export interface CaddyManagedSite {
+  id: string;
+  /** Cleaned domain tokens (e.g. ["example.com", "www.example.com"]) */
+  domains: string[];
+  /** Sanitized config file stem (<slug>.caddy) */
+  slug: string;
+  siteType: CaddySiteType;
+  enabled: boolean;
+  tlsMode: CaddyTlsMode;
+  /** Logical web root path (e.g. /var/www/example.com) for static & php sites */
+  rootPath?: string;
+  /** Actual resolved directory path on disk (for File Manager opening) */
+  resolvedRootPath?: string;
+  /** True if the directory currently exists on disk */
+  rootExists?: boolean;
+  /** Enable directory listing (`file_server browse`) */
+  browse?: boolean;
+  /** Auto-create web root & starter index.html / index.php */
+  autoCreateRoot?: boolean;
+  /** PHP-FPM socket or host:port (e.g. unix//run/php/php-fpm.sock or localhost:9000) */
+  phpFpmTarget?: string;
+  /** Local upstream target for reverse-proxy (e.g. localhost:3000) */
+  proxyTarget?: string;
+  /** Destination URL for URL redirect */
+  redirectUrl?: string;
+  /** Redirect HTTP status code (301 permanent or 302 temporary) */
+  redirectCode?: CaddyRedirectCode;
+  /** Optional raw Caddyfile directives injected inside the site block */
+  customDirectives?: string;
+  /** Generated .caddy file contents */
+  generatedConfig?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CaddySitesStateResponse {
+  mode: 'live' | 'mock';
+  serviceStatus: CaddyServiceStatus;
+  caddyVersion: string | null;
+  caddyDir: string;
+  wwwDir: string;
+  mainCaddyfilePath: string;
+  sitesAvailableDir: string;
+  sitesEnabledDir: string;
+  mainCaddyfileContent: string;
+  sites: CaddyManagedSite[];
+  warning?: string | null;
+}
+
+

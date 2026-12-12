@@ -58,6 +58,7 @@ interface FileListResponse {
 }
 
 interface FileManagerViewProps {
+  initialPath?: string | null;
   onNotice?: (message: string) => void;
 }
 
@@ -118,7 +119,7 @@ function extractFilenameFromHeader(disposition: string | null, fallback: string)
   return fallback;
 }
 
-export function FileManagerView({ onNotice }: FileManagerViewProps) {
+export function FileManagerView({ initialPath, onNotice }: FileManagerViewProps) {
   const [roots, setRoots] = useState<ApprovedRootInfo[]>([]);
   const [isLiveMode, setIsLiveMode] = useState(false);
   const [listing, setListing] = useState<FileListResponse | null>(null);
@@ -167,21 +168,26 @@ export function FileManagerView({ onNotice }: FileManagerViewProps) {
       const fetchedRoots = data.roots ?? [];
       setRoots(fetchedRoots);
       setIsLiveMode(Boolean(data.isLiveMode));
-      const initialRoot =
-        fetchedRoots.find((r) => r.path === data.defaultPath && r.exists && r.readable) ??
-        fetchedRoots.find((r) => r.exists && r.readable);
-      if (initialRoot) {
-        await loadDirectory(initialRoot.path);
+      const targetPath = initialPath?.trim() || '';
+      if (targetPath) {
+        await loadDirectory(targetPath);
       } else {
-        setListing(null);
-        setCurrentPath('');
+        const initialRoot =
+          fetchedRoots.find((r) => r.path === data.defaultPath && r.exists && r.readable) ??
+          fetchedRoots.find((r) => r.exists && r.readable);
+        if (initialRoot) {
+          await loadDirectory(initialRoot.path);
+        } else {
+          setListing(null);
+          setCurrentPath('');
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load approved server directories.');
     } finally {
       setLoadingRoots(false);
     }
-  }, [loadDirectory]);
+  }, [initialPath, loadDirectory]);
 
   useEffect(() => {
     void loadRoots();
