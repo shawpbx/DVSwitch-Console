@@ -754,6 +754,20 @@ export interface RemoteAslNodeEntry {
   enabled: boolean;
 }
 
+export interface AslFavoriteNode {
+  id: string;
+  nodeNumber: string;
+  label: string;
+  description?: string;
+}
+
+export interface AslSavedCommand {
+  id: string;
+  label: string;
+  command: string;
+  description?: string;
+}
+
 export interface AllStarConfig {
   nodeNumber: string;
   nodePassword: string;
@@ -782,6 +796,8 @@ export interface AllStarConfig {
   nodes?: AllStarNodeConfig[];
   remoteNodes?: RemoteAslNodeEntry[];
   scheduledConnections?: AslScheduledConnection[];
+  favoriteNodes?: AslFavoriteNode[];
+  savedCommands?: AslSavedCommand[];
   echolink: EchoLinkConfig;
 }
 

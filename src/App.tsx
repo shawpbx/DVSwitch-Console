@@ -3,6 +3,7 @@ import {
   Activity,
   Archive,
   BadgeCheck,
+  Bookmark,
   BookMarked,
   ChevronRight,
   CloudLightning,
@@ -63,6 +64,8 @@ import { AudioMonitorView } from './components/AudioMonitorView';
 import { AnalogBridgeView, type AddBridgePayload } from './components/AnalogBridgeView';
 import { AslConfigView, type AslConfigSection } from './components/AslConfigView';
 import { AslConnectionsView } from './components/AslConnectionsView';
+import { AslConnectionsListView } from './components/AslConnectionsListView';
+import { AsteriskCommandListView } from './components/AsteriskCommandListView';
 import { Sa818View } from './components/Sa818View';
 import { Qx18bView } from './components/Qx18bView';
 import { AnalogReflectorView } from './components/AnalogReflectorView';
@@ -128,6 +131,8 @@ type AdvancedSubTab =
   | 'users'
   | 'backup-restore'
   | 'analog-reflector'
+  | 'asl-connections-list'
+  | 'command-list'
   | 'services'
   | 'network'
   | 'ufw-firewall'
@@ -280,6 +285,18 @@ const ADVANCED_SUB_TABS: {
     label: 'Analog_Reflector',
     breadcrumb: 'Analog_Reflector (WebRTC & DVSwitch Mobile)',
     icon: Radio,
+  },
+  {
+    id: 'asl-connections-list',
+    label: 'ASL Connections List',
+    breadcrumb: 'ASL Connections List (Favorite Nodes)',
+    icon: Bookmark,
+  },
+  {
+    id: 'command-list',
+    label: 'Command List',
+    breadcrumb: 'Asterisk Command List',
+    icon: Terminal,
   },
   {
     id: 'remote-control',
@@ -1431,6 +1448,9 @@ export default function App() {
     }
     if (sub.id === 'backup-restore') return activeModules.backupRestore;
     if (sub.id === 'analog-reflector') return activeModules.dvswitchAnalogBridges;
+    if (sub.id === 'asl-connections-list' || sub.id === 'command-list') {
+      return activeModules.asl3;
+    }
     return true;
   }).map((sub) =>
     sub.id === 'remote-control' &&
@@ -2809,6 +2829,14 @@ export default function App() {
                           setSnapshot((prev) => (prev ? { ...prev, allstar: nextAllstar } : prev))
                         }
                         onNotify={(msg) => showNotice(msg)}
+                        onOpenFavoritesManager={() => {
+                          setActiveTab('advanced');
+                          setAdvancedSubTab('asl-connections-list');
+                        }}
+                        onOpenCommandListManager={() => {
+                          setActiveTab('advanced');
+                          setAdvancedSubTab('command-list');
+                        }}
                       />
                     )}
 
@@ -3158,6 +3186,26 @@ export default function App() {
                         onSaveConfig={handleSaveAnalogReflector}
                         onDeployConfig={handleDeployAnalogReflector}
                         onImportFromHost={handleImportAnalogReflector}
+                      />
+                    )}
+
+                    {advancedSubTab === 'asl-connections-list' && (
+                      <AslConnectionsListView
+                        allstar={snapshot.allstar}
+                        onAllStarUpdated={(nextAllstar) =>
+                          setSnapshot((prev) => (prev ? { ...prev, allstar: nextAllstar } : prev))
+                        }
+                        onNotice={(msg) => showNotice(msg)}
+                      />
+                    )}
+
+                    {advancedSubTab === 'command-list' && (
+                      <AsteriskCommandListView
+                        allstar={snapshot.allstar}
+                        onAllStarUpdated={(nextAllstar) =>
+                          setSnapshot((prev) => (prev ? { ...prev, allstar: nextAllstar } : prev))
+                        }
+                        onNotice={(msg) => showNotice(msg)}
                       />
                     )}
 

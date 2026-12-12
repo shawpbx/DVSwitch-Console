@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  Bookmark,
   CalendarClock,
   Clock,
   ExternalLink,
@@ -13,6 +14,8 @@ import {
   RefreshCw,
   Save,
   Server,
+  Settings,
+  Terminal,
   Timer,
   Trash2,
   Unlink,
@@ -22,7 +25,9 @@ import type {
   AllStarNodeConfig,
   AslConnectionActionType,
   AslConnectionsResponse,
+  AslFavoriteNode,
   AslNodeConnectionStatus,
+  AslSavedCommand,
   AslScheduleAfterAction,
   AslScheduleConnectMode,
   AslScheduledConnection,
@@ -39,6 +44,8 @@ interface AslConnectionsViewProps {
   syncEnabled?: boolean;
   onAllStarUpdated?: (allstar: AllStarConfig) => void;
   onNotify?: (message: string, tone?: 'info' | 'success' | 'error') => void;
+  onOpenFavoritesManager?: () => void;
+  onOpenCommandListManager?: () => void;
 }
 
 interface SchedulesApiResponse {
@@ -161,6 +168,8 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
   syncEnabled = true,
   onAllStarUpdated,
   onNotify,
+  onOpenFavoritesManager,
+  onOpenCommandListManager,
 }) => {
   const [data, setData] = useState<AslConnectionsResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -215,6 +224,134 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
   const [latMacro, setLatMacro] = useState('*52');
   const [latTimerWarn, setLatTimerWarn] = useState('');
   const [savingLat, setSavingLat] = useState(false);
+
+  // Saved Favorites (ASL Connections List) & Saved Asterisk CLI Commands
+  const [favoriteNodes, setFavoriteNodes] = useState<AslFavoriteNode[]>(
+    Array.isArray(allstar.favoriteNodes) ? allstar.favoriteNodes : []
+  );
+  const [savedCommands, setSavedCommands] = useState<AslSavedCommand[]>(
+    Array.isArray(allstar.savedCommands) ? allstar.savedCommands : []
+  );
+
+  // Asterisk CLI Execute Box state
+  const [selectedCommandId, setSelectedCommandId] = useState('');
+  const [cliCommandInput, setCliCommandInput] = useState('');
+  const [cliTargetNode, setCliTargetNode] = useState('');
+  const [cliRunning, setCliRunning] = useState(false);
+  const [cliError, setCliError] = useState<string | null>(null);
+  const [cliResult, setCliResult] = useState<{
+    ok: boolean;
+    command: string;
+    output: string;
+    executedAt: string;
+    mode?: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setFavoriteNodes(Array.isArray(allstar.favoriteNodes) ? allstar.favoriteNodes : []);
+  }, [allstar.favoriteNodes]);
+
+  useEffect(() => {
+    setSavedCommands(Array.isArray(allstar.savedCommands) ? allstar.savedCommands : []);
+  }, [allstar.savedCommands]);
+
+  useEffect(() => {
+    if (configuredNodes.length === 0) return;
+    if (!configuredNodes.some((n) => n.nodeNumber.replace(/\D/g, '').trim() === cliTargetNode)) {
+      setCliTargetNode(configuredNodes[0].nodeNumber.replace(/\D/g, '').trim());
+    }
+  }, [configuredNodes, cliTargetNode]);
+
+  const fetchSavedLists = useCallback(async () => {
+    try {
+      const [favRes, cmdRes] = await Promise.all([
+        authFetch('/api/allstar/favorites'),
+        authFetch('/api/allstar/commands'),
+      ]);
+      if (favRes.ok) {
+        const favData = (await favRes.json()) as { favorites?: AslFavoriteNode[] };
+        if (Array.isArray(favData.favorites)) setFavoriteNodes(favData.favorites);
+      }
+      if (cmdRes.ok) {
+        const cmdData = (await cmdRes.json()) as { commands?: AslSavedCommand[] };
+        if (Array.isArray(cmdData.commands)) setSavedCommands(cmdData.commands);
+      }
+    } catch {
+      // Non-fatal fallback to snapshot state
+    }
+  }, []);
+
+  const resolvedCliCommand = useMemo(() => {
+    const raw = cliCommandInput.trim();
+    if (!raw) return '';
+    if (cliTargetNode && /<node>/i.test(raw)) {
+      return raw.replace(/<node>/gi, cliTargetNode);
+    }
+    return raw;
+  }, [cliCommandInput, cliTargetNode]);
+
+  const handleExecuteCliCommand = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const cmdToRun = resolvedCliCommand.trim();
+    if (!cmdToRun) {
+      setCliError('Select a saved command or enter an Asterisk CLI command to execute.');
+      return;
+    }
+    if (/<node>/i.test(cmdToRun)) {
+      setCliError('Replace <node> with a valid node number (or select a local node) before running.');
+      return;
+    }
+    setCliRunning(true);
+    setCliError(null);
+    try {
+      const res = await authFetch('/api/allstar/asterisk-cli', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: cmdToRun }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        mode?: string;
+        command?: string;
+        output?: string;
+        executedAt?: string;
+        error?: string;
+      };
+      if (!res.ok || payload.ok === false) {
+        const errMsg = payload.error || `Asterisk CLI failed (HTTP ${res.status})`;
+        setCliError(errMsg);
+        setCliResult({
+          ok: false,
+          command: payload.command || cmdToRun,
+          output: payload.output || errMsg,
+          executedAt: payload.executedAt || new Date().toISOString(),
+          mode: payload.mode,
+        });
+        onNotify?.(errMsg, 'error');
+        return;
+      }
+      setCliResult({
+        ok: true,
+        command: payload.command || cmdToRun,
+        output: payload.output ?? '(Command completed with no output)',
+        executedAt: payload.executedAt || new Date().toISOString(),
+        mode: payload.mode,
+      });
+      onNotify?.(`Executed: asterisk -rx "${payload.command || cmdToRun}"`, 'success');
+      // Refresh active connections shortly after executing an rpt command
+      if (/^rpt\s+/i.test(cmdToRun)) {
+        setTimeout(() => {
+          void fetchConnections(true);
+        }, 700);
+      }
+    } catch (err) {
+      const errMsg = (err as Error).message || 'Failed to execute Asterisk CLI command';
+      setCliError(errMsg);
+      onNotify?.(errMsg, 'error');
+    } finally {
+      setCliRunning(false);
+    }
+  };
 
   // Available nodes for the currently selected schedule site
   const scheduleSiteNodes = useMemo(() => {
@@ -307,7 +444,8 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
   useEffect(() => {
     void fetchConnections(false);
     void fetchSchedules();
-  }, [fetchConnections, fetchSchedules, allstar.nodes?.length, bridges.length]);
+    void fetchSavedLists();
+  }, [fetchConnections, fetchSchedules, fetchSavedLists, allstar.nodes?.length, bridges.length]);
 
   useEffect(() => {
     if (!autoRefresh) return;
@@ -856,26 +994,34 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
           const nodeKey = `${nodeSiteId}:${node.nodeNumber}`;
           const targetVal = targetInputs[nodeKey] ?? '';
           const isDisconnectingAll = busyKey === `${nodeKey}:disconnect-all:`;
-          const quickPickCandidates = node.isRemoteSite
-            ? allNodes
-                .filter(
-                  (n) =>
-                    (n.siteId || 'local') === nodeSiteId && n.nodeNumber !== node.nodeNumber
-                )
-                .map((n) => ({ nodeNumber: n.nodeNumber, label: n.label, isQx: false }))
-            : configuredNodes
-                .filter((cn) => cn.nodeNumber.replace(/\D/g, '').trim() !== node.nodeNumber)
-                .sort((a, b) => Number(isQx18bManagedNode(b)) - Number(isQx18bManagedNode(a)))
-                .map((cn) => {
-                  const num = cn.nodeNumber.replace(/\D/g, '').trim();
-                  return {
-                    nodeNumber: num,
-                    label:
-                      cn.label ||
-                      (isQx18bManagedNode(cn) ? 'QX-18B USB Speaker-Mic' : `Node ${num}`),
-                    isQx: isQx18bManagedNode(cn),
-                  };
-                });
+          const favoritePickCandidates = favoriteNodes.filter(
+            (fav) => fav.nodeNumber !== node.nodeNumber
+          );
+          const favoriteNumSet = new Set(favoritePickCandidates.map((f) => f.nodeNumber));
+          const quickPickCandidates = (
+            node.isRemoteSite
+              ? allNodes
+                  .filter(
+                    (n) =>
+                      (n.siteId || 'local') === nodeSiteId && n.nodeNumber !== node.nodeNumber
+                  )
+                  .map((n) => ({ nodeNumber: n.nodeNumber, label: n.label, isQx: false }))
+              : configuredNodes
+                  .filter((cn) => cn.nodeNumber.replace(/\D/g, '').trim() !== node.nodeNumber)
+                  .sort((a, b) => Number(isQx18bManagedNode(b)) - Number(isQx18bManagedNode(a)))
+                  .map((cn) => {
+                    const num = cn.nodeNumber.replace(/\D/g, '').trim();
+                    return {
+                      nodeNumber: num,
+                      label:
+                        cn.label ||
+                        (isQx18bManagedNode(cn) ? 'QX-18B USB Speaker-Mic' : `Node ${num}`),
+                      isQx: isQx18bManagedNode(cn),
+                    };
+                  })
+          ).filter((cn) => !favoriteNumSet.has(cn.nodeNumber));
+          const hasQuickPickOptions =
+            favoritePickCandidates.length > 0 || quickPickCandidates.length > 0;
 
           return (
             <div
@@ -1154,29 +1300,57 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
                         ? `Push to ${node.siteName} Node ${node.nodeNumber}:`
                         : `Link Node ${node.nodeNumber} to:`}
                     </span>
-                    {quickPickCandidates.length > 0 && (
-                      <select
-                        value=""
-                        onChange={(e) => {
-                          if (!e.target.value) return;
-                          setTargetInputs((prev) => ({
-                            ...prev,
-                            [nodeKey]: e.target.value,
-                          }));
-                        }}
-                        aria-label={`Quick-pick node for Node ${node.nodeNumber}`}
-                        className="px-2.5 py-1.5 rounded-md bg-[#0B0F14] border border-[#222B38] text-xs font-mono text-[#CBD5E1] focus:outline-none focus:border-[#38BDF8]"
+                    <select
+                      value=""
+                      onChange={(e) => {
+                        if (!e.target.value) return;
+                        setTargetInputs((prev) => ({
+                          ...prev,
+                          [nodeKey]: e.target.value,
+                        }));
+                      }}
+                      disabled={!hasQuickPickOptions}
+                      aria-label={`Quick-pick node for Node ${node.nodeNumber}`}
+                      className="px-2.5 py-1.5 rounded-md bg-[#0B0F14] border border-[#222B38] text-xs font-mono text-[#CBD5E1] focus:outline-none focus:border-[#38BDF8] disabled:opacity-60"
+                    >
+                      <option value="">
+                        {hasQuickPickOptions
+                          ? 'Quick-pick favorite / node…'
+                          : 'Quick-pick (add favorites in Advanced Settings)…'}
+                      </option>
+                      {favoritePickCandidates.length > 0 && (
+                        <optgroup label="ASL Connections List (Favorites)">
+                          {favoritePickCandidates.map((fav) => (
+                            <option key={`fav-${nodeKey}-${fav.id}`} value={fav.nodeNumber}>
+                              ★ {fav.nodeNumber} — {fav.label}
+                              {fav.description ? ` (${fav.description})` : ''}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {quickPickCandidates.length > 0 && (
+                        <optgroup
+                          label={node.isRemoteSite ? 'Site Nodes' : 'Local Configured Nodes'}
+                        >
+                          {quickPickCandidates.map((cn) => (
+                            <option key={`qp-${nodeKey}-${cn.nodeNumber}`} value={cn.nodeNumber}>
+                              {cn.isQx ? '★ ' : ''}
+                              {cn.nodeNumber} — {cn.label}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </select>
+                    {onOpenFavoritesManager && (
+                      <button
+                        type="button"
+                        onClick={onOpenFavoritesManager}
+                        title="Manage favorite nodes in Advanced Settings → ASL Connections List"
+                        className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md bg-[#0B0F14] hover:bg-[#1A222D] border border-[#222B38] text-[11px] text-[#8B98A5] hover:text-[#38BDF8] cursor-pointer"
                       >
-                        <option value="">
-                          {node.isRemoteSite ? 'Quick-pick site node…' : 'Quick-pick local node…'}
-                        </option>
-                        {quickPickCandidates.map((cn) => (
-                          <option key={`qp-${nodeKey}-${cn.nodeNumber}`} value={cn.nodeNumber}>
-                            {cn.isQx ? '★ ' : ''}
-                            {cn.nodeNumber} — {cn.label}
-                          </option>
-                        ))}
-                      </select>
+                        <Bookmark className="w-3 h-3" />
+                        Favorites
+                      </button>
                     )}
                     <input
                       type="text"
@@ -1388,6 +1562,185 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
           </div>
         );
       })()}
+
+      {/* ===================================================================== */}
+      {/* Asterisk CLI Execute Box                                              */}
+      {/* ===================================================================== */}
+      <section className="bg-[#11161D] border border-[#222B38] rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-[#222B38] bg-[#151C25] flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Terminal className="w-4 h-4 text-[#38BDF8]" />
+              <h3 className="text-sm font-semibold text-[#E6EDF3]">
+                Execute Asterisk Command
+              </h3>
+            </div>
+            <p className="text-xs text-[#8B98A5] mt-1">
+              Pick a saved command from your <strong className="text-[#CBD5E1]">Command List</strong> or enter any
+              Asterisk CLI command to execute via{' '}
+              <code className="font-mono text-[#CBD5E1]">asterisk -rx &quot;&lt;command&gt;&quot;</code>.
+            </p>
+          </div>
+          {onOpenCommandListManager && (
+            <button
+              type="button"
+              onClick={onOpenCommandListManager}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1A222D] hover:bg-[#222B38] border border-[#2D3848] text-xs font-medium text-[#CBD5E1] cursor-pointer"
+            >
+              <Settings className="w-3.5 h-3.5 text-[#38BDF8]" />
+              Manage Command List ({savedCommands.length})
+            </button>
+          )}
+        </div>
+
+        <div className="p-5 space-y-4">
+          <form onSubmit={handleExecuteCliCommand} className="space-y-3">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+              {/* Saved Command Picker */}
+              <div className={configuredNodes.length > 0 ? 'lg:col-span-5' : 'lg:col-span-6'}>
+                <label className="block text-[11px] font-medium text-[#94A3B8] mb-1">
+                  Saved Command List
+                </label>
+                <select
+                  value={selectedCommandId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setSelectedCommandId(id);
+                    const found = savedCommands.find((c) => c.id === id);
+                    if (found) {
+                      setCliCommandInput(found.command);
+                      setCliError(null);
+                    }
+                  }}
+                  aria-label="Select saved Asterisk command"
+                  className="w-full px-3 py-2 rounded-lg bg-[#0B0F14] border border-[#222B38] text-xs text-[#E6EDF3] focus:outline-none focus:border-[#38BDF8]"
+                >
+                  <option value="">
+                    {savedCommands.length > 0
+                      ? 'Choose a saved command…'
+                      : 'No saved commands yet (add in Advanced Settings → Command List)'}
+                  </option>
+                  {savedCommands.map((cmd) => (
+                    <option key={cmd.id} value={cmd.id}>
+                      {cmd.label} — {cmd.command}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Optional Local Node Selector for <node> placeholder substitution */}
+              {configuredNodes.length > 0 && (
+                <div className="lg:col-span-3">
+                  <label className="block text-[11px] font-medium text-[#94A3B8] mb-1">
+                    Node for <code className="font-mono text-[#38BDF8]">&lt;node&gt;</code>
+                  </label>
+                  <select
+                    value={cliTargetNode}
+                    onChange={(e) => setCliTargetNode(e.target.value)}
+                    aria-label="Target node for placeholder substitution"
+                    className="w-full px-3 py-2 rounded-lg bg-[#0B0F14] border border-[#222B38] text-xs font-mono text-[#E6EDF3] focus:outline-none focus:border-[#38BDF8]"
+                  >
+                    {configuredNodes.map((cn) => {
+                      const num = cn.nodeNumber.replace(/\D/g, '').trim();
+                      return (
+                        <option key={`cli-node-${num}`} value={num}>
+                          {num} — {cn.label || `Node ${num}`}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              )}
+
+              {/* Direct Command Input + Execute Button */}
+              <div className={configuredNodes.length > 0 ? 'lg:col-span-12' : 'lg:col-span-6'}>
+                <label className="block text-[11px] font-medium text-[#94A3B8] mb-1">
+                  Asterisk CLI Command
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <div className="flex-1 flex items-center rounded-lg bg-[#0B0F14] border border-[#222B38] focus-within:border-[#38BDF8] overflow-hidden">
+                    <span className="px-3 py-2 text-xs font-mono text-[#64748B] bg-[#0F141B] border-r border-[#222B38] select-none whitespace-nowrap">
+                      asterisk -rx
+                    </span>
+                    <input
+                      type="text"
+                      value={cliCommandInput}
+                      onChange={(e) => {
+                        setCliCommandInput(e.target.value.slice(0, 240));
+                        setCliError(null);
+                      }}
+                      placeholder="rpt fun <node> *722"
+                      className="w-full px-3 py-2 bg-transparent text-xs font-mono text-[#E6EDF3] placeholder:text-[#64748B] focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={cliRunning || !cliCommandInput.trim()}
+                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#0B0F14] text-xs font-semibold disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    {cliRunning ? 'Executing…' : 'Execute'}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {cliCommandInput.trim() && /<node>/i.test(cliCommandInput) && cliTargetNode && (
+              <div className="text-[11px] font-mono text-[#8B98A5] bg-[#0B0F14] border border-[#1E2631] rounded-md px-3 py-1.5">
+                Resolved command:{' '}
+                <span className="text-[#38BDF8]">
+                  asterisk -rx &quot;{resolvedCliCommand}&quot;
+                </span>
+              </div>
+            )}
+
+            {cliError && (
+              <div className="text-xs text-[#F87171] bg-[#2A1519] border border-[#5B212A] rounded-lg px-3 py-2">
+                {cliError}
+              </div>
+            )}
+          </form>
+
+          {cliResult && (
+            <div className="bg-[#0B0F14] border border-[#222B38] rounded-lg overflow-hidden">
+              <div className="px-3.5 py-2 border-b border-[#1E2631] bg-[#0F141B] flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[11px] font-mono">
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      cliResult.ok ? 'bg-[#22C55E]' : 'bg-[#F87171]'
+                    }`}
+                  />
+                  <span className="text-[#CBD5E1]">
+                    $ asterisk -rx &quot;{cliResult.command}&quot;
+                  </span>
+                </div>
+                <div className="flex items-center gap-3 text-[11px] text-[#64748B]">
+                  <span className="font-mono">
+                    {new Date(cliResult.executedAt).toLocaleTimeString()}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCliResult(null);
+                      setCliError(null);
+                    }}
+                    className="text-[#8B98A5] hover:text-[#E6EDF3] cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+              <pre
+                className={`p-3.5 text-xs font-mono whitespace-pre-wrap break-words max-h-72 overflow-y-auto ${
+                  cliResult.ok ? 'text-[#CBD5E1]' : 'text-[#FCA5A5]'
+                }`}
+              >
+                {cliResult.output}
+              </pre>
+            </div>
+          )}
+        </div>
+      </section>
 
       {/* ===================================================================== */}
       {/* Scheduled Node Connections (Crontab & Satellite Sync)                 */}

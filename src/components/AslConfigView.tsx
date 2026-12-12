@@ -315,6 +315,7 @@ export function AslConfigView({
       usrpTxPort: freePorts.usrpTxPort,
       usrpRxPort: freePorts.usrpRxPort,
       duplex: 0,
+      linkToLink: false,
       idRecording: `|i${station.callsign}/R`,
       idTimeSec: 540,
       politeIdMs: 30000,
@@ -740,7 +741,7 @@ export function AslConfigView({
         updateSelectedNode({
           rxChannel: 'usrp',
           duplex: 0,
-          linkToLink: true,
+          linkToLink: selectedNode.linkToLink ?? false,
           usrpTxPort: free.usrpTxPort,
           usrpRxPort: free.usrpRxPort,
         });
@@ -749,7 +750,7 @@ export function AslConfigView({
       updateSelectedNode({
         rxChannel: 'usrp',
         duplex: 0,
-        linkToLink: selectedNode.linkToLink ?? true,
+        linkToLink: selectedNode.linkToLink ?? false,
       });
       return;
     } else if (nextChannel === 'dahdi-pseudo') {
@@ -855,7 +856,7 @@ export function AslConfigView({
       usrpTxPort: freePorts.usrpTxPort,
       usrpRxPort: freePorts.usrpRxPort,
       duplex: 0,
-      linkToLink: true,
+      linkToLink: false,
       idRecording: station.callsign ? `|i${station.callsign}/R` : '',
       idTimeSec: 540,
       politeIdMs: 30000,
@@ -1734,7 +1735,10 @@ export function AslConfigView({
                     className="h-3.5 w-3.5 accent-[#0284C7]"
                   />
                   <span>
-                    Enable <code className="font-mono text-[#38BDF8]">linktolink = yes</code>
+                    Enable{' '}
+                    <code className="font-mono text-[#38BDF8]">
+                      linktolink = {selectedNode.linkToLink ? 'yes' : 'no'}
+                    </code>
                   </span>
                 </label>
               </div>

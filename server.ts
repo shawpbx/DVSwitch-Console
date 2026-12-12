@@ -27,7 +27,9 @@ import type {
   AslConnectedPeer,
   AslConnectionActionType,
   AslConnectionsResponse,
+  AslFavoriteNode,
   AslNodeConnectionStatus,
+  AslSavedCommand,
   AslScheduleAfterAction,
   AslScheduleConnectMode,
   AslScheduledConnection,
@@ -2312,6 +2314,58 @@ function loadState() {
             : [],
           scheduledConnections: Array.isArray(parsed.allstar?.scheduledConnections)
             ? parsed.allstar.scheduledConnections
+            : [],
+          favoriteNodes: Array.isArray(parsed.allstar?.favoriteNodes)
+            ? (parsed.allstar.favoriteNodes as unknown[])
+                .filter(
+                  (f: unknown): f is AslFavoriteNode =>
+                    Boolean(f) &&
+                    typeof f === 'object' &&
+                    typeof (f as AslFavoriteNode).nodeNumber === 'string' &&
+                    /^\d{1,7}$/.test((f as AslFavoriteNode).nodeNumber.replace(/\D/g, '').trim())
+                )
+                .map((f: AslFavoriteNode) => ({
+                  id:
+                    typeof f.id === 'string' && f.id.trim()
+                      ? f.id.trim().slice(0, 64)
+                      : `fav-${crypto.randomBytes(4).toString('hex')}`,
+                  nodeNumber: f.nodeNumber.replace(/\D/g, '').trim().slice(0, 7),
+                  label:
+                    typeof f.label === 'string' && f.label.trim()
+                      ? f.label.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 80)
+                      : `Node ${f.nodeNumber.replace(/\D/g, '').trim()}`,
+                  description:
+                    typeof f.description === 'string' && f.description.trim()
+                      ? f.description.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 160)
+                      : undefined,
+                }))
+                .slice(0, 200)
+            : [],
+          savedCommands: Array.isArray(parsed.allstar?.savedCommands)
+            ? (parsed.allstar.savedCommands as unknown[])
+                .filter(
+                  (c: unknown): c is AslSavedCommand =>
+                    Boolean(c) &&
+                    typeof c === 'object' &&
+                    typeof (c as AslSavedCommand).command === 'string' &&
+                    (c as AslSavedCommand).command.trim().length > 0
+                )
+                .map((c: AslSavedCommand) => ({
+                  id:
+                    typeof c.id === 'string' && c.id.trim()
+                      ? c.id.trim().slice(0, 64)
+                      : `cmd-${crypto.randomBytes(4).toString('hex')}`,
+                  label:
+                    typeof c.label === 'string' && c.label.trim()
+                      ? c.label.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 80)
+                      : c.command.trim().slice(0, 48),
+                  command: c.command.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 240),
+                  description:
+                    typeof c.description === 'string' && c.description.trim()
+                      ? c.description.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 160)
+                      : undefined,
+                }))
+                .slice(0, 200)
             : [],
           echolink: {
             ...defaults.allstar.echolink,
@@ -13100,6 +13154,394 @@ async function startServer() {
           : warning || `Saved Link Activity Timer to ${targetPath}.`
         : `Workbench preview: saved Link Activity Timer for node ${cleanNode} to ${targetPath}.`,
     });
+  });
+
+  // --------------------------------------------------------------------------
+  // ASL Connections List (Saved Favorite Nodes) CRUD
+  // --------------------------------------------------------------------------
+  const validateFavoriteNodeInput = (
+    body: unknown
+  ): { ok: true; nodeNumber: string; label: string; description?: string } | { ok: false; error: string } => {
+    const raw = (body && typeof body === 'object' ? body : {}) as {
+      nodeNumber?: unknown;
+      label?: unknown;
+      description?: unknown;
+    };
+    const nodeNumber =
+      typeof raw.nodeNumber === 'string' || typeof raw.nodeNumber === 'number'
+        ? String(raw.nodeNumber).replace(/\D/g, '').trim().slice(0, 7)
+        : '';
+    if (!/^\d{1,7}$/.test(nodeNumber)) {
+      return { ok: false, error: 'Node number must contain 1 to 7 digits (e.g. 2060 or 54123).' };
+    }
+    const label =
+      typeof raw.label === 'string'
+        ? raw.label.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 80)
+        : '';
+    if (!label) {
+      return { ok: false, error: 'Please provide a label or name for this favorite node.' };
+    }
+    const description =
+      typeof raw.description === 'string'
+        ? raw.description.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 160)
+        : '';
+    return {
+      ok: true,
+      nodeNumber,
+      label,
+      ...(description ? { description } : {}),
+    };
+  };
+
+  app.get('/api/allstar/favorites', (_req, res) => {
+    res.json({
+      favorites: Array.isArray(state.allstar.favoriteNodes) ? state.allstar.favoriteNodes : [],
+    });
+  });
+
+  app.post('/api/allstar/favorites', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const parsed = validateFavoriteNodeInput(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+    const existing = Array.isArray(state.allstar.favoriteNodes) ? state.allstar.favoriteNodes : [];
+    if (existing.length >= 200) {
+      res.status(400).json({ error: 'Maximum of 200 favorite nodes reached.' });
+      return;
+    }
+    if (existing.some((item) => item.nodeNumber === parsed.nodeNumber)) {
+      res.status(409).json({ error: `Node ${parsed.nodeNumber} is already in your ASL Connections List.` });
+      return;
+    }
+    const favorite: AslFavoriteNode = {
+      id: `fav-${crypto.randomBytes(6).toString('hex')}`,
+      nodeNumber: parsed.nodeNumber,
+      label: parsed.label,
+      ...(parsed.description ? { description: parsed.description } : {}),
+    };
+    const nextFavorites = [...existing, favorite];
+    state.allstar = {
+      ...state.allstar,
+      favoriteNodes: nextFavorites,
+    };
+    persistState();
+    res.status(201).json({
+      ok: true,
+      favorite,
+      favorites: nextFavorites,
+      allstar: state.allstar,
+    });
+  });
+
+  app.put('/api/allstar/favorites/:id', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const id = String(req.params.id ?? '').trim();
+    const existing = Array.isArray(state.allstar.favoriteNodes) ? state.allstar.favoriteNodes : [];
+    const idx = existing.findIndex((item) => item.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Favorite node not found.' });
+      return;
+    }
+    const parsed = validateFavoriteNodeInput(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+    if (existing.some((item, i) => i !== idx && item.nodeNumber === parsed.nodeNumber)) {
+      res.status(409).json({ error: `Node ${parsed.nodeNumber} is already in your ASL Connections List.` });
+      return;
+    }
+    const updated: AslFavoriteNode = {
+      id: existing[idx].id,
+      nodeNumber: parsed.nodeNumber,
+      label: parsed.label,
+      ...(parsed.description ? { description: parsed.description } : {}),
+    };
+    const nextFavorites = existing.map((item, i) => (i === idx ? updated : item));
+    state.allstar = {
+      ...state.allstar,
+      favoriteNodes: nextFavorites,
+    };
+    persistState();
+    res.json({
+      ok: true,
+      favorite: updated,
+      favorites: nextFavorites,
+      allstar: state.allstar,
+    });
+  });
+
+  app.delete('/api/allstar/favorites/:id', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const id = String(req.params.id ?? '').trim();
+    const existing = Array.isArray(state.allstar.favoriteNodes) ? state.allstar.favoriteNodes : [];
+    const nextFavorites = existing.filter((item) => item.id !== id);
+    if (nextFavorites.length === existing.length) {
+      res.status(404).json({ error: 'Favorite node not found.' });
+      return;
+    }
+    state.allstar = {
+      ...state.allstar,
+      favoriteNodes: nextFavorites,
+    };
+    persistState();
+    res.json({
+      ok: true,
+      favorites: nextFavorites,
+      allstar: state.allstar,
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // Asterisk Command List (Saved CLI Commands) CRUD & Safe Execution
+  // --------------------------------------------------------------------------
+  const validateAsteriskCliCommand = (
+    rawCommand: unknown
+  ): { ok: true; command: string } | { ok: false; error: string } => {
+    if (typeof rawCommand !== 'string') {
+      return { ok: false, error: 'Command must be a non-empty string.' };
+    }
+    if (/[\x00-\x1f\x7f]/.test(rawCommand)) {
+      return { ok: false, error: 'Command cannot contain newlines or control characters.' };
+    }
+    const trimmed = rawCommand.trim();
+    if (!trimmed) {
+      return { ok: false, error: 'Command cannot be empty.' };
+    }
+    if (trimmed.length > 240) {
+      return { ok: false, error: 'Command must be 240 characters or fewer.' };
+    }
+    // Block Asterisk CLI OS-shell escape commands (`!cmd`) and multi-statement shell tricks
+    if (trimmed.startsWith('!')) {
+      return {
+        ok: false,
+        error: 'Asterisk shell-escape commands starting with "!" are not permitted.',
+      };
+    }
+    return { ok: true, command: trimmed };
+  };
+
+  const validateSavedCommandInput = (
+    body: unknown
+  ): { ok: true; label: string; command: string; description?: string } | { ok: false; error: string } => {
+    const raw = (body && typeof body === 'object' ? body : {}) as {
+      label?: unknown;
+      command?: unknown;
+      description?: unknown;
+    };
+    const label =
+      typeof raw.label === 'string'
+        ? raw.label.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 80)
+        : '';
+    if (!label) {
+      return { ok: false, error: 'Please provide a label for this Asterisk command.' };
+    }
+    const cmdCheck = validateAsteriskCliCommand(raw.command);
+    if (!cmdCheck.ok) {
+      return cmdCheck;
+    }
+    const description =
+      typeof raw.description === 'string'
+        ? raw.description.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 160)
+        : '';
+    return {
+      ok: true,
+      label,
+      command: cmdCheck.command,
+      ...(description ? { description } : {}),
+    };
+  };
+
+  app.get('/api/allstar/commands', (_req, res) => {
+    res.json({
+      commands: Array.isArray(state.allstar.savedCommands) ? state.allstar.savedCommands : [],
+    });
+  });
+
+  app.post('/api/allstar/commands', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const parsed = validateSavedCommandInput(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+    const existing = Array.isArray(state.allstar.savedCommands) ? state.allstar.savedCommands : [];
+    if (existing.length >= 200) {
+      res.status(400).json({ error: 'Maximum of 200 saved commands reached.' });
+      return;
+    }
+    const item: AslSavedCommand = {
+      id: `cmd-${crypto.randomBytes(6).toString('hex')}`,
+      label: parsed.label,
+      command: parsed.command,
+      ...(parsed.description ? { description: parsed.description } : {}),
+    };
+    const nextCommands = [...existing, item];
+    state.allstar = {
+      ...state.allstar,
+      savedCommands: nextCommands,
+    };
+    persistState();
+    res.status(201).json({
+      ok: true,
+      item,
+      commands: nextCommands,
+      allstar: state.allstar,
+    });
+  });
+
+  app.put('/api/allstar/commands/:id', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const id = String(req.params.id ?? '').trim();
+    const existing = Array.isArray(state.allstar.savedCommands) ? state.allstar.savedCommands : [];
+    const idx = existing.findIndex((c) => c.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Saved command not found.' });
+      return;
+    }
+    const parsed = validateSavedCommandInput(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+    const updated: AslSavedCommand = {
+      id: existing[idx].id,
+      label: parsed.label,
+      command: parsed.command,
+      ...(parsed.description ? { description: parsed.description } : {}),
+    };
+    const nextCommands = existing.map((c, i) => (i === idx ? updated : c));
+    state.allstar = {
+      ...state.allstar,
+      savedCommands: nextCommands,
+    };
+    persistState();
+    res.json({
+      ok: true,
+      item: updated,
+      commands: nextCommands,
+      allstar: state.allstar,
+    });
+  });
+
+  app.delete('/api/allstar/commands/:id', (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const id = String(req.params.id ?? '').trim();
+    const existing = Array.isArray(state.allstar.savedCommands) ? state.allstar.savedCommands : [];
+    const nextCommands = existing.filter((c) => c.id !== id);
+    if (nextCommands.length === existing.length) {
+      res.status(404).json({ error: 'Saved command not found.' });
+      return;
+    }
+    state.allstar = {
+      ...state.allstar,
+      savedCommands: nextCommands,
+    };
+    persistState();
+    res.json({
+      ok: true,
+      commands: nextCommands,
+      allstar: state.allstar,
+    });
+  });
+
+  app.post('/api/allstar/asterisk-cli', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      command?: unknown;
+    };
+    const cmdCheck = validateAsteriskCliCommand(body.command);
+    if (!cmdCheck.ok) {
+      res.status(400).json({ ok: false, error: cmdCheck.error });
+      return;
+    }
+    const command = cmdCheck.command;
+    const executedAt = new Date().toISOString();
+
+    refreshHostEnv();
+    const isLive = hostEnv.mode === 'live-debian';
+    if (!isLive) {
+      appendLog('asterisk.service', 'INFO', `[Workbench] asterisk -rx "${command}"`);
+      res.json({
+        ok: true,
+        mode: 'workbench',
+        command,
+        output: `[Workbench preview] Would run:\nasterisk -rx "${command}"\n\nOn a live Debian AllStarLink 3 host, this executes directly against asterisk.service and returns live CLI output.`,
+        executedAt,
+      });
+      return;
+    }
+
+    const asteriskBin = resolveAsteriskBinaryPath();
+    try {
+      let stdout = '';
+      let stderr = '';
+      try {
+        const result = await execFileAsync(asteriskBin, ['-rx', command], {
+          timeout: 12_000,
+          maxBuffer: 512 * 1024,
+        });
+        stdout = result.stdout ?? '';
+        stderr = result.stderr ?? '';
+      } catch (directErr) {
+        // Retry via non-interactive sudo if asterisk socket requires elevated privileges
+        try {
+          const sudoResult = await execFileAsync('sudo', ['-n', asteriskBin, '-rx', command], {
+            timeout: 12_000,
+            maxBuffer: 512 * 1024,
+          });
+          stdout = sudoResult.stdout ?? '';
+          stderr = sudoResult.stderr ?? '';
+        } catch (sudoErr) {
+          const errObj = sudoErr as Error & { stdout?: string; stderr?: string };
+          const directObj = directErr as Error & { stdout?: string; stderr?: string };
+          const combinedErr = [
+            errObj.stderr?.trim() || directObj.stderr?.trim(),
+            errObj.stdout?.trim() || directObj.stdout?.trim(),
+            errObj.message || directObj.message,
+          ]
+            .filter(Boolean)
+            .join('\n');
+          appendLog(
+            'asterisk.service',
+            'WARN',
+            `Asterisk CLI command failed ("${command}"): ${combinedErr.slice(0, 240)}`
+          );
+          res.status(500).json({
+            ok: false,
+            mode: 'live-debian',
+            command,
+            output: combinedErr,
+            error: `Asterisk CLI execution failed: ${errObj.message || directObj.message}`,
+            executedAt,
+          });
+          return;
+        }
+      }
+
+      const combinedOutput = [stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join('\n');
+      appendLog('asterisk.service', 'INFO', `Executed Asterisk CLI: asterisk -rx "${command}"`);
+      res.json({
+        ok: true,
+        mode: 'live-debian',
+        command,
+        output: combinedOutput || '(Command completed with no console output)',
+        executedAt,
+      });
+    } catch (err) {
+      const msg = (err as Error).message || 'Failed to execute Asterisk CLI command';
+      appendLog('asterisk.service', 'WARN', `Asterisk CLI error ("${command}"): ${msg}`);
+      res.status(500).json({
+        ok: false,
+        mode: 'live-debian',
+        command,
+        output: '',
+        error: msg,
+        executedAt,
+      });
+    }
   });
 
   // --------------------------------------------------------------------------
