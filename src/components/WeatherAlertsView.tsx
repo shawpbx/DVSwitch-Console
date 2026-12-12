@@ -180,6 +180,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
   const [saving, setSaving] = useState(false);
   const [polling, setPolling] = useState(false);
   const [broadcasting, setBroadcasting] = useState(false);
+  const [dismissingAlertId, setDismissingAlertId] = useState<string | null>(null);
   const [expandedAlertIds, setExpandedAlertIds] = useState<Record<string, boolean>>({});
 
   // Test injector state
@@ -514,6 +515,47 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to clear test alerts.');
     } finally {
       setInjectBusy(false);
+    }
+  };
+
+  const handleForceRemoveAlert = async (alert: WeatherAlertItem) => {
+    setDismissingAlertId(alert.id);
+    setErrorBanner(null);
+    try {
+      const res = await authFetch('/api/weather-alerts/dismiss', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ alertId: alert.id }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        dismissedId?: string;
+        remainingCount?: number;
+        tailmessageAction?: 'regenerated' | 'cleared';
+        state?: WeatherAlertsStateResponse;
+        error?: string;
+      };
+      if (!res.ok || !body.state) {
+        throw new Error(body.error ?? `HTTP ${res.status}`);
+      }
+      setData(body.state);
+      setExpandedAlertIds((prev) => {
+        if (!prev[alert.id]) return prev;
+        const next = { ...prev };
+        delete next[alert.id];
+        return next;
+      });
+      const tailSummary =
+        body.tailmessageAction === 'regenerated'
+          ? 'wx_tailmessage.ulaw regenerated for remaining alerts'
+          : 'wx_tailmessage.ulaw cleared';
+      onNotice?.(
+        `Force-removed "${alert.event}" (${tailSummary}; suppressed from future polls).`
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to force-remove alert.');
+    } finally {
+      setDismissingAlertId(null);
     }
   };
 
@@ -1328,6 +1370,16 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                         >
                           <Radio className="h-3 w-3" />
                           <span>Play on ASL3</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleForceRemoveAlert(alert)}
+                          disabled={dismissingAlertId !== null || data?.demoMode}
+                          title="Immediately remove alert, update or clear wx_tailmessage.ulaw, and suppress re-announcement on future NWS polls"
+                          className="inline-flex items-center gap-1 rounded border border-[#5B212A] bg-[#2A1519] px-2.5 py-1.5 text-[11px] font-medium text-[#FCA5A5] hover:bg-[#3A1C22] hover:border-[#EF4444]/60 cursor-pointer disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          <span>{dismissingAlertId === alert.id ? 'Removing…' : 'Force Remove'}</span>
                         </button>
                         <button
                           type="button"

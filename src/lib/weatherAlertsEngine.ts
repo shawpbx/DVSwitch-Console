@@ -130,6 +130,7 @@ interface PersistedWeatherAlertsStore {
   injectedAlerts: WeatherAlertItem[];
   announcedAlertIds: string[];
   announcedAlertVersions?: Record<string, string>;
+  dismissedAlertIds: string[];
   alertBroadcastState: Record<string, AlertBroadcastTracker>;
   logs: WeatherAlertLogEntry[];
 }
@@ -1032,6 +1033,7 @@ export function registerWeatherAlertsRoutes(
     injectedAlerts: [],
     announcedAlertIds: [],
     announcedAlertVersions: {},
+    dismissedAlertIds: [],
     alertBroadcastState: {},
     logs: [],
   });
@@ -1045,7 +1047,7 @@ export function registerWeatherAlertsRoutes(
         ? raw.injectedAlerts.slice(0, 10)
         : [];
       const announcedAlertIds = Array.isArray(raw.announcedAlertIds)
-        ? raw.announcedAlertIds.filter((id): id is string => typeof id === 'string').slice(-200)
+        ? raw.announcedAlertIds.filter((id): id is string => typeof id === 'string').slice(-250)
         : [];
       const announcedAlertVersions: Record<string, string> = {};
       if (raw.announcedAlertVersions && typeof raw.announcedAlertVersions === 'object') {
@@ -1055,6 +1057,16 @@ export function registerWeatherAlertsRoutes(
           }
         }
       }
+      const dismissedAlertIds = Array.isArray(raw.dismissedAlertIds)
+        ? Array.from(
+            new Set(
+              raw.dismissedAlertIds
+                .filter((id): id is string => typeof id === 'string')
+                .map((id) => id.trim())
+                .filter((id) => id.length > 0 && id.length <= 512)
+            )
+          ).slice(-500)
+        : [];
       const alertBroadcastState: Record<string, AlertBroadcastTracker> = {};
       if (raw.alertBroadcastState && typeof raw.alertBroadcastState === 'object') {
         for (const [id, entry] of Object.entries(raw.alertBroadcastState)) {
@@ -1080,6 +1092,7 @@ export function registerWeatherAlertsRoutes(
         injectedAlerts,
         announcedAlertIds,
         announcedAlertVersions,
+        dismissedAlertIds,
         alertBroadcastState,
         logs,
       };
@@ -1241,10 +1254,12 @@ export function registerWeatherAlertsRoutes(
     const activeNifc = store.config.wildfiresEnabled ? liveNifcAlerts : [];
 
     const combined = [...validInjected, ...liveNwsAlerts, ...activeUsgs, ...activeNifc];
+    const dismissedSet = new Set(store.dismissedAlertIds ?? []);
     const blockedLower = new Set(store.config.blockedEvents.map((e) => e.toLowerCase()));
     const minRank = SEVERITY_RANK[store.config.minSeverity] ?? 0;
 
     const filtered = combined.filter((alert) => {
+      if (dismissedSet.has(alert.id)) return false;
       if (alert.injected) return true; // Always show manually injected test alerts
       if (blockedLower.has(alert.event.toLowerCase())) return false;
       const src = alert.source ?? 'nws';
@@ -1416,6 +1431,31 @@ export function registerWeatherAlertsRoutes(
   };
 
   let lastTailmessageQuietSuppressedKey: string | null = null;
+
+  const clearTailmessageAudioFile = (): boolean => {
+    let removedAny = false;
+    try {
+      const baseDir = path.resolve(deps.getAnnouncementsDir());
+      for (const ext of ['ulaw', 'wav']) {
+        const target = path.resolve(baseDir, `wx_tailmessage.${ext}`);
+        if (target.startsWith(baseDir + path.sep) && fs.existsSync(target)) {
+          fs.unlinkSync(target);
+          removedAny = true;
+        }
+      }
+    } catch (err) {
+      addLog(
+        'WARN',
+        'tailmessage',
+        `Could not remove wx_tailmessage audio file: ${(err as Error).message}`
+      );
+    }
+    tailmessageAudioFilename = null;
+    if (lastBroadcastAudioFilename === 'wx_tailmessage') {
+      lastBroadcastAudioFilename = null;
+    }
+    return removedAny;
+  };
 
   const refreshTailmessageAudio = async (
     alerts: WeatherAlertItem[],
@@ -1957,6 +1997,7 @@ export function registerWeatherAlertsRoutes(
       lastPollError = errorMessages.length > 0 ? errorMessages.join(' | ') : null;
 
       const isAlertUnannouncedOrUpgraded = (alert: WeatherAlertItem): boolean => {
+        if (store.dismissedAlertIds.includes(alert.id)) return false;
         if (!store.announcedAlertIds.includes(alert.id)) return true;
         const prevSig = store.announcedAlertVersions?.[alert.id];
         if (!prevSig) return false;
@@ -2915,11 +2956,95 @@ export function registerWeatherAlertsRoutes(
       }
     }
 
+    if (remaining.length === 0) {
+      clearTailmessageAudioFile();
+    } else if (store.config.tailmessageEnabled) {
+      await refreshTailmessageAudio(remaining, false);
+    }
+
     writeStatusJsonFile(remaining);
     persistStore({ triggerAutoBackup: false });
     res.json({
       ok: true,
       cleared: count,
+      state: await buildStatePayload(sess),
+    });
+  });
+
+  app.post('/api/weather-alerts/dismiss', async (req: Request, res: Response) => {
+    const sess = requireWeatherAccess(req, res);
+    if (!sess) return;
+    if (deps.isDemoMode()) {
+      res.status(403).json({ error: 'Dismissing alerts is disabled in Live Demo mode.' });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const rawId = typeof body.alertId === 'string' ? body.alertId.trim() : '';
+    if (!rawId || rawId.length > 512 || /[\x00-\x1f\x7f]/.test(rawId)) {
+      res.status(400).json({ error: 'A valid alertId is required.' });
+      return;
+    }
+
+    const currentActive = getMergedActiveAlerts();
+    const targetAlert = currentActive.find((a) => a.id === rawId);
+    const eventLabel = targetAlert?.event || rawId;
+
+    // Immediately remove from all in-memory & persisted active lists and debounce queue
+    store.injectedAlerts = store.injectedAlerts.filter((a) => a.id !== rawId);
+    liveNwsAlerts = liveNwsAlerts.filter((a) => a.id !== rawId);
+    liveUsgsAlerts = liveUsgsAlerts.filter((a) => a.id !== rawId);
+    liveNifcAlerts = liveNifcAlerts.filter((a) => a.id !== rawId);
+    pendingDebounceAlerts.delete(rawId);
+    delete store.alertBroadcastState[rawId];
+
+    // Record alert ID (properties.id) as dismissed & announced so the poller never re-announces it
+    if (!targetAlert?.injected) {
+      const dismissedSet = new Set(store.dismissedAlertIds ?? []);
+      dismissedSet.add(rawId);
+      store.dismissedAlertIds = Array.from(dismissedSet).slice(-500);
+    }
+    const announcedSet = new Set(store.announcedAlertIds ?? []);
+    announcedSet.add(rawId);
+    store.announcedAlertIds = Array.from(announcedSet).slice(-250);
+    if (targetAlert) {
+      store.announcedAlertVersions = {
+        ...(store.announcedAlertVersions ?? {}),
+        [rawId]: buildAlertVersionSignature(targetAlert),
+      };
+    }
+
+    pruneAlertBroadcastState();
+    const remaining = getMergedActiveAlerts();
+    previousTotalAlertCount = remaining.length;
+
+    let tailmessageAction: 'regenerated' | 'cleared' = 'cleared';
+    if (remaining.length > 0 && store.config.tailmessageEnabled) {
+      await refreshTailmessageAudio(remaining, false);
+      tailmessageAction = 'regenerated';
+    } else {
+      clearTailmessageAudioFile();
+      tailmessageAction = 'cleared';
+    }
+
+    addLog(
+      'INFO',
+      'tailmessage',
+      `Force-removed active alert "${eventLabel}" (${rawId}) by ${sess.username}; ${
+        tailmessageAction === 'regenerated'
+          ? `regenerated wx_tailmessage.ulaw for ${remaining.length} remaining alert(s)`
+          : 'cleared wx_tailmessage.ulaw (no active alerts remaining)'
+      }.`,
+      { event: eventLabel }
+    );
+
+    writeStatusJsonFile(remaining);
+    persistStore({ triggerAutoBackup: false });
+
+    res.json({
+      ok: true,
+      dismissedId: rawId,
+      remainingCount: remaining.length,
+      tailmessageAction,
       state: await buildStatePayload(sess),
     });
   });
