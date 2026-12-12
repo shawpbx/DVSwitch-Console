@@ -2221,7 +2221,55 @@ export type WeatherAlertLogKind =
   | 'tailmessage'
   | 'inject'
   | 'broadcast'
+  | 'forecast'
   | 'system';
+
+export type DailyForecastTarget = 'next_day_full' | 'next_day_daytime';
+
+export interface DailyWeatherForecastConfig {
+  enabled: boolean;
+  latitude: number | null;
+  longitude: number | null;
+  locationLabel: string;
+  cachedGridId: string | null;
+  cachedGridX: number | null;
+  cachedGridY: number | null;
+  cachedForecastUrl: string | null;
+  cachedCoordsKey: string | null;
+  target: DailyForecastTarget;
+  /** 24-hour HH:MM local broadcast time (default "19:05") */
+  time: string;
+  /** Days of week: 0 = Sun .. 6 = Sat (default all 7 days) */
+  daysOfWeek: number[];
+  /** Optional pre-forecast soft intro chime toggle */
+  courtesyToneEnabled: boolean;
+  /** Soft intro chime style (distinct from severe weather NWS emergency attention tone) */
+  courtesyTone: 'soft_two_tone' | 'repeater_beep' | 'none';
+}
+
+export interface DailyForecastPeriodSummary {
+  name: string;
+  startTime: string;
+  isDaytime: boolean;
+  temperature: number | null;
+  temperatureUnit: string;
+  windSpeed: string;
+  windDirection: string;
+  shortForecast: string;
+  detailedForecast: string;
+}
+
+export interface DailyForecastStatusSummary {
+  lastRunAt: string | null;
+  lastStatus: 'idle' | 'ok' | 'error' | 'retrying';
+  lastError: string | null;
+  nextScheduledAt: string | null;
+  lastAudioFilename: string | null;
+  lastScript: string | null;
+  lastGridLabel: string | null;
+  lastLocationLabel: string | null;
+  lastPeriods: DailyForecastPeriodSummary[];
+}
 
 export interface WeatherAlertLogEntry {
   id: string;
@@ -2290,6 +2338,8 @@ export interface WeatherAlertsConfig {
   volumeDb: number;
   exportStatusJson: boolean;
   showOnPublicDashboard: boolean;
+  /** Scheduled Daily Weather Forecast (NWS gridpoint forecast broadcast) */
+  dailyForecast: DailyWeatherForecastConfig;
 }
 
 export interface WeatherAlertLocalNodeOption {
@@ -2327,6 +2377,8 @@ export interface WeatherAlertsStateResponse {
   lastBroadcastAudioFilename: string | null;
   inQuietHours: boolean;
   inTailmessageQuietHours?: boolean;
+  effectiveTimeZone?: string;
+  dailyForecastStatus?: DailyForecastStatusSummary;
   hostMode: 'live-debian' | 'workbench';
   demoMode: boolean;
   stationCallsign: string;

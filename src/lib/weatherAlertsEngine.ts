@@ -8,6 +8,10 @@ import type {
   AnnouncementTtsEngine,
   ConsoleUserRole,
   CourtesyToneType,
+  DailyForecastPeriodSummary,
+  DailyForecastStatusSummary,
+  DailyForecastTarget,
+  DailyWeatherForecastConfig,
   NormalizationTarget,
   PublicDashboardWeatherAlert,
   StationIdentity,
@@ -34,6 +38,7 @@ const UGC_CODE_RE = /^[A-Z]{2}[CZ]\d{3}$/;
 const US_STATE_RE = /^[A-Z]{2}$/;
 const SAFE_NODE_RE = /^\d{4,7}$/;
 const SAFE_WX_AUDIO_RE = /^wx_[a-zA-Z0-9_-]{2,80}$/;
+const SAFE_NWS_FORECAST_PATH_RE = /^\/gridpoints\/[A-Z0-9]{2,6}\/\d{1,4},\d{1,4}\/forecast$/i;
 const HHMM_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const STATUS_JSON_PATH = '/tmp/skywarn_alert_status.json';
 
@@ -53,7 +58,30 @@ const VALID_COURTESY_TONES: CourtesyToneType[] = [
   'custom',
 ];
 
+const VALID_FORECAST_TONES: Array<'soft_two_tone' | 'repeater_beep' | 'none'> = [
+  'soft_two_tone',
+  'repeater_beep',
+  'none',
+];
+
 const VALID_NORM_TARGETS: NormalizationTarget[] = ['broadcast', '-3dB', '-6dB'];
+
+export const DEFAULT_DAILY_FORECAST_CONFIG: DailyWeatherForecastConfig = {
+  enabled: false,
+  latitude: null,
+  longitude: null,
+  locationLabel: '',
+  cachedGridId: null,
+  cachedGridX: null,
+  cachedGridY: null,
+  cachedForecastUrl: null,
+  cachedCoordsKey: null,
+  target: 'next_day_full',
+  time: '19:05',
+  daysOfWeek: [0, 1, 2, 3, 4, 5, 6],
+  courtesyToneEnabled: true,
+  courtesyTone: 'soft_two_tone',
+};
 
 export const DEFAULT_WEATHER_ALERTS_CONFIG: WeatherAlertsConfig = {
   enabled: false,
@@ -118,6 +146,7 @@ export const DEFAULT_WEATHER_ALERTS_CONFIG: WeatherAlertsConfig = {
   volumeDb: 0,
   exportStatusJson: true,
   showOnPublicDashboard: true,
+  dailyForecast: { ...DEFAULT_DAILY_FORECAST_CONFIG },
 };
 
 interface AlertBroadcastTracker {
@@ -456,7 +485,379 @@ function sanitizeWeatherAlertsConfig(
       typeof obj.showOnPublicDashboard === 'boolean'
         ? obj.showOnPublicDashboard
         : (fallback.showOnPublicDashboard ?? true),
+    dailyForecast: sanitizeDailyForecastConfig(
+      obj.dailyForecast,
+      fallback.dailyForecast ?? DEFAULT_DAILY_FORECAST_CONFIG
+    ),
   };
+}
+
+function validateAndNormalizeNwsForecastUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.origin !== NWS_API_ORIGIN) return null;
+    if (parsed.search || parsed.hash) return null;
+    if (!SAFE_NWS_FORECAST_PATH_RE.test(parsed.pathname)) return null;
+    return `${NWS_API_ORIGIN}${parsed.pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+function parseFiniteCoord(raw: unknown, min: number, max: number): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const num =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string'
+      ? Number.parseFloat(raw.trim())
+      : NaN;
+  if (!Number.isFinite(num) || num < min || num > max) return null;
+  return Math.round(num * 10000) / 10000;
+}
+
+function sanitizeDailyForecastConfig(
+  raw: unknown,
+  fallback: DailyWeatherForecastConfig = DEFAULT_DAILY_FORECAST_CONFIG
+): DailyWeatherForecastConfig {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const hasLatField = Object.prototype.hasOwnProperty.call(obj, 'latitude');
+  const hasLonField = Object.prototype.hasOwnProperty.call(obj, 'longitude');
+  const latitude = hasLatField
+    ? parseFiniteCoord(obj.latitude, -90, 90)
+    : (fallback.latitude ?? null);
+  const longitude = hasLonField
+    ? parseFiniteCoord(obj.longitude, -180, 180)
+    : (fallback.longitude ?? null);
+
+  const coordsKey =
+    latitude !== null && longitude !== null && !(latitude === 0 && longitude === 0)
+      ? `${latitude.toFixed(4)},${longitude.toFixed(4)}`
+      : null;
+
+  const rawCachedCoordsKey =
+    typeof obj.cachedCoordsKey === 'string'
+      ? obj.cachedCoordsKey.trim()
+      : (fallback.cachedCoordsKey ?? null);
+  const cacheStillValid = Boolean(coordsKey && rawCachedCoordsKey && coordsKey === rawCachedCoordsKey);
+
+  const rawGridId =
+    typeof obj.cachedGridId === 'string' ? obj.cachedGridId.trim().toUpperCase() : fallback.cachedGridId;
+  const validGridId = rawGridId && /^[A-Z0-9]{2,6}$/.test(rawGridId) ? rawGridId : null;
+  const rawGridX =
+    typeof obj.cachedGridX === 'number' && Number.isInteger(obj.cachedGridX) && obj.cachedGridX >= 0 && obj.cachedGridX <= 9999
+      ? obj.cachedGridX
+      : fallback.cachedGridX;
+  const rawGridY =
+    typeof obj.cachedGridY === 'number' && Number.isInteger(obj.cachedGridY) && obj.cachedGridY >= 0 && obj.cachedGridY <= 9999
+      ? obj.cachedGridY
+      : fallback.cachedGridY;
+  const validForecastUrl = validateAndNormalizeNwsForecastUrl(
+    Object.prototype.hasOwnProperty.call(obj, 'cachedForecastUrl')
+      ? obj.cachedForecastUrl
+      : fallback.cachedForecastUrl
+  );
+
+  const target: DailyForecastTarget =
+    obj.target === 'next_day_daytime'
+      ? 'next_day_daytime'
+      : obj.target === 'next_day_full'
+      ? 'next_day_full'
+      : fallback.target;
+
+  const time =
+    typeof obj.time === 'string' && HHMM_RE.test(obj.time.trim())
+      ? obj.time.trim()
+      : HHMM_RE.test(fallback.time)
+      ? fallback.time
+      : '19:05';
+
+  const daysOfWeek = Array.isArray(obj.daysOfWeek)
+    ? Array.from(
+        new Set(
+          obj.daysOfWeek
+            .map((d) => (typeof d === 'number' ? Math.trunc(d) : Number.parseInt(String(d), 10)))
+            .filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+        )
+      ).sort((a, b) => a - b)
+    : Array.isArray(fallback.daysOfWeek)
+    ? [...fallback.daysOfWeek]
+    : [0, 1, 2, 3, 4, 5, 6];
+
+  const courtesyToneEnabled =
+    typeof obj.courtesyToneEnabled === 'boolean'
+      ? obj.courtesyToneEnabled
+      : (fallback.courtesyToneEnabled ?? true);
+
+  const courtesyTone: 'soft_two_tone' | 'repeater_beep' | 'none' = VALID_FORECAST_TONES.includes(
+    obj.courtesyTone as 'soft_two_tone' | 'repeater_beep' | 'none'
+  )
+    ? (obj.courtesyTone as 'soft_two_tone' | 'repeater_beep' | 'none')
+    : (fallback.courtesyTone ?? 'soft_two_tone');
+
+  const locationLabel = cleanText(
+    Object.prototype.hasOwnProperty.call(obj, 'locationLabel')
+      ? obj.locationLabel
+      : fallback.locationLabel,
+    96,
+    ''
+  );
+
+  return {
+    enabled: typeof obj.enabled === 'boolean' ? obj.enabled : (fallback.enabled ?? false),
+    latitude,
+    longitude,
+    locationLabel,
+    cachedGridId: cacheStillValid && validForecastUrl ? validGridId : null,
+    cachedGridX: cacheStillValid && validForecastUrl ? (rawGridX ?? null) : null,
+    cachedGridY: cacheStillValid && validForecastUrl ? (rawGridY ?? null) : null,
+    cachedForecastUrl: cacheStillValid ? validForecastUrl : null,
+    cachedCoordsKey: cacheStillValid && validForecastUrl ? coordsKey : null,
+    target,
+    time,
+    daysOfWeek,
+    courtesyToneEnabled,
+    courtesyTone,
+  };
+}
+
+const WEEKDAY_SHORT_MAP: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+function getLocalCalendarParts(
+  date: Date,
+  timeZone?: string | null
+): {
+  year: number;
+  month: number;
+  day: number;
+  dateKey: string;
+  dayOfWeek: number;
+  hour: number;
+  minute: number;
+  hhmm: string;
+} {
+  try {
+    const tzOpt = timeZone ? { timeZone } : {};
+    const parts = new Intl.DateTimeFormat('en-US', {
+      ...tzOpt,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(date);
+    const year = Number.parseInt(parts.find((p) => p.type === 'year')?.value ?? '', 10);
+    const month = Number.parseInt(parts.find((p) => p.type === 'month')?.value ?? '', 10);
+    const day = Number.parseInt(parts.find((p) => p.type === 'day')?.value ?? '', 10);
+    const wdStr = parts.find((p) => p.type === 'weekday')?.value ?? '';
+    const hour = Number.parseInt(parts.find((p) => p.type === 'hour')?.value ?? '', 10) % 24;
+    const minute = Number.parseInt(parts.find((p) => p.type === 'minute')?.value ?? '', 10);
+    if (
+      Number.isFinite(year) &&
+      Number.isFinite(month) &&
+      Number.isFinite(day) &&
+      Number.isFinite(hour) &&
+      Number.isFinite(minute)
+    ) {
+      const dateKey = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      const hhmm = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+      const dayOfWeek =
+        wdStr in WEEKDAY_SHORT_MAP ? WEEKDAY_SHORT_MAP[wdStr] : new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+      return { year, month, day, dateKey, dayOfWeek, hour, minute, hhmm };
+    }
+  } catch {
+    // fallback to system local
+  }
+  const year = date.getFullYear();
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  const hour = date.getHours();
+  const minute = date.getMinutes();
+  return {
+    year,
+    month,
+    day,
+    dateKey: `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+    dayOfWeek: date.getDay(),
+    hour,
+    minute,
+    hhmm: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
+  };
+}
+
+function getTomorrowDateKey(now: Date, timeZone?: string | null): string {
+  const today = getLocalCalendarParts(now, timeZone);
+  const nextUtc = new Date(Date.UTC(today.year, today.month - 1, today.day + 1));
+  return `${String(nextUtc.getUTCFullYear()).padStart(4, '0')}-${String(
+    nextUtc.getUTCMonth() + 1
+  ).padStart(2, '0')}-${String(nextUtc.getUTCDate()).padStart(2, '0')}`;
+}
+
+function computeNextDailyForecastIso(
+  cfg: DailyWeatherForecastConfig,
+  timeZone?: string | null,
+  now = new Date()
+): string | null {
+  if (!cfg.enabled || !HHMM_RE.test(cfg.time) || !Array.isArray(cfg.daysOfWeek) || cfg.daysOfWeek.length === 0) {
+    return null;
+  }
+  const [targetH, targetM] = cfg.time.split(':').map((n) => Number.parseInt(n, 10));
+  const allowedDays = new Set(cfg.daysOfWeek);
+  // Start checking from the next minute boundary, stepping smartly day-by-day using local calendar checks
+  const baseParts = getLocalCalendarParts(now, timeZone);
+  const nowMinutes = baseParts.hour * 60 + baseParts.minute;
+  const targetMinutes = targetH * 60 + targetM;
+
+  for (let dayOffset = 0; dayOffset <= 7; dayOffset += 1) {
+    const candidateDay = (baseParts.dayOfWeek + dayOffset) % 7;
+    if (!allowedDays.has(candidateDay)) continue;
+    if (dayOffset === 0 && targetMinutes <= nowMinutes) continue;
+    // Approximate epoch for target day/time then refine to exact local minute (handles DST transitions)
+    const roughDeltaMin = dayOffset * 1440 + (targetMinutes - nowMinutes);
+    let candidateMs = Math.floor(now.getTime() / 60_000) * 60_000 + roughDeltaMin * 60_000;
+    for (let iter = 0; iter < 3; iter += 1) {
+      const p = getLocalCalendarParts(new Date(candidateMs), timeZone);
+      const diffMin = targetMinutes - (p.hour * 60 + p.minute);
+      if (diffMin === 0) break;
+      candidateMs += diffMin * 60_000;
+    }
+    const finalParts = getLocalCalendarParts(new Date(candidateMs), timeZone);
+    if (
+      allowedDays.has(finalParts.dayOfWeek) &&
+      finalParts.hour === targetH &&
+      finalParts.minute === targetM &&
+      candidateMs > now.getTime()
+    ) {
+      return new Date(candidateMs).toISOString();
+    }
+  }
+  return null;
+}
+
+export function normalizeForecastTextForSpeech(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\*/g, ' ')
+    .replace(/(\d+(?:\.\d+)?)\s*°\s*F\b/gi, '$1 degrees Fahrenheit')
+    .replace(/(\d+(?:\.\d+)?)\s*°\s*C\b/gi, '$1 degrees Celsius')
+    .replace(/(\d+(?:\.\d+)?)\s*°/g, '$1 degrees')
+    .replace(/(\d+(?:\.\d+)?)\s*%/g, '$1 percent')
+    .replace(/%/g, ' percent')
+    .replace(/(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)/g, '$1 to $2')
+    .replace(/\bmph\b/gi, 'miles per hour')
+    .replace(/\bkts?\b/gi, 'knots')
+    .replace(/(\d+(?:\.\d+)?)\s+in\.(?=\s|$|[.,;])/gi, '$1 inches')
+    .replace(/(\d+(?:\.\d+)?)\s+ft\.(?=\s|$|[.,;])/gi, '$1 feet')
+    .replace(/\bNWS\b/g, 'National Weather Service')
+    .replace(/\bNNE\b/g, 'north-northeast')
+    .replace(/\bENE\b/g, 'east-northeast')
+    .replace(/\bESE\b/g, 'east-southeast')
+    .replace(/\bSSE\b/g, 'south-southeast')
+    .replace(/\bSSW\b/g, 'south-southwest')
+    .replace(/\bWSW\b/g, 'west-southwest')
+    .replace(/\bWNW\b/g, 'west-northwest')
+    .replace(/\bNNW\b/g, 'north-northwest')
+    .replace(/\bNE\b/g, 'northeast')
+    .replace(/\bNW\b/g, 'northwest')
+    .replace(/\bSE\b/g, 'southeast')
+    .replace(/\bSW\b/g, 'southwest')
+    .replace(/\s*&\s*/g, ' and ')
+    .replace(/([a-zA-Z])\/([a-zA-Z])/g, '$1 or $2')
+    .replace(/\s+([.,!?;:])/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function selectNextDayForecastPeriods(
+  periods: DailyForecastPeriodSummary[],
+  target: DailyForecastTarget,
+  timeZone?: string | null,
+  now = new Date()
+): DailyForecastPeriodSummary[] {
+  if (!Array.isArray(periods) || periods.length === 0) return [];
+  const tomorrowKey = getTomorrowDateKey(now, timeZone);
+
+  const extractDateKey = (startTime: string): string => {
+    const isoPrefix = typeof startTime === 'string' ? startTime.slice(0, 10) : '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(isoPrefix)) return isoPrefix;
+    const parsed = new Date(startTime);
+    if (!Number.isNaN(parsed.getTime())) {
+      return getLocalCalendarParts(parsed, timeZone).dateKey;
+    }
+    return '';
+  };
+
+  let dayIdx = periods.findIndex(
+    (p) => p.isDaytime === true && extractDateKey(p.startTime) === tomorrowKey
+  );
+  if (dayIdx === -1) {
+    dayIdx = periods.findIndex(
+      (p) => p.isDaytime === true && extractDateKey(p.startTime) >= tomorrowKey
+    );
+  }
+  if (dayIdx === -1) {
+    dayIdx = periods.findIndex((p, idx) => idx > 0 && p.isDaytime === true);
+  }
+  if (dayIdx === -1) {
+    dayIdx = periods.findIndex((p) => p.isDaytime === true);
+  }
+  if (dayIdx === -1) return [periods[0]];
+
+  const selected: DailyForecastPeriodSummary[] = [periods[dayIdx]];
+  if (target === 'next_day_full') {
+    const nextPeriod = periods[dayIdx + 1];
+    if (nextPeriod && nextPeriod.isDaytime === false) {
+      selected.push(nextPeriod);
+    } else {
+      const matchingNight = periods.find(
+        (p, idx) =>
+          idx > dayIdx &&
+          p.isDaytime === false &&
+          extractDateKey(p.startTime) === extractDateKey(periods[dayIdx].startTime)
+      );
+      if (matchingNight) selected.push(matchingNight);
+    }
+  }
+  return selected;
+}
+
+export function buildDailyForecastSpeechScript(
+  locationName: string,
+  periods: DailyForecastPeriodSummary[]
+): string {
+  const cleanLoc = cleanText(locationName, 80, 'your area') || 'your area';
+  const periodSentences = periods
+    .map((p) => {
+      const rawBody = p.detailedForecast?.trim() || p.shortForecast?.trim() || '';
+      const spokenBody = normalizeForecastTextForSpeech(rawBody);
+      if (!spokenBody) return '';
+      const withPunctuation = /[.!?]$/.test(spokenBody) ? spokenBody : `${spokenBody}.`;
+      return `${cleanText(p.name, 48, 'Tomorrow')}: ${withPunctuation}`;
+    })
+    .filter(Boolean);
+
+  if (periodSentences.length === 0) {
+    return `Here is tomorrow's weather forecast for ${cleanLoc}. Forecast details are currently unavailable.`;
+  }
+
+  return normalizeForecastTextForSpeech(
+    `Here is tomorrow's weather forecast for ${cleanLoc}. ${periodSentences.join(' ')}`
+  ).slice(0, 2600);
 }
 
 function parseHhMmToMinutes(hhmm: string): number {
@@ -977,6 +1378,18 @@ function hasValidStationCoords(station: StationIdentity): boolean {
   );
 }
 
+class OutboundApiError extends Error {
+  statusCode: number | null;
+  retriable: boolean;
+
+  constructor(message: string, statusCode: number | null, retriable: boolean) {
+    super(message);
+    this.name = 'OutboundApiError';
+    this.statusCode = statusCode;
+    this.retriable = retriable;
+  }
+}
+
 async function fetchAllowedJson(
   expectedOrigin: string,
   apiPath: string,
@@ -984,11 +1397,11 @@ async function fetchAllowedJson(
   acceptHeader = 'application/geo+json, application/json'
 ): Promise<unknown> {
   if (!apiPath.startsWith('/')) {
-    throw new Error('Invalid outbound API path.');
+    throw new OutboundApiError('Invalid outbound API path.', null, false);
   }
   const url = new URL(apiPath, expectedOrigin);
   if (url.origin !== expectedOrigin) {
-    throw new Error(`Blocked outbound request outside ${expectedOrigin}.`);
+    throw new OutboundApiError(`Blocked outbound request outside ${expectedOrigin}.`, null, false);
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12_000);
@@ -1001,10 +1414,36 @@ async function fetchAllowedJson(
       },
       signal: controller.signal,
     });
+    if (res.url) {
+      const finalUrl = new URL(res.url);
+      if (finalUrl.origin !== expectedOrigin) {
+        throw new OutboundApiError(
+          `Blocked redirected response outside ${expectedOrigin}.`,
+          null,
+          false
+        );
+      }
+    }
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status} ${res.statusText}`);
+      const retriable =
+        res.status === 503 || res.status === 502 || res.status === 504 || res.status === 429;
+      throw new OutboundApiError(
+        `HTTP ${res.status} ${res.statusText}`,
+        res.status,
+        retriable
+      );
     }
     return await res.json();
+  } catch (err) {
+    if (err instanceof OutboundApiError) throw err;
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new OutboundApiError('NWS API request timed out after 12 seconds.', null, true);
+    }
+    throw new OutboundApiError(
+      err instanceof Error ? err.message : 'Network error contacting remote API.',
+      null,
+      true
+    );
   } finally {
     clearTimeout(timer);
   }
@@ -1029,7 +1468,10 @@ export function registerWeatherAlertsRoutes(
   const storePath = path.join(deps.rootDir, 'dvswitch-weather-alerts.json');
 
   const createDefaultStore = (): PersistedWeatherAlertsStore => ({
-    config: { ...DEFAULT_WEATHER_ALERTS_CONFIG },
+    config: {
+      ...DEFAULT_WEATHER_ALERTS_CONFIG,
+      dailyForecast: { ...DEFAULT_DAILY_FORECAST_CONFIG, daysOfWeek: [...DEFAULT_DAILY_FORECAST_CONFIG.daysOfWeek] },
+    },
     injectedAlerts: [],
     announcedAlertIds: [],
     announcedAlertVersions: {},
@@ -1125,6 +1567,18 @@ export function registerWeatherAlertsRoutes(
   let pollTimer: NodeJS.Timeout | null = null;
   let repeatTimer: NodeJS.Timeout | null = null;
   let tailTimer: NodeJS.Timeout | null = null;
+  let forecastCheckTimer: NodeJS.Timeout | null = null;
+  let forecastRetryTimer: NodeJS.Timeout | null = null;
+  let forecastInFlight = false;
+  let lastForecastScheduledRunKey: string | null = null;
+  let dailyForecastLastRunAt: string | null = null;
+  let dailyForecastLastStatus: 'idle' | 'ok' | 'error' | 'retrying' = 'idle';
+  let dailyForecastLastError: string | null = null;
+  let dailyForecastLastAudioFilename: string | null = null;
+  let dailyForecastLastScript: string | null = null;
+  let dailyForecastLastGridLabel: string | null = null;
+  let dailyForecastLastLocationLabel: string | null = null;
+  let dailyForecastLastPeriods: DailyForecastPeriodSummary[] = [];
   const pendingDebounceAlerts = new Map<string, WeatherAlertItem>();
   let debounceTimer: NodeJS.Timeout | null = null;
   let pendingDebounceAllowedNodes: Set<string> | null = null;
@@ -1176,6 +1630,11 @@ export function registerWeatherAlertsRoutes(
   const getUserAgent = (): string => {
     const call = cleanText(deps.getStationIdentity().callsign, 16, 'N0CALL') || 'N0CALL';
     return `DVSwitch-Console-SkywarnPlusNG/1.0 (Amateur Radio Station ${call})`;
+  };
+
+  const getForecastUserAgent = (): string => {
+    const call = cleanText(deps.getStationIdentity().callsign, 16, 'N0CALL') || 'N0CALL';
+    return `DVSwitch-Console-WX/1.0 (Amateur Radio Station ${call})`;
   };
 
   const getAvailableLocalNodes = (): WeatherAlertLocalNodeOption[] => {
@@ -1348,6 +1807,7 @@ export function registerWeatherAlertsRoutes(
     eventLabel?: string;
     playOnNodes: boolean;
     overrideNodes?: string[];
+    courtesyToneOverride?: CourtesyToneType;
   }): Promise<{
     audioFilename: string;
     durationSec: number;
@@ -1366,7 +1826,7 @@ export function registerWeatherAlertsRoutes(
       outputBaseName: safeBase,
       normalized: store.config.normalized,
       normalizationTarget: store.config.normalizationTarget,
-      courtesyTone: store.config.courtesyTone,
+      courtesyTone: opts.courtesyToneOverride ?? store.config.courtesyTone,
       lengthScale: store.config.lengthScale,
       kokoroSpeed: store.config.kokoroSpeed,
       volumeDb: store.config.volumeDb,
@@ -2341,6 +2801,336 @@ export function registerWeatherAlertsRoutes(
     }
   };
 
+  const resolveAndFetchDailyForecast = async (opts: {
+    latitude: number;
+    longitude: number;
+    target: DailyForecastTarget;
+    forcePointLookup?: boolean;
+    persistCache?: boolean;
+  }): Promise<{
+    gridId: string;
+    gridX: number;
+    gridY: number;
+    gridLabel: string;
+    forecastUrl: string;
+    locationLabel: string;
+    periods: DailyForecastPeriodSummary[];
+    script: string;
+    usedCachedPoint: boolean;
+  }> => {
+    const latStr = opts.latitude.toFixed(4);
+    const lonStr = opts.longitude.toFixed(4);
+    const coordsKey = `${latStr},${lonStr}`;
+    const df = store.config.dailyForecast;
+    const ua = getForecastUserAgent();
+
+    let forecastUrl: string | null = null;
+    let gridId = df.cachedGridId ?? '';
+    let gridX = df.cachedGridX ?? 0;
+    let gridY = df.cachedGridY ?? 0;
+    let locationLabel = df.locationLabel || '';
+    let usedCachedPoint = false;
+
+    if (
+      !opts.forcePointLookup &&
+      df.cachedCoordsKey === coordsKey &&
+      df.cachedForecastUrl &&
+      df.cachedGridId &&
+      df.cachedGridX !== null &&
+      df.cachedGridY !== null
+    ) {
+      const validated = validateAndNormalizeNwsForecastUrl(df.cachedForecastUrl);
+      if (validated) {
+        forecastUrl = validated;
+        usedCachedPoint = true;
+      }
+    }
+
+    if (!forecastUrl) {
+      const pointData = (await fetchNwsJson(`/points/${latStr},${lonStr}`, ua)) as {
+        properties?: Record<string, unknown>;
+      };
+      const props = pointData.properties ?? {};
+      const resolvedUrl = validateAndNormalizeNwsForecastUrl(props.forecast);
+      if (!resolvedUrl) {
+        throw new OutboundApiError(
+          `NWS did not return a valid gridpoint forecast URL for ${latStr}, ${lonStr} (NWS forecasts cover US territories only).`,
+          404,
+          false
+        );
+      }
+      forecastUrl = resolvedUrl;
+      gridId =
+        typeof props.gridId === 'string' && /^[A-Z0-9]{2,6}$/i.test(props.gridId.trim())
+          ? props.gridId.trim().toUpperCase()
+          : '';
+      gridX = typeof props.gridX === 'number' && Number.isFinite(props.gridX) ? Math.round(props.gridX) : 0;
+      gridY = typeof props.gridY === 'number' && Number.isFinite(props.gridY) ? Math.round(props.gridY) : 0;
+
+      if (!gridId) {
+        const pathMatch = new URL(forecastUrl).pathname.match(/^\/gridpoints\/([A-Z0-9]{2,6})\/(\d+),(\d+)\/forecast$/i);
+        if (pathMatch) {
+          gridId = pathMatch[1].toUpperCase();
+          gridX = Number.parseInt(pathMatch[2], 10);
+          gridY = Number.parseInt(pathMatch[3], 10);
+        }
+      }
+
+      const relLoc =
+        props.relativeLocation && typeof props.relativeLocation === 'object'
+          ? ((props.relativeLocation as Record<string, unknown>).properties as
+              | Record<string, unknown>
+              | undefined)
+          : undefined;
+      const city = cleanText(relLoc?.city, 64);
+      const state =
+        typeof relLoc?.state === 'string' && US_STATE_RE.test(relLoc.state.trim().toUpperCase())
+          ? relLoc.state.trim().toUpperCase()
+          : '';
+      locationLabel =
+        city && state
+          ? `${city}, ${state}`
+          : city || deps.getStationIdentity().location || `${latStr}, ${lonStr}`;
+
+      // Persist resolved gridpoint URL into module config cache when coords match saved config (or requested)
+      const savedCoordsKey =
+        df.latitude !== null && df.longitude !== null
+          ? `${df.latitude.toFixed(4)},${df.longitude.toFixed(4)}`
+          : null;
+      if (opts.persistCache || savedCoordsKey === coordsKey) {
+        store.config.dailyForecast = {
+          ...store.config.dailyForecast,
+          locationLabel,
+          cachedGridId: gridId || null,
+          cachedGridX: gridX,
+          cachedGridY: gridY,
+          cachedForecastUrl: forecastUrl,
+          cachedCoordsKey: coordsKey,
+        };
+        persistStore({ triggerAutoBackup: false });
+      }
+    }
+
+    const forecastPath = new URL(forecastUrl).pathname;
+    const forecastJson = (await fetchNwsJson(forecastPath, ua)) as {
+      properties?: { periods?: Array<Record<string, unknown>> };
+    };
+    const rawPeriods = Array.isArray(forecastJson.properties?.periods)
+      ? forecastJson.properties!.periods!
+      : [];
+    const parsedPeriods: DailyForecastPeriodSummary[] = rawPeriods
+      .filter((p) => p && typeof p === 'object')
+      .map((p) => ({
+        name: cleanText(p.name, 48, 'Forecast'),
+        startTime: typeof p.startTime === 'string' ? p.startTime : '',
+        isDaytime: Boolean(p.isDaytime),
+        temperature:
+          typeof p.temperature === 'number' && Number.isFinite(p.temperature)
+            ? Math.round(p.temperature)
+            : null,
+        temperatureUnit: cleanText(p.temperatureUnit, 8, 'F'),
+        windSpeed: cleanText(p.windSpeed, 32),
+        windDirection: cleanText(p.windDirection, 16),
+        shortForecast: cleanText(p.shortForecast, 160),
+        detailedForecast:
+          typeof p.detailedForecast === 'string'
+            ? p.detailedForecast.replace(/\0/g, '').trim().slice(0, 1200)
+            : '',
+      }));
+
+    if (parsedPeriods.length === 0) {
+      throw new OutboundApiError('NWS forecast endpoint returned no forecast periods.', 502, true);
+    }
+
+    const activeTz = getActiveTimeZone();
+    const selectedPeriods = selectNextDayForecastPeriods(parsedPeriods, opts.target, activeTz);
+    const effectiveLoc =
+      locationLabel || deps.getStationIdentity().location || `${latStr}, ${lonStr}`;
+    const script = buildDailyForecastSpeechScript(effectiveLoc, selectedPeriods);
+    const gridLabel = gridId ? `${gridId}/${gridX},${gridY}` : forecastPath;
+
+    dailyForecastLastGridLabel = gridLabel;
+    dailyForecastLastLocationLabel = effectiveLoc;
+    dailyForecastLastPeriods = selectedPeriods;
+    dailyForecastLastScript = script;
+
+    return {
+      gridId,
+      gridX,
+      gridY,
+      gridLabel,
+      forecastUrl,
+      locationLabel: effectiveLoc,
+      periods: selectedPeriods,
+      script,
+      usedCachedPoint,
+    };
+  };
+
+  const runDailyForecastBroadcast = async (opts: {
+    trigger: 'scheduled' | 'manual';
+    previewOnly?: boolean;
+    overrideLatitude?: number;
+    overrideLongitude?: number;
+    overrideTarget?: DailyForecastTarget;
+    overrideCourtesyTone?: CourtesyToneType;
+    overrideNodes?: string[];
+    isRetry?: boolean;
+  }): Promise<{
+    gridLabel: string;
+    locationLabel: string;
+    periods: DailyForecastPeriodSummary[];
+    script: string;
+    audioFilename: string;
+    durationSec: number;
+    engineUsed: string;
+    playedNodes: string[];
+    errors: string[];
+  }> => {
+    if (forecastInFlight && opts.trigger === 'scheduled') {
+      throw new Error('Daily forecast broadcast is already in progress.');
+    }
+    forecastInFlight = true;
+    const df = store.config.dailyForecast;
+    const station = deps.getStationIdentity();
+    const lat =
+      opts.overrideLatitude ??
+      df.latitude ??
+      (hasValidStationCoords(station) ? station.latitude : null);
+    const lon =
+      opts.overrideLongitude ??
+      df.longitude ??
+      (hasValidStationCoords(station) ? station.longitude : null);
+
+    if (
+      lat === null ||
+      lon === null ||
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lon) ||
+      lat < -90 ||
+      lat > 90 ||
+      lon < -180 ||
+      lon > 180 ||
+      (lat === 0 && lon === 0)
+    ) {
+      forecastInFlight = false;
+      const msg =
+        'Daily forecast skipped — set valid Latitude & Longitude in Scheduled Daily Forecast (or Station ID) first.';
+      dailyForecastLastStatus = 'error';
+      dailyForecastLastError = msg;
+      addLog('WARN', 'forecast', msg);
+      persistStore({ triggerAutoBackup: false });
+      throw new Error(msg);
+    }
+
+    const target: DailyForecastTarget = opts.overrideTarget ?? df.target;
+    const courtesyTone: CourtesyToneType =
+      opts.overrideCourtesyTone ?? (df.courtesyToneEnabled ? df.courtesyTone : 'none');
+
+    try {
+      const fetched = await resolveAndFetchDailyForecast({
+        latitude: lat,
+        longitude: lon,
+        target,
+        persistCache: opts.trigger === 'scheduled',
+      });
+
+      addLog(
+        'INFO',
+        'forecast',
+        `Fetched tomorrow's NWS forecast for ${fetched.locationLabel} (${fetched.gridLabel}${
+          fetched.usedCachedPoint ? ', cached grid' : ', /points resolved'
+        }): ${fetched.periods.map((p) => p.name).join(' + ')}.`
+      );
+
+      const targetNodes = (opts.overrideNodes ?? store.config.targetNodes).filter((n) =>
+        SAFE_NODE_RE.test(n)
+      );
+      const shouldPlay = !opts.previewOnly && targetNodes.length > 0 && !deps.isDemoMode();
+
+      const synthResult = await synthesizeAndOptionallyPlay({
+        text: fetched.script,
+        outputBaseName: 'wx_daily_forecast',
+        kind: 'forecast',
+        eventLabel: `Daily Forecast (${fetched.locationLabel})`,
+        playOnNodes: shouldPlay,
+        overrideNodes: targetNodes,
+        courtesyToneOverride: courtesyTone,
+      });
+
+      dailyForecastLastRunAt = new Date().toISOString();
+      dailyForecastLastStatus = synthResult.errors.length > 0 ? 'error' : 'ok';
+      dailyForecastLastError = synthResult.errors.length > 0 ? synthResult.errors.join('; ') : null;
+      dailyForecastLastAudioFilename = synthResult.audioFilename;
+      persistStore({ triggerAutoBackup: false });
+
+      return {
+        gridLabel: fetched.gridLabel,
+        locationLabel: fetched.locationLabel,
+        periods: fetched.periods,
+        script: fetched.script,
+        ...synthResult,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Daily forecast fetch or synthesis failed';
+      const isRetriable =
+        err instanceof OutboundApiError
+          ? err.retriable
+          : /503|timed?\s*out|timeout|abort|ECONNRESET|ETIMEDOUT/i.test(msg);
+
+      if (opts.trigger === 'scheduled' && isRetriable && !opts.isRetry && store.config.dailyForecast.enabled) {
+        dailyForecastLastStatus = 'retrying';
+        dailyForecastLastError = `${msg} (retrying once in 60s)`;
+        addLog(
+          'WARN',
+          'forecast',
+          `Scheduled daily forecast NWS fetch failed (${msg}). Scheduling one automatic retry in 60 seconds.`
+        );
+        if (forecastRetryTimer) clearTimeout(forecastRetryTimer);
+        forecastRetryTimer = setTimeout(() => {
+          forecastRetryTimer = null;
+          if (!store.config.dailyForecast.enabled || !deps.isModuleEnabled() || deps.isDemoMode()) {
+            return;
+          }
+          void runDailyForecastBroadcast({ trigger: 'scheduled', isRetry: true }).catch(() => {
+            // Already logged inside runDailyForecastBroadcast
+          });
+        }, 60_000);
+      } else {
+        dailyForecastLastRunAt = new Date().toISOString();
+        dailyForecastLastStatus = 'error';
+        dailyForecastLastError = msg;
+        addLog(
+          'ERROR',
+          'forecast',
+          `Daily forecast ${opts.isRetry ? 'retry ' : ''}failed: ${msg}`
+        );
+      }
+      persistStore({ triggerAutoBackup: false });
+      throw err;
+    } finally {
+      forecastInFlight = false;
+    }
+  };
+
+  const checkScheduledDailyForecast = () => {
+    if (!deps.isModuleEnabled() || deps.isDemoMode()) return;
+    const df = store.config.dailyForecast;
+    if (!df.enabled || !HHMM_RE.test(df.time) || df.daysOfWeek.length === 0) return;
+
+    const parts = getLocalCalendarParts(new Date(), getActiveTimeZone());
+    if (!df.daysOfWeek.includes(parts.dayOfWeek)) return;
+    if (parts.hhmm !== df.time) return;
+
+    const runKey = `${parts.dateKey}T${parts.hhmm}`;
+    if (lastForecastScheduledRunKey === runKey) return;
+    lastForecastScheduledRunKey = runKey;
+
+    void runDailyForecastBroadcast({ trigger: 'scheduled' }).catch(() => {
+      // Errors & retries already logged in runDailyForecastBroadcast
+    });
+  };
+
   const reconcileSchedulers = () => {
     if (pollTimer) {
       clearInterval(pollTimer);
@@ -2353,6 +3143,26 @@ export function registerWeatherAlertsRoutes(
     if (tailTimer) {
       clearInterval(tailTimer);
       tailTimer = null;
+    }
+    if (forecastCheckTimer) {
+      clearInterval(forecastCheckTimer);
+      forecastCheckTimer = null;
+    }
+
+    // Daily Weather Forecast scheduler runs independently of NWS hazard alert polling
+    if (
+      deps.isModuleEnabled() &&
+      !deps.isDemoMode() &&
+      store.config.dailyForecast.enabled &&
+      store.config.dailyForecast.daysOfWeek.length > 0
+    ) {
+      forecastCheckTimer = setInterval(() => {
+        checkScheduledDailyForecast();
+      }, 20_000);
+      forecastCheckTimer.unref?.();
+    } else if (forecastRetryTimer) {
+      clearTimeout(forecastRetryTimer);
+      forecastRetryTimer = null;
     }
 
     if (!store.config.enabled || !deps.isModuleEnabled() || deps.isDemoMode()) {
@@ -2455,6 +3265,25 @@ export function registerWeatherAlertsRoutes(
       lastBroadcastAudioFilename,
       inQuietHours: isInQuietHoursNow(store.config, new Date(), getActiveTimeZone()),
       inTailmessageQuietHours: isInTailmessageQuietHoursNow(store.config, new Date(), getActiveTimeZone()),
+      effectiveTimeZone: getActiveTimeZone(),
+      dailyForecastStatus: {
+        lastRunAt: dailyForecastLastRunAt,
+        lastStatus: dailyForecastLastStatus,
+        lastError: dailyForecastLastError,
+        nextScheduledAt: computeNextDailyForecastIso(store.config.dailyForecast, getActiveTimeZone()),
+        lastAudioFilename: dailyForecastLastAudioFilename,
+        lastScript: dailyForecastLastScript,
+        lastGridLabel:
+          dailyForecastLastGridLabel ??
+          (store.config.dailyForecast.cachedGridId &&
+          store.config.dailyForecast.cachedGridX !== null &&
+          store.config.dailyForecast.cachedGridY !== null
+            ? `${store.config.dailyForecast.cachedGridId}/${store.config.dailyForecast.cachedGridX},${store.config.dailyForecast.cachedGridY}`
+            : null),
+        lastLocationLabel:
+          dailyForecastLastLocationLabel ?? (store.config.dailyForecast.locationLabel || null),
+        lastPeriods: dailyForecastLastPeriods,
+      } satisfies DailyForecastStatusSummary,
       hostMode: deps.isLiveMode() ? 'live-debian' : 'workbench',
       demoMode: deps.isDemoMode(),
       stationCallsign: station.callsign || 'N0CALL',
@@ -2488,6 +3317,8 @@ export function registerWeatherAlertsRoutes(
     const prevEnabled = store.config.enabled;
     const prevEq = store.config.earthquakesEnabled;
     const prevWf = store.config.wildfiresEnabled;
+    const prevForecastEnabled = store.config.dailyForecast.enabled;
+    const prevForecastTime = store.config.dailyForecast.time;
     const nextConfig = sanitizeWeatherAlertsConfig(req.body, store.config);
     const allowedSet = getAllowedNodesSet(sess);
 
@@ -2510,6 +3341,16 @@ export function registerWeatherAlertsRoutes(
     }
 
     store.config = nextConfig;
+    if (
+      prevForecastTime !== nextConfig.dailyForecast.time ||
+      prevForecastEnabled !== nextConfig.dailyForecast.enabled
+    ) {
+      lastForecastScheduledRunKey = null;
+      if (forecastRetryTimer) {
+        clearTimeout(forecastRetryTimer);
+        forecastRetryTimer = null;
+      }
+    }
     if (!nextConfig.earthquakesEnabled) {
       liveUsgsAlerts = [];
       feedErrors.usgs = null;
@@ -2525,6 +3366,9 @@ export function registerWeatherAlertsRoutes(
         : null,
       nextConfig.wildfiresEnabled
         ? `NIFC ${nextConfig.wildfireMaxRadiusMiles}mi/${nextConfig.wildfireMinAcres}ac+`
+        : null,
+      nextConfig.dailyForecast.enabled
+        ? `Daily Forecast ${nextConfig.dailyForecast.time}`
         : null,
     ].filter(Boolean);
     addLog(
@@ -3268,6 +4112,153 @@ export function registerWeatherAlertsRoutes(
     } catch (err) {
       res.status(500).json({
         error: (err as Error).message || 'Failed to synthesize weather alert audio.',
+      });
+    }
+  });
+
+  app.post('/api/weather-alerts/forecast/lookup', async (req: Request, res: Response) => {
+    const sess = requireWeatherAccess(req, res);
+    if (!sess) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const station = deps.getStationIdentity();
+    const df = store.config.dailyForecast;
+
+    const lat =
+      parseFiniteCoord(body.latitude, -90, 90) ??
+      df.latitude ??
+      (hasValidStationCoords(station) ? station.latitude : null);
+    const lon =
+      parseFiniteCoord(body.longitude, -180, 180) ??
+      df.longitude ??
+      (hasValidStationCoords(station) ? station.longitude : null);
+
+    if (lat === null || lon === null || (lat === 0 && lon === 0)) {
+      res.status(400).json({
+        error: 'Enter valid Latitude and Longitude coordinates (e.g., 33.4936, -117.1484) before looking up the NWS grid.',
+      });
+      return;
+    }
+
+    const target: DailyForecastTarget =
+      body.target === 'next_day_daytime'
+        ? 'next_day_daytime'
+        : body.target === 'next_day_full'
+        ? 'next_day_full'
+        : df.target;
+
+    try {
+      const result = await resolveAndFetchDailyForecast({
+        latitude: lat,
+        longitude: lon,
+        target,
+        forcePointLookup: true,
+        persistCache: false,
+      });
+      addLog(
+        'INFO',
+        'forecast',
+        `NWS grid lookup by ${sess.username}: ${lat.toFixed(4)}, ${lon.toFixed(4)} -> ${result.gridLabel} (${result.locationLabel}).`
+      );
+      persistStore({ triggerAutoBackup: false });
+      res.json({
+        ok: true,
+        latitude: lat,
+        longitude: lon,
+        coordsKey: `${lat.toFixed(4)},${lon.toFixed(4)}`,
+        ...result,
+        state: await buildStatePayload(sess),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'NWS grid lookup failed.';
+      addLog('ERROR', 'forecast', `NWS grid lookup failed for ${lat.toFixed(4)}, ${lon.toFixed(4)}: ${msg}`);
+      persistStore({ triggerAutoBackup: false });
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/weather-alerts/forecast/test', async (req: Request, res: Response) => {
+    const sess = requireWeatherAccess(req, res);
+    if (!sess) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const previewOnly = Boolean(body.previewOnly);
+    if (!previewOnly && deps.isDemoMode()) {
+      res.status(403).json({ error: 'On-air forecast playback is disabled in Live Demo mode.' });
+      return;
+    }
+
+    const lat = parseFiniteCoord(body.latitude, -90, 90) ?? undefined;
+    const lon = parseFiniteCoord(body.longitude, -180, 180) ?? undefined;
+    const target: DailyForecastTarget | undefined =
+      body.target === 'next_day_daytime'
+        ? 'next_day_daytime'
+        : body.target === 'next_day_full'
+        ? 'next_day_full'
+        : undefined;
+
+    let courtesyToneOverride: CourtesyToneType | undefined;
+    if (typeof body.courtesyToneEnabled === 'boolean') {
+      if (!body.courtesyToneEnabled) {
+        courtesyToneOverride = 'none';
+      } else if (
+        VALID_FORECAST_TONES.includes(
+          body.courtesyTone as 'soft_two_tone' | 'repeater_beep' | 'none'
+        )
+      ) {
+        courtesyToneOverride = body.courtesyTone as CourtesyToneType;
+      } else {
+        courtesyToneOverride = store.config.dailyForecast.courtesyTone;
+      }
+    }
+
+    const overrideNodes = Array.isArray(body.nodes)
+      ? body.nodes.map((n) => String(n).trim()).filter((n) => SAFE_NODE_RE.test(n))
+      : undefined;
+
+    const allowedSet = getAllowedNodesSet(sess);
+    if (!previewOnly && allowedSet && overrideNodes) {
+      const forbidden = overrideNodes.filter((n) => !allowedSet.has(n));
+      if (forbidden.length > 0) {
+        res.status(403).json({
+          error: `Forbidden: Your account is not permitted to broadcast on ASL3 node(s): ${forbidden.join(', ')}.`,
+        });
+        return;
+      }
+    }
+
+    const effectiveNodes = allowedSet
+      ? (overrideNodes ?? store.config.targetNodes).filter((n) => allowedSet.has(n))
+      : (overrideNodes ?? store.config.targetNodes);
+
+    if (!previewOnly && effectiveNodes.length === 0) {
+      res.status(allowedSet ? 403 : 400).json({
+        error: allowedSet
+          ? allowedSet.size === 0
+            ? 'Your account does not have any permitted ASL3 nodes assigned for Weather Alerts playback.'
+            : `Select at least one of your permitted ASL3 node(s) (${Array.from(allowedSet).join(', ')}) above before playing on air.`
+          : 'Select at least one Target Local ASL3 Node above before running Test Forecast Now.',
+      });
+      return;
+    }
+
+    try {
+      const result = await runDailyForecastBroadcast({
+        trigger: 'manual',
+        previewOnly,
+        overrideLatitude: lat,
+        overrideLongitude: lon,
+        overrideTarget: target,
+        overrideCourtesyTone: courtesyToneOverride,
+        overrideNodes: effectiveNodes,
+      });
+      res.json({
+        ok: true,
+        audioUrl: `/api/weather-alerts/audio/${encodeURIComponent(result.audioFilename)}`,
+        ...result,
+        state: await buildStatePayload(sess),
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to run daily weather forecast test.',
       });
     }
   });

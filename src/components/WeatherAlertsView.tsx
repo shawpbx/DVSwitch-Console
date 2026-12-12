@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Calendar,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   CloudLightning,
   Compass,
   Flame,
@@ -21,6 +23,7 @@ import {
   Save,
   Search,
   SlidersHorizontal,
+  Sun,
   Trash2,
   Volume2,
   X,
@@ -29,6 +32,9 @@ import type {
   AnnouncementPlaybackMode,
   AnnouncementTtsEngine,
   CourtesyToneType,
+  DailyForecastPeriodSummary,
+  DailyForecastTarget,
+  DailyWeatherForecastConfig,
   NormalizationTarget,
   WeatherAlertItem,
   WeatherAlertLogKind,
@@ -39,6 +45,33 @@ import type {
   WeatherAlertsStateResponse,
 } from '../types/dvswitch';
 import { authFetch } from '../lib/auth';
+
+const FORECAST_WEEKDAYS: Array<{ day: number; short: string; label: string }> = [
+  { day: 0, short: 'Sun', label: 'Sunday' },
+  { day: 1, short: 'Mon', label: 'Monday' },
+  { day: 2, short: 'Tue', label: 'Tuesday' },
+  { day: 3, short: 'Wed', label: 'Wednesday' },
+  { day: 4, short: 'Thu', label: 'Thursday' },
+  { day: 5, short: 'Fri', label: 'Friday' },
+  { day: 6, short: 'Sat', label: 'Saturday' },
+];
+
+const FALLBACK_DAILY_FORECAST: DailyWeatherForecastConfig = {
+  enabled: false,
+  latitude: null,
+  longitude: null,
+  locationLabel: '',
+  cachedGridId: null,
+  cachedGridX: null,
+  cachedGridY: null,
+  cachedForecastUrl: null,
+  cachedCoordsKey: null,
+  target: 'next_day_full',
+  time: '19:05',
+  daysOfWeek: [0, 1, 2, 3, 4, 5, 6],
+  courtesyToneEnabled: true,
+  courtesyTone: 'soft_two_tone',
+};
 
 type WeatherSubTab = 'alerts' | 'zones' | 'audio' | 'logs';
 
@@ -213,6 +246,19 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
   // Log filter
   const [logFilter, setLogFilter] = useState<'all' | WeatherAlertLogKind>('all');
 
+  // Scheduled Daily Forecast controls & preview state
+  const [forecastLatInput, setForecastLatInput] = useState('');
+  const [forecastLonInput, setForecastLonInput] = useState('');
+  const [forecastLookupBusy, setForecastLookupBusy] = useState(false);
+  const [forecastTestBusy, setForecastTestBusy] = useState(false);
+  const [forecastPreview, setForecastPreview] = useState<{
+    gridLabel: string;
+    locationLabel: string;
+    forecastUrl?: string;
+    periods: DailyForecastPeriodSummary[];
+    script: string;
+  } | null>(null);
+
   // Authenticated browser audio preview player
   const [previewAudioUrl, setPreviewAudioUrl] = useState<string | null>(null);
   const [previewLabel, setPreviewLabel] = useState<string | null>(null);
@@ -236,6 +282,9 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
       setData(body);
       if (!dirtyRef.current) {
         setDraft(body.config);
+        const df = body.config.dailyForecast ?? FALLBACK_DAILY_FORECAST;
+        setForecastLatInput(df.latitude !== null && df.latitude !== undefined ? String(df.latitude) : '');
+        setForecastLonInput(df.longitude !== null && df.longitude !== undefined ? String(df.longitude) : '');
       }
       setErrorBanner(null);
     } catch (err) {
@@ -267,6 +316,218 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
   const updateDraft = (updater: (prev: WeatherAlertsConfig) => WeatherAlertsConfig) => {
     dirtyRef.current = true;
     setDraft((prev) => (prev ? updater(prev) : prev));
+  };
+
+  const updateDailyForecast = (
+    updater: (prev: DailyWeatherForecastConfig) => DailyWeatherForecastConfig
+  ) => {
+    updateDraft((prev) => ({
+      ...prev,
+      dailyForecast: updater(prev.dailyForecast ?? FALLBACK_DAILY_FORECAST),
+    }));
+  };
+
+  const parseForecastInputs = (): { lat: number | null; lon: number | null } => {
+    const latTrim = forecastLatInput.trim();
+    const lonTrim = forecastLonInput.trim();
+    const latNum = latTrim === '' ? null : Number.parseFloat(latTrim);
+    const lonNum = lonTrim === '' ? null : Number.parseFloat(lonTrim);
+    return {
+      lat: latNum !== null && Number.isFinite(latNum) ? latNum : null,
+      lon: lonNum !== null && Number.isFinite(lonNum) ? lonNum : null,
+    };
+  };
+
+  const handleForecastLatChange = (rawValue: string) => {
+    // Allow pasting "33.4936, -117.1484" into the Latitude input to populate both fields
+    if (rawValue.includes(',')) {
+      const [partA, partB] = rawValue.split(',').map((s) => s.trim());
+      setForecastLatInput(partA);
+      if (partB !== undefined) setForecastLonInput(partB);
+      const latNum = Number.parseFloat(partA);
+      const lonNum = Number.parseFloat(partB ?? '');
+      updateDailyForecast((prev) => ({
+        ...prev,
+        latitude: Number.isFinite(latNum) ? latNum : null,
+        longitude: Number.isFinite(lonNum) ? lonNum : prev.longitude,
+        cachedForecastUrl: null,
+        cachedGridId: null,
+        cachedGridX: null,
+        cachedGridY: null,
+        cachedCoordsKey: null,
+      }));
+      return;
+    }
+    setForecastLatInput(rawValue);
+    const parsed = rawValue.trim() === '' ? null : Number.parseFloat(rawValue.trim());
+    updateDailyForecast((prev) => ({
+      ...prev,
+      latitude: parsed !== null && Number.isFinite(parsed) ? parsed : null,
+      cachedForecastUrl: null,
+      cachedGridId: null,
+      cachedGridX: null,
+      cachedGridY: null,
+      cachedCoordsKey: null,
+    }));
+  };
+
+  const handleForecastLonChange = (rawValue: string) => {
+    setForecastLonInput(rawValue);
+    const parsed = rawValue.trim() === '' ? null : Number.parseFloat(rawValue.trim());
+    updateDailyForecast((prev) => ({
+      ...prev,
+      longitude: parsed !== null && Number.isFinite(parsed) ? parsed : null,
+      cachedForecastUrl: null,
+      cachedGridId: null,
+      cachedGridX: null,
+      cachedGridY: null,
+      cachedCoordsKey: null,
+    }));
+  };
+
+  const handleLookupForecastGrid = async () => {
+    if (!draft) return;
+    setForecastLookupBusy(true);
+    setErrorBanner(null);
+    try {
+      const df = draft.dailyForecast ?? FALLBACK_DAILY_FORECAST;
+      const { lat, lon } = parseForecastInputs();
+      const res = await authFetch('/api/weather-alerts/forecast/lookup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          latitude: lat ?? df.latitude,
+          longitude: lon ?? df.longitude,
+          target: df.target,
+        }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        latitude?: number;
+        longitude?: number;
+        coordsKey?: string;
+        gridId?: string;
+        gridX?: number;
+        gridY?: number;
+        gridLabel?: string;
+        forecastUrl?: string;
+        locationLabel?: string;
+        periods?: DailyForecastPeriodSummary[];
+        script?: string;
+        state?: WeatherAlertsStateResponse;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(body.error ?? `HTTP ${res.status}`);
+      }
+      if (body.state) {
+        setData(body.state);
+      }
+      if (typeof body.latitude === 'number' && typeof body.longitude === 'number') {
+        setForecastLatInput(String(body.latitude));
+        setForecastLonInput(String(body.longitude));
+      }
+      updateDailyForecast((prev) => ({
+        ...prev,
+        latitude: typeof body.latitude === 'number' ? body.latitude : prev.latitude,
+        longitude: typeof body.longitude === 'number' ? body.longitude : prev.longitude,
+        locationLabel: body.locationLabel || prev.locationLabel,
+        cachedGridId: body.gridId || null,
+        cachedGridX: typeof body.gridX === 'number' ? body.gridX : null,
+        cachedGridY: typeof body.gridY === 'number' ? body.gridY : null,
+        cachedForecastUrl: body.forecastUrl || null,
+        cachedCoordsKey: body.coordsKey || null,
+      }));
+      setForecastPreview({
+        gridLabel: body.gridLabel || `${body.gridId}/${body.gridX},${body.gridY}`,
+        locationLabel: body.locationLabel || 'Forecast Location',
+        forecastUrl: body.forecastUrl,
+        periods: body.periods ?? [],
+        script: body.script ?? '',
+      });
+      onNotice?.(
+        `Resolved NWS Grid ${body.gridLabel} (${body.locationLabel}). Click Save Settings to cache and apply.`
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'NWS grid lookup failed.');
+    } finally {
+      setForecastLookupBusy(false);
+    }
+  };
+
+  const handleTestForecastNow = async (previewOnly: boolean) => {
+    if (!draft) return;
+    setForecastTestBusy(true);
+    setErrorBanner(null);
+    try {
+      const df = draft.dailyForecast ?? FALLBACK_DAILY_FORECAST;
+      const { lat, lon } = parseForecastInputs();
+      const res = await authFetch('/api/weather-alerts/forecast/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          previewOnly,
+          latitude: lat ?? df.latitude,
+          longitude: lon ?? df.longitude,
+          target: df.target,
+          courtesyToneEnabled: df.courtesyToneEnabled,
+          courtesyTone: df.courtesyTone,
+          nodes: draft.targetNodes,
+        }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        gridLabel?: string;
+        locationLabel?: string;
+        periods?: DailyForecastPeriodSummary[];
+        script?: string;
+        audioFilename?: string;
+        durationSec?: number;
+        playedNodes?: string[];
+        errors?: string[];
+        state?: WeatherAlertsStateResponse;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(body.error ?? `HTTP ${res.status}`);
+      }
+      if (body.state) {
+        setData(body.state);
+      }
+      setForecastPreview({
+        gridLabel: body.gridLabel || 'NWS Grid',
+        locationLabel: body.locationLabel || df.locationLabel || 'Forecast Location',
+        periods: body.periods ?? [],
+        script: body.script ?? '',
+      });
+      if (body.audioFilename) {
+        await loadAudioPreviewByFilename(
+          body.audioFilename,
+          `Daily Forecast — ${body.locationLabel || 'Tomorrow'}`,
+          body.script
+        );
+      }
+      if (previewOnly) {
+        onNotice?.(
+          `Synthesized wx_daily_forecast.ulaw for ${body.locationLabel || 'tomorrow'} — playing preview in browser.`
+        );
+      } else {
+        const nodesText = body.playedNodes?.length
+          ? ` on ASL3 node(s) ${body.playedNodes.join(', ')} (${draft.playbackMode})`
+          : '';
+        if (body.errors && body.errors.length > 0) {
+          setErrorBanner(`Forecast played with errors: ${body.errors.join('; ')}`);
+        } else {
+          onNotice?.(
+            `Broadcast tomorrow's forecast for ${body.locationLabel || 'station'}${nodesText}.`
+          );
+        }
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to test daily weather forecast.');
+    } finally {
+      setForecastTestBusy(false);
+    }
   };
 
   const hasUnsavedChanges = useMemo(() => {
@@ -330,6 +591,9 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
       dirtyRef.current = false;
       setData(body.state);
       setDraft(body.state.config);
+      const savedDf = body.state.config.dailyForecast ?? FALLBACK_DAILY_FORECAST;
+      setForecastLatInput(savedDf.latitude !== null && savedDf.latitude !== undefined ? String(savedDf.latitude) : '');
+      setForecastLonInput(savedDf.longitude !== null && savedDf.longitude !== undefined ? String(savedDf.longitude) : '');
       onNotice?.('Weather Alerts (SkywarnPlus-NG) settings saved.');
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to save Weather Alerts settings.');
@@ -2971,6 +3235,502 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
               </button>
             </div>
           </div>
+
+          {/* Full-width subsection: Scheduled Daily Weather Forecast */}
+          {(() => {
+            const df = draft.dailyForecast ?? FALLBACK_DAILY_FORECAST;
+            const dfStatus = data?.dailyForecastStatus;
+            const activeGridLabel =
+              df.cachedGridId && df.cachedGridX !== null && df.cachedGridY !== null
+                ? `${df.cachedGridId}/${df.cachedGridX},${df.cachedGridY}`
+                : dfStatus?.lastGridLabel ?? null;
+            const activeLocLabel = df.locationLabel || dfStatus?.lastLocationLabel || '';
+            const hasStationCoords =
+              typeof data?.stationLatitude === 'number' &&
+              typeof data?.stationLongitude === 'number' &&
+              !(data.stationLatitude === 0 && data.stationLongitude === 0);
+            const activePreview =
+              forecastPreview ??
+              (dfStatus && (dfStatus.lastPeriods?.length > 0 || dfStatus.lastScript)
+                ? {
+                    gridLabel: dfStatus.lastGridLabel || activeGridLabel || 'NWS Grid',
+                    locationLabel: dfStatus.lastLocationLabel || activeLocLabel || 'Station',
+                    forecastUrl: df.cachedForecastUrl ?? undefined,
+                    periods: dfStatus.lastPeriods ?? [],
+                    script: dfStatus.lastScript ?? '',
+                  }
+                : null);
+
+            return (
+              <div className="lg:col-span-12 rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-5 text-xs">
+                {/* Header + Enable Toggle Switch */}
+                <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#1E2734] pb-3.5">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <Sun className="h-4 w-4 text-[#38BDF8]" />
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-[#EEF2F6]">
+                        Scheduled Daily Forecast
+                      </h3>
+                      <span
+                        className={`font-mono text-[10px] uppercase px-1.5 py-0.5 rounded border ${
+                          df.enabled
+                            ? 'border-[#22C55E]/40 bg-[#0F2417] text-[#4ADE80]'
+                            : 'border-[#334155] bg-[#0B0F14] text-[#94A3B8]'
+                        }`}
+                      >
+                        {df.enabled ? `Scheduled ${df.time}` : 'Disabled'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#94A3B8]">
+                      Automatically fetch tomorrow&apos;s National Weather Service forecast, synthesize{' '}
+                      <span className="font-mono text-[#CBD5E1]">wx_daily_forecast.ulaw</span> using your voice settings above, and broadcast on your selected ASL3 nodes without affecting hazard alerts or{' '}
+                      <span className="font-mono text-[#CBD5E1]">wx_tailmessage.ulaw</span>.
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-3 shrink-0">
+                    <span className="text-xs font-medium text-[#CBD5E1]">
+                      Enable Daily Forecast Announcement
+                    </span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={df.enabled}
+                      aria-label="Enable Daily Forecast Announcement"
+                      onClick={() =>
+                        updateDailyForecast((prev) => ({
+                          ...prev,
+                          enabled: !prev.enabled,
+                        }))
+                      }
+                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
+                        df.enabled
+                          ? 'border-[#38BDF8] bg-[#0284C7]'
+                          : 'border-[#334155] bg-[#0B0F14]'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                          df.enabled ? 'translate-x-5' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </div>
+
+                {/* 2-Column Configuration Grid */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                  {/* Left 6 cols: Location, Grid Lookup, Target & Intro Chime */}
+                  <div className="lg:col-span-6 space-y-4">
+                    <div className="rounded border border-[#1E2734] bg-[#0B0F14]/70 p-3.5 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="font-medium text-[#EEF2F6] flex items-center gap-1.5">
+                          <MapPin className="h-3.5 w-3.5 text-[#38BDF8]" />
+                          <span>Forecast Location (Latitude, Longitude)</span>
+                        </div>
+                        {hasStationCoords && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const sLat = Number(data!.stationLatitude.toFixed(4));
+                              const sLon = Number(data!.stationLongitude.toFixed(4));
+                              setForecastLatInput(String(sLat));
+                              setForecastLonInput(String(sLon));
+                              updateDailyForecast((prev) => ({
+                                ...prev,
+                                latitude: sLat,
+                                longitude: sLon,
+                                cachedForecastUrl: null,
+                                cachedGridId: null,
+                                cachedGridX: null,
+                                cachedGridY: null,
+                                cachedCoordsKey: null,
+                              }));
+                            }}
+                            className="rounded border border-[#334155] bg-[#11161D] px-2 py-0.5 text-[11px] text-[#7DD3FC] hover:border-[#38BDF8] cursor-pointer"
+                          >
+                            Use Station Coords ({data!.stationLatitude.toFixed(4)},{' '}
+                            {data!.stationLongitude.toFixed(4)})
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                        <label className="sm:col-span-4 space-y-1">
+                          <span className="text-[11px] text-[#94A3B8]">Latitude</span>
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            value={forecastLatInput}
+                            onChange={(e) => handleForecastLatChange(e.target.value)}
+                            placeholder="33.4936"
+                            className="w-full rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                          />
+                        </label>
+                        <label className="sm:col-span-4 space-y-1">
+                          <span className="text-[11px] text-[#94A3B8]">Longitude</span>
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            value={forecastLonInput}
+                            onChange={(e) => handleForecastLonChange(e.target.value)}
+                            placeholder="-117.1484"
+                            className="w-full rounded border border-[#222B38] bg-[#11161D] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                          />
+                        </label>
+                        <div className="sm:col-span-4">
+                          <button
+                            type="button"
+                            onClick={() => void handleLookupForecastGrid()}
+                            disabled={forecastLookupBusy}
+                            className="inline-flex w-full items-center justify-center gap-1.5 rounded border border-[#0284C7]/60 bg-[#0C2133] px-3 py-1.5 text-xs font-medium text-[#7DD3FC] hover:bg-[#102B42] cursor-pointer disabled:opacity-50"
+                          >
+                            <Compass className={`h-3.5 w-3.5 ${forecastLookupBusy ? 'animate-spin' : ''}`} />
+                            <span>{forecastLookupBusy ? 'Looking up…' : 'Lookup NWS Grid'}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] pt-0.5">
+                        {activeGridLabel ? (
+                          <div className="font-mono text-[#CBD5E1] space-x-2">
+                            <span className="text-[#4ADE80]">NWS Grid: {activeGridLabel}</span>
+                            {activeLocLabel && (
+                              <>
+                                <span className="text-[#475569]">·</span>
+                                <span>{activeLocLabel}</span>
+                              </>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-[#64748B]">
+                            Enter coordinates and click Lookup NWS Grid to cache the NWS gridpoint endpoint.
+                          </span>
+                        )}
+                        {df.cachedForecastUrl && (
+                          <span className="font-mono text-[10px] text-[#64748B]">
+                            Grid URL cached
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <label className="space-y-1">
+                        <span className="text-[#94A3B8]">Forecast Target</span>
+                        <select
+                          value={df.target}
+                          onChange={(e) =>
+                            updateDailyForecast((prev) => ({
+                              ...prev,
+                              target: e.target.value as DailyForecastTarget,
+                            }))
+                          }
+                          className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-[#EEF2F6]"
+                        >
+                          <option value="next_day_full">
+                            Next Day (Tomorrow Daytime + Night)
+                          </option>
+                          <option value="next_day_daytime">Next Day Daytime Only</option>
+                        </select>
+                      </label>
+
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[#94A3B8]">Pre-Forecast Courtesy Tone</span>
+                          <label className="inline-flex items-center gap-1.5 text-[11px] text-[#CBD5E1] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={df.courtesyToneEnabled}
+                              onChange={(e) =>
+                                updateDailyForecast((prev) => ({
+                                  ...prev,
+                                  courtesyToneEnabled: e.target.checked,
+                                }))
+                              }
+                              className="h-3.5 w-3.5 accent-[#0284C7]"
+                            />
+                            <span>Enable</span>
+                          </label>
+                        </div>
+                        <select
+                          value={df.courtesyTone}
+                          disabled={!df.courtesyToneEnabled}
+                          onChange={(e) =>
+                            updateDailyForecast((prev) => ({
+                              ...prev,
+                              courtesyTone: e.target.value as
+                                | 'soft_two_tone'
+                                | 'repeater_beep'
+                                | 'none',
+                            }))
+                          }
+                          className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-[#EEF2F6] disabled:opacity-50"
+                        >
+                          <option value="soft_two_tone">Soft Two-Tone Intro Chime</option>
+                          <option value="repeater_beep">Repeater Courtesy Beep</option>
+                          <option value="none">None (Speech Only)</option>
+                        </select>
+                        <div className="text-[10px] text-[#64748B]">
+                          Distinct from the severe weather emergency attention tone above.
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Right 6 cols: Schedule Time, Days of Week, ASL3 Routing Summary & Actions */}
+                  <div className="lg:col-span-6 space-y-4">
+                    <div className="rounded border border-[#1E2734] bg-[#0B0F14]/70 p-3.5 space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                        <label className="space-y-1">
+                          <span className="text-[#94A3B8] flex items-center gap-1.5">
+                            <Clock className="h-3.5 w-3.5 text-[#38BDF8]" />
+                            <span>Scheduled Broadcast Time</span>
+                          </span>
+                          <input
+                            type="time"
+                            value={df.time || '19:05'}
+                            onChange={(e) =>
+                              updateDailyForecast((prev) => ({
+                                ...prev,
+                                time: e.target.value || '19:05',
+                              }))
+                            }
+                            className="w-full rounded border border-[#222B38] bg-[#11161D] px-3 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                          />
+                        </label>
+                        <div className="space-y-1 text-[11px] font-mono">
+                          <div className="text-[#94A3B8]">
+                            Timezone:{' '}
+                            <span className="text-[#EEF2F6]">
+                              {data?.effectiveTimeZone || 'Station Local'}
+                            </span>
+                          </div>
+                          <div className="text-[#64748B]">
+                            {dfStatus?.nextScheduledAt
+                              ? `Next run: ${new Date(dfStatus.nextScheduledAt).toLocaleString([], {
+                                  weekday: 'short',
+                                  month: 'short',
+                                  day: 'numeric',
+                                  hour: 'numeric',
+                                  minute: '2-digit',
+                                })}`
+                              : df.enabled
+                              ? 'Save settings to activate schedule'
+                              : 'Scheduler inactive (disabled)'}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] text-[#94A3B8] flex items-center gap-1.5">
+                            <Calendar className="h-3.5 w-3.5 text-[#38BDF8]" />
+                            <span>Days of Week</span>
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateDailyForecast((prev) => ({
+                                  ...prev,
+                                  daysOfWeek: [0, 1, 2, 3, 4, 5, 6],
+                                }))
+                              }
+                              className="rounded border border-[#222B38] bg-[#11161D] px-1.5 py-0.5 text-[10px] text-[#94A3B8] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+                            >
+                              All 7 Days
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateDailyForecast((prev) => ({
+                                  ...prev,
+                                  daysOfWeek: [1, 2, 3, 4, 5],
+                                }))
+                              }
+                              className="rounded border border-[#222B38] bg-[#11161D] px-1.5 py-0.5 text-[10px] text-[#94A3B8] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+                            >
+                              Weekdays
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-7 gap-1.5">
+                          {FORECAST_WEEKDAYS.map((wd) => {
+                            const checked = df.daysOfWeek.includes(wd.day);
+                            return (
+                              <label
+                                key={wd.day}
+                                title={wd.label}
+                                className={`flex flex-col items-center justify-center gap-1 rounded border py-1.5 text-[11px] font-medium cursor-pointer transition-colors ${
+                                  checked
+                                    ? 'border-[#38BDF8]/60 bg-[#0C2133] text-[#EEF2F6]'
+                                    : 'border-[#222B38] bg-[#11161D] text-[#64748B] hover:border-[#334155]'
+                                }`}
+                              >
+                                <span>{wd.short}</span>
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) =>
+                                    updateDailyForecast((prev) => ({
+                                      ...prev,
+                                      daysOfWeek: e.target.checked
+                                        ? Array.from(new Set([...prev.daysOfWeek, wd.day])).sort(
+                                            (a, b) => a - b
+                                          )
+                                        : prev.daysOfWeek.filter((d) => d !== wd.day),
+                                    }))
+                                  }
+                                  className="h-3.5 w-3.5 accent-[#0284C7]"
+                                />
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Reused Target Nodes & Playback Mode Summary + Action Buttons */}
+                    <div className="rounded border border-[#1E2734] bg-[#0B0F14]/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <div className="text-[#94A3B8]">
+                        Target ASL3 Nodes:{' '}
+                        <span className="font-mono text-[#EEF2F6]">
+                          {draft.targetNodes.length > 0
+                            ? draft.targetNodes.join(', ')
+                            : 'None selected (choose above)'}
+                        </span>
+                      </div>
+                      <div className="font-mono text-[#7DD3FC]">
+                        Mode: {draft.playbackMode}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleTestForecastNow(false)}
+                        disabled={
+                          forecastTestBusy ||
+                          data?.demoMode ||
+                          draft.targetNodes.length === 0
+                        }
+                        title={
+                          draft.targetNodes.length === 0
+                            ? 'Select at least one Target Local ASL3 Node above first'
+                            : 'Fetch tomorrow’s NWS forecast, synthesize wx_daily_forecast.ulaw, and play immediately on selected ASL3 node(s)'
+                        }
+                        className="inline-flex flex-1 items-center justify-center gap-1.5 rounded border border-[#0284C7]/60 bg-[#0C2133] px-3 py-2 text-xs font-medium text-[#7DD3FC] hover:bg-[#102B42] cursor-pointer disabled:opacity-50"
+                      >
+                        <Radio className="h-3.5 w-3.5" />
+                        <span>
+                          {forecastTestBusy ? 'Synthesizing & Playing…' : 'Test Forecast Now'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleTestForecastNow(true)}
+                        disabled={forecastTestBusy || data?.demoMode}
+                        className="inline-flex items-center justify-center gap-1.5 rounded border border-[#334155] bg-[#171F2A] px-3 py-2 text-xs font-medium text-[#EEF2F6] hover:border-[#38BDF8]/50 cursor-pointer disabled:opacity-50"
+                      >
+                        <Headphones className="h-3.5 w-3.5" />
+                        <span>Preview Audio</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveConfig()}
+                        disabled={saving || data?.demoMode}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer disabled:opacity-50"
+                      >
+                        <Save className="h-3.5 w-3.5" />
+                        <span>{saving ? 'Saving…' : 'Save Schedule'}</span>
+                      </button>
+                    </div>
+
+                    {dfStatus && (dfStatus.lastRunAt || dfStatus.lastError) && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                        <span className="text-[#64748B]">
+                          Last broadcast:{' '}
+                          <span className="text-[#CBD5E1]">
+                            {dfStatus.lastRunAt ? formatTimeShort(dfStatus.lastRunAt) : 'Never'}
+                          </span>
+                          {' · '}
+                          <span
+                            className={
+                              dfStatus.lastStatus === 'ok'
+                                ? 'text-[#4ADE80]'
+                                : dfStatus.lastStatus === 'retrying'
+                                ? 'text-[#FACC15]'
+                                : dfStatus.lastStatus === 'error'
+                                ? 'text-[#F87171]'
+                                : 'text-[#94A3B8]'
+                            }
+                          >
+                            {dfStatus.lastStatus.toUpperCase()}
+                          </span>
+                        </span>
+                        {dfStatus.lastError && (
+                          <span className="text-[#F87171] truncate max-w-full">
+                            {dfStatus.lastError}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* On-demand Tomorrow Forecast Preview Panel */}
+                {activePreview && (
+                  <div className="rounded border border-[#1E2734] bg-[#0B0F14] p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E2734] pb-2">
+                      <div className="font-semibold text-[#EEF2F6] text-xs">
+                        Tomorrow&apos;s NWS Forecast Preview — {activePreview.locationLabel}
+                      </div>
+                      <div className="font-mono text-[11px] text-[#38BDF8]">
+                        {activePreview.gridLabel}
+                      </div>
+                    </div>
+
+                    {activePreview.periods.length > 0 && (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {activePreview.periods.map((period) => (
+                          <div
+                            key={`${period.name}-${period.startTime}`}
+                            className="rounded border border-[#222B38] bg-[#11161D] p-3 space-y-1.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-[#EEF2F6]">{period.name}</span>
+                              {period.temperature !== null && (
+                                <span className="font-mono text-[#7DD3FC]">
+                                  {period.temperature}°{period.temperatureUnit}
+                                  {period.windSpeed ? ` · ${period.windDirection} ${period.windSpeed}` : ''}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-[#CBD5E1] leading-relaxed">
+                              {period.detailedForecast || period.shortForecast}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {activePreview.script && (
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-[#64748B]">
+                          Formatted Piper TTS Script (wx_daily_forecast.ulaw)
+                        </div>
+                        <div className="rounded border border-[#1E2734] bg-[#11161D]/80 px-3 py-2 text-[11px] text-[#CBD5E1] leading-relaxed">
+                          {activePreview.script}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
       )}
 
@@ -2990,6 +3750,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                   { id: 'sayalert', label: 'SayAlert' },
                   { id: 'tailmessage', label: 'Tailmessage' },
                   { id: 'allclear', label: 'All Clear' },
+                  { id: 'forecast', label: 'Daily Forecast' },
                   { id: 'inject', label: 'Tests' },
                   { id: 'poll', label: 'NWS Polls' },
                 ] as const
