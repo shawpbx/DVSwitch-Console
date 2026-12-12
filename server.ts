@@ -18345,25 +18345,38 @@ async function startServer() {
         typeof patch.p25VoiceEnabled === 'boolean'
           ? patch.p25VoiceEnabled
           : existing.p25VoiceEnabled,
-      txAudioGain: Math.max(-18, Math.min(14, Number(patch.txAudioGain ?? existing.txAudioGain))),
-      rxAudioGain: Math.max(-18, Math.min(14, Number(patch.rxAudioGain ?? existing.rxAudioGain))),
+      txAudioGain: (() => {
+        const raw = Number(patch.txAudioGain ?? existing.txAudioGain ?? 0);
+        return Number.isFinite(raw) ? Math.max(-18, Math.min(14, raw)) : 0;
+      })(),
+      rxAudioGain: (() => {
+        const raw = Number(patch.rxAudioGain ?? existing.rxAudioGain ?? 0);
+        return Number.isFinite(raw) ? Math.max(-18, Math.min(14, raw)) : 0;
+      })(),
       ...((patch.mode ?? existing.mode) === 'DMR' || (patch.mode ?? existing.mode) === 'STFU'
         ? { timeslot: 2 as const, colorCode: 1 }
         : {}),
     };
 
     // Ensure Analog_Bridge audio modes actually apply usrpGain / tlvGain when adjusted
+    const txGainChanged =
+      patch.txAudioGain !== undefined &&
+      Number(patch.txAudioGain) !== Number(existing.txAudioGain ?? 0);
+    const rxGainChanged =
+      patch.rxAudioGain !== undefined &&
+      Number(patch.rxAudioGain) !== Number(existing.rxAudioGain ?? 0);
+
     if (patch.usrpAudioMode !== undefined) {
       updated.agcEnabled = patch.usrpAudioMode === 'AUDIO_USE_AGC';
     } else if (patch.agcEnabled !== undefined) {
       updated.usrpAudioMode = patch.agcEnabled ? 'AUDIO_USE_AGC' : 'AUDIO_USE_GAIN';
-    } else if (patch.txAudioGain !== undefined) {
+    } else if (txGainChanged || patch.txAudioGain !== undefined) {
       // usrpGain is ignored unless usrpAudio = AUDIO_USE_GAIN
       updated.usrpAudioMode = 'AUDIO_USE_GAIN';
       updated.agcEnabled = false;
     }
 
-    if (patch.tlvAudioMode === undefined && patch.rxAudioGain !== undefined) {
+    if (patch.tlvAudioMode === undefined && (rxGainChanged || patch.rxAudioGain !== undefined)) {
       // tlvGain is ignored unless tlvAudio = AUDIO_USE_GAIN
       updated.tlvAudioMode = 'AUDIO_USE_GAIN';
     }

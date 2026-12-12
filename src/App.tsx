@@ -66,7 +66,6 @@ import { AslConnectionsView } from './components/AslConnectionsView';
 import { Sa818View } from './components/Sa818View';
 import { Qx18bView } from './components/Qx18bView';
 import { AnalogReflectorView } from './components/AnalogReflectorView';
-import { AnalogReflectorMonitorView } from './components/AnalogReflectorMonitorView';
 import { ReflectorsView, type CreateReflectorPayload } from './components/ReflectorsView';
 import { ReflectorsDashboardView } from './components/ReflectorsDashboardView';
 import { InstallerView } from './components/InstallerView';
@@ -106,7 +105,6 @@ import {
 type PrimaryTab =
   | 'usrp-client'
   | 'monitor'
-  | 'analog-reflector'
   | 'analog-bridge'
   | 'reflectors'
   | 'asl-config'
@@ -114,13 +112,13 @@ type PrimaryTab =
   | 'pbx'
   | 'announcements'
   | 'weather-alerts'
-  | 'remote-control'
-  | 'landing-page';
+  | 'remote-control';
 
 type AslConfigSubTab = AslConfigSection | 'sa818' | 'qx18b';
 
 type AdvancedSubTab =
   | 'modules'
+  | 'landing-page'
   | 'station-id'
   | 'users'
   | 'backup-restore'
@@ -158,12 +156,6 @@ const PRIMARY_NAV_ITEMS: {
     label: 'Analog_Bridge',
     breadcrumb: 'Analog_Bridge & AllStarLink (Local / Remote)',
     icon: SlidersHorizontal,
-  },
-  {
-    id: 'analog-reflector',
-    label: 'Analog_Reflector',
-    breadcrumb: 'Analog_Reflector Audio Monitor & Tune',
-    icon: Radio,
   },
   {
     id: 'reflectors',
@@ -206,12 +198,6 @@ const PRIMARY_NAV_ITEMS: {
     label: 'Remote Control',
     breadcrumb: 'Remote Control & Node Sync',
     icon: Terminal,
-  },
-  {
-    id: 'landing-page',
-    label: 'Public Dashboard',
-    breadcrumb: 'Public Dashboard & Editable Page Info',
-    icon: Globe,
   },
 ];
 
@@ -265,6 +251,12 @@ const ADVANCED_SUB_TABS: {
     label: 'Modules & Portal',
     breadcrumb: 'Modules (1–7), Port-443 SSL & Public Dashboard',
     icon: Layers,
+  },
+  {
+    id: 'landing-page',
+    label: 'Public Dashboard',
+    breadcrumb: 'Public Dashboard & Editable Page Info',
+    icon: Globe,
   },
   {
     id: 'station-id',
@@ -373,23 +365,11 @@ export default function App() {
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
 
-  // Analog_Reflector lifecycle: disabled by default, persists across tabs with 10-min inactivity auto-disconnect
-  const ANALOG_REFLECTOR_INACTIVITY_SEC = 10 * 60;
-  const [analogReflectorEnabled, setAnalogReflectorEnabled] = useState(false);
-  const [analogReflectorToggling, setAnalogReflectorToggling] = useState(false);
-  const [arInactivityRemainingSec, setArInactivityRemainingSec] = useState<number | null>(null);
-  const [browserTabHidden, setBrowserTabHidden] = useState<boolean>(() =>
-    typeof document !== 'undefined' ? document.hidden : false
-  );
-  const arInactivityDeadlineRef = useRef<number | null>(null);
   const arStartupCheckedRef = useRef(false);
-
-  const formatCountdownMmSs = (totalSec: number): string => {
-    const clamped = Math.max(0, Math.floor(totalSec));
-    const mins = Math.floor(clamped / 60);
-    const secs = clamped % 60;
-    return `${mins}:${secs.toString().padStart(2, '0')}`;
-  };
+  const beforeDeployFlushRef = useRef<(() => Promise<void>) | null>(null);
+  const handleRegisterBeforeDeploy = useCallback((fn: (() => Promise<void>) | null) => {
+    beforeDeployFlushRef.current = fn;
+  }, []);
 
   const fetchPublicLanding = useCallback(async () => {
     try {
@@ -671,16 +651,6 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    if (analogReflectorEnabled) {
-      setAnalogReflectorEnabled(false);
-      setArInactivityRemainingSec(null);
-      arInactivityDeadlineRef.current = null;
-      try {
-        await authFetch('/api/services/analog_reflector.service/stop', { method: 'POST' });
-      } catch {
-        // Ignore service stop errors during sign out
-      }
-    }
     try {
       await authFetch('/api/auth/logout', { method: 'POST' });
     } catch {
@@ -1328,11 +1298,6 @@ export default function App() {
           }
         : prev
     );
-    if (unit === 'analog_reflector.service' && action === 'stop') {
-      setAnalogReflectorEnabled(false);
-      setArInactivityRemainingSec(null);
-      arInactivityDeadlineRef.current = null;
-    }
     if (!options?.silent) {
       showNotice(`${updated.label}: ${action} complete`);
     }
@@ -1345,17 +1310,6 @@ export default function App() {
   ): Promise<void> => {
     await runServiceAction(unit, action);
   }, [runServiceAction]);
-
-  // Track browser tab visibility so hiding/unfocusing the browser tab also counts toward 10-min inactivity
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      setBrowserTabHidden(document.hidden);
-    };
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
-  }, []);
 
   // Ensure Analog_Reflector starts disabled/stopped on initial load unless configured for boot or actively managed by Web pyUC
   useEffect(() => {
@@ -1381,93 +1335,12 @@ export default function App() {
     }
   }, [snapshot, runServiceAction]);
 
-  const handleToggleAnalogReflector = useCallback(async (nextEnabled: boolean) => {
-    setAnalogReflectorToggling(true);
-    try {
-      if (nextEnabled) {
-        const ok = await runServiceAction('analog_reflector.service', 'start', { silent: true });
-        if (ok) {
-          arInactivityDeadlineRef.current = null;
-          setArInactivityRemainingSec(null);
-          setAnalogReflectorEnabled(true);
-          showNotice('Analog_Reflector enabled — stays active in background up to 10 min when switching tabs.');
-        } else {
-          showNotice('Failed to start analog_reflector.service');
-        }
-      } else {
-        setAnalogReflectorEnabled(false);
-        arInactivityDeadlineRef.current = null;
-        setArInactivityRemainingSec(null);
-        await runServiceAction('analog_reflector.service', 'stop', { silent: true });
-        showNotice('Analog_Reflector disabled and disconnected.');
-      }
-    } finally {
-      setAnalogReflectorToggling(false);
-    }
-  }, [runServiceAction, showNotice]);
-
-  const resetAnalogReflectorInactivityTimer = useCallback(() => {
-    if (!analogReflectorEnabled) return;
-    if (activeTab === 'analog-reflector' && !browserTabHidden) {
-      arInactivityDeadlineRef.current = null;
-      setArInactivityRemainingSec(null);
-    } else {
-      arInactivityDeadlineRef.current = Date.now() + ANALOG_REFLECTOR_INACTIVITY_SEC * 1000;
-      setArInactivityRemainingSec(ANALOG_REFLECTOR_INACTIVITY_SEC);
-    }
-  }, [ANALOG_REFLECTOR_INACTIVITY_SEC, activeTab, analogReflectorEnabled, browserTabHidden]);
-
-  // 10-minute inactivity countdown when Analog_Reflector is enabled and user is outside/unfocused from its tab
-  useEffect(() => {
-    if (!analogReflectorEnabled) {
-      arInactivityDeadlineRef.current = null;
-      setArInactivityRemainingSec(null);
-      return;
-    }
-
-    const isActivelyViewingAr = activeTab === 'analog-reflector' && !browserTabHidden;
-    if (isActivelyViewingAr) {
-      arInactivityDeadlineRef.current = null;
-      setArInactivityRemainingSec(null);
-      return;
-    }
-
-    if (arInactivityDeadlineRef.current === null) {
-      arInactivityDeadlineRef.current = Date.now() + ANALOG_REFLECTOR_INACTIVITY_SEC * 1000;
-    }
-
-    const tick = () => {
-      const deadline = arInactivityDeadlineRef.current;
-      if (deadline === null) return;
-      const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-      if (remaining <= 0) {
-        arInactivityDeadlineRef.current = null;
-        setArInactivityRemainingSec(null);
-        setAnalogReflectorEnabled(false);
-        void runServiceAction('analog_reflector.service', 'stop', { silent: true });
-        showNotice('Analog_Reflector auto-disconnected after 10 minutes of inactivity.');
-      } else {
-        setArInactivityRemainingSec(remaining);
-      }
-    };
-
-    tick();
-    const intervalId = window.setInterval(tick, 1000);
-    return () => {
-      window.clearInterval(intervalId);
-    };
-  }, [
-    ANALOG_REFLECTOR_INACTIVITY_SEC,
-    activeTab,
-    analogReflectorEnabled,
-    browserTabHidden,
-    runServiceAction,
-    showNotice,
-  ]);
-
   const handleDeployConfigs = async (): Promise<DeployConfigResult | null> => {
     setDeployingConfigs(true);
     try {
+      if (beforeDeployFlushRef.current) {
+        await beforeDeployFlushRef.current();
+      }
       const res = await authFetch('/api/config/deploy', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1520,11 +1393,7 @@ export default function App() {
     if (tabId === 'usrp-client') {
       return activeModules.webPyuc !== false;
     }
-    if (
-      tabId === 'monitor' ||
-      tabId === 'analog-reflector' ||
-      tabId === 'analog-bridge'
-    ) {
+    if (tabId === 'monitor' || tabId === 'analog-bridge') {
       return activeModules.dvswitchAnalogBridges;
     }
     if (tabId === 'reflectors') {
@@ -1545,20 +1414,17 @@ export default function App() {
     if (tabId === 'remote-control') {
       return activeModules.remoteControl !== false || activeModules.masterRemoteSync;
     }
-    if (tabId === 'landing-page') {
-      return activeModules.landingPage;
-    }
     return true;
   };
 
   const visibleAdvancedSubTabs = ADVANCED_SUB_TABS.filter((sub) => {
+    if (sub.id === 'landing-page') return activeModules.landingPage;
     if (sub.id === 'backup-restore') return activeModules.backupRestore;
     if (sub.id === 'analog-reflector') return activeModules.dvswitchAnalogBridges;
     return true;
   });
 
-  const isPrimaryTabDisabled = (tabId: PrimaryTab): boolean =>
-    tabId === 'analog-reflector' && !isAnalogReflectorInstalled;
+  const isPrimaryTabDisabled = (_tabId: PrimaryTab): boolean => false;
 
   const isAdvancedSubTabDisabled = (subId: AdvancedSubTab): boolean => {
     if (subId === 'analog-reflector') return !isAnalogReflectorInstalled;
@@ -1910,24 +1776,6 @@ export default function App() {
                       <span className="font-mono text-[10px] text-[#64748B] shrink-0">
                         Not installed
                       </span>
-                    ) : item.id === 'analog-reflector' && analogReflectorEnabled ? (
-                      arInactivityRemainingSec !== null ? (
-                        <span
-                          title={`Active in background · Auto-disconnects in ${formatCountdownMmSs(arInactivityRemainingSec)}`}
-                          className="inline-flex items-center gap-1 rounded border border-[#F59E0B]/40 bg-[#1F170A] px-1.5 py-0.5 font-mono text-[10px] text-[#FCD34D] tabular-nums shrink-0"
-                        >
-                          <span className="h-1.5 w-1.5 rounded-full bg-[#F59E0B] animate-pulse" />
-                          {formatCountdownMmSs(arInactivityRemainingSec)}
-                        </span>
-                      ) : (
-                        <span
-                          title="Analog_Reflector Enabled"
-                          className="inline-flex items-center gap-1 rounded border border-[#22C55E]/40 bg-[#0D2116] px-1.5 py-0.5 font-mono text-[10px] text-[#4ADE80] shrink-0"
-                        >
-                          <span className="h-1.5 w-1.5 rounded-full bg-[#22C55E]" />
-                          ON
-                        </span>
-                      )
                     ) : null}
                   </button>
                   {hasChildren && (
@@ -2468,24 +2316,6 @@ export default function App() {
                           <span className="font-mono text-[10px] text-[#64748B] shrink-0">
                             Not installed
                           </span>
-                        ) : item.id === 'analog-reflector' && analogReflectorEnabled ? (
-                          arInactivityRemainingSec !== null ? (
-                            <span
-                              title={`Active in background · Auto-disconnects in ${formatCountdownMmSs(arInactivityRemainingSec)}`}
-                              className="inline-flex items-center gap-1 rounded border border-[#F59E0B]/40 bg-[#1F170A] px-1.5 py-0.5 font-mono text-[10px] text-[#FCD34D] tabular-nums shrink-0"
-                            >
-                              <span className="h-1.5 w-1.5 rounded-full bg-[#F59E0B] animate-pulse" />
-                              {formatCountdownMmSs(arInactivityRemainingSec)}
-                            </span>
-                          ) : (
-                            <span
-                              title="Analog_Reflector Enabled"
-                              className="inline-flex items-center gap-1 rounded border border-[#22C55E]/40 bg-[#0D2116] px-1.5 py-0.5 font-mono text-[10px] text-[#4ADE80] shrink-0"
-                            >
-                              <span className="h-1.5 w-1.5 rounded-full bg-[#22C55E]" />
-                              ON
-                            </span>
-                          )
                         ) : null}
                       </button>
                       {hasChildren && (
@@ -3167,53 +2997,11 @@ export default function App() {
                     viewMode={monitorViewMode}
                     onSelectBridge={setSelectedBridgeId}
                     onChangeViewMode={setMonitorViewMode}
-                    onUpdateBridge={handleUpdateBridge}
                     onOpenHttpsSettings={() => {
                       setActiveTab('advanced');
                       setAdvancedSubTab('installer');
                     }}
                   />
-                )}
-
-                {(activeTab === 'analog-reflector' || analogReflectorEnabled) && (
-                  <div className={activeTab === 'analog-reflector' ? 'block' : 'hidden'}>
-                    <AnalogReflectorMonitorView
-                      config={snapshot.analogReflector}
-                      station={snapshot.station}
-                      allstar={snapshot.allstar}
-                      bridges={snapshot.bridges}
-                      streams={streams}
-                      heard={snapshot.heard}
-                      qx18b={snapshot.qx18b ?? DEFAULT_QX18B_CONFIG}
-                      isLiveHost={snapshot.host.mode === 'live-debian'}
-                      tls={snapshot.host.tls}
-                      enabled={analogReflectorEnabled}
-                      togglingEnabled={analogReflectorToggling}
-                      isTabVisible={activeTab === 'analog-reflector'}
-                      inactivityRemainingSec={arInactivityRemainingSec}
-                      onToggleEnabled={handleToggleAnalogReflector}
-                      onUserActivity={resetAnalogReflectorInactivityTimer}
-                      onUpdateBridge={handleUpdateBridge}
-                      onTuned={(updated, message) => {
-                        setSnapshot((prev) =>
-                          prev ? { ...prev, analogReflector: updated } : prev
-                        );
-                        showNotice(message);
-                        void fetchSnapshot();
-                      }}
-                      onOpenAslConfig={() => {
-                        setActiveTab('asl-config');
-                      }}
-                      onOpenHttpsSettings={() => {
-                        setActiveTab('advanced');
-                        setAdvancedSubTab('installer');
-                      }}
-                      onOpenReflectorConfig={() => {
-                        setActiveTab('advanced');
-                        setAdvancedSubTab('analog-reflector');
-                      }}
-                    />
-                  </div>
                 )}
 
                 {activeTab === 'analog-bridge' && (
@@ -3230,6 +3018,7 @@ export default function App() {
                     onDeleteBridge={handleDeleteBridge}
                     onStopDisabledInstances={handleStopDisabledInstances}
                     onDeployConfigs={handleDeployConfigs}
+                    onRegisterBeforeDeploy={handleRegisterBeforeDeploy}
                     onCrossModeCreated={(firstBridgeId, message) => {
                       if (firstBridgeId) {
                         setSelectedBridgeId(firstBridgeId);
@@ -3390,44 +3179,6 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'landing-page' && (
-                  <ModulesPortalView
-                    modules={activeModules}
-                    sslProxy={snapshot.sslProxy}
-                    landingPage={snapshot.landingPage}
-                    station={snapshot.station}
-                    bridges={snapshot.bridges}
-                    initialSubTab="landing"
-                    standaloneLandingOnly
-                    onModulesSaved={(nextModules: EnabledModulesConfig) => {
-                      setSnapshot((prev) =>
-                        prev ? { ...prev, modules: nextModules } : prev
-                      );
-                      void fetchPublicLanding();
-                    }}
-                    onSslSaved={(nextSsl: SslProxyConfig) => {
-                      setSnapshot((prev) =>
-                        prev ? { ...prev, sslProxy: nextSsl } : prev
-                      );
-                    }}
-                    onLandingSaved={(
-                      nextLanding: LandingPageConfig,
-                      nextModules: EnabledModulesConfig
-                    ) => {
-                      setSnapshot((prev) =>
-                        prev
-                          ? { ...prev, landingPage: nextLanding, modules: nextModules }
-                          : prev
-                      );
-                      void fetchPublicLanding();
-                    }}
-                    onPreviewPublicPage={() => {
-                      void fetchPublicLanding().then(() => setPreviewPublicLanding(true));
-                    }}
-                    onNotice={showNotice}
-                  />
-                )}
-
                 {activeTab === 'advanced' && (
                   <div className="space-y-6">
                     {/* Advanced Settings Sub-Tab Strip */}
@@ -3515,6 +3266,44 @@ export default function App() {
                         onDemoServerChanged={(nextDemo: DemoServerConfig) => {
                           setSnapshot((prev) =>
                             prev ? { ...prev, demoServer: nextDemo } : prev
+                          );
+                          void fetchPublicLanding();
+                        }}
+                        onPreviewPublicPage={() => {
+                          void fetchPublicLanding().then(() => setPreviewPublicLanding(true));
+                        }}
+                        onNotice={showNotice}
+                      />
+                    )}
+
+                    {advancedSubTab === 'landing-page' && activeModules.landingPage && (
+                      <ModulesPortalView
+                        modules={activeModules}
+                        sslProxy={snapshot.sslProxy}
+                        landingPage={snapshot.landingPage}
+                        station={snapshot.station}
+                        bridges={snapshot.bridges}
+                        initialSubTab="landing"
+                        standaloneLandingOnly
+                        onModulesSaved={(nextModules: EnabledModulesConfig) => {
+                          setSnapshot((prev) =>
+                            prev ? { ...prev, modules: nextModules } : prev
+                          );
+                          void fetchPublicLanding();
+                        }}
+                        onSslSaved={(nextSsl: SslProxyConfig) => {
+                          setSnapshot((prev) =>
+                            prev ? { ...prev, sslProxy: nextSsl } : prev
+                          );
+                        }}
+                        onLandingSaved={(
+                          nextLanding: LandingPageConfig,
+                          nextModules: EnabledModulesConfig
+                        ) => {
+                          setSnapshot((prev) =>
+                            prev
+                              ? { ...prev, landingPage: nextLanding, modules: nextModules }
+                              : prev
                           );
                           void fetchPublicLanding();
                         }}

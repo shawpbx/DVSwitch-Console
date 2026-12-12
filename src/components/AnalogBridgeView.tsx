@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -163,6 +163,7 @@ interface AnalogBridgeViewProps {
   onDeployConfigs: () => Promise<DeployConfigResult | null>;
   onCrossModeCreated?: (firstBridgeId: string, message: string) => void;
   onNavigateToAddAslNode?: () => void;
+  onRegisterBeforeDeploy?: (fn: (() => Promise<void>) | null) => void;
 }
 
 const CROSS_MODE_OPTIONS: { mode: DigitalMode; label: string; subtitle: string }[] = [
@@ -249,6 +250,7 @@ export function AnalogBridgeView({
   onStopDisabledInstances,
   onDeployConfigs,
   onCrossModeCreated,
+  onRegisterBeforeDeploy,
 }: AnalogBridgeViewProps) {
   const selectedBridge =
     bridges.find((b) => b.id === selectedBridgeId) ?? bridges[0];
@@ -374,17 +376,83 @@ export function AnalogBridgeView({
   });
   const [creatingCrossMode, setCreatingCrossMode] = useState(false);
   const [crossModeError, setCrossModeError] = useState<string | null>(null);
+  const [savingAudioGain, setSavingAudioGain] = useState(false);
+  const [audioGainSavedNote, setAudioGainSavedNote] = useState<string | null>(null);
+
+  const lastSyncedBridgeJsonRef = useRef<string>('');
+  const latestDraftRef = useRef<BridgeConfig | null>(null);
+  const latestSelectedRef = useRef<BridgeConfig | undefined>(selectedBridge);
+  const onUpdateBridgeRef = useRef(onUpdateBridge);
 
   useEffect(() => {
-    if (selectedBridge) {
+    onUpdateBridgeRef.current = onUpdateBridge;
+  }, [onUpdateBridge]);
+
+  useEffect(() => {
+    latestSelectedRef.current = selectedBridge;
+    if (!selectedBridge) return;
+    const serialized = JSON.stringify(selectedBridge);
+    const idChanged = !draft || draft.id !== selectedBridge.id;
+    if (idChanged || serialized !== lastSyncedBridgeJsonRef.current) {
+      lastSyncedBridgeJsonRef.current = serialized;
       setDraft(selectedBridge);
-      setConfirmDeleteId(null);
-      setCustomBmMode(false);
+      if (idChanged) {
+        setConfirmDeleteId(null);
+        setCustomBmMode(false);
+        setAudioGainSavedNote(null);
+      }
     }
   }, [selectedBridge]);
 
   const effectiveDraft =
     draft && draft.id === selectedBridge?.id ? draft : selectedBridge ?? null;
+
+  useEffect(() => {
+    latestDraftRef.current = effectiveDraft;
+  }, [effectiveDraft]);
+
+  useEffect(() => {
+    if (!onRegisterBeforeDeploy) return;
+    const flushPendingDraft = async () => {
+      const currentDraft = latestDraftRef.current;
+      const currentSaved = latestSelectedRef.current;
+      if (!currentDraft || !currentSaved || currentDraft.id !== currentSaved.id) return;
+      if (JSON.stringify(currentDraft) !== JSON.stringify(currentSaved)) {
+        await onUpdateBridgeRef.current(currentDraft.id, currentDraft);
+      }
+    };
+    onRegisterBeforeDeploy(flushPendingDraft);
+    return () => {
+      onRegisterBeforeDeploy(null);
+    };
+  }, [onRegisterBeforeDeploy]);
+
+  const handleApplyAudioGain = async (overridePatch?: Partial<BridgeConfig>) => {
+    if (!effectiveDraft) return;
+    const nextDraft: BridgeConfig = { ...effectiveDraft, ...overridePatch };
+    setDraft(nextDraft);
+    setSavingAudioGain(true);
+    try {
+      const nextUsrpMode =
+        overridePatch?.usrpAudioMode ?? nextDraft.usrpAudioMode ?? 'AUDIO_USE_GAIN';
+      const nextTlvMode =
+        overridePatch?.tlvAudioMode ?? nextDraft.tlvAudioMode ?? 'AUDIO_USE_GAIN';
+      await onUpdateBridge(nextDraft.id, {
+        txAudioGain: nextDraft.txAudioGain,
+        rxAudioGain: nextDraft.rxAudioGain,
+        usrpAudioMode: nextUsrpMode,
+        tlvAudioMode: nextTlvMode,
+        agcEnabled: nextUsrpMode === 'AUDIO_USE_AGC',
+        usrpAgc: nextDraft.usrpAgc,
+      });
+      const fileName = getAnalogBridgeFileName(nextDraft);
+      setAudioGainSavedNote(
+        `Saved to ${fileName}: usrpGain = ${dbToScalarLabel(nextDraft.txAudioGain)}, tlvGain = ${dbToScalarLabel(nextDraft.rxAudioGain)}`
+      );
+    } finally {
+      setSavingAudioGain(false);
+    }
+  };
 
   const activeMode = effectiveDraft?.mode;
 
@@ -4540,65 +4608,132 @@ export function AnalogBridgeView({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div>
-                <div className="flex justify-between font-mono text-xs tabular-nums">
-                  <span className="text-[#94A3B8]">usrpGain (Digital RX → Analog/ASL TX)</span>
-                  <span className="text-[#EEF2F6]">
-                    {effectiveDraft.txAudioGain >= 0 ? `+${effectiveDraft.txAudioGain}` : effectiveDraft.txAudioGain} dB · {dbToScalarLabel(effectiveDraft.txAudioGain)}x
-                  </span>
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                  <div className="flex justify-between font-mono text-xs tabular-nums">
+                    <span className="text-[#94A3B8]">usrpGain (Digital RX → Analog/ASL TX)</span>
+                    <span className="text-[#EEF2F6]">
+                      {effectiveDraft.txAudioGain >= 0 ? `+${effectiveDraft.txAudioGain}` : effectiveDraft.txAudioGain} dB · {dbToScalarLabel(effectiveDraft.txAudioGain)}x
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-18}
+                    max={14}
+                    step={0.5}
+                    value={effectiveDraft.txAudioGain}
+                    onChange={(e) => {
+                      setAudioGainSavedNote(null);
+                      setDraft({
+                        ...effectiveDraft,
+                        txAudioGain: Number(e.target.value),
+                        usrpAudioMode: 'AUDIO_USE_GAIN',
+                        agcEnabled: false,
+                      });
+                    }}
+                    onPointerUp={(e) => {
+                      const val = Number(e.currentTarget.value);
+                      void handleApplyAudioGain({
+                        txAudioGain: val,
+                        usrpAudioMode: 'AUDIO_USE_GAIN',
+                        agcEnabled: false,
+                      });
+                    }}
+                    onKeyUp={(e) => {
+                      const val = Number(e.currentTarget.value);
+                      void handleApplyAudioGain({
+                        txAudioGain: val,
+                        usrpAudioMode: 'AUDIO_USE_GAIN',
+                        agcEnabled: false,
+                      });
+                    }}
+                    className="console-slider mt-2 w-full"
+                  />
+                  {usrpAudioMode !== 'AUDIO_USE_GAIN' && (
+                    <p className="mt-1 text-[11px] text-[#F59E0B]">
+                      Currently set to <span className="font-mono">{usrpAudioMode}</span> — move slider or select{' '}
+                      <span className="font-mono">AUDIO_USE_GAIN</span> to apply usrpGain.
+                    </p>
+                  )}
                 </div>
-                <input
-                  type="range"
-                  min={-18}
-                  max={14}
-                  step={0.5}
-                  value={effectiveDraft.txAudioGain}
-                  onChange={(e) =>
-                    setDraft({
-                      ...effectiveDraft,
-                      txAudioGain: Number(e.target.value),
-                      usrpAudioMode: 'AUDIO_USE_GAIN',
-                      agcEnabled: false,
-                    })
-                  }
-                  className="console-slider mt-2 w-full"
-                />
-                {usrpAudioMode !== 'AUDIO_USE_GAIN' && (
-                  <p className="mt-1 text-[11px] text-[#F59E0B]">
-                    Currently set to <span className="font-mono">{usrpAudioMode}</span> — move slider or select{' '}
-                    <span className="font-mono">AUDIO_USE_GAIN</span> to apply usrpGain.
-                  </p>
-                )}
+                <div>
+                  <div className="flex justify-between font-mono text-xs tabular-nums">
+                    <span className="text-[#94A3B8]">tlvGain (Analog/ASL RX → Digital TX)</span>
+                    <span className="text-[#EEF2F6]">
+                      {effectiveDraft.rxAudioGain >= 0 ? `+${effectiveDraft.rxAudioGain}` : effectiveDraft.rxAudioGain} dB · {dbToScalarLabel(effectiveDraft.rxAudioGain)}x
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-18}
+                    max={14}
+                    step={0.5}
+                    value={effectiveDraft.rxAudioGain}
+                    onChange={(e) => {
+                      setAudioGainSavedNote(null);
+                      setDraft({
+                        ...effectiveDraft,
+                        rxAudioGain: Number(e.target.value),
+                        tlvAudioMode: 'AUDIO_USE_GAIN',
+                      });
+                    }}
+                    onPointerUp={(e) => {
+                      const val = Number(e.currentTarget.value);
+                      void handleApplyAudioGain({
+                        rxAudioGain: val,
+                        tlvAudioMode: 'AUDIO_USE_GAIN',
+                      });
+                    }}
+                    onKeyUp={(e) => {
+                      const val = Number(e.currentTarget.value);
+                      void handleApplyAudioGain({
+                        rxAudioGain: val,
+                        tlvAudioMode: 'AUDIO_USE_GAIN',
+                      });
+                    }}
+                    className="console-slider mt-2 w-full"
+                  />
+                  {tlvAudioMode !== 'AUDIO_USE_GAIN' && (
+                    <p className="mt-1 text-[11px] text-[#F59E0B]">
+                      Currently set to <span className="font-mono">{tlvAudioMode}</span> — move slider or select{' '}
+                      <span className="font-mono">AUDIO_USE_GAIN</span> to apply tlvGain.
+                    </p>
+                  )}
+                </div>
               </div>
-              <div>
-                <div className="flex justify-between font-mono text-xs tabular-nums">
-                  <span className="text-[#94A3B8]">tlvGain (Analog/ASL RX → Digital TX)</span>
-                  <span className="text-[#EEF2F6]">
-                    {effectiveDraft.rxAudioGain >= 0 ? `+${effectiveDraft.rxAudioGain}` : effectiveDraft.rxAudioGain} dB · {dbToScalarLabel(effectiveDraft.rxAudioGain)}x
-                  </span>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#1E2734] bg-[#0B0F14] px-3 py-2">
+                <div className="font-mono text-[11px] text-[#94A3B8] tabular-nums">
+                  {audioGainSavedNote ? (
+                    <span className="text-[#22C55E]">{audioGainSavedNote}</span>
+                  ) : (
+                    <>
+                      <span>{getAnalogBridgeFileName(effectiveDraft)}</span>
+                      <span className="mx-1.5 text-[#475569]">·</span>
+                      <span>usrpAudio = {usrpAudioMode}</span>
+                      <span className="mx-1.5 text-[#475569]">·</span>
+                      <span className="text-[#EEF2F6]">
+                        usrpGain = {dbToScalarLabel(effectiveDraft.txAudioGain)}
+                      </span>
+                      <span className="mx-1.5 text-[#475569]">·</span>
+                      <span>tlvAudio = {tlvAudioMode}</span>
+                      <span className="mx-1.5 text-[#475569]">·</span>
+                      <span className="text-[#EEF2F6]">
+                        tlvGain = {dbToScalarLabel(effectiveDraft.rxAudioGain)}
+                      </span>
+                    </>
+                  )}
                 </div>
-                <input
-                  type="range"
-                  min={-18}
-                  max={14}
-                  step={0.5}
-                  value={effectiveDraft.rxAudioGain}
-                  onChange={(e) =>
-                    setDraft({
-                      ...effectiveDraft,
-                      rxAudioGain: Number(e.target.value),
-                      tlvAudioMode: 'AUDIO_USE_GAIN',
-                    })
-                  }
-                  className="console-slider mt-2 w-full"
-                />
-                {tlvAudioMode !== 'AUDIO_USE_GAIN' && (
-                  <p className="mt-1 text-[11px] text-[#F59E0B]">
-                    Currently set to <span className="font-mono">{tlvAudioMode}</span> — move slider or select{' '}
-                    <span className="font-mono">AUDIO_USE_GAIN</span> to apply tlvGain.
-                  </p>
-                )}
+                <button
+                  type="button"
+                  disabled={savingAudioGain || saving}
+                  onClick={() => void handleApplyAudioGain()}
+                  className="inline-flex items-center gap-1.5 rounded border border-[#38BDF8]/40 bg-[#0F2436] px-2.5 py-1 text-[11px] font-medium text-[#7DD3FC] hover:border-[#38BDF8] hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Save className="h-3 w-3" />
+                  <span>{savingAudioGain ? 'Applying Gain...' : 'Apply Audio Gain'}</span>
+                </button>
               </div>
             </div>
           </section>
@@ -4849,17 +4984,27 @@ export function AnalogBridgeView({
               </div>
             ) : null}
 
-            <label className="inline-flex items-center gap-2.5 text-xs text-[#CBD5E1] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={effectiveDraft.exportMetadata ?? true}
-                onChange={(e) =>
-                  setDraft({ ...effectiveDraft, exportMetadata: e.target.checked })
-                }
-                className="h-4 w-4 accent-[#0284C7]"
-              />
-              <span>Export callsign &amp; talkgroup metadata over USRP (exportMetadata = true)</span>
-            </label>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#1E2734] pt-4">
+              <label className="inline-flex items-center gap-2.5 text-xs text-[#CBD5E1] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={effectiveDraft.exportMetadata ?? true}
+                  onChange={(e) =>
+                    setDraft({ ...effectiveDraft, exportMetadata: e.target.checked })
+                  }
+                  className="h-4 w-4 accent-[#0284C7]"
+                />
+                <span>Export callsign &amp; talkgroup metadata over USRP (exportMetadata = true)</span>
+              </label>
+              <button
+                type="submit"
+                disabled={saving}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Save className="h-3.5 w-3.5" />
+                <span>{saving ? 'Saving...' : 'Save Instance'}</span>
+              </button>
+            </div>
           </section>
         </form>
     </div>

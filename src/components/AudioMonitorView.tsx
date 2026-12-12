@@ -11,7 +11,6 @@ import {
   Radio,
   RefreshCw,
   Search,
-  Sliders,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -43,7 +42,6 @@ interface AudioMonitorViewProps {
   viewMode: 'all' | 'single';
   onSelectBridge: (id: string) => void;
   onChangeViewMode: (mode: 'all' | 'single') => void;
-  onUpdateBridge: (id: string, patch: Partial<BridgeConfig>) => Promise<void>;
   onOpenHttpsSettings?: () => void;
 }
 
@@ -68,7 +66,6 @@ interface BridgeAudioMonitorPanelProps {
   tls?: TlsStatusInfo;
   compact?: boolean;
   onFocus?: () => void;
-  onUpdateBridge: (id: string, patch: Partial<BridgeConfig>) => Promise<void>;
   onOpenHttpsSettings?: () => void;
 }
 
@@ -80,7 +77,6 @@ function BridgeAudioMonitorPanel({
   tls,
   compact = false,
   onFocus,
-  onUpdateBridge,
   onOpenHttpsSettings,
 }: BridgeAudioMonitorPanelProps) {
   const slug = getBridgeInstanceSlug(bridge);
@@ -92,13 +88,6 @@ function BridgeAudioMonitorPanel({
   >('off');
   const [monitorError, setMonitorError] = useState<string | null>(null);
   const [rxVoiceFrames, setRxVoiceFrames] = useState(0);
-  const [localRxGain, setLocalRxGain] = useState(bridge.rxAudioGain);
-  const [localTxGain, setLocalTxGain] = useState(bridge.txAudioGain);
-
-  useEffect(() => {
-    setLocalRxGain(bridge.rxAudioGain);
-    setLocalTxGain(bridge.txAudioGain);
-  }, [bridge.id, bridge.rxAudioGain, bridge.txAudioGain]);
 
   // Live 8kHz Int16LE PCM USRP audio stream player (Web Audio API) per Analog_Bridge
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -998,72 +987,6 @@ function BridgeAudioMonitorPanel({
             <div className="text-[#EEF2F6]">{(telemetry?.berPct ?? 0).toFixed(1)}%</div>
           </div>
         </div>
-
-        {/* Inline Audio Gain Controls */}
-        <div className="grid grid-cols-1 gap-3 border-t border-[#1E2734] pt-3 sm:grid-cols-2">
-          <div>
-            <div className="flex justify-between font-mono text-[11px] tabular-nums">
-              <span className="text-[#94A3B8]">usrpGain (Digital → ASL)</span>
-              <span className="text-[#EEF2F6]">
-                {localTxGain >= 0 ? `+${localTxGain.toFixed(1)}` : localTxGain.toFixed(1)} dB · {Math.pow(10, localTxGain / 20).toFixed(2)}x
-              </span>
-            </div>
-            <input
-              type="range"
-              min={-18}
-              max={14}
-              step={0.5}
-              value={localTxGain}
-              onChange={(e) => setLocalTxGain(Number(e.target.value))}
-              onPointerUp={(e) =>
-                onUpdateBridge(bridge.id, {
-                  txAudioGain: Number(e.currentTarget.value),
-                  usrpAudioMode: 'AUDIO_USE_GAIN',
-                  agcEnabled: false,
-                })
-              }
-              onKeyUp={(e) =>
-                onUpdateBridge(bridge.id, {
-                  txAudioGain: Number(e.currentTarget.value),
-                  usrpAudioMode: 'AUDIO_USE_GAIN',
-                  agcEnabled: false,
-                })
-              }
-              className="console-slider mt-1 w-full"
-              aria-label={`usrpGain (Digital RX to Analog/ASL TX) for Analog_Bridge-${slug}`}
-            />
-          </div>
-          <div>
-            <div className="flex justify-between font-mono text-[11px] tabular-nums">
-              <span className="text-[#94A3B8]">tlvGain (ASL → Digital)</span>
-              <span className="text-[#EEF2F6]">
-                {localRxGain >= 0 ? `+${localRxGain.toFixed(1)}` : localRxGain.toFixed(1)} dB · {Math.pow(10, localRxGain / 20).toFixed(2)}x
-              </span>
-            </div>
-            <input
-              type="range"
-              min={-18}
-              max={14}
-              step={0.5}
-              value={localRxGain}
-              onChange={(e) => setLocalRxGain(Number(e.target.value))}
-              onPointerUp={(e) =>
-                onUpdateBridge(bridge.id, {
-                  rxAudioGain: Number(e.currentTarget.value),
-                  tlvAudioMode: 'AUDIO_USE_GAIN',
-                })
-              }
-              onKeyUp={(e) =>
-                onUpdateBridge(bridge.id, {
-                  rxAudioGain: Number(e.currentTarget.value),
-                  tlvAudioMode: 'AUDIO_USE_GAIN',
-                })
-              }
-              className="console-slider mt-1 w-full"
-              aria-label={`tlvGain (Analog/ASL RX to Digital TX) for Analog_Bridge-${slug}`}
-            />
-          </div>
-        </div>
       </article>
     );
   }
@@ -1509,98 +1432,6 @@ function BridgeAudioMonitorPanel({
               </div>
             )}
           </div>
-
-          {/* Calibrated Audio Gain Staging */}
-          <div className="border-t border-[#1E2734] pt-4 space-y-3.5">
-            <div className="flex items-center justify-between">
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#94A3B8]">
-                <Sliders className="h-3.5 w-3.5" />
-                Audio Gain Staging
-              </span>
-              <label className="inline-flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={
-                    bridge.usrpAudioMode
-                      ? bridge.usrpAudioMode === 'AUDIO_USE_AGC'
-                      : Boolean(bridge.agcEnabled)
-                  }
-                  onChange={(e) =>
-                    onUpdateBridge(bridge.id, {
-                      agcEnabled: e.target.checked,
-                      usrpAudioMode: e.target.checked ? 'AUDIO_USE_AGC' : 'AUDIO_USE_GAIN',
-                    })
-                  }
-                  className="h-3.5 w-3.5 accent-[#0284C7]"
-                />
-                <span>USRP AGC</span>
-              </label>
-            </div>
-
-            <div>
-              <div className="flex justify-between text-xs font-mono tabular-nums">
-                <span className="text-[#94A3B8]">usrpGain (Digital RX → ASL TX)</span>
-                <span className="text-[#EEF2F6]">
-                  {localTxGain >= 0 ? `+${localTxGain.toFixed(1)}` : localTxGain.toFixed(1)} dB · {Math.pow(10, localTxGain / 20).toFixed(2)}x
-                </span>
-              </div>
-              <input
-                type="range"
-                min={-18}
-                max={14}
-                step={0.5}
-                value={localTxGain}
-                onChange={(e) => setLocalTxGain(Number(e.target.value))}
-                onPointerUp={(e) =>
-                  onUpdateBridge(bridge.id, {
-                    txAudioGain: Number(e.currentTarget.value),
-                    usrpAudioMode: 'AUDIO_USE_GAIN',
-                    agcEnabled: false,
-                  })
-                }
-                onKeyUp={(e) =>
-                  onUpdateBridge(bridge.id, {
-                    txAudioGain: Number(e.currentTarget.value),
-                    usrpAudioMode: 'AUDIO_USE_GAIN',
-                    agcEnabled: false,
-                  })
-                }
-                className="console-slider mt-1.5 w-full"
-                aria-label="usrpGain (Digital RX to Analog/ASL TX) in decibels"
-              />
-            </div>
-
-            <div>
-              <div className="flex justify-between text-xs font-mono tabular-nums">
-                <span className="text-[#94A3B8]">tlvGain (ASL RX → Digital TX)</span>
-                <span className="text-[#EEF2F6]">
-                  {localRxGain >= 0 ? `+${localRxGain.toFixed(1)}` : localRxGain.toFixed(1)} dB · {Math.pow(10, localRxGain / 20).toFixed(2)}x
-                </span>
-              </div>
-              <input
-                type="range"
-                min={-18}
-                max={14}
-                step={0.5}
-                value={localRxGain}
-                onChange={(e) => setLocalRxGain(Number(e.target.value))}
-                onPointerUp={(e) =>
-                  onUpdateBridge(bridge.id, {
-                    rxAudioGain: Number(e.currentTarget.value),
-                    tlvAudioMode: 'AUDIO_USE_GAIN',
-                  })
-                }
-                onKeyUp={(e) =>
-                  onUpdateBridge(bridge.id, {
-                    rxAudioGain: Number(e.currentTarget.value),
-                    tlvAudioMode: 'AUDIO_USE_GAIN',
-                  })
-                }
-                className="console-slider mt-1.5 w-full"
-                aria-label="tlvGain (Analog/ASL RX to Digital TX) in decibels"
-              />
-            </div>
-          </div>
         </div>
       </section>
 
@@ -1688,7 +1519,6 @@ export function AudioMonitorView({
   viewMode,
   onSelectBridge,
   onChangeViewMode,
-  onUpdateBridge,
   onOpenHttpsSettings,
 }: AudioMonitorViewProps) {
   const activeBridge = bridges.find((b) => b.id === selectedBridgeId) ?? bridges[0];
@@ -1798,7 +1628,6 @@ export function AudioMonitorView({
                 onSelectBridge(bridge.id);
                 onChangeViewMode('single');
               }}
-              onUpdateBridge={onUpdateBridge}
             />
           ))}
         </section>
@@ -1810,7 +1639,6 @@ export function AudioMonitorView({
           qx18b={qx18b}
           isLiveHost={isLiveHost}
           tls={tls}
-          onUpdateBridge={onUpdateBridge}
           onOpenHttpsSettings={onOpenHttpsSettings}
         />
       )}

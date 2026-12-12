@@ -359,7 +359,7 @@ export function UsrpClientView({
   // Microphone & PTT state (standalone /api/usrp-client/usrp-tx)
   const [audioInputs, setAudioInputs] = useState<MediaDeviceInfo[]>([]);
   const [selectedMicId, setSelectedMicId] = useState<string>('');
-  const [txMicGain, setTxMicGain] = useState<number>(2.0);
+  const [txMicGain, setTxMicGain] = useState<number>(1.0);
   const [latchTx, setLatchTx] = useState<boolean>(false);
   const [pttActive, setPttActive] = useState<boolean>(false);
   const [pttElapsedSec, setPttElapsedSec] = useState<number>(0);
