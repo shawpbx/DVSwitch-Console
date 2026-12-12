@@ -686,6 +686,15 @@ export function PublicLandingView({
             >
               Nets
             </button>
+            <a
+              href="https://openhamclock.com/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 whitespace-nowrap text-[#94A3B8] hover:text-[#38BDF8] transition-colors"
+            >
+              <span>OpenHamClock</span>
+              <ExternalLink className="h-3 w-3 opacity-75" />
+            </a>
           </nav>
 
           <div className="shrink-0 flex items-center gap-2.5">
@@ -784,6 +793,15 @@ export function PublicLandingView({
             >
               Repeaters
             </button>
+            <a
+              href="https://openhamclock.com/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-[#94A3B8] hover:text-[#38BDF8]"
+            >
+              <span>OpenHamClock</span>
+              <ExternalLink className="h-3 w-3 opacity-75" />
+            </a>
           </div>
         )}
       </header>
@@ -828,7 +846,7 @@ export function PublicLandingView({
                 )}
               </div>
 
-              <div className="flex items-center gap-3 shrink-0">
+              <div className="flex flex-wrap items-center gap-3 shrink-0">
                 <div className="text-right font-mono text-[11px] text-[#94A3B8] tabular-nums">
                   <div>
                     Updated {dashData?.polledAt ? formatShortTime(dashData.polledAt) : '—'}
@@ -837,6 +855,17 @@ export function PublicLandingView({
                     Auto-refresh {landing.refreshIntervalSec || 5}s
                   </div>
                 </div>
+                <a
+                  href="https://openhamclock.com/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title="Open OpenHamClock (https://openhamclock.com/)"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-2 text-xs text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] transition-colors whitespace-nowrap"
+                >
+                  <Clock className="h-3.5 w-3.5 text-[#38BDF8]" />
+                  <span>OpenHamClock</span>
+                  <ExternalLink className="h-3 w-3 text-[#64748B]" />
+                </a>
                 <button
                   type="button"
                   onClick={() => void fetchPublicDashboard(false)}
