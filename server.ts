@@ -2683,6 +2683,30 @@ function loadState() {
   if (fs.existsSync('/opt/qx18b-usrp/qx18b_usrp.py')) {
     defaults.installer.installQx18b = true;
   }
+  const installModulesManifest = path.join(__dirname, 'install-modules.json');
+  if (fs.existsSync(installModulesManifest)) {
+    try {
+      const rawManifest = JSON.parse(fs.readFileSync(installModulesManifest, 'utf8'));
+      if (rawManifest && typeof rawManifest === 'object') {
+        defaults.modules = sanitizeModulesConfig(rawManifest, defaults.modules);
+        if (rawManifest.asl3 === false) {
+          defaults.installer.installLocalAllStarLink = false;
+          defaults.installer.installAsl3UpdateNodelist = false;
+        }
+        if (rawManifest.dvswitchAnalogBridges === false) {
+          defaults.installer.installMmdvmBridge = false;
+          defaults.installer.installAnalogBridge = false;
+          defaults.installer.installMd380Emu = false;
+          defaults.installer.installYsfGateway = false;
+          defaults.installer.installP25Gateway = false;
+          defaults.installer.installNxdnGateway = false;
+          defaults.installer.installAnalogReflector = false;
+        }
+      }
+    } catch {
+      // Non-fatal fallback to default module selections
+    }
+  }
   return defaults;
 }
 
@@ -10188,7 +10212,7 @@ async function startServer() {
     appendLog(
       'dvswitch-webgui.service',
       'INFO',
-      `Updated active modules (SSL443=${nextModules.webuiSsl}, ASL3=${nextModules.asl3}, Bridges=${nextModules.dvswitchAnalogBridges}, Reflectors=${nextModules.dvswitchReflectors}, TTS=${nextModules.ttsAnnouncements}, Sync=${nextModules.masterRemoteSync}, Backup=${nextModules.backupRestore}, RemoteControl=${nextModules.remoteControl})`
+      `Updated active modules (SSL443=${nextModules.webuiSsl}, ASL3=${nextModules.asl3}, Bridges=${nextModules.dvswitchAnalogBridges}, Reflectors=${nextModules.dvswitchReflectors}, WeatherAlerts=${nextModules.weatherAlerts}, TTS=${nextModules.ttsAnnouncements}, Sync=${nextModules.masterRemoteSync}, Backup=${nextModules.backupRestore}, RemoteControl=${nextModules.remoteControl}, PBX=${nextModules.pbx})`
     );
     res.json({ ok: true, modules: state.modules, sslProxy: state.sslProxy });
   });
@@ -22542,6 +22566,16 @@ async function startServer() {
         return 1;
       })
       .then((code) => {
+        if (code === 0 && action === 'install') {
+          if (bundleKey === 'asl3-suite' && !state.modules.asl3) {
+            state.modules.asl3 = true;
+            persistState('installer-asl3-enabled');
+          } else if (bundleKey === 'dvswitch-suite') {
+            state.modules.dvswitchAnalogBridges = true;
+            state.modules.dvswitchReflectors = true;
+            persistState('installer-dvswitch-enabled');
+          }
+        }
         installerJob.exitCode = code;
         installerJob.finishedAt = new Date().toISOString();
         installerJob.status = code === 0 ? 'completed' : 'failed';
@@ -22557,6 +22591,107 @@ async function startServer() {
       });
 
     res.status(202).json(installerJob);
+  });
+
+  const INSTALLER_FEATURE_MODULES: Record<
+    string,
+    {
+      label: string;
+      moduleKeys: Array<keyof EnabledModulesConfig>;
+      aptPackages?: string[];
+    }
+  > = {
+    'weather-alerts': {
+      label: 'Weather Alerts',
+      moduleKeys: ['weatherAlerts'],
+      aptPackages: ['sox', 'ffmpeg'],
+    },
+    announcements: {
+      label: 'Announcements',
+      moduleKeys: ['ttsAnnouncements'],
+      aptPackages: ['sox', 'ffmpeg'],
+    },
+    sync: {
+      label: 'Sync',
+      moduleKeys: ['masterRemoteSync'],
+    },
+    'backups-remote': {
+      label: 'Backups & Remote Control',
+      moduleKeys: ['backupRestore', 'remoteControl'],
+    },
+    pbx: {
+      label: 'Internal PBX (Local SIP Extensions — No PSTN)',
+      moduleKeys: ['pbx'],
+    },
+  };
+
+  app.post('/api/installer/feature-module', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const moduleId = typeof req.body?.moduleId === 'string' ? req.body.moduleId.trim() : '';
+    const action = req.body?.action;
+    const spec = INSTALLER_FEATURE_MODULES[moduleId];
+    if (!spec) {
+      res.status(400).json({ error: 'Unknown feature module identifier' });
+      return;
+    }
+    if (action !== 'install' && action !== 'remove') {
+      res.status(400).json({ error: 'Action must be install or remove' });
+      return;
+    }
+
+    const enable = action === 'install';
+    const notes: string[] = [];
+
+    if (enable && spec.aptPackages && spec.aptPackages.length > 0 && isLiveRoot()) {
+      const missingPkgs: string[] = [];
+      for (const pkg of spec.aptPackages) {
+        try {
+          await execFileAsync('dpkg', ['-s', pkg]);
+        } catch {
+          missingPkgs.push(pkg);
+        }
+      }
+      if (missingPkgs.length > 0) {
+        try {
+          await execFileAsync('apt-get', ['update', '-qq'], {
+            env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
+          });
+          await execFileAsync(
+            'apt-get',
+            ['install', '-y', '--no-install-recommends', ...missingPkgs],
+            { env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' } }
+          );
+          notes.push(`Installed prerequisite packages: ${missingPkgs.join(', ')}`);
+        } catch (err) {
+          notes.push(
+            `Audio utility prerequisite warning (${missingPkgs.join(', ')}): ${(err as Error).message}`
+          );
+        }
+      }
+    }
+
+    const patch: Partial<EnabledModulesConfig> = {};
+    for (const key of spec.moduleKeys) {
+      patch[key] = enable;
+    }
+    state.modules = sanitizeModulesConfig(patch, state.modules);
+    publicDashboardCache = null;
+    persistState(`installer-module-${moduleId}-${action}`);
+    remoteControlHandle?.reconcileTunnelClient();
+    appendLog(
+      'dvswitch-webgui.service',
+      'INFO',
+      `Systems Installer ${enable ? 'installed & enabled' : 'disabled'} module: ${spec.label}`
+    );
+
+    res.json({
+      ok: true,
+      moduleId,
+      action,
+      label: spec.label,
+      modules: state.modules,
+      notes,
+    });
   });
 
   app.post('/api/installer/upgrade-all', async (_req, res) => {

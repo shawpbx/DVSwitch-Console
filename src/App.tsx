@@ -658,7 +658,7 @@ export default function App() {
     if (result.role === 'announcement_manager') {
       setActiveTab('announcements');
     } else {
-      setActiveTab('monitor');
+      setActiveTab('usrp-client');
     }
   };
 
@@ -3227,6 +3227,7 @@ export default function App() {
                         station={snapshot.station}
                         bridges={snapshot.bridges}
                         options={snapshot.installer}
+                        modules={activeModules}
                         analogReflectorEnableAtBoot={Boolean(snapshot.analogReflector.enableAtBoot)}
                         analogReflector={snapshot.analogReflector}
                         onUpdateOptions={handleUpdateInstaller}

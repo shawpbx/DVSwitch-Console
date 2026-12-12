@@ -16,17 +16,24 @@ CONSOLE_PORT="${CONSOLE_PORT:-8081}"
 
 INSTALL_ASL3=1
 INSTALL_DVSWITCH=1
+INSTALL_WEATHER_ALERTS=1
+INSTALL_ANNOUNCEMENTS=1
+INSTALL_SYNC=1
+INSTALL_BACKUPS_REMOTE=1
+INSTALL_PBX=1
 INSTALL_CONSOLE=1
 INSTALL_ANALOG_REFLECTOR=0
 CONFIGURE_UFW=1
+NON_INTERACTIVE=0
 
 usage() {
   cat <<'EOF'
 Usage: sudo bash install.sh [OPTIONS]
 
-Installs AllStarLink 3 (asl3), asl3-update-nodelist, the DVSwitch Server suite
-(MMDVM_Bridge, Analog_Bridge, md380-emu, YSF/P25/NXDN Gateways), and the
-DVSwitch Console web interface with its systemd service.
+Interactive unified installer for AllStarLink 3 (asl3), DVSwitch Server suite
+(MMDVM_Bridge, Analog_Bridge, md380-emu, YSF/P25/NXDN Gateways), and DVSwitch
+Console with selectable modules. Any module skipped during installation can be
+installed later from the WebUI under Advanced Settings -> Systems Installer.
 
 Options:
   --repo <url>              Git repository URL for DVSwitch Console
@@ -38,8 +45,15 @@ Options:
   --with-analog-reflector   Also install optional analog-reflector package
   --skip-asl3               Skip AllStarLink 3 & asl3-update-nodelist installation
   --skip-dvswitch           Skip DVSwitch package installation
+  --skip-weather-alerts     Skip Weather Alerts module
+  --skip-announcements      Skip Announcements (TTS) module
+  --skip-sync               Skip Master/Remote Sync module
+  --skip-backups-remote     Skip Backups & Remote Control module
+  --skip-pbx                Skip Internal PBX (Local SIP Extensions — No PSTN) module
   --skip-console            Skip DVSwitch Console clone/build/service setup
   --skip-ufw                Do not add UFW firewall rules
+  -y, --yes, --non-interactive
+                            Run without interactive prompts using defaults/CLI flags
   -h, --help                Show this help message and exit
 EOF
 }
@@ -74,12 +88,36 @@ while [[ $# -gt 0 ]]; do
       INSTALL_DVSWITCH=0
       shift
       ;;
+    --skip-weather-alerts)
+      INSTALL_WEATHER_ALERTS=0
+      shift
+      ;;
+    --skip-announcements)
+      INSTALL_ANNOUNCEMENTS=0
+      shift
+      ;;
+    --skip-sync)
+      INSTALL_SYNC=0
+      shift
+      ;;
+    --skip-backups-remote)
+      INSTALL_BACKUPS_REMOTE=0
+      shift
+      ;;
+    --skip-pbx)
+      INSTALL_PBX=0
+      shift
+      ;;
     --skip-console)
       INSTALL_CONSOLE=0
       shift
       ;;
     --skip-ufw)
       CONFIGURE_UFW=0
+      shift
+      ;;
+    -y|--yes|--non-interactive)
+      NON_INTERACTIVE=1
       shift
       ;;
     -h|--help)
@@ -128,14 +166,142 @@ log_step() {
   echo "=============================================================================="
 }
 
+# Interactive Yes/No (Install / Skip) module prompt helper
+ask_yes_no() {
+  local prompt_label="$1"
+  local default_val="$2" # 1 = Yes (Install), 0 = No (Skip)
+  local hint="[Y/n]"
+  if [[ "${default_val}" -eq 0 ]]; then
+    hint="[y/N]"
+  fi
+
+  local answer=""
+  while true; do
+    if [[ -r /dev/tty ]]; then
+      printf "  %s %s: " "${prompt_label}" "${hint}" > /dev/tty
+      IFS= read -r answer < /dev/tty || answer=""
+    else
+      printf "  %s %s: " "${prompt_label}" "${hint}"
+      IFS= read -r answer || answer=""
+    fi
+
+    # Trim surrounding whitespace and lowercase
+    answer="$(printf '%s' "${answer}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    if [[ -z "${answer}" ]]; then
+      return $(( default_val == 1 ? 0 : 1 ))
+    fi
+    case "${answer}" in
+      y|yes|i|install)
+        return 0
+        ;;
+      n|no|s|skip)
+        return 1
+        ;;
+      *)
+        if [[ -r /dev/tty ]]; then
+          echo "    Please answer y (Yes / Install) or n (No / Skip)." > /dev/tty
+        else
+          echo "    Please answer y (Yes / Install) or n (No / Skip)."
+        fi
+        ;;
+    esac
+  done
+}
+
+prompt_modules() {
+  echo ""
+  echo "=============================================================================="
+  echo "  Module Selection (Install / Skip)"
+  echo "=============================================================================="
+  echo "  Choose which modules to install now. Any skipped module can be installed"
+  echo "  later in the WebUI under Advanced Settings -> Systems Installer."
+  echo ""
+
+  if ask_yes_no "1. Install AllStarLink 3 (Local Asterisk/app_rpt + nodelist)?" "${INSTALL_ASL3}"; then
+    INSTALL_ASL3=1
+  else
+    INSTALL_ASL3=0
+  fi
+
+  if ask_yes_no "2. Install DVSwitch (MMDVM_Bridge, Analog_Bridge, md380-emu & Gateways)?" "${INSTALL_DVSWITCH}"; then
+    INSTALL_DVSWITCH=1
+  else
+    INSTALL_DVSWITCH=0
+  fi
+
+  if ask_yes_no "3. Install Weather Alerts (Automated NWS CAP hazard TTS broadcasts)?" "${INSTALL_WEATHER_ALERTS}"; then
+    INSTALL_WEATHER_ALERTS=1
+  else
+    INSTALL_WEATHER_ALERTS=0
+  fi
+
+  if ask_yes_no "4. Install Announcements (Scheduled & on-demand TTS voice announcements)?" "${INSTALL_ANNOUNCEMENTS}"; then
+    INSTALL_ANNOUNCEMENTS=1
+  else
+    INSTALL_ANNOUNCEMENTS=0
+  fi
+
+  if ask_yes_no "5. Install Sync (Master/Remote multi-node configuration sync)?" "${INSTALL_SYNC}"; then
+    INSTALL_SYNC=1
+  else
+    INSTALL_SYNC=0
+  fi
+
+  if ask_yes_no "6. Install Backups & Remote Control (Snapshots, restore & remote tunnel)?" "${INSTALL_BACKUPS_REMOTE}"; then
+    INSTALL_BACKUPS_REMOTE=1
+  else
+    INSTALL_BACKUPS_REMOTE=0
+  fi
+
+  if ask_yes_no "7. Install Internal PBX (Local SIP Extensions — No PSTN)?" "${INSTALL_PBX}"; then
+    INSTALL_PBX=1
+  else
+    INSTALL_PBX=0
+  fi
+
+  if [[ "${INSTALL_PBX}" -eq 1 && "${INSTALL_ASL3}" -eq 0 ]]; then
+    echo ""
+    echo "  [NOTE] Internal PBX uses local Asterisk/PJSIP provided by AllStarLink 3."
+    if ask_yes_no "  Also install AllStarLink 3 now so local SIP extensions work immediately?" 1; then
+      INSTALL_ASL3=1
+    else
+      echo "  [INFO] Continuing without AllStarLink 3; you can install it later in Systems Installer."
+    fi
+  fi
+}
+
+if [[ "${NON_INTERACTIVE}" -eq 0 ]] && { [[ -t 0 ]] || [[ -r /dev/tty ]]; }; then
+  prompt_modules
+elif [[ "${NON_INTERACTIVE}" -eq 0 ]]; then
+  echo "[INFO] No interactive terminal detected; proceeding with default/CLI module selections."
+fi
+
+fmt_choice() {
+  if [[ "$1" -eq 1 ]]; then
+    echo "Install"
+  else
+    echo "Skip (install later in Systems Installer)"
+  fi
+}
+
+echo ""
 echo "=============================================================================="
-echo "  AllStarLink 3 + asl3-update-nodelist + DVSwitch + DVSwitch Console Installer"
+echo "  AllStarLink 3 + DVSwitch + DVSwitch Console Installer"
 echo "=============================================================================="
 echo "  OS           : ${PRETTY_NAME:-${OS_ID}} (${CODENAME})"
 echo "  Architecture : ${ARCH}"
 echo "  Install Dir  : ${INSTALL_DIR}"
 echo "  Console Port : ${CONSOLE_PORT}"
-echo "  Components   : ASL3+Nodelist=$( [[ ${INSTALL_ASL3} -eq 1 ]] && echo yes || echo skip ), DVSwitch=$( [[ ${INSTALL_DVSWITCH} -eq 1 ]] && echo yes || echo skip ), Console=$( [[ ${INSTALL_CONSOLE} -eq 1 ]] && echo yes || echo skip )"
+echo "  ----------------------------------------------------------------------------"
+echo "  Selected Modules:"
+echo "    1. AllStarLink 3            : $(fmt_choice "${INSTALL_ASL3}")"
+echo "    2. DVSwitch                 : $(fmt_choice "${INSTALL_DVSWITCH}")"
+echo "    3. Weather Alerts           : $(fmt_choice "${INSTALL_WEATHER_ALERTS}")"
+echo "    4. Announcements            : $(fmt_choice "${INSTALL_ANNOUNCEMENTS}")"
+echo "    5. Sync                     : $(fmt_choice "${INSTALL_SYNC}")"
+echo "    6. Backups & Remote Control : $(fmt_choice "${INSTALL_BACKUPS_REMOTE}")"
+echo "    7. Internal PBX (Local SIP) : $(fmt_choice "${INSTALL_PBX}")"
+echo "    *  DVSwitch Console WebUI   : $( [[ ${INSTALL_CONSOLE} -eq 1 ]] && echo "Install" || echo "Skip" )"
 echo "=============================================================================="
 
 if [[ "${OS_ID}" != "debian" && "${OS_ID}" != "raspbian" ]]; then
@@ -153,6 +319,12 @@ log_step "Step 1/7: Installing base prerequisites & verifying Node.js 20+"
 apt-get update -qq
 apt-get install -y --no-install-recommends \
   ca-certificates curl git gnupg lsb-release jq procps iproute2 ufw openssl python3 sudo
+
+if [[ "${INSTALL_WEATHER_ALERTS}" -eq 1 || "${INSTALL_ANNOUNCEMENTS}" -eq 1 ]]; then
+  echo "    Installing audio conversion tools (sox, ffmpeg) for Weather Alerts / Announcements..."
+  apt-get install -y --no-install-recommends sox ffmpeg || \
+    echo "[WARN] Optional audio utilities (sox/ffmpeg) skipped; can be installed later."
+fi
 
 install_nodejs_20() {
   local current_major=0
@@ -218,13 +390,17 @@ if [[ "${INSTALL_DVSWITCH}" -eq 1 ]]; then
     log_step "Step 2/7: Native armhf architecture detected (no emulation layer required)"
   fi
 else
-  log_step "Step 2/7: Skipping armhf compatibility (--skip-dvswitch)"
+  log_step "Step 2/7: Skipping armhf compatibility (DVSwitch skipped)"
 fi
 
 # ------------------------------------------------------------------------------
 # Step 3: Configure Official AllStarLink 3 & DVSwitch APT Repositories
 # ------------------------------------------------------------------------------
-log_step "Step 3/7: Configuring AllStarLink 3 & DVSwitch APT repositories"
+if [[ "${INSTALL_ASL3}" -eq 1 || "${INSTALL_DVSWITCH}" -eq 1 ]]; then
+  log_step "Step 3/7: Configuring AllStarLink 3 & DVSwitch APT repositories"
+else
+  log_step "Step 3/7: Skipping AllStarLink 3 & DVSwitch APT repositories (both skipped)"
+fi
 
 if [[ "${INSTALL_ASL3}" -eq 1 ]]; then
   echo "    Adding official AllStarLink 3 (ASL3) APT repository..."
@@ -279,7 +455,9 @@ Signed-By: /usr/share/keyrings/dvswitch-keyring.gpg
 EOF
 fi
 
-apt-get update --allow-releaseinfo-change -qq
+if [[ "${INSTALL_ASL3}" -eq 1 || "${INSTALL_DVSWITCH}" -eq 1 ]]; then
+  apt-get update --allow-releaseinfo-change -qq
+fi
 
 # ------------------------------------------------------------------------------
 # Step 4: Install AllStarLink 3 (asl3) & asl3-update-nodelist
@@ -306,7 +484,7 @@ if [[ "${INSTALL_ASL3}" -eq 1 ]]; then
   systemctl enable --now asl3-update-nodelist.timer 2>/dev/null || true
   systemctl start asl3-update-nodelist.service 2>/dev/null || true
 else
-  log_step "Step 4/7: Skipping AllStarLink 3 (--skip-asl3)"
+  log_step "Step 4/7: Skipping AllStarLink 3 (can be installed later via Systems Installer)"
 fi
 
 # ------------------------------------------------------------------------------
@@ -358,7 +536,7 @@ if [[ "${INSTALL_DVSWITCH}" -eq 1 ]]; then
 
   install -d -m 0755 /var/lib/mmdvm /var/log/mmdvm /var/log/dvswitch
 else
-  log_step "Step 5/7: Skipping DVSwitch Suite (--skip-dvswitch)"
+  log_step "Step 5/7: Skipping DVSwitch Suite (can be installed later via Systems Installer)"
 fi
 
 # ------------------------------------------------------------------------------
@@ -386,6 +564,24 @@ if [[ "${INSTALL_CONSOLE}" -eq 1 ]]; then
 
   echo "    Building DVSwitch Console production frontend (npm run build)..."
   npm --prefix "${INSTALL_DIR}" run build
+
+  # Persist initial module selections for first-boot WebUI initialization
+  bool_json() { [[ "$1" -eq 1 ]] && echo "true" || echo "false"; }
+  cat > "${INSTALL_DIR}/install-modules.json" <<EOF
+{
+  "asl3": $(bool_json "${INSTALL_ASL3}"),
+  "dvswitchAnalogBridges": $(bool_json "${INSTALL_DVSWITCH}"),
+  "dvswitchReflectors": $(bool_json "${INSTALL_DVSWITCH}"),
+  "weatherAlerts": $(bool_json "${INSTALL_WEATHER_ALERTS}"),
+  "ttsAnnouncements": $(bool_json "${INSTALL_ANNOUNCEMENTS}"),
+  "masterRemoteSync": $(bool_json "${INSTALL_SYNC}"),
+  "backupRestore": $(bool_json "${INSTALL_BACKUPS_REMOTE}"),
+  "remoteControl": $(bool_json "${INSTALL_BACKUPS_REMOTE}"),
+  "pbx": $(bool_json "${INSTALL_PBX}"),
+  "installedAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+}
+EOF
+  echo "    Saved initial module selection manifest to ${INSTALL_DIR}/install-modules.json"
 
   # ----------------------------------------------------------------------------
   # Step 7: Create & Start dvswitch-webgui.service + UFW Rules
@@ -445,21 +641,24 @@ echo ""
 echo "=============================================================================="
 echo "  Installation Complete!"
 echo "=============================================================================="
-if [[ "${INSTALL_ASL3}" -eq 1 ]]; then
-  echo "  AllStarLink 3        : $(systemctl is-active asterisk.service 2>/dev/null || echo 'installed')"
-  echo "  ASL3 Nodelist Timer  : $(systemctl is-active asl3-update-nodelist.timer 2>/dev/null || echo 'installed')"
-fi
-if [[ "${INSTALL_DVSWITCH}" -eq 1 ]]; then
-  echo "  DVSwitch Binaries    : /opt/MMDVM_Bridge, /opt/Analog_Bridge, /usr/bin/md380-emu"
-fi
+echo "  Modules Summary:"
+echo "    - AllStarLink 3            : $( [[ ${INSTALL_ASL3} -eq 1 ]] && echo "Installed ($(systemctl is-active asterisk.service 2>/dev/null || echo 'ready'))" || echo "Skipped" )"
+echo "    - DVSwitch                 : $( [[ ${INSTALL_DVSWITCH} -eq 1 ]] && echo "Installed (/opt/MMDVM_Bridge, /opt/Analog_Bridge)" || echo "Skipped" )"
+echo "    - Weather Alerts           : $( [[ ${INSTALL_WEATHER_ALERTS} -eq 1 ]] && echo "Enabled" || echo "Skipped" )"
+echo "    - Announcements            : $( [[ ${INSTALL_ANNOUNCEMENTS} -eq 1 ]] && echo "Enabled" || echo "Skipped" )"
+echo "    - Sync                     : $( [[ ${INSTALL_SYNC} -eq 1 ]] && echo "Enabled" || echo "Skipped" )"
+echo "    - Backups & Remote Control : $( [[ ${INSTALL_BACKUPS_REMOTE} -eq 1 ]] && echo "Enabled" || echo "Skipped" )"
+echo "    - Internal PBX (Local SIP) : $( [[ ${INSTALL_PBX} -eq 1 ]] && echo "Enabled" || echo "Skipped" )"
 if [[ "${INSTALL_CONSOLE}" -eq 1 ]]; then
+  echo ""
   echo "  DVSwitch Console     : $(systemctl is-active dvswitch-webgui.service 2>/dev/null || echo 'installed')"
   echo "  WebGUI URL           : http://${HOST_IP}:${CONSOLE_PORT}"
   echo ""
   echo "  Next Steps:"
   echo "    1. Open http://${HOST_IP}:${CONSOLE_PORT} in your browser."
   echo "    2. Create your Console Admin account and complete Station Identity setup."
-  echo "    3. Configure your AllStarLink 3 nodes and DVSwitch bridges from the WebGUI."
-  echo "    4. (Optional) Enable Port-443 HTTPS via Caddy under Advanced Settings -> Modules & Portal."
+  echo "    3. Configure your active modules from the WebGUI."
+  echo "    4. Any skipped modules can be installed later under Advanced Settings -> Systems Installer."
+  echo "    5. (Optional) Enable Port-443 HTTPS via Caddy under Advanced Settings -> Modules & Portal."
 fi
 echo "=============================================================================="

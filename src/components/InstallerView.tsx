@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   ArrowUpCircle,
+  Blocks,
   Check,
   CheckCircle2,
   Copy,
@@ -23,6 +24,7 @@ import type {
   BridgeConfig,
   DebianArch,
   DeployConfigResult,
+  EnabledModulesConfig,
   HostEnvironment,
   InstallerOptions,
   InstallerPackageStatus,
@@ -46,6 +48,7 @@ interface InstallerViewProps {
   station: StationIdentity;
   bridges: BridgeConfig[];
   options: InstallerOptions;
+  modules?: EnabledModulesConfig;
   analogReflectorEnableAtBoot: boolean;
   analogReflector?: AnalogReflectorConfig;
   onUpdateOptions: (patch: Partial<InstallerOptions>) => Promise<void>;
@@ -152,11 +155,65 @@ const OPTIONAL_ADDON_COMPONENTS: ComponentRowDef[] = [
   },
 ];
 
+interface ConsoleFeatureModuleDef {
+  id: 'weather-alerts' | 'announcements' | 'sync' | 'backups-remote' | 'pbx';
+  label: string;
+  description: string;
+  detailBadge: string;
+  isEnabled: (m?: EnabledModulesConfig) => boolean;
+  requiresAsl3?: boolean;
+}
+
+const CONSOLE_FEATURE_MODULES: ConsoleFeatureModuleDef[] = [
+  {
+    id: 'weather-alerts',
+    label: 'Weather Alerts',
+    description:
+      'Automated NWS CAP weather & hazard polling with grouped TTS voice broadcasts and tailmessages.',
+    detailBadge: 'sox / ffmpeg + CAP engine',
+    isEnabled: (m) => m?.weatherAlerts !== false,
+  },
+  {
+    id: 'announcements',
+    label: 'Announcements',
+    description:
+      'Scheduled and on-demand TTS audio announcements for AllStarLink nodes and DVSwitch bridges.',
+    detailBadge: 'sox / ffmpeg + TTS scheduler',
+    isEnabled: (m) => m?.ttsAnnouncements !== false,
+  },
+  {
+    id: 'sync',
+    label: 'Sync',
+    description:
+      'Master/Remote multi-node configuration synchronization across linked DVSwitch Console hosts.',
+    detailBadge: 'master-remote sync',
+    isEnabled: (m) => m?.masterRemoteSync !== false,
+  },
+  {
+    id: 'backups-remote',
+    label: 'Backups & Remote Control',
+    description:
+      'Automated configuration backup snapshots, one-click restore, and outbound remote control tunnel.',
+    detailBadge: 'backup + remote tunnel',
+    isEnabled: (m) => m?.backupRestore !== false || m?.remoteControl !== false,
+  },
+  {
+    id: 'pbx',
+    label: 'Internal PBX (Local SIP Extensions — No PSTN)',
+    description:
+      'Local Asterisk PJSIP extensions for ham shack IP phones and softphones with direct node dialing.',
+    detailBadge: 'local PJSIP (no PSTN)',
+    isEnabled: (m) => m?.pbx !== false,
+    requiresAsl3: true,
+  },
+];
+
 export function InstallerView({
   host,
   station,
   bridges,
   options,
+  modules,
   analogReflectorEnableAtBoot,
   analogReflector,
   onUpdateOptions,
@@ -192,6 +249,11 @@ export function InstallerView({
   const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [activeComponentKey, setActiveComponentKey] = useState<string | null>(null);
+  const [activeFeatureModuleId, setActiveFeatureModuleId] = useState<string | null>(null);
+  const [featureModuleNotice, setFeatureModuleNotice] = useState<{
+    tone: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const [upgradingAll, setUpgradingAll] = useState(false);
   const githubUpdate = useGitHubUpdate();
 
@@ -517,6 +579,48 @@ export function InstallerView({
       }
     } catch {
       setActiveComponentKey(null);
+    }
+  };
+
+  const handleFeatureModuleAction = async (
+    moduleId: ConsoleFeatureModuleDef['id'],
+    action: 'install' | 'remove'
+  ) => {
+    setActiveFeatureModuleId(moduleId);
+    setFeatureModuleNotice(null);
+    try {
+      const res = await authFetch('/api/installer/feature-module', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ moduleId, action }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        label?: string;
+        notes?: string[];
+        error?: string;
+      };
+      if (!res.ok) {
+        setFeatureModuleNotice({
+          tone: 'error',
+          text: data.error || `Failed to ${action} module`,
+        });
+        return;
+      }
+      await onRefreshSnapshot();
+      const extraNote =
+        Array.isArray(data.notes) && data.notes.length > 0 ? ` · ${data.notes.join(' ')}` : '';
+      setFeatureModuleNotice({
+        tone: 'success',
+        text: `${data.label ?? moduleId} ${action === 'install' ? 'installed and enabled' : 'removed from active modules'}${extraNote}`,
+      });
+    } catch (err) {
+      setFeatureModuleNotice({
+        tone: 'error',
+        text: (err as Error).message || 'Network error while updating module',
+      });
+    } finally {
+      setActiveFeatureModuleId(null);
     }
   };
 
@@ -1237,6 +1341,114 @@ export function InstallerView({
                       className="w-28 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-1.5 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
                     />
                   </div>
+                </div>
+              </section>
+            );
+          })()}
+
+          {/* Group 3: Console Feature Modules (Install Modules Skipped During Setup) */}
+          {(() => {
+            const asl3Pkg = packageByKey.get('asl3');
+            const asl3Ready = asl3Pkg
+              ? asl3Pkg.installed
+              : Boolean(options.installLocalAllStarLink);
+            const installedFeatureCount = CONSOLE_FEATURE_MODULES.filter((m) =>
+              m.isEnabled(modules)
+            ).length;
+
+            return (
+              <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[#1E2734] pb-3">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <Blocks className="h-4 w-4 text-[#38BDF8]" />
+                      <h3 className="text-sm font-semibold text-[#EEF2F6]">
+                        Console Feature Modules
+                      </h3>
+                    </div>
+                    <p className="text-xs text-[#94A3B8]">
+                      Install or remove modules that were skipped during initial <span className="font-mono text-[#CBD5E1]">install.sh</span> setup.
+                    </p>
+                  </div>
+                  <span
+                    className={`font-mono text-[11px] tabular-nums ${
+                      installedFeatureCount === CONSOLE_FEATURE_MODULES.length
+                        ? 'text-[#22C55E]'
+                        : 'text-[#38BDF8]'
+                    }`}
+                  >
+                    {installedFeatureCount} / {CONSOLE_FEATURE_MODULES.length} installed
+                  </span>
+                </div>
+
+                {featureModuleNotice && (
+                  <div
+                    className={`rounded-md border px-3 py-2 text-xs ${
+                      featureModuleNotice.tone === 'success'
+                        ? 'border-[#16A34A]/40 bg-[#0D2118] text-[#BBF7D0]'
+                        : 'border-[#DC2626]/40 bg-[#261114] text-[#FCA5A5]'
+                    }`}
+                  >
+                    {featureModuleNotice.text}
+                  </div>
+                )}
+
+                <div className="divide-y divide-[#1A222E]">
+                  {CONSOLE_FEATURE_MODULES.map((mod) => {
+                    const enabled = mod.isEnabled(modules);
+                    const busy = activeFeatureModuleId === mod.id;
+                    return (
+                      <div
+                        key={mod.id}
+                        className="flex flex-wrap items-start justify-between gap-3 py-3 first:pt-0 last:pb-0"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-baseline gap-2">
+                            <span className="text-xs font-medium text-[#EEF2F6]">{mod.label}</span>
+                            <span className="font-mono text-[10.5px] text-[#64748B]">
+                              {mod.detailBadge}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-[#94A3B8]">{mod.description}</p>
+                          {mod.requiresAsl3 && !asl3Ready && (
+                            <p className="mt-1 text-[11px] text-[#F59E0B]">
+                              Requires local AllStarLink 3 / Asterisk — install AllStarLink 3 Suite above for local SIP extensions.
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span
+                            className={`font-mono text-[11px] ${
+                              enabled ? 'text-[#22C55E]' : 'text-[#64748B]'
+                            }`}
+                          >
+                            {enabled ? 'Installed' : 'Skipped'}
+                          </span>
+                          {enabled ? (
+                            <button
+                              type="button"
+                              disabled={busy || isRunning}
+                              onClick={() => void handleFeatureModuleAction(mod.id, 'remove')}
+                              className="inline-flex items-center gap-1 rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 text-[11px] font-medium text-[#FCA5A5] hover:border-[#EF4444] disabled:opacity-40 cursor-pointer"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              <span>{busy ? 'Working...' : 'Remove'}</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busy || isRunning}
+                              onClick={() => void handleFeatureModuleAction(mod.id, 'install')}
+                              className="inline-flex items-center gap-1 rounded-md bg-[#0284C7] px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-[#0369A1] disabled:opacity-40 cursor-pointer"
+                            >
+                              <Plus className="h-3 w-3" />
+                              <span>{busy ? 'Installing...' : 'Install Module'}</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </section>
             );
