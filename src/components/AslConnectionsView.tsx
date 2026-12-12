@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
+  ArrowLeftRight,
   Bookmark,
   CalendarClock,
   Clock,
   ExternalLink,
   Globe,
+  Headphones,
   Link2,
   Link2Off,
   Play,
@@ -15,10 +18,12 @@ import {
   Save,
   Server,
   Settings,
+  ShieldAlert,
   Terminal,
   Timer,
   Trash2,
   Unlink,
+  X,
 } from 'lucide-react';
 import type {
   AllStarConfig,
@@ -26,6 +31,7 @@ import type {
   AslConnectionActionType,
   AslConnectionsResponse,
   AslFavoriteNode,
+  AslLoopConflictInfo,
   AslNodeConnectionStatus,
   AslSavedCommand,
   AslScheduleAfterAction,
@@ -182,6 +188,9 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
     tone: 'success' | 'info' | 'error';
     text: string;
   } | null>(null);
+  const [loopWarning, setLoopWarning] = useState<
+    (AslLoopConflictInfo & { siteId: string }) | null
+  >(null);
 
   // Scheduled Node Connections (Crontab & Remote Satellite Sync) state
   const [schedules, setSchedules] = useState<AslScheduledConnection[]>(
@@ -458,11 +467,23 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
     return () => window.clearInterval(id);
   }, [autoRefresh, fetchConnections]);
 
+  useEffect(() => {
+    if (!loopWarning) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && busyKey === null) {
+        setLoopWarning(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [loopWarning, busyKey]);
+
   const handleLinkAction = async (
     localNode: string,
     action: AslConnectionActionType,
     targetNode?: string,
-    siteId = 'local'
+    siteId = 'local',
+    force = false
   ) => {
     const resolvedSiteId = siteId || 'local';
     const nodeKey = `${resolvedSiteId}:${localNode}`;
@@ -493,17 +514,44 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
           localNode,
           targetNode: needsTarget ? cleanTarget : undefined,
           action,
+          ...(force ? { force: true } : {}),
         }),
       });
-      const payload = (await res.json()) as {
+      const payload = (await res.json()) as Partial<AslLoopConflictInfo> & {
         ok?: boolean;
         queued?: boolean;
         message?: string;
         error?: string;
       };
+      if (res.status === 409 && payload.loopDetected && payload.chainDisplay) {
+        setLoopWarning({
+          loopDetected: true,
+          localNode: payload.localNode || localNode,
+          targetNode: payload.targetNode || cleanTarget,
+          requestedAction: payload.requestedAction || action,
+          reason: payload.reason || 'shared_hub_ring_loop',
+          conflictingNode: payload.conflictingNode || cleanTarget,
+          chain: Array.isArray(payload.chain) ? payload.chain : [localNode, cleanTarget],
+          chainDisplay: payload.chainDisplay,
+          summary:
+            payload.summary ||
+            `Connecting Local ${localNode} to Target ${cleanTarget} would create an audio loop (${payload.chainDisplay}).`,
+          localTreeCount: payload.localTreeCount ?? 0,
+          targetTreeCount: payload.targetTreeCount ?? 0,
+          targetQueryStatus: payload.targetQueryStatus ?? 'ok',
+          siteId: resolvedSiteId,
+        });
+        setActionFeedback({
+          tone: 'error',
+          text: `Connection blocked to prevent an audio loop: ${payload.chainDisplay}`,
+        });
+        onNotify?.(`Loop detected: ${payload.chainDisplay}`, 'error');
+        return;
+      }
       if (!res.ok) {
         throw new Error(payload.error || 'ASL link action failed');
       }
+      setLoopWarning(null);
       const msg =
         payload.message || (payload.queued ? 'Command queued for remote site.' : 'Command sent to Asterisk.');
       const tone = payload.queued ? 'info' : 'success';
@@ -2452,6 +2500,178 @@ ${latTimerWarn.trim() ? `lnkacttimerwarn = ${latTimerWarn.trim()}` : '; lnkactti
           </form>
         )}
       </section>
+
+      {/* ===================================================================== */}
+      {/* Pre-Flight Audio Loop Warning Modal                                   */}
+      {/* ===================================================================== */}
+      {loopWarning && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="asl-loop-warning-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+        >
+          <div className="w-full max-w-xl bg-[#11161D] border border-[#7F1D1D] rounded-xl shadow-2xl overflow-hidden">
+            {/* Modal Header */}
+            <div className="px-5 py-4 bg-[#2A1519] border-b border-[#5B212A] flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#451A1F] border border-[#7F1D1D]">
+                  <ShieldAlert className="w-5 h-5 text-[#F87171]" />
+                </div>
+                <div>
+                  <h3
+                    id="asl-loop-warning-title"
+                    className="text-sm font-semibold text-[#FEE2E2]"
+                  >
+                    Audio Loop Detected — Connection Blocked
+                  </h3>
+                  <p className="text-xs text-[#FCA5A5] mt-0.5">
+                    Pre-flight <code className="font-mono">xnode</code> check found an overlapping link path between Node{' '}
+                    <span className="font-mono font-semibold">{loopWarning.localNode}</span> and Target{' '}
+                    <span className="font-mono font-semibold">{loopWarning.targetNode}</span>.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() => setLoopWarning(null)}
+                aria-label="Close loop warning modal"
+                className="p-1 rounded text-[#FCA5A5] hover:text-white hover:bg-[#451A1F] disabled:opacity-40 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div className="p-5 space-y-4">
+              {/* Visual Conflicting Chain */}
+              <div className="bg-[#0B0F14] border border-[#222B38] rounded-lg p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+                    Conflicting Node Path
+                  </span>
+                  <span className="text-[11px] font-mono text-[#FBBF24]">
+                    {loopWarning.reason === 'shared_hub_ring_loop'
+                      ? 'Shared Hub / Ring Loop'
+                      : loopWarning.reason === 'local_sibling_bridge_loop'
+                      ? 'Bridged Local Node Loop'
+                      : 'Already Linked (Direct / Indirect)'}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 py-1">
+                  {loopWarning.chain.map((nodeNum, idx) => {
+                    const isFirst = idx === 0;
+                    const isLast = idx === loopWarning.chain.length - 1;
+                    const isConflictHub =
+                      !isFirst && !isLast && nodeNum === loopWarning.conflictingNode;
+                    return (
+                      <React.Fragment key={`loop-hop-${idx}-${nodeNum}`}>
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-mono text-xs font-semibold border ${
+                            isConflictHub
+                              ? 'bg-[#2B1D0E] border-[#B45309] text-[#FCD34D]'
+                              : isFirst
+                              ? 'bg-[#0F2438] border-[#1E4B78] text-[#38BDF8]'
+                              : isLast
+                              ? 'bg-[#2A1519] border-[#7F1D1D] text-[#FCA5A5]'
+                              : 'bg-[#151C25] border-[#2D3848] text-[#E6EDF3]'
+                          }`}
+                        >
+                          {isFirst
+                            ? `Local ${nodeNum}`
+                            : isLast
+                            ? `Target ${nodeNum}`
+                            : nodeNum}
+                        </span>
+                        {!isLast && (
+                          <ArrowLeftRight className="w-3.5 h-3.5 text-[#64748B] shrink-0" />
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
+                </div>
+
+                <div className="text-xs font-mono text-[#CBD5E1] pt-1 border-t border-[#1E2631]">
+                  {loopWarning.chainDisplay}
+                </div>
+              </div>
+
+              <div className="flex items-start gap-2.5 text-xs text-[#CBD5E1] bg-[#151C25] border border-[#222B38] rounded-lg p-3.5 leading-relaxed">
+                <AlertTriangle className="w-4 h-4 text-[#FBBF24] shrink-0 mt-0.5" />
+                <div>
+                  <p>{loopWarning.summary}</p>
+                  <p className="text-[#8B98A5] mt-1.5">
+                    Connecting in <strong className="text-[#E6EDF3]">Monitor-Only (*2)</strong> lets you listen safely
+                    without transmitting audio back into the shared link tree.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Modal Actions */}
+            <div className="px-5 py-3.5 bg-[#0E131A] border-t border-[#222B38] flex flex-wrap items-center justify-between gap-2.5">
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() => {
+                  const lw = loopWarning;
+                  setLoopWarning(null);
+                  void handleLinkAction(
+                    lw.localNode,
+                    lw.requestedAction,
+                    lw.targetNode,
+                    lw.siteId,
+                    true
+                  );
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#2A1519] hover:bg-[#3A1C22] border border-[#7F1D1D] text-xs font-medium text-[#FCA5A5] disabled:opacity-40 cursor-pointer"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                Force Connect Anyway
+              </button>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busyKey !== null}
+                  onClick={() => {
+                    const lw = loopWarning;
+                    const monitorAction: AslConnectionActionType =
+                      lw.requestedAction === 'permanent-connect'
+                        ? 'permanent-monitor'
+                        : 'monitor';
+                    setLoopWarning(null);
+                    void handleLinkAction(
+                      lw.localNode,
+                      monitorAction,
+                      lw.targetNode,
+                      lw.siteId,
+                      false
+                    );
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#1A222D] hover:bg-[#222B38] border border-[#38BDF8]/40 text-xs font-medium text-[#E6EDF3] disabled:opacity-40 cursor-pointer"
+                >
+                  <Headphones className="w-3.5 h-3.5 text-[#38BDF8]" />
+                  {loopWarning.requestedAction === 'permanent-connect'
+                    ? 'Connect in Perm Monitor (*812)'
+                    : 'Connect in Monitor-Only (*2)'}
+                </button>
+                <button
+                  type="button"
+                  autoFocus
+                  disabled={busyKey !== null}
+                  onClick={() => setLoopWarning(null)}
+                  className="px-4 py-2 rounded-lg bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#0B0F14] text-xs font-semibold disabled:opacity-40 cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

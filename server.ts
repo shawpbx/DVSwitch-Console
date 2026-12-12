@@ -28,6 +28,7 @@ import type {
   AslConnectionActionType,
   AslConnectionsResponse,
   AslFavoriteNode,
+  AslLoopConflictInfo,
   AslNodeConnectionStatus,
   AslSavedCommand,
   AslScheduleAfterAction,
@@ -12682,10 +12683,410 @@ async function startServer() {
     );
   }
 
+  // --------------------------------------------------------------------------
+  // Pre-Flight Audio Loop Detection using `xnode` (plus `rpt xnode` / stats fallback)
+  // --------------------------------------------------------------------------
+  function getLocalServerAslNodeNumbers(): string[] {
+    const nums = new Set<string>();
+    for (const node of getAllStarNodes(state.allstar)) {
+      const clean = node.nodeNumber.replace(/\D/g, '').trim();
+      if (/^\d{1,7}$/.test(clean)) nums.add(clean);
+    }
+    for (const b of state.bridges) {
+      if (isLocalAslBridge(b) && b.aslNodeNumber?.trim()) {
+        const clean = b.aslNodeNumber.replace(/\D/g, '').trim();
+        if (/^\d{1,7}$/.test(clean)) nums.add(clean);
+      }
+    }
+    return Array.from(nums);
+  }
+
+  function parseXnodeOutputToNodeIds(raw: string, selfNode: string): string[] {
+    const found = new Set<string>();
+    const trimmed = raw.trim();
+    if (!trimmed || /^<NONE>$|^NONE$/i.test(trimmed)) return [];
+
+    // 1. JSON format (e.g. stats.allstarlink.org or JSON xnode wrapper)
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        const collectFromJson = (val: unknown, depth = 0) => {
+          if (depth > 6 || val === null || val === undefined) return;
+          if (Array.isArray(val)) {
+            for (const item of val) collectFromJson(item, depth + 1);
+            return;
+          }
+          if (typeof val === 'object') {
+            const obj = val as Record<string, unknown>;
+            const listKeys = ['linkedNodes', 'linked_nodes', 'links', 'nodes', 'connectedNodes'];
+            let matchedList = false;
+            for (const key of listKeys) {
+              if (key in obj) {
+                matchedList = true;
+                collectFromJson(obj[key], depth + 1);
+              }
+            }
+            if (obj.stats && typeof obj.stats === 'object') {
+              collectFromJson(obj.stats, depth + 1);
+            }
+            if (obj.data && typeof obj.data === 'object') {
+              collectFromJson(obj.data, depth + 1);
+            }
+            if (!matchedList) {
+              const idCandidate = obj.name ?? obj.node ?? obj.node_id ?? obj.nodeNumber;
+              if (typeof idCandidate === 'string' || typeof idCandidate === 'number') {
+                const clean = String(idCandidate).replace(/^[A-Za-z]+/, '').trim();
+                if (/^\d{3,7}$/.test(clean) && clean !== selfNode) {
+                  found.add(clean);
+                }
+              }
+            }
+          } else if (typeof val === 'string' || typeof val === 'number') {
+            const clean = String(val).replace(/^[A-Za-z]+/, '').trim();
+            if (/^\d{3,7}$/.test(clean) && clean !== selfNode) {
+              found.add(clean);
+            }
+          }
+        };
+        collectFromJson(parsed);
+        if (found.size > 0) return Array.from(found);
+      } catch {
+        // Fall through to text parsers
+      }
+    }
+
+    // 2. Machine-readable `rpt xnode` output (T55553,R1999)
+    const rptPeers = parseRptXnodeOutput(trimmed);
+    for (const p of rptPeers) {
+      if (p.nodeNumber && p.nodeNumber !== selfNode) {
+        found.add(p.nodeNumber);
+      }
+    }
+
+    // 3. Generic `xnode` CLI text / tree lines (avoid IPv4 addresses and HH:MM:SS timestamps)
+    for (const rawLine of trimmed.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (
+        !line ||
+        /^Unable\s+to|^Error|^Usage|^No\s+such|^Timeout|^Not\s+found/i.test(line)
+      ) {
+        continue;
+      }
+      // Strip IPv4 addresses and HH:MM(:SS) timestamps before tokenizing
+      const scrubbed = line
+        .replace(/\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?\b/g, ' ')
+        .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, ' ');
+      const tokens = scrubbed.split(/[\s,;|()[\]{}<>]+/);
+      for (const tok of tokens) {
+        const m = tok.match(/^[TRCMtrcm]?(\d{3,7})$/);
+        if (m && m[1] !== selfNode) {
+          found.add(m[1]);
+        }
+      }
+    }
+
+    return Array.from(found);
+  }
+
+  async function runXnodeBinary(
+    nodeNumber: string,
+    timeoutMs = 3000
+  ): Promise<{ ok: boolean; nodes: string[]; timedOut: boolean }> {
+    if (!/^\d{1,7}$/.test(nodeNumber)) {
+      return { ok: false, nodes: [], timedOut: false };
+    }
+    try {
+      const { stdout } = await execFileAsync('xnode', [nodeNumber], {
+        timeout: timeoutMs,
+        maxBuffer: 256 * 1024,
+      });
+      const nodes = parseXnodeOutputToNodeIds(stdout || '', nodeNumber);
+      return { ok: true, nodes, timedOut: false };
+    } catch (err) {
+      const errObj = err as Error & { killed?: boolean; signal?: string; code?: string | number };
+      const timedOut = Boolean(errObj.killed || errObj.signal === 'SIGTERM' || errObj.code === 'ETIMEDOUT');
+      return { ok: false, nodes: [], timedOut };
+    }
+  }
+
+  async function queryPublicAllStarStatsLinkedNodes(
+    nodeNumber: string,
+    timeoutMs = 3000
+  ): Promise<{ ok: boolean; nodes: string[]; timedOut: boolean }> {
+    if (!/^\d{4,7}$/.test(nodeNumber) || /^3\d{6}$/.test(nodeNumber)) {
+      return { ok: false, nodes: [], timedOut: false };
+    }
+    const numVal = Number(nodeNumber);
+    if (!Number.isInteger(numVal) || numVal < 2000) {
+      return { ok: false, nodes: [], timedOut: false };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(`https://stats.allstarlink.org/api/stats/${nodeNumber}`, {
+        signal: controller.signal,
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) {
+        return { ok: false, nodes: [], timedOut: false };
+      }
+      const text = await res.text();
+      const nodes = parseXnodeOutputToNodeIds(text, nodeNumber);
+      return { ok: true, nodes, timedOut: false };
+    } catch (err) {
+      const timedOut = (err as Error)?.name === 'AbortError';
+      return { ok: false, nodes: [], timedOut };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function queryNodeLinksWithXnode(
+    nodeNumber: string,
+    isLocalNode: boolean,
+    timeoutMs = 3000
+  ): Promise<{ nodes: string[]; status: 'ok' | 'timeout' | 'unavailable' }> {
+    const merged = new Set<string>();
+    let anyOk = false;
+    let sawTimeout = false;
+
+    if (isLocalNode) {
+      // Query local node via both `xnode <node>` (if installed) and `asterisk -rx "rpt xnode <node>"`
+      const [cliRes, rptXnodeRes] = await Promise.all([
+        runXnodeBinary(nodeNumber, timeoutMs),
+        runAsteriskRx(`rpt xnode ${nodeNumber}`, timeoutMs),
+      ]);
+      if (cliRes.ok) {
+        anyOk = true;
+        for (const n of cliRes.nodes) merged.add(n);
+      } else if (cliRes.timedOut) {
+        sawTimeout = true;
+      }
+      if (rptXnodeRes.ok) {
+        anyOk = true;
+        for (const p of parseRptXnodeOutput(rptXnodeRes.stdout || '')) {
+          if (p.nodeNumber && p.nodeNumber !== nodeNumber) merged.add(p.nodeNumber);
+        }
+      }
+      if (merged.size === 0) {
+        const fallback = await querySingleLocalAslNode(nodeNumber);
+        if (fallback.responded) {
+          anyOk = true;
+          for (const p of fallback.connectedNodes) {
+            if (p.nodeNumber && p.nodeNumber !== nodeNumber) merged.add(p.nodeNumber);
+          }
+        }
+      }
+      return {
+        nodes: Array.from(merged),
+        status: anyOk ? 'ok' : sawTimeout ? 'timeout' : 'unavailable',
+      };
+    }
+
+    // Remote target node: run `xnode <targetNode>` with 3s timeout, falling back gracefully to public ASL stats
+    const cliRes = await runXnodeBinary(nodeNumber, timeoutMs);
+    if (cliRes.ok) {
+      for (const n of cliRes.nodes) merged.add(n);
+      return { nodes: Array.from(merged), status: 'ok' };
+    }
+    if (cliRes.timedOut) {
+      return { nodes: [], status: 'timeout' };
+    }
+
+    const statsRes = await queryPublicAllStarStatsLinkedNodes(nodeNumber, timeoutMs);
+    if (statsRes.ok) {
+      for (const n of statsRes.nodes) merged.add(n);
+      return { nodes: Array.from(merged), status: 'ok' };
+    }
+    return {
+      nodes: [],
+      status: statsRes.timedOut ? 'timeout' : 'unavailable',
+    };
+  }
+
+  async function checkPreFlightAslLoop(
+    localNode: string,
+    targetNode: string,
+    requestedAction: AslConnectionActionType
+  ): Promise<AslLoopConflictInfo | null> {
+    const localNodeList = Array.from(new Set([...getLocalServerAslNodeNumbers(), localNode]));
+    const localNodeSet = new Set(localNodeList);
+
+    const localAdj = new Map<string, Set<string>>();
+    const addEdge = (a: string, b: string) => {
+      if (!a || !b || a === b) return;
+      if (!localAdj.has(a)) localAdj.set(a, new Set());
+      if (!localAdj.has(b)) localAdj.set(b, new Set());
+      localAdj.get(a)!.add(b);
+      localAdj.get(b)!.add(a);
+    };
+
+    // Step 1: Query all local ASL nodes + targetNode in parallel (3s timeout on remote xnode)
+    const [localResults, targetResult] = await Promise.all([
+      Promise.all(
+        localNodeList.map(async (ln) => ({
+          node: ln,
+          res: await queryNodeLinksWithXnode(ln, true, 3000),
+        }))
+      ),
+      queryNodeLinksWithXnode(targetNode, localNodeSet.has(targetNode), 3000),
+    ]);
+
+    const directExternalPeers = new Set<string>();
+    for (const entry of localResults) {
+      for (const peer of entry.res.nodes) {
+        addEdge(entry.node, peer);
+        if (!localNodeSet.has(peer) && peer !== targetNode) {
+          directExternalPeers.add(peer);
+        }
+      }
+    }
+
+    // Step 1b: Expand 1 hop downstream from external hubs linked to local nodes (bounded to 6 hubs, 2.5s timeout)
+    const externalToProbe = Array.from(directExternalPeers).slice(0, 6);
+    if (externalToProbe.length > 0) {
+      const downstreamResults = await Promise.all(
+        externalToProbe.map(async (peer) => ({
+          node: peer,
+          res: await queryNodeLinksWithXnode(peer, false, 2500),
+        }))
+      );
+      for (const ds of downstreamResults) {
+        for (const grandPeer of ds.res.nodes) {
+          addEdge(ds.node, grandPeer);
+        }
+      }
+    }
+
+    // BFS from a start node across localAdj to compute reachable set + shortest path parent map
+    const bfsFrom = (start: string) => {
+      const visited = new Set<string>([start]);
+      const parent = new Map<string, string | null>([[start, null]]);
+      const queue: string[] = [start];
+      while (queue.length > 0) {
+        const curr = queue.shift()!;
+        const neighbors = localAdj.get(curr);
+        if (!neighbors) continue;
+        for (const next of neighbors) {
+          if (!visited.has(next)) {
+            visited.add(next);
+            parent.set(next, curr);
+            queue.push(next);
+          }
+        }
+      }
+      return { visited, parent };
+    };
+
+    const reconstructPath = (parent: Map<string, string | null>, end: string): string[] => {
+      const pathNodes: string[] = [];
+      let curr: string | null | undefined = end;
+      while (curr) {
+        pathNodes.push(curr);
+        curr = parent.get(curr);
+      }
+      return pathNodes.reverse();
+    };
+
+    const formatChainDisplay = (chain: string[]): string =>
+      chain
+        .map((n, idx) => {
+          if (idx === 0 && n === localNode) return `Local ${n}`;
+          if (idx === chain.length - 1 && n === targetNode) return `Target ${n}`;
+          if (localNodeSet.has(n)) return `Local ${n}`;
+          return n;
+        })
+        .join(' ↔ ');
+
+    const { visited: localReachable, parent: localParent } = bfsFrom(localNode);
+    const targetPeers = new Set(targetResult.nodes.filter((n) => n !== targetNode));
+
+    // Check 1: targetNode is already present anywhere in localTree (direct or indirect link)
+    if (localReachable.has(targetNode)) {
+      const chain = reconstructPath(localParent, targetNode);
+      const isDirect = chain.length === 2;
+      const conflictingNode = isDirect ? targetNode : chain[1];
+      const chainDisplay = formatChainDisplay(chain);
+      const isSiblingLocalBridge =
+        chain.length >= 3 && chain.slice(1, -1).some((mid) => localNodeSet.has(mid));
+      return {
+        loopDetected: true,
+        localNode,
+        targetNode,
+        requestedAction,
+        reason: isSiblingLocalBridge ? 'local_sibling_bridge_loop' : 'direct_or_indirect_link',
+        conflictingNode,
+        chain,
+        chainDisplay,
+        summary: isDirect
+          ? `Node ${localNode} is already directly linked to Target Node ${targetNode}.`
+          : isSiblingLocalBridge
+          ? `Another local node on this server is already bridged to Local ${localNode} and linked to Target ${targetNode}. Connecting directly will create an audio loop.`
+          : `Target Node ${targetNode} is already reachable through your active local link tree (${chainDisplay}). Connecting directly will create a closed audio loop.`,
+        localTreeCount: Math.max(0, localReachable.size - 1),
+        targetTreeCount: targetPeers.size,
+        targetQueryStatus: targetResult.status,
+      };
+    }
+
+    // Check 2: Any node in targetTree already appears in localTree (shared hub / ring loop)
+    for (const sharedHub of targetPeers) {
+      if (sharedHub !== localNode && sharedHub !== targetNode && localReachable.has(sharedHub)) {
+        const prefixPath = reconstructPath(localParent, sharedHub);
+        const chain = [...prefixPath, targetNode];
+        const chainDisplay = formatChainDisplay(chain);
+        const isSiblingLocalBridge =
+          prefixPath.length >= 2 && prefixPath.slice(1).some((mid) => localNodeSet.has(mid));
+        return {
+          loopDetected: true,
+          localNode,
+          targetNode,
+          requestedAction,
+          reason: isSiblingLocalBridge ? 'local_sibling_bridge_loop' : 'shared_hub_ring_loop',
+          conflictingNode: sharedHub,
+          chain,
+          chainDisplay,
+          summary: `Both Local Node ${localNode} and Target Node ${targetNode} are already connected through Node ${sharedHub}. Linking them in transceive mode will create a ring audio loop.`,
+          localTreeCount: Math.max(0, localReachable.size - 1),
+          targetTreeCount: targetPeers.size,
+          targetQueryStatus: targetResult.status,
+        };
+      }
+    }
+
+    // Check 3: Another local node on this server is linked to targetNode (or shares a hub with targetNode)
+    // while bridged to localNode
+    for (const otherLocal of localNodeList) {
+      if (otherLocal === localNode || !localReachable.has(otherLocal)) continue;
+      if (targetPeers.has(otherLocal)) {
+        const prefixPath = reconstructPath(localParent, otherLocal);
+        const chain = [...prefixPath, targetNode];
+        const chainDisplay = formatChainDisplay(chain);
+        return {
+          loopDetected: true,
+          localNode,
+          targetNode,
+          requestedAction,
+          reason: 'local_sibling_bridge_loop',
+          conflictingNode: otherLocal,
+          chain,
+          chainDisplay,
+          summary: `Local Node ${otherLocal} is already bridged to Local Node ${localNode} and connected to Target Node ${targetNode}. Connecting will create an audio loop.`,
+          localTreeCount: Math.max(0, localReachable.size - 1),
+          targetTreeCount: targetPeers.size,
+          targetQueryStatus: targetResult.status,
+        };
+      }
+    }
+
+    return null;
+  }
+
   async function executeLocalAslConnectionAction(
     rawLocalNode: string,
     action: AslConnectionActionType,
-    rawTargetNode?: string
+    rawTargetNode?: string,
+    options?: { force?: boolean }
   ): Promise<{
     ok: boolean;
     status?: number;
@@ -12693,6 +13094,7 @@ async function startServer() {
     output?: string;
     message?: string;
     error?: string;
+    loopConflict?: AslLoopConflictInfo;
   }> {
     const localNode = String(rawLocalNode ?? '').replace(/\D/g, '').slice(0, 7);
     const targetNode = String(rawTargetNode ?? '').replace(/\D/g, '').slice(0, 7);
@@ -12775,6 +13177,40 @@ async function startServer() {
         command: rptArg,
         message: `Workbench preview: would execute "${rptArg}" on live Debian 13 host.`,
       };
+    }
+
+    // Pre-flight xnode loop detection on Transceive connect actions unless explicitly overridden with force=true
+    const isTransceiveConnect = action === 'connect' || action === 'permanent-connect';
+    if (isTransceiveConnect && !options?.force) {
+      try {
+        const conflict = await checkPreFlightAslLoop(localNode, targetNode, action);
+        if (conflict) {
+          appendLog(
+            'asterisk.service',
+            'WARN',
+            `Pre-flight xnode loop check blocked ${spec.label} (${localNode} → ${targetNode}): ${conflict.chainDisplay}`
+          );
+          return {
+            ok: false,
+            status: 409,
+            loopConflict: conflict,
+            error: `Audio loop detected: ${conflict.chainDisplay}`,
+          };
+        }
+      } catch (err) {
+        // Non-fatal fallback: never block valid connects if pre-flight inspection encounters an unexpected error
+        appendLog(
+          'asterisk.service',
+          'WARN',
+          `Pre-flight loop check skipped due to query error (${localNode} → ${targetNode}): ${(err as Error).message}`
+        );
+      }
+    } else if (isTransceiveConnect && options?.force) {
+      appendLog(
+        'asterisk.service',
+        'WARN',
+        `Operator forced ${spec.label} (${localNode} → ${targetNode}) bypassing pre-flight loop detection.`
+      );
     }
 
     const executedCommands: string[] = [rptArg];
@@ -12995,16 +13431,19 @@ async function startServer() {
   });
 
   app.post('/api/allstar/connections/action', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
     const body = req.body as {
       siteId?: string;
       localNode?: string;
       targetNode?: string;
       action?: AslConnectionActionType;
+      force?: boolean;
     };
     const siteId = typeof body?.siteId === 'string' ? body.siteId.trim() : '';
     const localNode = String(body?.localNode ?? '').replace(/\D/g, '').slice(0, 7);
     const targetNode = String(body?.targetNode ?? '').replace(/\D/g, '').slice(0, 7);
     const action = body?.action;
+    const force = Boolean(body?.force);
 
     if (!action) {
       res.status(400).json({ error: 'Invalid ASL connection action.' });
@@ -13041,8 +13480,53 @@ async function startServer() {
       return;
     }
 
-    const result = await executeLocalAslConnectionAction(localNode, action, targetNode);
+    const result = await executeLocalAslConnectionAction(localNode, action, targetNode, { force });
     if (!result.ok) {
+      if (result.loopConflict) {
+        res.status(409).json({
+          ok: false,
+          ...result.loopConflict,
+          error: result.error,
+        });
+        return;
+      }
+      res.status(result.status ?? 500).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
+  // Alias endpoint for direct ASL connect with pre-flight xnode loop detection
+  app.post('/api/asl/connect', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const body = req.body as {
+      localNode?: string;
+      targetNode?: string;
+      permanent?: boolean;
+      monitorOnly?: boolean;
+      force?: boolean;
+    };
+    const localNode = String(body?.localNode ?? '').replace(/\D/g, '').slice(0, 7);
+    const targetNode = String(body?.targetNode ?? '').replace(/\D/g, '').slice(0, 7);
+    const action: AslConnectionActionType = body?.monitorOnly
+      ? body?.permanent
+        ? 'permanent-monitor'
+        : 'monitor'
+      : body?.permanent
+      ? 'permanent-connect'
+      : 'connect';
+    const result = await executeLocalAslConnectionAction(localNode, action, targetNode, {
+      force: Boolean(body?.force),
+    });
+    if (!result.ok) {
+      if (result.loopConflict) {
+        res.status(409).json({
+          ok: false,
+          ...result.loopConflict,
+          error: result.error,
+        });
+        return;
+      }
       res.status(result.status ?? 500).json({ ok: false, error: result.error });
       return;
     }

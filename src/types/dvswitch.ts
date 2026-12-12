@@ -687,6 +687,21 @@ export interface AslConnectionsResponse {
   error?: string;
 }
 
+export interface AslLoopConflictInfo {
+  loopDetected: true;
+  localNode: string;
+  targetNode: string;
+  requestedAction: AslConnectionActionType;
+  reason: 'direct_or_indirect_link' | 'shared_hub_ring_loop' | 'local_sibling_bridge_loop';
+  conflictingNode: string;
+  chain: string[];
+  chainDisplay: string;
+  summary: string;
+  localTreeCount: number;
+  targetTreeCount: number;
+  targetQueryStatus: 'ok' | 'timeout' | 'unavailable';
+}
+
 export type Qx18bPttMode = 'hid-evdev' | 'hidraw' | 'cm108-gpio' | 'vox';
 
 export interface Qx18bConfig {
