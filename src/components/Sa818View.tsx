@@ -181,6 +181,16 @@ export function Sa818View({
   const [lastResult, setLastResult] = useState<Sa818CommandResult | null>(null);
   const [copiedCmds, setCopiedCmds] = useState(false);
 
+  const [showRaspiModal, setShowRaspiModal] = useState(false);
+  const [applyingRaspiUart, setApplyingRaspiUart] = useState(false);
+  const [raspiSetupResult, setRaspiSetupResult] = useState<{
+    ok: boolean;
+    mode?: string;
+    rebootScheduled?: boolean;
+    message: string;
+    changes?: string[];
+  } | null>(null);
+
   // Sync draft when switching selected radio or when backend updates selected radio
   useEffect(() => {
     if (isAddingNew) return;
@@ -488,6 +498,52 @@ export function Sa818View({
     }
   };
 
+  const handleConfirmRaspiUartSetup = async () => {
+    setApplyingRaspiUart(true);
+    setRaspiSetupResult(null);
+    try {
+      const res = await authFetch('/api/sa818/raspi-uart-setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reboot: true }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        mode?: string;
+        rebootScheduled?: boolean;
+        message?: string;
+        changes?: string[];
+        error?: string;
+      };
+      if (!res.ok || data.ok === false) {
+        setRaspiSetupResult({
+          ok: false,
+          message: data.error || 'Failed to configure Raspberry Pi GPIO UART.',
+        });
+        return;
+      }
+      setRaspiSetupResult({
+        ok: true,
+        mode: data.mode,
+        rebootScheduled: Boolean(data.rebootScheduled),
+        message:
+          data.message ||
+          'Raspberry Pi GPIO UART configured for SA818. Reboot the system to apply changes.',
+        changes: Array.isArray(data.changes) ? data.changes : [],
+      });
+      // Pre-select canonical Raspberry Pi GPIO UART path for convenience
+      updateDraft({ port: '/dev/serial0' });
+      setShowRaspiModal(false);
+    } catch (err) {
+      setRaspiSetupResult({
+        ok: false,
+        message: (err as Error).message || 'Network error while configuring Raspberry Pi UART.',
+      });
+    } finally {
+      setApplyingRaspiUart(false);
+    }
+  };
+
   const detectedPortSet = useMemo(() => new Set(ports.map((p) => p.path)), [ports]);
 
   const usbPorts = useMemo(
@@ -555,6 +611,18 @@ export function Sa818View({
             </button>
             <button
               type="button"
+              onClick={() => {
+                setRaspiSetupResult(null);
+                setShowRaspiModal(true);
+              }}
+              disabled={applyingRaspiUart || programming}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#22C55E]/40 bg-[#0D2118] px-3 py-1.5 text-xs font-medium text-[#BBF7D0] hover:border-[#22C55E] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+            >
+              <Cpu className="h-3.5 w-3.5 text-[#22C55E]" />
+              <span>Add SA818 to RasPi</span>
+            </button>
+            <button
+              type="button"
               onClick={handleStartAddNew}
               disabled={saving || programming}
               className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 whitespace-nowrap cursor-pointer"
@@ -564,6 +632,37 @@ export function Sa818View({
             </button>
           </div>
         </div>
+
+        {raspiSetupResult && (
+          <div
+            className={`border-b px-5 py-3 text-xs space-y-1.5 ${
+              raspiSetupResult.ok
+                ? raspiSetupResult.rebootScheduled
+                  ? 'border-[#F59E0B]/30 bg-[#241B0D] text-[#FDE68A]'
+                  : 'border-[#16A34A]/30 bg-[#0D2118] text-[#BBF7D0]'
+                : 'border-[#DC2626]/30 bg-[#261114] text-[#FCA5A5]'
+            }`}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="font-medium">{raspiSetupResult.message}</div>
+              <button
+                type="button"
+                onClick={() => setRaspiSetupResult(null)}
+                className="text-current opacity-70 hover:opacity-100 cursor-pointer"
+                aria-label="Dismiss Raspberry Pi UART setup notice"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            {raspiSetupResult.changes && raspiSetupResult.changes.length > 0 && (
+              <ul className="list-disc pl-4 font-mono text-[11px] opacity-90 space-y-0.5">
+                {raspiSetupResult.changes.map((item, idx) => (
+                  <li key={`${idx}-${item.slice(0, 24)}`}>{item}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
 
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
@@ -1639,6 +1738,104 @@ export function Sa818View({
           </section>
         </div>
       </div>
+
+      {/* Add SA818 to RasPi Confirmation Modal */}
+      {showRaspiModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="raspi-uart-modal-title"
+        >
+          <div className="w-full max-w-lg rounded-md border border-[#222B38] bg-[#11161D] shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between gap-3 border-b border-[#222B38] px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 text-[#F59E0B]" />
+                <h3
+                  id="raspi-uart-modal-title"
+                  className="text-sm font-semibold text-[#EEF2F6]"
+                >
+                  Configure Raspberry Pi GPIO UART for SA818
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={applyingRaspiUart}
+                onClick={() => setShowRaspiModal(false)}
+                className="text-[#64748B] hover:text-[#EEF2F6] disabled:opacity-40 cursor-pointer"
+                aria-label="Close modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3.5 text-xs text-[#CBD5E1]">
+              <div className="rounded-md border border-[#F59E0B]/40 bg-[#241B0D] px-3.5 py-2.5 text-[#FDE68A]">
+                <span className="font-semibold">System Reboot Required:</span> Configuring the
+                Raspberry Pi GPIO hardware UART for an SA818 radio module requires a system reboot
+                to take effect. Active AllStarLink, DVSwitch, and WebUI sessions will briefly
+                disconnect while the Raspberry Pi restarts.
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="font-medium text-[#EEF2F6]">
+                  Selecting Continue will apply the following changes:
+                </div>
+                <ul className="list-disc pl-4 space-y-1 text-[11.5px] text-[#94A3B8]">
+                  <li>
+                    Enable hardware UART (<span className="font-mono text-[#CBD5E1]">enable_uart=1</span>
+                    , plus <span className="font-mono text-[#CBD5E1]">dtparam=uart0=on</span> on
+                    Raspberry Pi 5) in <span className="font-mono text-[#CBD5E1]">config.txt</span>{' '}
+                    with a timestamped backup.
+                  </li>
+                  <li>
+                    Disable the Linux serial login console in{' '}
+                    <span className="font-mono text-[#CBD5E1]">cmdline.txt</span> and stop{' '}
+                    <span className="font-mono text-[#CBD5E1]">serial-getty</span> so{' '}
+                    <span className="font-mono text-[#CBD5E1]">/dev/serial0</span> /{' '}
+                    <span className="font-mono text-[#CBD5E1]">/dev/ttyAMA0</span> /{' '}
+                    <span className="font-mono text-[#CBD5E1]">/dev/ttyS0</span> is dedicated to
+                    your SA818 module.
+                  </li>
+                  <li>Reboot the Raspberry Pi automatically so the UART becomes ready.</li>
+                </ul>
+              </div>
+
+              {raspiSetupResult && !raspiSetupResult.ok && (
+                <div className="rounded-md border border-[#DC2626]/40 bg-[#261114] px-3 py-2 text-[#FCA5A5]">
+                  {raspiSetupResult.message}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-[#222B38] bg-[#0E131A] px-5 py-3">
+              <button
+                type="button"
+                disabled={applyingRaspiUart}
+                onClick={() => setShowRaspiModal(false)}
+                className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3.5 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#334155] disabled:opacity-40 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={applyingRaspiUart}
+                onClick={() => void handleConfirmRaspiUartSetup()}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] disabled:opacity-50 cursor-pointer"
+              >
+                {applyingRaspiUart ? (
+                  <>
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    <span>Configuring UART...</span>
+                  </>
+                ) : (
+                  <span>Continue</span>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

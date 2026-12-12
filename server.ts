@@ -16825,6 +16825,207 @@ async function startServer() {
     });
   });
 
+  const patchRaspiConfigTxt = (
+    raw: string,
+    isPi5: boolean
+  ): { next: string; changes: string[] } => {
+    const changes: string[] = [];
+    const lines = raw.replace(/\r\n/g, '\n').split('\n');
+
+    const ensureSetting = (key: string, value: string, description: string) => {
+      const targetLine = `${key}=${value}`;
+      const activeRegex = new RegExp(`^\\s*${key}\\s*=\\s*([^#\\s]+)`, 'i');
+      const commentedRegex = new RegExp(`^\\s*#\\s*${key}\\s*=`, 'i');
+
+      let foundActiveIndex = -1;
+      let foundCommentedIndex = -1;
+      for (let i = 0; i < lines.length; i += 1) {
+        if (activeRegex.test(lines[i])) {
+          foundActiveIndex = i;
+        } else if (commentedRegex.test(lines[i]) && foundCommentedIndex === -1) {
+          foundCommentedIndex = i;
+        }
+      }
+
+      if (foundActiveIndex !== -1) {
+        const match = lines[foundActiveIndex].match(activeRegex);
+        if (match && match[1].toLowerCase() === value.toLowerCase()) {
+          changes.push(`${targetLine} already enabled in config.txt`);
+        } else {
+          lines[foundActiveIndex] = targetLine;
+          changes.push(`Updated ${description} (${targetLine})`);
+        }
+      } else if (foundCommentedIndex !== -1) {
+        lines[foundCommentedIndex] = targetLine;
+        changes.push(`Enabled ${description} (${targetLine})`);
+      } else {
+        while (lines.length > 0 && lines[lines.length - 1] === '') {
+          lines.pop();
+        }
+        lines.push('', '# SA818 Raspberry Pi GPIO UART', targetLine);
+        changes.push(`Added ${description} (${targetLine})`);
+      }
+    };
+
+    ensureSetting('enable_uart', '1', 'hardware UART');
+    if (isPi5) {
+      ensureSetting('dtparam=uart0', 'on', 'Raspberry Pi 5 GPIO UART0');
+    }
+
+    const next = `${lines.join('\n').replace(/\n*$/, '')}\n`;
+    return { next, changes };
+  };
+
+  const patchRaspiCmdlineTxt = (
+    raw: string
+  ): { next: string; removedTokens: string[] } => {
+    const singleLine = raw.replace(/\r?\n/g, ' ').trim();
+    const tokens = singleLine ? singleLine.split(/\s+/) : [];
+    const removedTokens: string[] = [];
+    const keptTokens: string[] = [];
+    for (const token of tokens) {
+      if (/^console=(serial\d+|ttyAMA\d+|ttyS\d+)(,.*)?$/i.test(token)) {
+        removedTokens.push(token);
+      } else {
+        keptTokens.push(token);
+      }
+    }
+    return {
+      next: `${keptTokens.join(' ')}\n`,
+      removedTokens,
+    };
+  };
+
+  app.post('/api/sa818/raspi-uart-setup', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+
+    const shouldReboot = req.body?.reboot !== false;
+    const piModel = detectRaspberryPiModel();
+    const isRaspberryPi = Boolean(piModel && /raspberry\s*pi/i.test(piModel));
+    const isPi5 = Boolean(piModel && /raspberry\s*pi\s*5/i.test(piModel));
+
+    const configPath = fs.existsSync('/boot/firmware/config.txt')
+      ? '/boot/firmware/config.txt'
+      : fs.existsSync('/boot/config.txt')
+      ? '/boot/config.txt'
+      : null;
+    const cmdlinePath = fs.existsSync('/boot/firmware/cmdline.txt')
+      ? '/boot/firmware/cmdline.txt'
+      : fs.existsSync('/boot/cmdline.txt')
+      ? '/boot/cmdline.txt'
+      : null;
+
+    if (!isLiveRoot() || !configPath) {
+      const previewChanges = [
+        'Enable hardware UART: add/set enable_uart=1 in /boot/firmware/config.txt (and dtparam=uart0=on on Raspberry Pi 5)',
+        'Disable Linux serial console: remove console=serial0/ttyAMA0/ttyS0 from /boot/firmware/cmdline.txt',
+        'Disable serial login getty services: serial-getty@ttyAMA0, serial-getty@ttyS0, serial-getty@serial0',
+        'Reboot the Raspberry Pi so /dev/serial0, /dev/ttyAMA0, or /dev/ttyS0 is dedicated to the SA818 module',
+      ];
+      res.json({
+        ok: true,
+        mode: isLiveRoot() ? 'non-raspi-host' : 'workbench',
+        isRaspberryPi,
+        piModel,
+        rebootScheduled: false,
+        configPath,
+        cmdlinePath,
+        changes: previewChanges,
+        message: isLiveRoot()
+          ? 'Raspberry Pi boot configuration (/boot/firmware/config.txt or /boot/config.txt) was not found on this host. No system files were modified and no reboot was triggered.'
+          : 'Workbench preview: on a live Raspberry Pi host, this action updates config.txt & cmdline.txt, disables serial-getty, and reboots the Pi.',
+      });
+      return;
+    }
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const changes: string[] = [];
+
+    try {
+      // 1. Update Raspberry Pi boot config.txt
+      const rawConfig = fs.readFileSync(configPath, 'utf8');
+      const patchedConfig = patchRaspiConfigTxt(rawConfig, isPi5);
+      if (patchedConfig.next !== rawConfig) {
+        fs.writeFileSync(`${configPath}.sa818-bak-${stamp}`, rawConfig, 'utf8');
+        fs.writeFileSync(configPath, patchedConfig.next, 'utf8');
+      }
+      changes.push(...patchedConfig.changes.map((c) => `${configPath}: ${c}`));
+
+      // 2. Remove serial console bindings from cmdline.txt
+      if (cmdlinePath) {
+        const rawCmdline = fs.readFileSync(cmdlinePath, 'utf8');
+        const patchedCmdline = patchRaspiCmdlineTxt(rawCmdline);
+        if (patchedCmdline.removedTokens.length > 0 && patchedCmdline.next !== rawCmdline) {
+          fs.writeFileSync(`${cmdlinePath}.sa818-bak-${stamp}`, rawCmdline, 'utf8');
+          fs.writeFileSync(cmdlinePath, patchedCmdline.next, 'utf8');
+          changes.push(
+            `${cmdlinePath}: Removed serial console argument(s): ${patchedCmdline.removedTokens.join(', ')}`
+          );
+        } else {
+          changes.push(`${cmdlinePath}: Serial console already disabled`);
+        }
+      }
+
+      // 3. Disable serial-getty services so login shell does not claim the UART
+      const disabledUnits: string[] = [];
+      for (const unit of [
+        'serial-getty@ttyAMA0.service',
+        'serial-getty@ttyS0.service',
+        'serial-getty@serial0.service',
+      ]) {
+        try {
+          await execFileAsync('systemctl', ['disable', '--now', unit], { timeout: 10_000 });
+          disabledUnits.push(unit);
+        } catch {
+          // Unit may not be installed or enabled; non-fatal
+        }
+      }
+      if (disabledUnits.length > 0) {
+        changes.push(`Disabled serial login service(s): ${disabledUnits.join(', ')}`);
+      }
+
+      appendLog(
+        'asterisk.service',
+        'INFO',
+        `Configured Raspberry Pi GPIO UART for SA818 (${changes.join('; ')})${shouldReboot ? ' — reboot scheduled' : ''}`
+      );
+
+      if (shouldReboot) {
+        setTimeout(() => {
+          void execFileAsync('systemctl', ['reboot']).catch(() => {
+            void execFileAsync('reboot', []).catch(() => {
+              // Best-effort fallback
+            });
+          });
+        }, 2500);
+      }
+
+      res.json({
+        ok: true,
+        mode: 'live-debian',
+        isRaspberryPi,
+        piModel,
+        rebootScheduled: shouldReboot,
+        configPath,
+        cmdlinePath,
+        changes,
+        message: shouldReboot
+          ? 'Raspberry Pi GPIO UART configured for SA818. System rebooting now — reconnect in 30–60 seconds and click Scan Serial Ports.'
+          : 'Raspberry Pi GPIO UART configured for SA818. Please reboot the Raspberry Pi to apply changes.',
+      });
+    } catch (err) {
+      appendLog(
+        'asterisk.service',
+        'ERROR',
+        `Failed to configure Raspberry Pi UART for SA818: ${(err as Error).message}`
+      );
+      res.status(500).json({
+        ok: false,
+        error: `Failed to configure Raspberry Pi UART: ${(err as Error).message}`,
+      });
+    }
+  });
+
   const stripSa818BaseConfig = (cfg: Sa818Config): Sa818Config => ({
     port: cfg.port,
     speed: cfg.speed,
