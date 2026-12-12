@@ -578,6 +578,51 @@ export function AslConfigView({
     [selectedNode?.simpleusb, selectedSimpleUsbProfile]
   );
 
+  // Map USB sound card devstr -> existing ASL node numbers (excluding the node currently being edited)
+  const soundCardOtherNodesMap = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    const add = (dev: string, nodeNum: string) => {
+      const cleanDev = dev.trim();
+      const cleanNode = nodeNum.trim();
+      if (!cleanDev || !cleanNode || cleanNode === '0000') return;
+      let set = map.get(cleanDev);
+      if (!set) {
+        set = new Set<string>();
+        map.set(cleanDev, set);
+      }
+      set.add(cleanNode);
+    };
+
+    const currentNodeId = selectedNode?.id ?? '';
+    const currentNodeNum = (selectedNode?.nodeNumber ?? '').trim();
+
+    // 1. Existing nodes in the Console ASL configuration
+    for (const node of nodes) {
+      if (node.id === currentNodeId) continue;
+      if (node.rxChannel?.startsWith('simpleusb') && node.simpleusb?.devstr) {
+        add(node.simpleusb.devstr, node.nodeNumber || node.label || node.id);
+      }
+    }
+
+    // 2. Backend-detected assignments from /etc/asterisk/simpleusb.conf
+    for (const card of soundCards) {
+      if (!Array.isArray(card.assignedNodes)) continue;
+      for (const assignedNum of card.assignedNodes) {
+        if (!nodeModalIsNew && currentNodeNum && assignedNum === currentNodeNum) continue;
+        add(card.devstr, assignedNum);
+      }
+    }
+
+    const result = new Map<string, string[]>();
+    for (const [dev, set] of map.entries()) {
+      result.set(
+        dev,
+        Array.from(set).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+      );
+    }
+    return result;
+  }, [nodes, selectedNode?.id, selectedNode?.nodeNumber, soundCards, nodeModalIsNew]);
+
   const updateSelectedSimpleUsb = (patch: Partial<SimpleUsbNodeSettings>) => {
     updateSelectedNode({
       simpleusb: normalizeSimpleUsbSettings(
@@ -1942,6 +1987,20 @@ export function AslConfigView({
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     {soundCards.map((card) => {
                       const isPicked = selectedSimpleUsb.devstr === card.devstr;
+                      const otherNodes = soundCardOtherNodesMap.get(card.devstr) ?? [];
+                      const inUseByOther = otherNodes.length > 0;
+                      const otherNodesLabel =
+                        otherNodes.length === 1
+                          ? `Node ${otherNodes[0]}`
+                          : `Nodes ${otherNodes.join(', ')}`;
+                      const currentNodeNum =
+                        !nodeModalIsNew &&
+                        isPicked &&
+                        selectedNode?.nodeNumber &&
+                        selectedNode.nodeNumber !== '0000'
+                          ? selectedNode.nodeNumber
+                          : null;
+
                       return (
                         <button
                           key={`${card.devstr}-${card.usbId}`}
@@ -1949,13 +2008,28 @@ export function AslConfigView({
                           onClick={() => handleSelectSoundCard(card)}
                           className={`flex items-start justify-between gap-3 rounded-md border px-3 py-2.5 text-left transition-colors cursor-pointer ${
                             isPicked
-                              ? 'border-[#38BDF8] bg-[#17202D]'
+                              ? inUseByOther
+                                ? 'border-[#F59E0B] bg-[#241B0D]'
+                                : 'border-[#38BDF8] bg-[#17202D]'
+                              : inUseByOther
+                              ? 'border-[#F59E0B]/40 bg-[#1A1610] hover:border-[#F59E0B]/70'
                               : 'border-[#222B38] bg-[#11161D] hover:border-[#334155]'
                           }`}
                         >
                           <div className="min-w-0">
-                            <div className="font-mono text-xs font-semibold text-[#38BDF8]">
-                              {card.devstr}
+                            <div className="flex flex-wrap items-baseline gap-1.5 font-mono text-xs font-semibold">
+                              <span className={inUseByOther ? 'text-[#FCD34D]' : 'text-[#38BDF8]'}>
+                                {card.devstr}
+                              </span>
+                              {inUseByOther ? (
+                                <span className="text-[11px] font-medium text-[#F59E0B]">
+                                  — Active ({otherNodesLabel})
+                                </span>
+                              ) : currentNodeNum ? (
+                                <span className="text-[11px] font-medium text-[#22C55E]">
+                                  — Active (Node {currentNodeNum})
+                                </span>
+                              ) : null}
                             </div>
                             <div className="mt-0.5 truncate text-xs text-[#EEF2F6]">
                               {card.description || 'USB Audio Device'}
@@ -1965,11 +2039,28 @@ export function AslConfigView({
                                 USB ID: {card.usbId}
                               </div>
                             )}
+                            {inUseByOther && (
+                              <div className="mt-1 font-mono text-[10px] text-[#FDE68A]">
+                                In use by {otherNodesLabel}
+                              </div>
+                            )}
                           </div>
-                          {isPicked && (
-                            <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[#22C55E] shrink-0">
+                          {isPicked ? (
+                            <span
+                              className={`inline-flex items-center gap-1 font-mono text-[10px] shrink-0 ${
+                                inUseByOther ? 'text-[#F59E0B]' : 'text-[#22C55E]'
+                              }`}
+                            >
                               <Check className="h-3.5 w-3.5" />
                               Selected
+                            </span>
+                          ) : inUseByOther ? (
+                            <span className="font-mono text-[10px] text-[#F59E0B] shrink-0">
+                              In Use
+                            </span>
+                          ) : (
+                            <span className="font-mono text-[10px] text-[#64748B] shrink-0">
+                              Available
                             </span>
                           )}
                         </button>
@@ -1988,6 +2079,25 @@ export function AslConfigView({
                         : 'Click "Scan USB Sound Cards (asl-find-sound)" to detect connected SHARI / C-Media USB sound cards, or enter devstr manually below.')}
                   </div>
                 )}
+                {selectedSimpleUsb.devstr &&
+                  (soundCardOtherNodesMap.get(selectedSimpleUsb.devstr)?.length ?? 0) > 0 && (
+                    <div className="flex items-start gap-2 rounded-md border border-[#F59E0B]/40 bg-[#241B0D] px-3 py-2 text-[11px] text-[#FDE68A]">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#F59E0B]" />
+                      <span>
+                        USB interface{' '}
+                        <span className="font-mono font-semibold text-[#FEF3C7]">
+                          {selectedSimpleUsb.devstr}
+                        </span>{' '}
+                        is already assigned to{' '}
+                        <span className="font-mono font-semibold text-[#FEF3C7]">
+                          {soundCardOtherNodesMap.get(selectedSimpleUsb.devstr)!.length === 1
+                            ? `Node ${soundCardOtherNodesMap.get(selectedSimpleUsb.devstr)![0]}`
+                            : `Nodes ${soundCardOtherNodesMap.get(selectedSimpleUsb.devstr)!.join(', ')}`}
+                        </span>
+                        . Assigning two active nodes to the same USB sound card will cause an audio conflict.
+                      </span>
+                    </div>
+                  )}
                 {soundCardsRaw && soundCards.length === 0 && (
                   <pre className="rounded border border-[#1E2734] bg-[#0B0F14] p-2.5 font-mono text-[10px] text-[#64748B] overflow-x-auto">
                     {soundCardsRaw}

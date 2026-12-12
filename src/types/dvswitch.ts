@@ -411,6 +411,7 @@ export interface AslSoundCard {
   usbId: string;
   description: string;
   rawLine: string;
+  assignedNodes?: string[];
 }
 
 export type SimpleUsbTuneParamKey =

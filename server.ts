@@ -12121,11 +12121,66 @@ async function startServer() {
       return;
     }
 
+    const collectAssignedNodesByDevstr = (): Map<string, Set<string>> => {
+      const map = new Map<string, Set<string>>();
+      const addAssignment = (rawDev: string, rawNode: string) => {
+        const dev = rawDev.trim();
+        const node = rawNode.trim();
+        if (!dev || !node || node === '0000') return;
+        let set = map.get(dev);
+        if (!set) {
+          set = new Set<string>();
+          map.set(dev, set);
+        }
+        set.add(node);
+      };
+
+      // 1. Saved Console ASL3 nodes
+      for (const node of getAllStarNodes(state.allstar)) {
+        if (node.rxChannel?.startsWith('simpleusb') && node.simpleusb?.devstr) {
+          addAssignment(node.simpleusb.devstr, node.nodeNumber);
+        }
+      }
+
+      // 2. Live /etc/asterisk/simpleusb.conf stanzas on disk
+      try {
+        if (fs.existsSync('/etc/asterisk/simpleusb.conf')) {
+          const content = fs.readFileSync('/etc/asterisk/simpleusb.conf', 'utf8');
+          let currentStanza = '';
+          for (const rawLine of content.split(/\r?\n/)) {
+            const noComment = rawLine.replace(/;.*$/, '').trim();
+            if (!noComment) continue;
+            const secMatch = noComment.match(/^\[([^\]]+)\]/);
+            if (secMatch) {
+              currentStanza = secMatch[1].trim();
+              continue;
+            }
+            if (!currentStanza) continue;
+            const lowerStanza = currentStanza.toLowerCase();
+            if (lowerStanza === 'general' || lowerStanza === 'node' || lowerStanza === 'usb') {
+              continue;
+            }
+            const kvMatch = noComment.match(/^devstr\s*=\s*(.+)$/i);
+            if (kvMatch) {
+              const devVal = kvMatch[1].trim();
+              const numMatch = currentStanza.match(/(\d{3,7})/);
+              addAssignment(devVal, numMatch ? numMatch[1] : currentStanza);
+            }
+          }
+        }
+      } catch {
+        // Non-fatal if simpleusb.conf is absent or unreadable
+      }
+
+      return map;
+    };
+
     try {
       const { stdout, stderr } = await execFileAsync(binPath, [], { timeout: 10_000 });
       const rawOutput = `${stdout || ''}${stderr ? `\n${stderr}` : ''}`.trim();
       const cards: AslSoundCard[] = [];
       const seenDevstr = new Set<string>();
+      const assignedByDevstr = collectAssignedNodesByDevstr();
 
       for (const rawLine of rawOutput.split(/\r?\n/)) {
         const line = rawLine.trim();
@@ -12137,7 +12192,10 @@ async function startServer() {
         const description = (match[3] ?? '').trim();
         if (!devstr || seenDevstr.has(devstr)) continue;
         seenDevstr.add(devstr);
-        cards.push({ devstr, usbId, description, rawLine: line });
+        const assignedNodes = Array.from(assignedByDevstr.get(devstr) ?? []).sort((a, b) =>
+          a.localeCompare(b, undefined, { numeric: true })
+        );
+        cards.push({ devstr, usbId, description, rawLine: line, assignedNodes });
       }
 
       res.json({
