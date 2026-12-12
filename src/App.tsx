@@ -2486,14 +2486,18 @@ export default function App() {
 
       {/* Main Content Column */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Floating Sticky Top Header (Breadcrumb on left + Clock, Status & Primary Action on right) */}
-        <header
-          className={`sticky top-0 z-50 flex h-14 shrink-0 items-center justify-between gap-8 border-b px-6 backdrop-blur-md transition-[background-color,border-color,box-shadow] duration-200 ${
+        {/* Unified Floating Sticky System Health Bar + Main Top Header */}
+        <div
+          className={`sticky top-0 z-50 shrink-0 border-b backdrop-blur-md transition-[background-color,border-color,box-shadow] duration-200 ${
             isHeaderScrolled
-              ? 'border-[#2B3749] bg-[#0B0F14]/85 shadow-[0_6px_20px_-4px_rgba(0,0,0,0.55)]'
+              ? 'border-[#2B3749] bg-[#0B0F14]/85 shadow-[0_8px_24px_-4px_rgba(0,0,0,0.6)]'
               : 'border-[#222B38] bg-[#0B0F14]/95 shadow-none'
           }`}
         >
+          <SystemHealthBar />
+
+          {/* Main Header Bar (Breadcrumb on left + Clock, Status & Primary Action on right) */}
+          <header className="flex h-14 items-center justify-between gap-8 px-6">
             <div className="flex items-center gap-3 min-w-0">
               <button
                 type="button"
@@ -2641,27 +2645,31 @@ export default function App() {
                 </button>
               )}
             </div>
-        </header>
-
-        {/* Demo Banner & Live System Health Bar */}
-        <div className="shrink-0 border-b border-[#222B38] bg-[#0B0F14]">
-          {(authStatus.demoMode || snapshot?.host.demoMode) && (
-            <div className="flex items-center justify-between gap-3 border-b border-[#F59E0B]/30 bg-[#1F170A] px-6 py-2 text-xs text-[#FCD34D]">
-              <div className="flex items-center gap-2 min-w-0">
-                <Shield className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]" />
-                <span className="truncate">
-                  <strong>Live Demo Mode (Read-Only Sandbox):</strong> AllStarLink node connections,
-                  Digital Talkgroup/Reflector tuning, live TX/PTT, File Manager, Backups, and server
-                  changes are disabled.
-                </span>
-              </div>
-            </div>
-          )}
-          <SystemHealthBar />
+          </header>
         </div>
 
+        {/* Demo Mode Read-Only Banner */}
+        {(authStatus.demoMode || snapshot?.host.demoMode) && (
+          <div className="shrink-0 flex items-center justify-between gap-3 border-b border-[#F59E0B]/30 bg-[#1F170A] px-6 py-2 text-xs text-[#FCD34D]">
+            <div className="flex items-center gap-2 min-w-0">
+              <Shield className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]" />
+              <span className="truncate">
+                <strong>Live Demo Mode (Read-Only Sandbox):</strong> AllStarLink node connections,
+                Digital Talkgroup/Reflector tuning, live TX/PTT, File Manager, Backups, and server
+                changes are disabled.
+              </span>
+            </div>
+          </div>
+        )}
+
         {/* Main Viewport */}
-        <main className="flex-1 overflow-y-auto px-6 py-6">
+        <main
+          onScroll={(e) => {
+            const top = e.currentTarget.scrollTop;
+            setIsHeaderScrolled(top > 4 || window.scrollY > 4);
+          }}
+          className="flex-1 overflow-y-auto px-6 py-6"
+        >
           <div className="mx-auto max-w-[1280px]">
             {activeTab === 'weather-alerts' && canAccessWeatherAlerts ? (
               <WeatherAlertsView onNotice={showNotice} />

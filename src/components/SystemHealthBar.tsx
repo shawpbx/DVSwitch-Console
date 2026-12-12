@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Clock,
   Cpu,
   HardDrive,
   MemoryStick,
@@ -35,6 +36,17 @@ function formatRate(bytesPerSec: number): string {
   if (mb < 1024) return `${mb >= 100 ? mb.toFixed(0) : mb.toFixed(1)} MB/s`;
   const gb = mb / 1024;
   return `${gb.toFixed(2)} GB/s`;
+}
+
+function formatUptime(uptimeSec: number): string {
+  if (!Number.isFinite(uptimeSec) || uptimeSec < 0) return '0m';
+  const totalSec = Math.floor(uptimeSec);
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h ${mins}m`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  return `${mins}m`;
 }
 
 function getUsageTextClass(pct: number): string {
@@ -119,7 +131,7 @@ export function SystemHealthBar() {
     return (
       <div
         aria-label="System health"
-        className="flex items-center gap-6 border-t border-[#1A222E] bg-[#0D1219] px-6 py-1.5 text-[11px] font-mono text-[#64748B]"
+        className="flex items-center gap-6 border-b border-[#1A222E] bg-[#0D1219]/80 px-6 py-1.5 text-[11px] font-mono text-[#64748B]"
       >
         <span>Loading host telemetry…</span>
       </div>
@@ -155,10 +167,12 @@ export function SystemHealthBar() {
     `Upload (TX): ${formatRate(metrics.network.txBytesPerSec)} (Total ${formatBytes(metrics.network.totalTxBytes)})`,
   ].join('\n');
 
+  const uptimeLabel = formatUptime(metrics.uptimeSec);
+
   return (
     <div
       aria-label="System health metrics"
-      className="flex flex-wrap items-center justify-between gap-x-5 gap-y-1.5 border-t border-[#1A222E] bg-[#0D1219] px-6 py-1.5 text-[11px] leading-none"
+      className="flex flex-wrap items-center justify-between gap-x-5 gap-y-1.5 border-b border-[#1A222E] bg-[#0D1219]/80 px-6 py-1.5 text-[11px] leading-none"
     >
       <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
         {/* CPU Load & Temperature */}
@@ -241,6 +255,18 @@ export function SystemHealthBar() {
           <span className="inline-flex items-center gap-0.5 font-mono tabular-nums text-[#4ADE80]">
             <ArrowUp className="h-3 w-3" />
             {formatRate(metrics.network.txBytesPerSec)}
+          </span>
+        </div>
+
+        {/* Host Uptime */}
+        <div
+          title={`System Uptime: ${uptimeLabel} (${Math.floor(metrics.uptimeSec).toLocaleString()}s)`}
+          className="flex items-center gap-1.5 whitespace-nowrap cursor-default"
+        >
+          <Clock className="h-3.5 w-3.5 text-[#38BDF8] shrink-0" />
+          <span className="font-semibold uppercase tracking-wider text-[#64748B]">UPTIME</span>
+          <span className="font-mono font-medium tabular-nums text-[#CBD5E1]">
+            {uptimeLabel}
           </span>
         </div>
       </div>
