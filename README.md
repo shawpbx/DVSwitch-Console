@@ -278,6 +278,10 @@ By default, `npm run dev` runs on port `3000` (override with `PORT=8081 npm run 
 
 ---
 
+## Credits & Acknowledgments
+
+See [CREDITS.md](./CREDITS.md) for full project acknowledgments, ecosystem integrations, public data feeds, and amateur radio contributor credits.
+
 ## License
 
 This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see the [LICENSE](./LICENSE) file for the full license text.
