@@ -21,6 +21,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
+import { authFetch } from '../lib/auth';
 import {
   createBoostedPlaybackChain,
   createGestureAudioContext,
@@ -439,7 +440,7 @@ const WebPyucSettingsModal: React.FC<SettingsModalProps> = ({
     try {
       const rxHz = Math.round(parseFloat(rxFreqMhz) * 1_000_000);
       const txHz = Math.round(parseFloat(txFreqMhz) * 1_000_000);
-      const res = await fetch('/api/web-pyuc/config', {
+      const res = await authFetch('/api/web-pyuc/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -896,8 +897,10 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
 
   useEffect(() => {
     let cancelled = false;
+    let activeController: AbortController | null = null;
+    let reconnectTimer: number | null = null;
 
-    fetch('/api/web-pyuc/status')
+    authFetch('/api/web-pyuc/status', { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
       .then((data: WebPyucLiveSnapshot | null) => {
         if (!cancelled && data) {
@@ -910,26 +913,74 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
       })
       .catch(() => undefined);
 
-    const es = new EventSource('/api/web-pyuc/events');
-    es.onopen = () => {
-      if (!cancelled) setSseConnected(true);
-    };
-    es.onmessage = (ev) => {
-      if (cancelled || !ev.data) return;
+    const connectSse = async () => {
+      if (cancelled) return;
+      const controller = new AbortController();
+      activeController = controller;
+
       try {
-        const parsed = JSON.parse(ev.data) as WebPyucLiveSnapshot;
-        applyIncomingSnapshot(parsed);
+        const res = await authFetch('/api/web-pyuc/events', {
+          headers: { Accept: 'text/event-stream' },
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) {
+          if (!cancelled) setSseConnected(false);
+          if (res.status !== 401 && !cancelled) {
+            reconnectTimer = window.setTimeout(() => void connectSse(), 2500);
+          }
+          return;
+        }
+
+        if (!cancelled) setSseConnected(true);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!cancelled && !controller.signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          let splitIdx = buffer.indexOf('\n\n');
+          while (splitIdx !== -1) {
+            const rawEvent = buffer.slice(0, splitIdx);
+            buffer = buffer.slice(splitIdx + 2);
+            const dataLines = rawEvent
+              .split(/\r?\n/)
+              .filter((line) => line.startsWith('data:'))
+              .map((line) => line.slice(5).trimStart());
+            if (dataLines.length > 0) {
+              try {
+                const parsed = JSON.parse(dataLines.join('\n')) as WebPyucLiveSnapshot;
+                if (!cancelled) applyIncomingSnapshot(parsed);
+              } catch {
+                // Ignore malformed SSE payload
+              }
+            }
+            splitIdx = buffer.indexOf('\n\n');
+          }
+        }
       } catch {
-        // Ignore malformed frame
+        // Handled by reconnect below unless cancelled
+      }
+
+      if (!cancelled) {
+        setSseConnected(false);
+        reconnectTimer = window.setTimeout(() => void connectSse(), 2000);
       }
     };
-    es.onerror = () => {
-      if (!cancelled) setSseConnected(false);
-    };
+
+    void connectSse();
 
     return () => {
       cancelled = true;
-      es.close();
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      if (activeController) {
+        activeController.abort();
+      }
     };
   }, [applyIncomingSnapshot]);
 
@@ -965,7 +1016,7 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
     setSpeakerEnabled(true);
 
     try {
-      const res = await fetch('/api/web-pyuc/audio', {
+      const res = await authFetch('/api/web-pyuc/audio', {
         signal: controller.signal,
         cache: 'no-store',
       });
@@ -1056,7 +1107,7 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
         merged.set(part, offset);
         offset += part.length;
       }
-      await fetch('/api/web-pyuc/tx', {
+      await authFetch('/api/web-pyuc/tx', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/octet-stream',
@@ -1099,7 +1150,7 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
     }
 
     // Explicitly send unkey packet to backend
-    void fetch('/api/web-pyuc/tx', {
+    void authFetch('/api/web-pyuc/tx', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/octet-stream',
@@ -1231,7 +1282,7 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
       void startSpeakerStream();
     }
     try {
-      const res = await fetch('/api/web-pyuc/service-group/start', { method: 'POST' });
+      const res = await authFetch('/api/web-pyuc/service-group/start', { method: 'POST' });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         onNotice(data.error || 'Failed to start Web pyUC service group.');
@@ -1252,7 +1303,7 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
     stopSpeakerStream();
     setGroupBusy('stopping');
     try {
-      const res = await fetch('/api/web-pyuc/service-group/stop', { method: 'POST' });
+      const res = await authFetch('/api/web-pyuc/service-group/stop', { method: 'POST' });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         onNotice(data.error || 'Failed to stop Web pyUC service group.');
@@ -1280,7 +1331,7 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
       void startSpeakerStream();
     }
     try {
-      const res = await fetch('/api/web-pyuc/tune', {
+      const res = await authFetch('/api/web-pyuc/tune', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -9409,7 +9409,9 @@ async function startServer() {
         (p.startsWith('/bridges/') && p.endsWith('/audio-stream')) ||
         (p.startsWith('/allstar/nodes/') && p.endsWith('/audio-stream')) ||
         p === '/analog-reflector/audio-stream' ||
-        p === '/usrp-client/audio-stream'
+        p === '/usrp-client/audio-stream' ||
+        p === '/usrp-client/audio' ||
+        p === '/web-pyuc/audio'
       ) {
         res.status(403).json({
           error: 'Live Demo Mode: Live RX audio streaming is disabled in the public sandbox.',
