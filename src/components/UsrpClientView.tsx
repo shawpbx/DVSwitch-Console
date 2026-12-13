@@ -39,6 +39,7 @@ import type {
 import {
   getAllStarNodes,
   isWebPyucManagedNode,
+  resolveWebPyucRepeaterId,
   WEB_PYUC_ASL_NODE_NUMBER,
   WEB_PYUC_USRP_RX_PORT,
   WEB_PYUC_USRP_TX_PORT,
@@ -1881,6 +1882,10 @@ export function UsrpClientView({
                 placeholder={station.dmrId || '3100000'}
                 className="mt-1 h-9 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 font-mono text-xs text-[#EEF2F6]"
               />
+              <p className="mt-1 font-mono text-[10px] text-[#64748B] tabular-nums">
+                BM SSID ID: <span className="text-[#38BDF8]">{resolveWebPyucRepeaterId(station, draftConfig)}</span>
+                {station.brandmeisterSsid ? ' (Station Identity)' : ' (Node Suffix fallback)'}
+              </p>
             </div>
 
             <div className="flex items-end justify-end gap-2">
@@ -2287,6 +2292,8 @@ export function UsrpClientView({
                       <>
                         <span aria-hidden="true">·</span>
                         <span>TS{config.dmrTimeslot}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>BM {resolveWebPyucRepeaterId(station, config)}</span>
                       </>
                     )}
                   </>

@@ -1390,6 +1390,7 @@ export default function App() {
     }
   };
 
+  const isDvswitchInstalled = Boolean(snapshot?.host.dvswitchInstalled);
   const isQx18bInstalled = Boolean(snapshot?.host.qx18bInstalled);
   const isAnalogReflectorInstalled = Boolean(snapshot?.host.analogReflectorInstalled);
   const isDvReflectorsInstalled = Boolean(
@@ -1734,6 +1735,7 @@ export default function App() {
             <StationIdView
               station={snapshot.station}
               hostSystemTimezone={snapshot.host.systemTimezone}
+              dvswitchInstalled={isDvswitchInstalled}
               onSaveStation={handleSaveStation}
               onboardingMode
             />
@@ -3165,6 +3167,7 @@ export default function App() {
                       <StationIdView
                         station={snapshot.station}
                         hostSystemTimezone={snapshot.host.systemTimezone}
+                        dvswitchInstalled={isDvswitchInstalled}
                         onSaveStation={handleSaveStation}
                       />
                     )}

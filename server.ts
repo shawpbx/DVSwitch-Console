@@ -292,6 +292,8 @@ import {
   generateWebPyucTargetUnit,
   getWebPyucStackPorts,
   isWebPyucManagedNode,
+  resolveWebPyucDmrId,
+  resolveWebPyucRepeaterId,
 } from './src/lib/generators.ts';
 import {
   collectAllOccupiedPorts,
@@ -1331,20 +1333,23 @@ function clearLoginFailures(clientKey: string) {
   loginFailures.delete(clientKey);
 }
 
-function isStationConfigured(station: StationIdentity): boolean {
-  const hasCore = Boolean(station.callsign?.trim() && station.dmrId?.trim());
+function isStationConfigured(
+  station: StationIdentity,
+  requireDvswitch: boolean = hostEnv.dvswitchInstalled
+): boolean {
+  const hasCallsign = Boolean(station.callsign?.trim());
+  const hasCore = requireDvswitch
+    ? Boolean(hasCallsign && station.dmrId?.trim())
+    : hasCallsign;
   if (!hasCore) return false;
   if (typeof station.configured === 'boolean') {
     return station.configured;
   }
   const cleanCall = station.callsign.trim().toUpperCase();
+  if (cleanCall === 'W1AW' || cleanCall === 'N0CALL') return false;
+  if (!requireDvswitch) return true;
   const cleanDmr = station.dmrId.trim();
-  return (
-    cleanCall !== 'W1AW' &&
-    cleanCall !== 'N0CALL' &&
-    cleanDmr !== '3100001' &&
-    cleanDmr !== '1234567'
-  );
+  return cleanDmr !== '3100001' && cleanDmr !== '1234567';
 }
 
 function latLonToGridSquare(lat: number, lon: number): string {
@@ -1630,6 +1635,7 @@ function createInitialState(): {
       rxFrequency: 444550000,
       txFrequency: 444550000,
       brandmeisterPassword: '',
+      brandmeisterSsid: '',
       configured: false,
     },
     bridges: [],
@@ -2513,6 +2519,10 @@ function loadState() {
             isValidIanaTimezone(parsed.station.timezone)
               ? parsed.station.timezone.trim()
               : '',
+          brandmeisterSsid:
+            typeof parsed.station?.brandmeisterSsid === 'string'
+              ? parsed.station.brandmeisterSsid.replace(/\D/g, '').slice(0, 9)
+              : '',
           configured:
             typeof parsed.station?.configured === 'boolean'
               ? parsed.station.configured
@@ -2770,6 +2780,26 @@ function refreshHostEnv(): HostEnvironment {
 const state = loadState();
 if (hostEnv.mode === 'live-debian' && fs.existsSync('/opt/qx18b-usrp/qx18b_usrp.py')) {
   state.installer.installQx18b = true;
+}
+
+function isDvswitchInstalled(): boolean {
+  if (IS_DEMO_MODE) return true;
+  if (hostEnv.mode === 'live-debian') {
+    const detected =
+      fs.existsSync('/opt/Analog_Bridge/Analog_Bridge') ||
+      fs.existsSync('/opt/MMDVM_Bridge/MMDVM_Bridge') ||
+      fs.existsSync('/opt/Analog_Bridge/Analog_Bridge.ini') ||
+      fs.existsSync('/opt/MMDVM_Bridge/MMDVM_Bridge.ini') ||
+      fs.existsSync('/opt/Analog_Bridge') ||
+      fs.existsSync('/opt/MMDVM_Bridge');
+    hostEnv.dvswitchInstalled = detected;
+    return detected;
+  }
+  return Boolean(
+    hostEnv.dvswitchInstalled ||
+      state.installer.installAnalogBridge ||
+      state.installer.installMmdvmBridge
+  );
 }
 
 function isQx18bComponentInstalled(): boolean {
@@ -8641,7 +8671,7 @@ async function startServer() {
       allowWeatherAlerts: session?.allowWeatherAlerts ?? false,
       weatherAllowAllNodes: session?.weatherAllowAllNodes ?? false,
       weatherAllowedNodes: session?.weatherAllowedNodes ?? [],
-      stationConfigured: session ? isStationConfigured(state.station) : false,
+      stationConfigured: session ? isStationConfigured(state.station, isDvswitchInstalled()) : false,
       clubName: state.station.clubName ?? '',
       demoMode: IS_DEMO_MODE,
     };
@@ -9440,7 +9470,7 @@ async function startServer() {
         allowWeatherAlerts: created.allowWeatherAlerts,
         weatherAllowAllNodes: created.weatherAllowAllNodes,
         weatherAllowedNodes: created.weatherAllowedNodes,
-        stationConfigured: isStationConfigured(state.station),
+        stationConfigured: isStationConfigured(state.station, isDvswitchInstalled()),
       });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create admin account.' });
@@ -9496,7 +9526,7 @@ async function startServer() {
         allowWeatherAlerts: true,
         weatherAllowAllNodes: true,
         weatherAllowedNodes: [],
-        stationConfigured: isStationConfigured(state.station),
+        stationConfigured: isStationConfigured(state.station, isDvswitchInstalled()),
       });
       return;
     }
@@ -9539,7 +9569,7 @@ async function startServer() {
       allowWeatherAlerts: matchedUser.allowWeatherAlerts,
       weatherAllowAllNodes: matchedUser.weatherAllowAllNodes,
       weatherAllowedNodes: matchedUser.weatherAllowedNodes,
-      stationConfigured: isStationConfigured(state.station),
+      stationConfigured: isStationConfigured(state.station, isDvswitchInstalled()),
     });
   });
 
@@ -10080,9 +10110,11 @@ async function startServer() {
   });
 
   app.get('/api/state', (_req, res) => {
+    const dvswitchInstalledNow = isDvswitchInstalled();
     const snapshot: ConsoleSnapshot = {
       host: {
         ...hostEnv,
+        dvswitchInstalled: dvswitchInstalledNow,
         systemTimezone: detectHostSystemTimezone(),
         qx18bInstalled: isQx18bComponentInstalled(),
         analogReflectorInstalled: isAnalogReflectorInstalled(),
@@ -10094,7 +10126,7 @@ async function startServer() {
       },
       station: {
         ...state.station,
-        configured: isStationConfigured(state.station),
+        configured: isStationConfigured(state.station, dvswitchInstalledNow),
       },
       bridges: state.bridges,
       allstar: state.allstar,
@@ -18370,6 +18402,7 @@ async function startServer() {
     }
 
     const prev = { ...state.station };
+    const dvswitchRequired = isDvswitchInstalled();
     const nextCallsign =
       typeof body.callsign === 'string'
         ? body.callsign.trim().toUpperCase().replace(/[^A-Z0-9/-]/g, '').slice(0, 12)
@@ -18378,10 +18411,39 @@ async function startServer() {
       typeof body.dmrId === 'string'
         ? body.dmrId.replace(/\D/g, '').slice(0, 9)
         : state.station.dmrId;
+    const nextNxdnId =
+      typeof body.nxdnId === 'string'
+        ? body.nxdnId.replace(/\D/g, '').slice(0, 7)
+        : state.station.nxdnId ?? '';
+    const nextRepeaterSuffix =
+      typeof body.repeaterSuffix === 'string'
+        ? body.repeaterSuffix.replace(/\D/g, '').slice(0, 2)
+        : state.station.repeaterSuffix;
+    const nextYsfSuffix =
+      typeof body.ysfSuffix === 'string'
+        ? body.ysfSuffix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3)
+        : state.station.ysfSuffix ?? (dvswitchRequired ? 'RPT' : '');
+    const nextBrandmeisterSsid =
+      typeof body.brandmeisterSsid === 'string'
+        ? body.brandmeisterSsid.replace(/\D/g, '').slice(0, 9)
+        : state.station.brandmeisterSsid ?? '';
 
-    if (!nextCallsign || !nextDmrId) {
-      res.status(400).json({ error: 'Station Callsign and DMR / CCS7 ID are required.' });
+    if (!nextCallsign) {
+      res.status(400).json({ error: 'Station Callsign is required.' });
       return;
+    }
+    if (dvswitchRequired) {
+      const missing: string[] = [];
+      if (!nextDmrId) missing.push('DMR / CCS7 ID');
+      if (!nextNxdnId) missing.push('NXDN ID');
+      if (!nextRepeaterSuffix) missing.push('Node Suffix');
+      if (!nextYsfSuffix) missing.push('YSF Suffix');
+      if (missing.length > 0) {
+        res.status(400).json({
+          error: `${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} required when DVSwitch is installed.`,
+        });
+        return;
+      }
     }
 
     const nextZipCode =
@@ -18454,18 +18516,9 @@ async function startServer() {
           : state.station.clubName ?? '',
       callsign: nextCallsign,
       dmrId: nextDmrId,
-      nxdnId:
-        typeof body.nxdnId === 'string'
-          ? body.nxdnId.replace(/\D/g, '').slice(0, 7)
-          : state.station.nxdnId ?? '',
-      repeaterSuffix:
-        typeof body.repeaterSuffix === 'string'
-          ? body.repeaterSuffix.replace(/\D/g, '').slice(0, 2)
-          : state.station.repeaterSuffix,
-      ysfSuffix:
-        typeof body.ysfSuffix === 'string'
-          ? body.ysfSuffix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3)
-          : state.station.ysfSuffix ?? 'RPT',
+      nxdnId: nextNxdnId,
+      repeaterSuffix: nextRepeaterSuffix,
+      ysfSuffix: nextYsfSuffix,
       location: typeof body.location === 'string' ? body.location.trim().slice(0, 64) : state.station.location,
       gridSquare: typeof body.gridSquare === 'string' ? body.gridSquare.trim().slice(0, 10) : state.station.gridSquare,
       zipCode: nextZipCode,
@@ -18485,6 +18538,7 @@ async function startServer() {
         typeof body.brandmeisterPassword === 'string'
           ? body.brandmeisterPassword.replace(/[\r\n\0]+/g, '').trim().slice(0, 64)
           : state.station.brandmeisterPassword ?? '',
+      brandmeisterSsid: nextBrandmeisterSsid,
       configured: true,
     };
 
@@ -18569,7 +18623,7 @@ async function startServer() {
     appendLog(
       'mmdvm_bridge.service',
       'INFO',
-      `Updated station identity: ${state.station.callsign} (DMR ${state.station.dmrId}${state.station.repeaterSuffix}${state.station.nxdnId ? `, NXDN ${state.station.nxdnId}` : ''}${state.station.ysfSuffix ? `, YSF -${state.station.ysfSuffix}` : ''}${nextBmPwd ? ', BrandMeister password set' : ''})`
+      `Updated station identity: ${state.station.callsign}${state.station.dmrId ? ` (DMR ${state.station.dmrId}${state.station.repeaterSuffix}${state.station.nxdnId ? `, NXDN ${state.station.nxdnId}` : ''}${state.station.ysfSuffix ? `, YSF -${state.station.ysfSuffix}` : ''}${state.station.brandmeisterSsid ? `, Web pyUC BM SSID ${state.station.brandmeisterSsid}` : ''}${nextBmPwd ? ', BrandMeister password set' : ''})` : ''}`
     );
     persistState();
     if (hostTzSyncHeader) {
@@ -21284,6 +21338,9 @@ async function startServer() {
     const pyucPorts = getWebPyucStackPorts(state.bridges);
     const isAslMode = pyucCfg.activeMode === 'ASL';
     const resolvedDigitalMode = pyucCfg.activeMode === 'ASL' ? 'DMR' : pyucCfg.activeMode;
+    const resolvedDmrId = resolveWebPyucDmrId(state.station, pyucCfg);
+    const resolvedRepeaterId = resolveWebPyucRepeaterId(state.station, pyucCfg);
+    const resolvedRepeaterSuffix = resolvedRepeaterId.slice(-2);
 
     const syntheticBridge: BridgeConfig = {
       id: 'web-pyuc',
@@ -21321,7 +21378,8 @@ async function startServer() {
       jitterBufferMs: 60,
       minTxTimeMs: 2500,
       callsignOverride: pyucCfg.callsignOverride || undefined,
-      dmrIdOverride: pyucCfg.dmrIdOverride || undefined,
+      dmrIdOverride: resolvedDmrId,
+      repeaterSuffixOverride: resolvedRepeaterSuffix,
     };
 
     const tapPorts = Array.from(new Set([aslTxPort, aslRxPort]))

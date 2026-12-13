@@ -27,6 +27,7 @@ export interface StationIdentity {
   rxFrequency: number;
   txFrequency: number;
   brandmeisterPassword?: string;
+  brandmeisterSsid?: string;
   configured?: boolean;
 }
 

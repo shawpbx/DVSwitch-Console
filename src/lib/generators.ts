@@ -996,13 +996,44 @@ export function getYsfCallsignParts(
   return { base, suffix, full };
 }
 
+export function resolveWebPyucDmrId(
+  station: StationIdentity,
+  webPyuc?: Partial<WebPyucConfig>
+): string {
+  const override = (webPyuc?.dmrIdOverride ?? '').replace(/\D/g, '').slice(0, 7);
+  if (override) return override;
+  const stationDmr = (station.dmrId ?? '').replace(/\D/g, '').slice(0, 7);
+  if (stationDmr) return stationDmr;
+  const bmSsid = (station.brandmeisterSsid ?? '').replace(/\D/g, '');
+  if (bmSsid.length >= 7) return bmSsid.slice(0, 7);
+  return '3100000';
+}
+
+export function resolveWebPyucRepeaterId(
+  station: StationIdentity,
+  webPyuc?: Partial<WebPyucConfig>
+): string {
+  const baseDmrId = resolveWebPyucDmrId(station, webPyuc);
+  const bmSsid = (station.brandmeisterSsid ?? '').replace(/\D/g, '');
+  if (bmSsid.length >= 8) {
+    return bmSsid.slice(0, 9);
+  }
+  if (bmSsid.length >= 1 && bmSsid.length <= 2) {
+    return `${baseDmrId}${bmSsid.padStart(2, '0')}`;
+  }
+  const fallbackSuffix = (station.repeaterSuffix || '01')
+    .replace(/\D/g, '')
+    .padStart(2, '0')
+    .slice(0, 2);
+  return `${baseDmrId}${fallbackSuffix}`;
+}
+
 export function generateMmdvmBridgeIni(
   station: StationIdentity,
   bridges: BridgeConfig[],
   webPyuc?: WebPyucConfig
 ): string {
-  const cleanDmrId = (webPyuc?.dmrIdOverride?.replace(/\D/g, '').slice(0, 7) || station.dmrId || '3100000');
-  const repeaterId = `${cleanDmrId}${station.repeaterSuffix.padStart(2, '0')}`;
+  const repeaterId = resolveWebPyucRepeaterId(station, webPyuc);
   const mmdvmCallsign = sanitizeIniValue(webPyuc?.callsignOverride?.trim() || station.callsign || 'N0CALL').toUpperCase();
   const pyucPorts = getWebPyucStackPorts(bridges);
 
@@ -6296,11 +6327,8 @@ export function generateWebPyucAnalogBridgeIni(
   const usrpTxPort = webPyuc.usrpRxPort || WEB_PYUC_USRP_RX_PORT;
   const usrpRxPort = webPyuc.usrpTxPort || WEB_PYUC_USRP_TX_PORT;
   const aslNode = (webPyuc.aslNodeNumber || WEB_PYUC_ASL_NODE_NUMBER).replace(/\D/g, '') || WEB_PYUC_ASL_NODE_NUMBER;
-  const dmrId =
-    webPyuc.dmrIdOverride?.replace(/\D/g, '').slice(0, 7) ||
-    station.dmrId?.replace(/\D/g, '').slice(0, 7) ||
-    '3100000';
-  const repeaterId = `${dmrId}${(station.repeaterSuffix || '01').padStart(2, '0')}`;
+  const dmrId = resolveWebPyucDmrId(station, webPyuc);
+  const repeaterId = resolveWebPyucRepeaterId(station, webPyuc);
   const ambeMode =
     webPyuc.activeMode === 'YSF'
       ? 'YSFN'
