@@ -2720,6 +2720,7 @@ export default function App() {
                 {activeTab === 'usrp-client' && (
                   <UsrpClientView
                     station={snapshot.station}
+                    bridges={snapshot.bridges}
                     allstar={snapshot.allstar}
                     webPyuc={snapshot.webPyuc}
                     streams={streams}
@@ -3252,6 +3253,7 @@ export default function App() {
                         bridges={snapshot.bridges}
                         allstar={snapshot.allstar}
                         analogReflector={snapshot.analogReflector}
+                        webPyuc={snapshot.webPyuc}
                         qx18b={snapshot.qx18b ?? DEFAULT_QX18B_CONFIG}
                         installer={snapshot.installer}
                         selectedBridgeId={selectedBridgeId}

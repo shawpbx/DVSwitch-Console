@@ -15,6 +15,7 @@ import type {
   InstallerOptions,
   Qx18bConfig,
   StationIdentity,
+  WebPyucConfig,
 } from '../types/dvswitch';
 import {
   DEFAULT_QX18B_CONFIG,
@@ -70,6 +71,7 @@ interface ConfigFilesViewProps {
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
   analogReflector: AnalogReflectorConfig;
+  webPyuc?: WebPyucConfig;
   qx18b?: Qx18bConfig;
   installer: InstallerOptions;
   selectedBridgeId: string;
@@ -107,6 +109,7 @@ export function ConfigFilesView({
   bridges,
   allstar,
   analogReflector,
+  webPyuc,
   qx18b,
   installer,
   selectedBridgeId,
@@ -253,7 +256,7 @@ export function ConfigFilesView({
         targetPath: '/opt/MMDVM_Bridge/MMDVM_Bridge.ini',
         description: 'Combined legacy MMDVM_Bridge INI across all enabled modes',
         downloadHref: '/api/config/MMDVM_Bridge.ini',
-        content: generateMmdvmBridgeIni(station, bridges),
+        content: generateMmdvmBridgeIni(station, bridges, webPyuc),
       },
       {
         id: 'dvswitch-ini',
@@ -510,7 +513,7 @@ export function ConfigFilesView({
         content: generateWebGuiServiceUnit(installer),
       },
     ];
-  }, [allstar, analogReflector, bridges, effectiveQx18b, installer, selectedBridge, station]);
+  }, [allstar, analogReflector, bridges, effectiveQx18b, installer, selectedBridge, station, webPyuc]);
 
   const activeFile = files.find((f) => f.id === activeFileId) ?? files[0];
   const lineCount = activeFile.content.split('\n').length;

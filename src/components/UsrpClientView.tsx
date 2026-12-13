@@ -17,6 +17,7 @@ import {
   Search,
   Server,
   Settings2,
+  Shuffle,
   Square,
   Trash2,
   Unlink,
@@ -29,6 +30,7 @@ import type {
   AslConnectedPeer,
   AslConnectionsResponse,
   AudioStreamTelemetry,
+  BridgeConfig,
   HeardEntry,
   StationIdentity,
   TlsStatusInfo,
@@ -39,6 +41,9 @@ import type {
 import {
   getAllStarNodes,
   isWebPyucManagedNode,
+  pickRandomBridgeFrequencyHz,
+  resolveBridgeFrequencies,
+  resolveWebPyucFrequencies,
   resolveWebPyucRepeaterId,
   WEB_PYUC_ASL_NODE_NUMBER,
   WEB_PYUC_USRP_RX_PORT,
@@ -136,6 +141,8 @@ const DEFAULT_WEB_PYUC_CONFIG: WebPyucConfig = {
   dmrColorCode: 1,
   vocoderEngine: 'md380-emu',
   vocoderPort: 2480,
+  rxFrequency: 438_212_500,
+  txFrequency: 438_212_500,
   callsignOverride: '',
   dmrIdOverride: '',
   rxAudioGain: 0,
@@ -231,6 +238,7 @@ const InactivityCountdownBadge = memo(function InactivityCountdownBadge({
 
 interface UsrpClientViewProps {
   station: StationIdentity;
+  bridges?: BridgeConfig[];
   allstar?: AllStarConfig;
   webPyuc?: WebPyucConfig;
   streams: AudioStreamTelemetry[];
@@ -247,6 +255,7 @@ interface UsrpClientViewProps {
 
 export function UsrpClientView({
   station,
+  bridges = [],
   allstar,
   webPyuc,
   streams,
@@ -319,6 +328,8 @@ export function UsrpClientView({
     config.dmrColorCode,
     config.vocoderEngine,
     config.vocoderPort,
+    config.rxFrequency,
+    config.txFrequency,
     config.callsignOverride,
     config.dmrIdOverride,
   ]);
@@ -1888,7 +1899,96 @@ export function UsrpClientView({
               </p>
             </div>
 
-            <div className="flex items-end justify-end gap-2">
+            {(() => {
+              const effectiveFreqs = resolveWebPyucFrequencies(draftConfig, bridges, station);
+              const rxVal = draftConfig.rxFrequency ?? effectiveFreqs.rxFrequency;
+              const txVal = draftConfig.txFrequency ?? effectiveFreqs.txFrequency;
+              return (
+                <div className="sm:col-span-2 lg:col-span-4 rounded-md border border-[#1E2734] bg-[#0B0F14] px-3.5 py-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                    <div className="text-[11px] text-[#94A3B8]">
+                      BrandMeister Registration Frequencies (
+                      <span className="font-mono text-[#CBD5E1]">[Info] RXFrequency / TXFrequency</span>
+                      ){' '}
+                      <span className="text-[#64748B]">
+                        — unique amateur simplex/duplex pair (144–148 / 222–225 / 430–449 MHz)
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const used = new Set<number>();
+                        if (station.rxFrequency) used.add(Math.round(station.rxFrequency));
+                        if (station.txFrequency) used.add(Math.round(station.txFrequency));
+                        for (const b of bridges) {
+                          const bf = resolveBridgeFrequencies(b, station);
+                          used.add(bf.rxFrequency);
+                          used.add(bf.txFrequency);
+                        }
+                        used.add(rxVal);
+                        used.add(txVal);
+                        const nextFreq = pickRandomBridgeFrequencyHz(used);
+                        setDraftConfig((prev) => ({
+                          ...prev,
+                          rxFrequency: nextFreq,
+                          txFrequency: nextFreq,
+                        }));
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#181F29] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                    >
+                      <Shuffle className="h-3 w-3" />
+                      <span>Randomize Freq</span>
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="flex items-center justify-between text-[11px] font-medium text-[#94A3B8]">
+                        <span>RX Frequency (Hz)</span>
+                        <span className="font-mono text-[#38BDF8] tabular-nums">
+                          {(rxVal / 1_000_000).toFixed(4)} MHz
+                        </span>
+                      </label>
+                      <input
+                        type="number"
+                        step={12500}
+                        value={rxVal}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          setDraftConfig((prev) => ({
+                            ...prev,
+                            rxFrequency: Number.isFinite(val) ? Math.round(val) : prev.rxFrequency,
+                          }));
+                        }}
+                        className="mt-1 h-9 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 font-mono text-xs text-[#EEF2F6] tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="flex items-center justify-between text-[11px] font-medium text-[#94A3B8]">
+                        <span>TX Frequency (Hz)</span>
+                        <span className="font-mono text-[#38BDF8] tabular-nums">
+                          {(txVal / 1_000_000).toFixed(4)} MHz
+                        </span>
+                      </label>
+                      <input
+                        type="number"
+                        step={12500}
+                        value={txVal}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          setDraftConfig((prev) => ({
+                            ...prev,
+                            txFrequency: Number.isFinite(val) ? Math.round(val) : prev.txFrequency,
+                          }));
+                        }}
+                        className="mt-1 h-9 w-full rounded-md border border-[#222B38] bg-[#11161D] px-3 font-mono text-xs text-[#EEF2F6] tabular-nums"
+                      />
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            <div className="sm:col-span-2 lg:col-span-4 flex items-center justify-end gap-2">
               {onOpenAslConfig && (
                 <button
                   type="button"
@@ -2294,6 +2394,10 @@ export function UsrpClientView({
                         <span>TS{config.dmrTimeslot}</span>
                         <span aria-hidden="true">·</span>
                         <span>BM {resolveWebPyucRepeaterId(station, config)}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {(resolveWebPyucFrequencies(config, bridges, station).rxFrequency / 1_000_000).toFixed(4)} MHz
+                        </span>
                       </>
                     )}
                   </>

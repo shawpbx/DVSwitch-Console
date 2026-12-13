@@ -2137,6 +2137,9 @@ export interface WebPyucConfig {
   /** Standalone vocoder settings for Web pyUC's isolated analog_bridge.service */
   vocoderEngine: 'md380-emu' | 'ambe3000-usb' | 'ambe-server';
   vocoderPort: number;
+  /** Unique amateur frequencies (Hz) reported to BrandMeister in [Info] RXFrequency/TXFrequency */
+  rxFrequency?: number;
+  txFrequency?: number;
   /** Optional callsign / DMR ID override for Web pyUC */
   callsignOverride?: string;
   dmrIdOverride?: string;

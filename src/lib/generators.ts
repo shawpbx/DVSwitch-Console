@@ -480,6 +480,46 @@ export function resolveBridgeFrequencies(
   return { rxFrequency: rx, txFrequency: tx };
 }
 
+export function resolveWebPyucFrequencies(
+  webPyuc?: Partial<WebPyucConfig>,
+  bridges: BridgeConfig[] = [],
+  station?: StationIdentity
+): { rxFrequency: number; txFrequency: number } {
+  const used = new Set<number>(RESERVED_BRIDGE_FREQS_HZ);
+  if (station) {
+    if (isValidBridgeFrequencyHz(station.rxFrequency)) used.add(Math.round(station.rxFrequency));
+    if (isValidBridgeFrequencyHz(station.txFrequency)) used.add(Math.round(station.txFrequency));
+  }
+  for (const bridge of bridges) {
+    const bf = resolveBridgeFrequencies(bridge, station);
+    used.add(bf.rxFrequency);
+    used.add(bf.txFrequency);
+  }
+
+  const candidateRx = isValidBridgeFrequencyHz(webPyuc?.rxFrequency)
+    ? Math.round(webPyuc!.rxFrequency)
+    : 0;
+  const candidateTx = isValidBridgeFrequencyHz(webPyuc?.txFrequency)
+    ? Math.round(webPyuc!.txFrequency)
+    : 0;
+
+  if (candidateRx && !used.has(candidateRx)) {
+    const tx = candidateTx && !used.has(candidateTx) ? candidateTx : candidateRx;
+    return { rxFrequency: candidateRx, txFrequency: tx };
+  }
+
+  // Deterministically derive a unique non-colliding frequency for Web pyUC
+  const band = BRIDGE_FREQ_BANDS_HZ[2]; // 70cm (430.025–448.975 MHz)
+  let fallback = deriveDeterministicBridgeFrequencyHz('web_pyuc_bm');
+  if (used.has(fallback)) {
+    fallback = band.minHz;
+    while (used.has(fallback) && fallback <= band.maxHz) {
+      fallback += band.stepHz;
+    }
+  }
+  return { rxFrequency: fallback, txFrequency: fallback };
+}
+
 export function generateP25GatewayTemplateUnit(
   binaryPath = '/opt/P25Gateway/P25Gateway'
 ): string {
@@ -1064,6 +1104,7 @@ export function generateMmdvmBridgeIni(
       ? Number(webPyuc!.dmrColorCode)
       : 1;
   const dmrTimeslot = webPyuc?.dmrTimeslot === 1 ? 1 : 2;
+  const pyucFreqs = resolveWebPyucFrequencies(webPyuc, bridges, station);
   const enableDmr = 1;
   const enableYsf = 1;
   const enableP25 = 1;
@@ -1081,8 +1122,8 @@ Timeout=180
 Duplex=0
 
 [Info]
-RXFrequency=${station.rxFrequency}
-TXFrequency=${station.txFrequency}
+RXFrequency=${pyucFreqs.rxFrequency}
+TXFrequency=${pyucFreqs.txFrequency}
 Power=1
 Latitude=${station.latitude}
 Longitude=${station.longitude}

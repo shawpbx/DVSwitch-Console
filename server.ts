@@ -293,6 +293,7 @@ import {
   getWebPyucStackPorts,
   isWebPyucManagedNode,
   resolveWebPyucDmrId,
+  resolveWebPyucFrequencies,
   resolveWebPyucRepeaterId,
 } from './src/lib/generators.ts';
 import {
@@ -1798,26 +1799,31 @@ function createInitialState(): {
       links: [],
     },
     demoServer: { ...DEFAULT_DEMO_SERVER_CONFIG },
-    webPyuc: {
-      enabled: true,
-      aslNodeNumber: WEB_PYUC_ASL_NODE_NUMBER,
-      usrpTxPort: WEB_PYUC_USRP_TX_PORT,
-      usrpRxPort: WEB_PYUC_USRP_RX_PORT,
-      activeMode: 'ASL',
-      activeTalkgroup: WEB_PYUC_ASL_NODE_NUMBER,
-      activeTalkgroupLabel: `ASL3 Node ${WEB_PYUC_ASL_NODE_NUMBER} (Web pyUC)`,
-      dmrMasterAddress: '3102.master.brandmeister.network',
-      dmrMasterPort: 62031,
-      dmrMasterPassword: '',
-      dmrTimeslot: 2,
-      dmrColorCode: 1,
-      vocoderEngine: 'md380-emu',
-      vocoderPort: 2480,
-      callsignOverride: '',
-      dmrIdOverride: '',
-      rxAudioGain: 0,
-      txAudioGain: 0,
-    } as WebPyucConfig,
+    webPyuc: (() => {
+      const initialPyucFreq = pickRandomBridgeFrequencyHz();
+      return {
+        enabled: true,
+        aslNodeNumber: WEB_PYUC_ASL_NODE_NUMBER,
+        usrpTxPort: WEB_PYUC_USRP_TX_PORT,
+        usrpRxPort: WEB_PYUC_USRP_RX_PORT,
+        activeMode: 'ASL',
+        activeTalkgroup: WEB_PYUC_ASL_NODE_NUMBER,
+        activeTalkgroupLabel: `ASL3 Node ${WEB_PYUC_ASL_NODE_NUMBER} (Web pyUC)`,
+        dmrMasterAddress: '3102.master.brandmeister.network',
+        dmrMasterPort: 62031,
+        dmrMasterPassword: '',
+        dmrTimeslot: 2,
+        dmrColorCode: 1,
+        vocoderEngine: 'md380-emu',
+        vocoderPort: 2480,
+        rxFrequency: initialPyucFreq,
+        txFrequency: initialPyucFreq,
+        callsignOverride: '',
+        dmrIdOverride: '',
+        rxAudioGain: 0,
+        txAudioGain: 0,
+      } as WebPyucConfig;
+    })(),
     services: [
       {
         unit: 'mmdvm_bridge.service',
@@ -2663,10 +2669,33 @@ function loadState() {
             (parsed as { demoServer?: unknown }).demoServer,
             defaults.demoServer
           ).config,
-          webPyuc: sanitizeWebPyucConfig(
-            (parsed as { webPyuc?: unknown }).webPyuc,
-            defaults.webPyuc
-          ),
+          webPyuc: (() => {
+            const loadedPyuc = sanitizeWebPyucConfig(
+              (parsed as { webPyuc?: unknown }).webPyuc,
+              defaults.webPyuc
+            );
+            const usedFreqs = new Set<number>(seenBridgeFreqs);
+            if (isValidBridgeFrequencyHz(mergedStation.rxFrequency)) {
+              usedFreqs.add(Math.round(mergedStation.rxFrequency));
+            }
+            if (isValidBridgeFrequencyHz(mergedStation.txFrequency)) {
+              usedFreqs.add(Math.round(mergedStation.txFrequency));
+            }
+            const validRx = isValidBridgeFrequencyHz(loadedPyuc.rxFrequency);
+            if (!validRx || usedFreqs.has(Math.round(loadedPyuc.rxFrequency!))) {
+              const assigned = pickRandomBridgeFrequencyHz(usedFreqs);
+              loadedPyuc.rxFrequency = assigned;
+              loadedPyuc.txFrequency = assigned;
+            } else {
+              loadedPyuc.rxFrequency = Math.round(loadedPyuc.rxFrequency!);
+              const validTx = isValidBridgeFrequencyHz(loadedPyuc.txFrequency);
+              loadedPyuc.txFrequency =
+                validTx && !usedFreqs.has(Math.round(loadedPyuc.txFrequency!))
+                  ? Math.round(loadedPyuc.txFrequency!)
+                  : loadedPyuc.rxFrequency;
+            }
+            return loadedPyuc;
+          })(),
         } as ReturnType<typeof createInitialState>;
       }
     }
@@ -2916,6 +2945,8 @@ function sanitizeWebPyucConfig(
     dmrColorCode: 1,
     vocoderEngine: 'md380-emu',
     vocoderPort: 2480,
+    rxFrequency: 438_212_500,
+    txFrequency: 438_212_500,
     callsignOverride: '',
     dmrIdOverride: '',
     rxAudioGain: 0,
@@ -2949,6 +2980,18 @@ function sanitizeWebPyucConfig(
   const rawCc = Number(obj.dmrColorCode);
   const dmrColorCode = Number.isInteger(rawCc) && rawCc >= 1 && rawCc <= 15 ? rawCc : base.dmrColorCode;
   const dmrTimeslot: 1 | 2 = Number(obj.dmrTimeslot) === 1 ? 1 : Number(obj.dmrTimeslot) === 2 ? 2 : base.dmrTimeslot;
+  const rawRxFreq = obj.rxFrequency !== undefined ? Number(obj.rxFrequency) : undefined;
+  const rawTxFreq = obj.txFrequency !== undefined ? Number(obj.txFrequency) : undefined;
+  const rxFrequency = isValidBridgeFrequencyHz(rawRxFreq)
+    ? Math.round(rawRxFreq)
+    : isValidBridgeFrequencyHz(base.rxFrequency)
+      ? Math.round(base.rxFrequency)
+      : 438_212_500;
+  const txFrequency = isValidBridgeFrequencyHz(rawTxFreq)
+    ? Math.round(rawTxFreq)
+    : isValidBridgeFrequencyHz(base.txFrequency)
+      ? Math.round(base.txFrequency)
+      : rxFrequency;
 
   return {
     enabled: typeof obj.enabled === 'boolean' ? obj.enabled : base.enabled,
@@ -2965,6 +3008,8 @@ function sanitizeWebPyucConfig(
     dmrColorCode,
     vocoderEngine,
     vocoderPort: cleanPort(obj.vocoderPort, base.vocoderPort),
+    rxFrequency,
+    txFrequency,
     callsignOverride: cleanStr(obj.callsignOverride, 16, base.callsignOverride ?? '').toUpperCase(),
     dmrIdOverride:
       typeof obj.dmrIdOverride === 'string'
@@ -3917,7 +3962,7 @@ function provisionBridgeInstanceFiles(
       safeWriteFileInDir(
         '/opt/MMDVM_Bridge',
         'MMDVM_Bridge.ini',
-        generateMmdvmBridgeIni(state.station, state.bridges),
+        generateMmdvmBridgeIni(state.station, state.bridges, state.webPyuc),
         writtenFiles,
         warnings
       );
@@ -4032,7 +4077,7 @@ function provisionBridgeInstanceFiles(
       safeWriteFileInDir(
         DEPLOYED_CONFIG_DIR,
         'MMDVM_Bridge.ini',
-        generateMmdvmBridgeIni(state.station, state.bridges),
+        generateMmdvmBridgeIni(state.station, state.bridges, state.webPyuc),
         writtenFiles,
         warnings
       );
@@ -6581,7 +6626,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
 
   const enabledBridges = state.bridges.filter((b) => b.enabled);
   const primaryBridge = enabledBridges[0] ?? state.bridges[0];
-  const mmdvmContent = generateMmdvmBridgeIni(state.station, state.bridges);
+  const mmdvmContent = generateMmdvmBridgeIni(state.station, state.bridges, state.webPyuc);
   const dvswitchContent = generateDvswitchIni(state.bridges, state.station);
   const templateUnitContent = generateAnalogBridgeTemplateUnit();
   const md380Cmd = resolveMd380EmuCommand();
@@ -18973,6 +19018,9 @@ async function startServer() {
         .map((b) => (isValidBridgeFrequencyHz(b.rxFrequency) ? Math.round(b.rxFrequency) : 0))
         .filter((f) => f > 0)
     );
+    const pyucFreqs = resolveWebPyucFrequencies(state.webPyuc, state.bridges, state.station);
+    usedBridgeFreqs.add(pyucFreqs.rxFrequency);
+    usedBridgeFreqs.add(pyucFreqs.txFrequency);
     const assignedFreq =
       isValidBridgeFrequencyHz(input.rxFrequency) && !usedBridgeFreqs.has(Math.round(input.rxFrequency))
         ? Math.round(input.rxFrequency)
@@ -19336,6 +19384,9 @@ async function startServer() {
         usedBridgeFreqs.add(Math.round(b.rxFrequency));
       }
     }
+    const existingPyucFreqs = resolveWebPyucFrequencies(state.webPyuc, state.bridges, state.station);
+    usedBridgeFreqs.add(existingPyucFreqs.rxFrequency);
+    usedBridgeFreqs.add(existingPyucFreqs.txFrequency);
     for (const gwPort of collectBridgeGatewayPorts(state.bridges)) {
       usedUsrpPorts.add(gwPort);
     }
@@ -20256,7 +20307,7 @@ async function startServer() {
       try {
         fs.writeFileSync(
           '/opt/MMDVM_Bridge/MMDVM_Bridge.ini',
-          generateMmdvmBridgeIni(state.station, state.bridges),
+          generateMmdvmBridgeIni(state.station, state.bridges, state.webPyuc),
           'utf8'
         );
         fs.writeFileSync(
@@ -21341,6 +21392,7 @@ async function startServer() {
     const resolvedDmrId = resolveWebPyucDmrId(state.station, pyucCfg);
     const resolvedRepeaterId = resolveWebPyucRepeaterId(state.station, pyucCfg);
     const resolvedRepeaterSuffix = resolvedRepeaterId.slice(-2);
+    const resolvedFreqs = resolveWebPyucFrequencies(pyucCfg, state.bridges, state.station);
 
     const syntheticBridge: BridgeConfig = {
       id: 'web-pyuc',
@@ -21370,6 +21422,8 @@ async function startServer() {
       vocoderEngine: pyucCfg.vocoderEngine === 'ambe-server' ? 'ambe3000-server' : pyucCfg.vocoderEngine,
       vocoderDevice: '/dev/ttyUSB0',
       vocoderPort: pyucCfg.vocoderPort,
+      rxFrequency: resolvedFreqs.rxFrequency,
+      txFrequency: resolvedFreqs.txFrequency,
       usrpAudioMode: 'AUDIO_USE_AGC',
       tlvAudioMode: 'AUDIO_UNITY',
       rxAudioGain: pyucCfg.rxAudioGain,
@@ -21948,6 +22002,35 @@ async function startServer() {
     if (next.usrpTxPort === next.usrpRxPort) {
       res.status(400).json({ error: 'Web pyUC USRP TX port and USRP RX port must be distinct.' });
       return;
+    }
+
+    const reqBody = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    if (reqBody.rxFrequency !== undefined && !isValidBridgeFrequencyHz(Number(reqBody.rxFrequency))) {
+      res.status(400).json({
+        error: 'Web pyUC BrandMeister RX Frequency must be a valid amateur frequency in Hz (144–148, 222–225, or 430–449 MHz).',
+      });
+      return;
+    }
+    if (reqBody.txFrequency !== undefined && !isValidBridgeFrequencyHz(Number(reqBody.txFrequency))) {
+      res.status(400).json({
+        error: 'Web pyUC BrandMeister TX Frequency must be a valid amateur frequency in Hz (144–148, 222–225, or 430–449 MHz).',
+      });
+      return;
+    }
+
+    for (const bridge of state.bridges) {
+      const bf = resolveBridgeFrequencies(bridge, state.station);
+      if (
+        next.rxFrequency === bf.rxFrequency ||
+        next.rxFrequency === bf.txFrequency ||
+        next.txFrequency === bf.rxFrequency ||
+        next.txFrequency === bf.txFrequency
+      ) {
+        res.status(400).json({
+          error: `Web pyUC BrandMeister frequency ${(next.rxFrequency! / 1_000_000).toFixed(4)} MHz conflicts with cross-mode bridge "${bridge.name}". Choose or randomize a unique frequency.`,
+        });
+        return;
+      }
     }
 
     state.webPyuc = next;
@@ -22974,7 +23057,7 @@ async function startServer() {
         } else if (unit === 'mmdvm_bridge.service' && fs.existsSync('/opt/MMDVM_Bridge')) {
           const w: string[] = [];
           const f: string[] = [];
-          safeWriteFileInDir('/opt/MMDVM_Bridge', 'MMDVM_Bridge.ini', generateMmdvmBridgeIni(state.station, state.bridges), f, w);
+          safeWriteFileInDir('/opt/MMDVM_Bridge', 'MMDVM_Bridge.ini', generateMmdvmBridgeIni(state.station, state.bridges, state.webPyuc), f, w);
           safeWriteFileInDir('/opt/MMDVM_Bridge', 'DVSwitch.ini', generateDvswitchIni(state.bridges, state.station), f, w);
         } else if (unit === 'ysfgateway.service' && fs.existsSync('/opt/YSFGateway')) {
           const w: string[] = [];
@@ -24855,7 +24938,7 @@ async function startServer() {
       case 'MMDVM_Bridge.ini': {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.setHeader('Content-Disposition', 'attachment; filename="MMDVM_Bridge.ini"');
-        res.send(generateMmdvmBridgeIni(state.station, state.bridges));
+        res.send(generateMmdvmBridgeIni(state.station, state.bridges, state.webPyuc));
         return;
       }
       case 'DVSwitch.ini': {
