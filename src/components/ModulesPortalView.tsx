@@ -1262,7 +1262,7 @@ export function ModulesPortalView({
                 <div className="space-y-1">
                   <div className="flex items-center gap-2 text-xs font-medium text-[#EEF2F6]">
                     <CloudLightning className="h-3.5 w-3.5 text-[#38BDF8]" />
-                    <span>8. Weather Alerts (SkywarnPlus-NG)</span>
+                    <span>8. Weather &amp; Hazard Alerts</span>
                   </div>
                   <p className="text-[11px] text-[#94A3B8]">
                     Monitor live NOAA/NWS county and forecast zones, broadcast automatic SayAlert and All-Clear TTS announcements on ASL3 nodes, rotate tailmessages, and inject test alerts.
@@ -1434,7 +1434,7 @@ export function ModulesPortalView({
                   <span>Port 80 / 443 Conflict Detected</span>
                 </div>
                 <p className="text-[#FDE68A]">
-                  Another service is currently listening on standard web ports. Stop or move it (for example, Apache2 / Allmon3) before enabling Caddy:
+                  Another service is currently listening on standard web ports. Stop or move it (for example, Apache2 or Nginx) before enabling Caddy:
                 </p>
                 <ul className="font-mono text-[11px] space-y-0.5 text-[#FEF3C7]">
                   {nonCaddyPortConflicts.map((c, idx) => (
@@ -2635,7 +2635,7 @@ export function ModulesPortalView({
               <div>
                 <h3 className="text-sm font-semibold text-[#EEF2F6]">Net Schedule</h3>
                 <p className="text-xs text-[#94A3B8]">
-                  Regular weekly nets, ARES/SKYWARN check-ins, or technical nets.
+                  Regular weekly nets, ARES/RACES check-ins, or technical nets.
                 </p>
               </div>
               <button

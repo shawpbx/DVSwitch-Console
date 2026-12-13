@@ -11,13 +11,6 @@ import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_pro
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import type {
-  Allmon3Config,
-  Allmon3MenuItem,
-  Allmon3MenuSection,
-  Allmon3NodeEntry,
-  Allmon3SysCmd,
-  Allmon3UserSummary,
-  Allmon3VoterTitle,
   AllStarConfig,
   AllStarNodeConfig,
   AnalogReflectorAbBridge,
@@ -159,14 +152,10 @@ import {
 import {
   buildSa818CliArgs,
   dbToAnalogGain,
-  DEFAULT_ALLMON3_SYSCMDS,
   DEFAULT_QX18B_CONFIG,
   DEFAULT_SA818_CONFIG,
   isQx18bManagedNode,
   findNextFreeVocoderPort,
-  generateAllmon3Ini,
-  generateAllmon3MenuIni,
-  generateAllmon3WebIni,
   generateAllRemoteAslRptConf,
   generateAnalogBridgeIni,
   generateAnalogBridgeTemplateUnit,
@@ -243,9 +232,6 @@ import {
   normalizeSimpleUsbSettings,
   pickRandomBridgeFrequencyHz,
   resolveBridgeFrequencies,
-  parseAllmon3Ini,
-  parseAllmon3MenuIni,
-  parseAllmon3WebIni,
   parseAnalogReflectorJson,
   parseManagerAdminSecret,
   parseP25ReflectorIni,
@@ -523,7 +509,6 @@ const ALLOWED_SYSTEMD_UNITS = new Set([
   'nxdnreflector.service',
   'analog_reflector.service',
   'asterisk.service',
-  'allmon3.service',
   'qx18b-usrp.service',
   WEB_PYUC_TARGET_UNIT,
 ]);
@@ -1597,7 +1582,6 @@ function createInitialState(): {
   station: StationIdentity;
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
-  allmon3: Allmon3Config;
   sa818: Sa818Config;
   sa818Radios: Sa818RadioConfig[];
   qx18b: Qx18bConfig;
@@ -1708,24 +1692,6 @@ function createInitialState(): {
       activeTalkgroup: '',
       activeTalkgroupLabel: '',
     },
-    allmon3: {
-      enableAtBoot: false,
-      webProtocol: 'http',
-      webHost: '',
-      webPort: 80,
-      webPath: '/allmon3/',
-      headerTitle: 'AllStarLink 3 — Allmon3 Dashboard',
-      footerText: 'Managed by DVSwitch Console',
-      logoImg: '',
-      wsBindAddr: '',
-      syscmds: DEFAULT_ALLMON3_SYSCMDS.map((c) => ({ ...c })),
-      voterTitles: [],
-      webUseRaw: false,
-      webCustomRaw: '',
-      menuEnabled: true,
-      menuSections: [],
-      nodes: [],
-    } as Allmon3Config,
     p25Reflector: {
       enableAtBoot: true,
       daemon: false,
@@ -1774,7 +1740,6 @@ function createInitialState(): {
       installLocalAllStarLink: true,
       installAsl3UpdateNodelist: true,
       aslNodeLookupMethod: 'both',
-      installAllmon3: false,
       aslIaxPort: 4569,
       installWebGuiService: true,
       webGuiPort: 8081,
@@ -2440,39 +2405,6 @@ function loadState() {
             // Non-fatal fallback
           }
         }
-        let mergedAllmon3: Allmon3Config = {
-          ...defaults.allmon3,
-          ...(parsed.allmon3 ?? {}),
-          syscmds: Array.isArray(parsed.allmon3?.syscmds)
-            ? parsed.allmon3.syscmds
-            : defaults.allmon3.syscmds,
-          voterTitles: Array.isArray(parsed.allmon3?.voterTitles)
-            ? parsed.allmon3.voterTitles
-            : defaults.allmon3.voterTitles,
-          menuSections: Array.isArray(parsed.allmon3?.menuSections)
-            ? parsed.allmon3.menuSections
-            : defaults.allmon3.menuSections,
-          nodes: Array.isArray(parsed.allmon3?.nodes)
-            ? parsed.allmon3.nodes
-            : defaults.allmon3.nodes,
-        };
-        if (!parsed.allmon3 && fs.existsSync('/etc/allmon3/allmon3.ini')) {
-          try {
-            const diskIni = fs.readFileSync('/etc/allmon3/allmon3.ini', 'utf8');
-            const imported = parseAllmon3Ini(diskIni, mergedAllmon3);
-            if (imported) mergedAllmon3 = imported;
-            if (fs.existsSync('/etc/allmon3/web.ini')) {
-              const webIni = fs.readFileSync('/etc/allmon3/web.ini', 'utf8');
-              mergedAllmon3 = parseAllmon3WebIni(webIni, mergedAllmon3);
-            }
-            if (fs.existsSync('/etc/allmon3/menu.ini')) {
-              const menuIni = fs.readFileSync('/etc/allmon3/menu.ini', 'utf8');
-              mergedAllmon3 = parseAllmon3MenuIni(menuIni, mergedAllmon3);
-            }
-          } catch {
-            // Non-fatal fallback
-          }
-        }
         const savedManagerSecret =
           typeof parsed.allstar?.managerAdminSecret === 'string'
             ? sanitizeManagerSecret(parsed.allstar.managerAdminSecret)
@@ -2490,8 +2422,7 @@ function loadState() {
               // Non-fatal fallback
             }
           }
-          mergedAllstar.managerAdminSecret =
-            diskManagerSecret || mergedAllmon3.nodes[0]?.pass || 'llcgi';
+          mergedAllstar.managerAdminSecret = diskManagerSecret || 'llcgi';
         }
         if (
           mergedAllstar.managerAdminSecret &&
@@ -2587,7 +2518,6 @@ function loadState() {
           station: mergedStation,
           bridges,
           allstar: mergedAllstar,
-          allmon3: mergedAllmon3,
           sa818: mergedSa818,
           sa818Radios: mergedSa818Radios,
           qx18b: normalizeQx18bConfig(parsed.qx18b as Partial<Qx18bConfig> | undefined),
@@ -2729,23 +2659,6 @@ function loadState() {
       // Non-fatal fallback
     }
   }
-  if (fs.existsSync('/etc/allmon3/allmon3.ini')) {
-    try {
-      const diskIni = fs.readFileSync('/etc/allmon3/allmon3.ini', 'utf8');
-      const imported = parseAllmon3Ini(diskIni, defaults.allmon3);
-      if (imported) defaults.allmon3 = imported;
-      if (fs.existsSync('/etc/allmon3/web.ini')) {
-        const webIni = fs.readFileSync('/etc/allmon3/web.ini', 'utf8');
-        defaults.allmon3 = parseAllmon3WebIni(webIni, defaults.allmon3);
-      }
-      if (fs.existsSync('/etc/allmon3/menu.ini')) {
-        const menuIni = fs.readFileSync('/etc/allmon3/menu.ini', 'utf8');
-        defaults.allmon3 = parseAllmon3MenuIni(menuIni, defaults.allmon3);
-      }
-    } catch {
-      // Non-fatal fallback
-    }
-  }
   if (fs.existsSync('/etc/asterisk/manager.conf')) {
     try {
       const diskSecret = parseManagerAdminSecret(
@@ -2753,12 +2666,6 @@ function loadState() {
       );
       if (diskSecret) {
         defaults.allstar.managerAdminSecret = diskSecret;
-        if (!fs.existsSync('/etc/allmon3/allmon3.ini')) {
-          defaults.allmon3.nodes = defaults.allmon3.nodes.map((n) => ({
-            ...n,
-            pass: diskSecret,
-          }));
-        }
         defaults.analogReflector.aslBridges = defaults.analogReflector.aslBridges.map((entry) => {
           const isLocal = entry.address === '127.0.0.1' || entry.address === 'localhost';
           if (isLocal && (!entry.amiSecret || entry.amiSecret === 'llcgi')) {
@@ -3107,8 +3014,8 @@ function syncWebPyucAslNode1801(): {
       rxPort: String(resolvedTxPort),
       txPort: String(resolvedRxPort),
       rights: prevArBridge?.rights ?? 3,
-      amiUserName: prevArBridge?.amiUserName || state.allmon3?.nodes?.[0]?.user || 'admin',
-      amiSecret: prevArBridge?.amiSecret || state.allmon3?.nodes?.[0]?.pass || '',
+      amiUserName: prevArBridge?.amiUserName || 'admin',
+      amiSecret: prevArBridge?.amiSecret || state.allstar?.managerAdminSecret || '',
     };
     const nextAslBridges =
       arIdx >= 0
@@ -3332,7 +3239,6 @@ function syncAnalogBridgeServices() {
       !s.unit.startsWith('p25gateway@') &&
       !s.unit.startsWith('nxdngateway@') &&
       s.unit !== 'asterisk.service' &&
-      s.unit !== 'allmon3.service' &&
       s.unit !== 'analog_reflector.service' &&
       !/^(?:ysf|p25|nxdn)reflector(?:-[a-z0-9-]+)?\.service$/.test(s.unit) &&
       s.unit !== 'qx18b-usrp.service'
@@ -3551,22 +3457,6 @@ function syncAnalogBridgeServices() {
     ports: aslPorts,
     configPath: `/etc/asterisk/rpt.d/${getAslNodeFileName(aslNodeList[0] || '1999')}`,
   });
-
-  if (state.installer.installLocalAllStarLink && state.installer.installAllmon3) {
-    const prevAllmon = existingByUnit.get('allmon3.service');
-    aslUnits.push({
-      unit: 'allmon3.service',
-      label: 'Allmon3 Dashboard',
-      description: 'Local AllStarLink 3 node status & control web daemon',
-      status: prevAllmon ? prevAllmon.status : 'running',
-      pid: prevAllmon ? prevAllmon.pid : 1348,
-      memoryMb: prevAllmon ? prevAllmon.memoryMb : 28.5,
-      cpuPct: prevAllmon ? prevAllmon.cpuPct : 0.4,
-      uptimeSec: prevAllmon ? prevAllmon.uptimeSec : 184330,
-      ports: ['TCP 80 (HTTP)'],
-      configPath: '/etc/allmon3/allmon3.ini',
-    });
-  }
 
   if (isQx18bComponentInstalled() && (state.qx18b?.enabled || state.qx18b?.enableAtBoot)) {
     const prevQx = existingByUnit.get('qx18b-usrp.service');
@@ -5470,19 +5360,6 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
           });
           writtenFiles.push('/etc/asterisk/manager.conf');
         }
-
-        // Keep /etc/allmon3/allmon3.ini synchronized if already installed on host
-        if (fs.existsSync('/etc/allmon3/allmon3.ini')) {
-          try {
-            const nextAllmonIni = generateAllmon3Ini(state.allmon3);
-            const currentAllmonIni = fs.readFileSync('/etc/allmon3/allmon3.ini', 'utf8');
-            if (nextAllmonIni !== currentAllmonIni) {
-              writeFileSafe('/etc/allmon3/allmon3.ini', nextAllmonIni);
-            }
-          } catch {
-            // Non-fatal sync
-          }
-        }
       }
 
       if (hasSimpleUsbNode) {
@@ -5576,20 +5453,6 @@ async function deployAllStarConfigurations(restartAsterisk: boolean): Promise<De
         restartedServices.push('asterisk.service');
       } catch (err) {
         warnings.push(`Failed to restart asterisk.service: ${(err as Error).message}`);
-      }
-      if (writtenFiles.includes('/etc/allmon3/allmon3.ini')) {
-        try {
-          const { stdout: allmonState } = await execFileAsync('systemctl', [
-            'is-active',
-            'allmon3.service',
-          ]);
-          if (allmonState.trim() === 'active') {
-            await execFileAsync('systemctl', ['restart', 'allmon3.service']);
-            restartedServices.push('allmon3.service');
-          }
-        } catch {
-          // allmon3.service not active or not installed — non-fatal
-        }
       }
     } else {
       const svc = state.services.find((s) => s.unit === 'asterisk.service');
@@ -6512,97 +6375,6 @@ async function deployYsfReflectorConfiguration(applyService: boolean): Promise<D
     'ysfreflector.service',
     warnings.length > 0 ? 'WARN' : 'INFO',
     `Wrote YSFReflector.ini (${state.ysfReflector.name}, UDP ${state.ysfReflector.port}, boot ${state.ysfReflector.enableAtBoot ? 'enabled' : 'disabled'})`
-  );
-  persistState();
-
-  return {
-    deployedAt: new Date().toISOString(),
-    mode: isLive ? 'live-debian' : 'workbench',
-    targetDir,
-    writtenFiles,
-    restartedServices,
-    warnings,
-  };
-}
-
-async function deployAllmon3Configuration(applyService: boolean): Promise<DeployConfigResult> {
-  const writtenFiles: string[] = [];
-  const restartedServices: string[] = [];
-  const warnings: string[] = [];
-  const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
-  const targetDir = isLive ? '/etc/allmon3' : path.join(DEPLOYED_CONFIG_DIR, 'allmon3');
-  const allmonIniPath = path.join(targetDir, 'allmon3.ini');
-  const webIniPath = path.join(targetDir, 'web.ini');
-  const menuIniPath = path.join(targetDir, 'menu.ini');
-
-  try {
-    fs.mkdirSync(targetDir, { recursive: true });
-    fs.writeFileSync(allmonIniPath, generateAllmon3Ini(state.allmon3), { encoding: 'utf8', mode: 0o640 });
-    writtenFiles.push(allmonIniPath);
-    fs.writeFileSync(webIniPath, generateAllmon3WebIni(state.allmon3), { encoding: 'utf8', mode: 0o644 });
-    writtenFiles.push(webIniPath);
-    if (state.allmon3.menuEnabled !== false) {
-      fs.writeFileSync(menuIniPath, generateAllmon3MenuIni(state.allmon3), {
-        encoding: 'utf8',
-        mode: 0o644,
-      });
-      writtenFiles.push(menuIniPath);
-    }
-
-    if (isLive && state.allmon3.webPort) {
-      try {
-        await execFileAsync('ufw', [
-          'allow',
-          `${state.allmon3.webPort}/tcp`,
-          'comment',
-          'Allmon3 Web Dashboard',
-        ]);
-      } catch {
-        // UFW may not be installed
-      }
-    }
-  } catch (err) {
-    warnings.push(`Allmon3 config write error: ${(err as Error).message}`);
-  }
-
-  if (applyService) {
-    if (isLive) {
-      if (state.allmon3.enableAtBoot) {
-        try {
-          await execFileAsync('systemctl', ['enable', '--now', 'allmon3.service']);
-          await execFileAsync('systemctl', ['restart', 'allmon3.service']);
-          restartedServices.push('allmon3.service');
-          await refreshLiveSystemdStatus();
-        } catch (err) {
-          warnings.push(`Failed to start allmon3.service: ${(err as Error).message}`);
-        }
-      } else {
-        try {
-          await execFileAsync('systemctl', ['disable', '--now', 'allmon3.service']);
-        } catch {
-          // Ignore if not installed
-        }
-        try {
-          await execFileAsync('systemctl', ['reset-failed', 'allmon3.service']);
-        } catch {
-          // Ignore
-        }
-        await refreshLiveSystemdStatus();
-      }
-    } else {
-      const svc = state.services.find((s) => s.unit === 'allmon3.service');
-      if (svc) {
-        svc.status = state.allmon3.enableAtBoot ? 'running' : 'stopped';
-        svc.uptimeSec = state.allmon3.enableAtBoot ? 1 : 0;
-        if (state.allmon3.enableAtBoot) restartedServices.push('allmon3.service');
-      }
-    }
-  }
-
-  appendLog(
-    'allmon3.service',
-    warnings.length > 0 ? 'WARN' : 'INFO',
-    `Wrote allmon3.ini & web.ini (${state.allmon3.nodes.length} node(s), boot ${state.allmon3.enableAtBoot ? 'enabled' : 'disabled'})`
   );
   persistState();
 
@@ -9814,7 +9586,7 @@ async function startServer() {
       applyPrimarySyncedAslSchedules(siteId, siteName, incoming),
   });
 
-  // Register Module 8: SkywarnPlus-NG Weather Alerts (/api/weather-alerts/*) routes
+  // Register Module 8: Weather & Hazard Alerts (/api/weather-alerts/*) routes
   weatherAlertsEngine = registerWeatherAlertsRoutes(app, {
     rootDir: demoSandboxRoot,
     isLiveMode: () => hostEnv.mode === 'live-debian',
@@ -10175,7 +9947,6 @@ async function startServer() {
       },
       bridges: state.bridges,
       allstar: state.allstar,
-      allmon3: state.allmon3,
       sa818: state.sa818,
       sa818Radios: state.sa818Radios,
       qx18b: state.qx18b,
@@ -11756,17 +11527,7 @@ async function startServer() {
       },
     };
 
-    // Sync local Allmon3 & Analog_Reflector AMI passwords with /etc/asterisk/manager.conf [admin] secret
-    if (nextManagerSecret && Array.isArray(state.allmon3.nodes)) {
-      state.allmon3.nodes = state.allmon3.nodes.map((node) => {
-        const isLocalAdmin =
-          node.user.trim().toLowerCase() === 'admin' &&
-          (node.host.trim() === '127.0.0.1' ||
-            node.host.trim().toLowerCase() === 'localhost' ||
-            node.pass === prevManagerSecret);
-        return isLocalAdmin ? { ...node, pass: nextManagerSecret } : node;
-      });
-    }
+    // Sync local Analog_Reflector AMI passwords with /etc/asterisk/manager.conf [admin] secret
     if (nextManagerSecret && Array.isArray(state.analogReflector?.aslBridges)) {
       state.analogReflector = {
         ...state.analogReflector,
@@ -12625,7 +12386,7 @@ async function startServer() {
       };
     }
 
-    // Fallback 2: `rpt xnode <node>` (machine-readable ASL3 link summary used by Allmon3)
+    // Fallback 2: `rpt xnode <node>` (machine-readable ASL3 link summary)
     const xnodeRes = await runAsteriskRx(`rpt xnode ${nodeNumber}`, 5000);
     if (xnodeRes.ok) {
       const parsedXnode = parseRptXnodeOutput(xnodeRes.stdout || '');
@@ -16916,484 +16677,6 @@ async function startServer() {
       clients: parsed.clients,
     };
     res.json(payload);
-  });
-
-  // Allmon3 Configuration Endpoints
-  app.put('/api/allmon3', (req, res) => {
-    const body = req.body as Partial<Allmon3Config>;
-    if (!body || typeof body !== 'object') {
-      res.status(400).json({ error: 'Invalid Allmon3 configuration payload' });
-      return;
-    }
-    const cur = state.allmon3;
-    const clampInt = (val: unknown, fb: number, min: number, max: number) => {
-      const n = Number(val);
-      return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : fb;
-    };
-    const clampNum = (val: unknown, fb: number, min: number, max: number) => {
-      const n = Number(val);
-      return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fb;
-    };
-    const cleanStr = (val: unknown, fb: string, maxLen: number) =>
-      typeof val === 'string'
-        ? val.replace(/[\r\n]+/g, ' ').trim().slice(0, maxLen)
-        : fb;
-
-    const cleanWebHost =
-      typeof body.webHost === 'string'
-        ? body.webHost.replace(/[^a-zA-Z0-9.-]/g, '').slice(0, 128)
-        : cur.webHost;
-
-    const rawPath =
-      typeof body.webPath === 'string'
-        ? body.webPath.replace(/[\r\n\s]+/g, '').replace(/\.\./g, '').slice(0, 128)
-        : cur.webPath;
-    const cleanWebPath = rawPath ? (rawPath.startsWith('/') ? rawPath : `/${rawPath}`) : '/allmon3/';
-
-    let sanitizedNodes: Allmon3NodeEntry[] = cur.nodes;
-    if (Array.isArray(body.nodes)) {
-      sanitizedNodes = body.nodes.slice(0, 32).map((n, index) => ({
-        id: cleanStr(n?.id, `allmon-node-${index + 1}`, 48) || `allmon-node-${index + 1}`,
-        nodeNumber: cleanStr(n?.nodeNumber, '', 12).replace(/[^0-9]/g, ''),
-        host: cleanStr(n?.host, '127.0.0.1', 128).replace(/[^a-zA-Z0-9.-]/g, '') || '127.0.0.1',
-        port: clampInt(n?.port, 5038, 1, 65535),
-        user: cleanStr(n?.user, 'admin', 64) || 'admin',
-        pass: cleanStr(n?.pass, 'llcgi', 128) || 'llcgi',
-        pollInterval: clampNum(n?.pollInterval, 1, 0.25, 60),
-        retryInterval: clampInt(n?.retryInterval, 15, 1, 300),
-        multinodes: cleanStr(n?.multinodes, '', 128).replace(/[^0-9,\s]/g, ''),
-        voters: cleanStr(n?.voters, '', 128).replace(/[^0-9,\s]/g, ''),
-        overrideLabel: cleanStr(n?.overrideLabel, '', 120),
-      }));
-    }
-
-    let sanitizedSyscmds: Allmon3SysCmd[] = cur.syscmds ?? [];
-    if (Array.isArray(body.syscmds)) {
-      sanitizedSyscmds = body.syscmds
-        .slice(0, 32)
-        .map((cmd, idx) => ({
-          id: cleanStr(cmd?.id, `syscmd-${idx + 1}`, 48) || `syscmd-${idx + 1}`,
-          label: cleanStr(cmd?.label, '', 80).replace(/[=[\]]/g, ''),
-          command: cleanStr(cmd?.command, '', 160),
-        }))
-        .filter((cmd) => cmd.label || cmd.command);
-    }
-
-    let sanitizedVoters: Allmon3VoterTitle[] = cur.voterTitles ?? [];
-    if (Array.isArray(body.voterTitles)) {
-      sanitizedVoters = body.voterTitles
-        .slice(0, 32)
-        .map((vt, idx) => ({
-          id: cleanStr(vt?.id, `voter-${idx + 1}`, 48) || `voter-${idx + 1}`,
-          nodeNumber: cleanStr(vt?.nodeNumber, '', 12).replace(/[^0-9]/g, ''),
-          title: cleanStr(vt?.title, '', 120),
-        }))
-        .filter((vt) => vt.nodeNumber || vt.title);
-    }
-
-    let sanitizedMenuSections: Allmon3MenuSection[] = cur.menuSections ?? [];
-    if (Array.isArray(body.menuSections)) {
-      sanitizedMenuSections = body.menuSections.slice(0, 32).map((sec, sIdx) => {
-        const rawItems = Array.isArray(sec?.items) ? sec.items.slice(0, 40) : [];
-        const items: Allmon3MenuItem[] = rawItems.map((it, iIdx) => ({
-          id: cleanStr(it?.id, `menu-item-${sIdx + 1}-${iIdx + 1}`, 48) || `menu-item-${sIdx + 1}-${iIdx + 1}`,
-          label: cleanStr(it?.label, '', 80).replace(/[=[\]]/g, ''),
-          target: cleanStr(it?.target, '', 240),
-        }));
-        return {
-          id: cleanStr(sec?.id, `menu-sec-${sIdx + 1}`, 48) || `menu-sec-${sIdx + 1}`,
-          name: cleanStr(sec?.name, `Section-${sIdx + 1}`, 64).replace(/[[\]]/g, '') || `Section-${sIdx + 1}`,
-          type: sec?.type === 'single' ? 'single' : 'menu',
-          heading: cleanStr(sec?.heading, '', 120),
-          items,
-        };
-      });
-    }
-
-    const cleanWebCustomRaw =
-      typeof body.webCustomRaw === 'string'
-        ? body.webCustomRaw.replace(/\x00/g, '').slice(0, 16384)
-        : cur.webCustomRaw ?? '';
-
-    state.allmon3 = {
-      enableAtBoot: typeof body.enableAtBoot === 'boolean' ? body.enableAtBoot : cur.enableAtBoot,
-      webProtocol: body.webProtocol === 'https' ? 'https' : 'http',
-      webHost: cleanWebHost,
-      webPort: clampInt(body.webPort, cur.webPort, 1, 65535),
-      webPath: cleanWebPath,
-      headerTitle: cleanStr(body.headerTitle, cur.headerTitle, 120) || 'AllStarLink 3 — Allmon3 Dashboard',
-      footerText: cleanStr(body.footerText, cur.footerText, 160),
-      logoImg: typeof body.logoImg === 'string' ? cleanStr(body.logoImg, '', 240) : cur.logoImg ?? '',
-      wsBindAddr:
-        typeof body.wsBindAddr === 'string'
-          ? body.wsBindAddr.replace(/[^a-zA-Z0-9.:-]/g, '').slice(0, 64)
-          : cur.wsBindAddr ?? '',
-      syscmds: sanitizedSyscmds,
-      voterTitles: sanitizedVoters,
-      webUseRaw: typeof body.webUseRaw === 'boolean' ? body.webUseRaw : cur.webUseRaw ?? false,
-      webCustomRaw: cleanWebCustomRaw,
-      menuEnabled: typeof body.menuEnabled === 'boolean' ? body.menuEnabled : cur.menuEnabled ?? true,
-      menuSections: sanitizedMenuSections,
-      nodes: sanitizedNodes,
-    };
-
-    syncAnalogBridgeServices();
-    appendLog(
-      'allmon3.service',
-      'INFO',
-      `Saved Allmon3 configuration (${state.allmon3.nodes.length} node(s), ${(state.allmon3.menuSections ?? []).length} menu section(s))`
-    );
-    persistState();
-    res.json(state.allmon3);
-  });
-
-  app.post('/api/allmon3/deploy', async (req, res) => {
-    const applyService = req.body?.restartService !== false;
-    const result = await deployAllmon3Configuration(applyService);
-    res.json(result);
-  });
-
-  app.post('/api/allmon3/import', (_req, res) => {
-    const hostFile = '/etc/allmon3/allmon3.ini';
-    if (!fs.existsSync(hostFile)) {
-      res.status(404).json({ error: `${hostFile} was not found on this host.` });
-      return;
-    }
-    try {
-      const raw = fs.readFileSync(hostFile, 'utf8');
-      let parsed = parseAllmon3Ini(raw, state.allmon3);
-      if (!parsed) {
-        res.status(400).json({ error: `${hostFile} could not be parsed.` });
-        return;
-      }
-      if (fs.existsSync('/etc/allmon3/web.ini')) {
-        const webRaw = fs.readFileSync('/etc/allmon3/web.ini', 'utf8');
-        parsed = parseAllmon3WebIni(webRaw, parsed);
-      }
-      if (fs.existsSync('/etc/allmon3/menu.ini')) {
-        const menuRaw = fs.readFileSync('/etc/allmon3/menu.ini', 'utf8');
-        parsed = parseAllmon3MenuIni(menuRaw, parsed);
-      }
-      state.allmon3 = parsed;
-      syncAnalogBridgeServices();
-      persistState();
-      appendLog('allmon3.service', 'INFO', `Imported Allmon3 config files from /etc/allmon3`);
-      res.json(state.allmon3);
-    } catch (err) {
-      res.status(500).json({ error: `Failed to read ${hostFile}: ${(err as Error).message}` });
-    }
-  });
-
-  // Allmon3 Web Users (/etc/allmon3/users) Management Helpers & Endpoints
-  const ALLMON3_USER_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$/;
-
-  const findAllmon3PasswdBinary = (): string | null => {
-    for (const candidate of [
-      '/usr/bin/allmon3-passwd',
-      '/usr/sbin/allmon3-passwd',
-      '/usr/local/bin/allmon3-passwd',
-    ]) {
-      if (fs.existsSync(candidate)) return candidate;
-    }
-    return null;
-  };
-
-  const getAllmon3UsersFilePath = (): string => {
-    const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
-    return isLive ? '/etc/allmon3/users' : path.join(DEPLOYED_CONFIG_DIR, 'allmon3', 'users');
-  };
-
-  const detectHashScheme = (hashVal: string): string => {
-    if (hashVal.startsWith('$argon2')) return 'argon2';
-    if (hashVal.startsWith('$2a$') || hashVal.startsWith('$2b$') || hashVal.startsWith('$2y$')) return 'bcrypt';
-    if (hashVal.startsWith('$scrypt$')) return 'scrypt';
-    if (hashVal.startsWith('$6$')) return 'sha512';
-    if (hashVal.startsWith('$apr1$') || hashVal.startsWith('$1$')) return 'md5';
-    return 'hashed';
-  };
-
-  const readAllmon3UsersList = (usersPath: string): Allmon3UserSummary[] => {
-    if (!fs.existsSync(usersPath)) return [];
-    const raw = fs.readFileSync(usersPath, 'utf8');
-    const seen = new Set<string>();
-    const users: Allmon3UserSummary[] = [];
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
-      const colonIdx = trimmed.indexOf(':');
-      if (colonIdx <= 0) continue;
-      const username = trimmed.slice(0, colonIdx).trim();
-      const hashVal = trimmed.slice(colonIdx + 1).trim();
-      if (!username || seen.has(username)) continue;
-      seen.add(username);
-      users.push({ username, hashScheme: detectHashScheme(hashVal) });
-    }
-    return users;
-  };
-
-  const upsertAllmon3UsersFileEntry = (usersPath: string, username: string, hash: string) => {
-    fs.mkdirSync(path.dirname(usersPath), { recursive: true });
-    const existingLines = fs.existsSync(usersPath)
-      ? fs.readFileSync(usersPath, 'utf8').split(/\r?\n/)
-      : [];
-    let replaced = false;
-    const out: string[] = [];
-    for (const line of existingLines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      if (!trimmed.startsWith('#') && !trimmed.startsWith(';')) {
-        const colonIdx = trimmed.indexOf(':');
-        if (colonIdx > 0 && trimmed.slice(0, colonIdx).trim() === username) {
-          if (!replaced) {
-            out.push(`${username}:${hash}`);
-            replaced = true;
-          }
-          continue;
-        }
-      }
-      out.push(line);
-    }
-    if (!replaced) {
-      out.push(`${username}:${hash}`);
-    }
-    fs.writeFileSync(usersPath, `${out.join('\n')}\n`, { encoding: 'utf8', mode: 0o640 });
-  };
-
-  const removeAllmon3UsersFileEntry = (usersPath: string, username: string): boolean => {
-    if (!fs.existsSync(usersPath)) return false;
-    const existingLines = fs.readFileSync(usersPath, 'utf8').split(/\r?\n/);
-    let removed = false;
-    const out: string[] = [];
-    for (const line of existingLines) {
-      const trimmed = line.trim();
-      if (trimmed && !trimmed.startsWith('#') && !trimmed.startsWith(';')) {
-        const colonIdx = trimmed.indexOf(':');
-        if (colonIdx > 0 && trimmed.slice(0, colonIdx).trim() === username) {
-          removed = true;
-          continue;
-        }
-      }
-      if (trimmed) out.push(line);
-    }
-    if (removed) {
-      fs.writeFileSync(usersPath, out.length > 0 ? `${out.join('\n')}\n` : '', {
-        encoding: 'utf8',
-        mode: 0o640,
-      });
-    }
-    return removed;
-  };
-
-  const runSpawnWithStdin = (
-    bin: string,
-    args: string[],
-    stdinPayload: string,
-    timeoutMs = 8000
-  ): Promise<{ code: number | null; stdout: string; stderr: string }> =>
-    new Promise((resolve) => {
-      const child = spawn(bin, args, {
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      let stdout = '';
-      let stderr = '';
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
-          resolve({ code: -1, stdout, stderr: 'Process timed out' });
-        }
-      }, timeoutMs);
-      child.stdout?.on('data', (chunk: Buffer) => {
-        stdout += chunk.toString('utf8');
-      });
-      child.stderr?.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString('utf8');
-      });
-      child.on('error', (err) => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          resolve({ code: -1, stdout, stderr: err.message });
-        }
-      });
-      child.on('close', (code) => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          resolve({ code, stdout, stderr });
-        }
-      });
-      try {
-        child.stdin?.write(stdinPayload);
-        child.stdin?.end();
-      } catch {
-        // ignore broken pipe
-      }
-    });
-
-  const reloadAllmon3ServiceQuiet = async (): Promise<boolean> => {
-    if (hostEnv.mode !== 'live-debian' || !hostEnv.configWritable) return false;
-    try {
-      await execFileAsync('systemctl', ['reload', 'allmon3.service']);
-      return true;
-    } catch {
-      try {
-        const { stdout } = await execFileAsync('systemctl', ['is-active', 'allmon3.service']);
-        if (stdout.trim() === 'active') {
-          await execFileAsync('systemctl', ['restart', 'allmon3.service']);
-          return true;
-        }
-      } catch {
-        // allmon3.service may not be installed or running yet
-      }
-      return false;
-    }
-  };
-
-  app.get('/api/allmon3/users', (_req, res) => {
-    const usersPath = getAllmon3UsersFilePath();
-    try {
-      const users = readAllmon3UsersList(usersPath);
-      res.json({
-        users,
-        usersFilePath: usersPath,
-        mode: hostEnv.mode,
-        hasAllmon3Passwd: Boolean(findAllmon3PasswdBinary()),
-        hasDefaultAllmon3User: users.some((u) => u.username === 'allmon3'),
-      });
-    } catch (err) {
-      res.status(500).json({ error: `Unable to read ${usersPath}: ${(err as Error).message}` });
-    }
-  });
-
-  app.post('/api/allmon3/users', async (req, res) => {
-    const rawUser = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
-    const rawPass = typeof req.body?.password === 'string' ? req.body.password : '';
-
-    if (!ALLMON3_USER_REGEX.test(rawUser)) {
-      res.status(400).json({
-        error:
-          'Username must be 1–32 characters using only letters, numbers, dots, underscores, or hyphens (starting with a letter or number).',
-      });
-      return;
-    }
-    if (rawPass.length < 4 || rawPass.length > 128 || /[\r\n\0]/.test(rawPass)) {
-      res.status(400).json({
-        error: 'Password must be 4–128 characters and cannot contain newlines.',
-      });
-      return;
-    }
-
-    const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
-    const usersPath = getAllmon3UsersFilePath();
-    let method = 'workbench-scrypt';
-
-    try {
-      if (isLive) {
-        let updatedViaCli = false;
-        const passwdBin = findAllmon3PasswdBinary();
-        if (passwdBin) {
-          const cliRes = await runSpawnWithStdin(passwdBin, [rawUser], `${rawPass}\n${rawPass}\n`);
-          if (cliRes.code === 0) {
-            const currentUsers = readAllmon3UsersList(usersPath);
-            if (currentUsers.some((u) => u.username === rawUser)) {
-              updatedViaCli = true;
-              method = 'allmon3-passwd';
-            }
-          }
-        }
-
-        if (!updatedViaCli) {
-          // Fallback on live ASL3 host: generate Allmon3-compatible Argon2 hash via python3 stdin (never argv)
-          const pyRes = await runSpawnWithStdin(
-            'python3',
-            [
-              '-c',
-              'import sys; from argon2 import PasswordHasher; print(PasswordHasher().hash(sys.stdin.read()))',
-            ],
-            rawPass
-          );
-          const hash = pyRes.stdout.trim();
-          if (pyRes.code !== 0 || !hash.startsWith('$argon2')) {
-            res.status(500).json({
-              error:
-                'Unable to hash Allmon3 password on host. Install allmon3 (or python3-argon2) and ensure allmon3-passwd is available.',
-            });
-            return;
-          }
-          upsertAllmon3UsersFileEntry(usersPath, rawUser, hash);
-          method = 'python3-argon2';
-        }
-
-        await reloadAllmon3ServiceQuiet();
-      } else {
-        const salt = crypto.randomBytes(16).toString('hex');
-        const derived = crypto.scryptSync(rawPass, salt, 32).toString('hex');
-        upsertAllmon3UsersFileEntry(usersPath, rawUser, `$scrypt$${salt}$${derived}`);
-      }
-
-      const users = readAllmon3UsersList(usersPath);
-      appendLog('allmon3.service', 'INFO', `Updated Allmon3 web user "${rawUser}" in ${usersPath}`);
-      res.json({
-        ok: true,
-        username: rawUser,
-        method,
-        users,
-        usersFilePath: usersPath,
-        hasDefaultAllmon3User: users.some((u) => u.username === 'allmon3'),
-      });
-    } catch (err) {
-      res.status(500).json({
-        error: `Failed to update Allmon3 user "${rawUser}": ${(err as Error).message}`,
-      });
-    }
-  });
-
-  app.delete('/api/allmon3/users/:username', async (req, res) => {
-    const rawUser = typeof req.params.username === 'string' ? req.params.username.trim() : '';
-    if (!ALLMON3_USER_REGEX.test(rawUser)) {
-      res.status(400).json({ error: 'Invalid Allmon3 username.' });
-      return;
-    }
-
-    const isLive = hostEnv.mode === 'live-debian' && hostEnv.configWritable;
-    const usersPath = getAllmon3UsersFilePath();
-
-    try {
-      if (isLive) {
-        const passwdBin = findAllmon3PasswdBinary();
-        if (passwdBin) {
-          try {
-            await execFileAsync(passwdBin, ['--delete', rawUser]);
-          } catch {
-            // Fall through to file cleanup if needed
-          }
-        }
-      }
-      removeAllmon3UsersFileEntry(usersPath, rawUser);
-      if (isLive) {
-        await reloadAllmon3ServiceQuiet();
-      }
-
-      const users = readAllmon3UsersList(usersPath);
-      appendLog('allmon3.service', 'INFO', `Removed Allmon3 web user "${rawUser}" from ${usersPath}`);
-      res.json({
-        ok: true,
-        username: rawUser,
-        users,
-        usersFilePath: usersPath,
-        hasDefaultAllmon3User: users.some((u) => u.username === 'allmon3'),
-      });
-    } catch (err) {
-      res.status(500).json({
-        error: `Failed to delete Allmon3 user "${rawUser}": ${(err as Error).message}`,
-      });
-    }
   });
 
   // SA818 Radio Programmer Helpers & Endpoints
@@ -24137,8 +23420,6 @@ async function startServer() {
       if (arResult.restartedServices.includes('analog_reflector.service')) {
         pushLog('Enabled and started analog_reflector.service.');
       }
-    } else if (comp.key === 'allmon3') {
-      await deployAllmon3Configuration(true);
     } else if (comp.key === 'asl3' && action === 'install') {
       await runLoggedCommand('systemctl', ['enable', 'asterisk.service'], pushLog);
       await deployAllStarConfigurations(true);
@@ -24706,7 +23987,6 @@ async function startServer() {
     const installAsl3 = Boolean(state.installer.installLocalAllStarLink);
     const installAsl3UpdateNodelist = Boolean(installAsl3 && state.installer.installAsl3UpdateNodelist);
     const aslLookupMethod = sanitizeAslNodeLookupMethod(state.installer.aslNodeLookupMethod, 'dns');
-    const installAllmon = false;
     const aslIaxPort = state.installer.aslIaxPort || 4569;
 
     const dryRunSteps: { step: string; lines: string[] }[] = [
@@ -24736,7 +24016,7 @@ async function startServer() {
       {
         step: `Step 4/7: Staging DVSwitch${installAsl3 ? ' & AllStarLink 3' : ''} packages`,
         lines: [
-          `==> Step 4/7: Packages queued: mmdvm-bridge, analog-bridge${state.installer.installMd380Emu ? ', md380-emu' : ''}${state.installer.installYsfGateway ? ', ysfgateway' : ''}${state.installer.installP25Gateway ? ', p25gateway' : ''}${state.installer.installNxdnGateway ? ', nxdngateway' : ''}${state.installer.installDvReflectors || state.installer.installP25Reflector || state.installer.installYsfReflector || state.installer.installNxdnReflector ? ', DVReflectors (YSFReflector + P25Reflector + NXDNReflector via nostar/DVReflectors)' : ''}${state.installer.installQx18b ? ', qx18b-usrp (python3-pyaudio + alsa-utils)' : ''}${installAsl3 ? `, asl3${installAsl3UpdateNodelist ? ', asl3-update-nodelist' : ''}${installAllmon ? ', allmon3' : ''}` : ''}`,
+          `==> Step 4/7: Packages queued: mmdvm-bridge, analog-bridge${state.installer.installMd380Emu ? ', md380-emu' : ''}${state.installer.installYsfGateway ? ', ysfgateway' : ''}${state.installer.installP25Gateway ? ', p25gateway' : ''}${state.installer.installNxdnGateway ? ', nxdngateway' : ''}${state.installer.installDvReflectors || state.installer.installP25Reflector || state.installer.installYsfReflector || state.installer.installNxdnReflector ? ', DVReflectors (YSFReflector + P25Reflector + NXDNReflector via nostar/DVReflectors)' : ''}${state.installer.installQx18b ? ', qx18b-usrp (python3-pyaudio + alsa-utils)' : ''}${installAsl3 ? `, asl3${installAsl3UpdateNodelist ? ', asl3-update-nodelist' : ''}` : ''}`,
         ],
       },
       {
@@ -24761,7 +24041,6 @@ async function startServer() {
         lines: [
           '==> Step 7/7: Enabled units:',
           ...(installAsl3 ? ['    asterisk.service : active'] : []),
-          ...(installAllmon ? ['    allmon3.service : active'] : []),
           ...enabledBridges.map((b) => `    ${getMmdvmBridgeUnitName(b)} : active`),
           ...enabledBridges.map((b) => `    ${getAnalogBridgeUnitName(b)} : active`),
           '==============================================================================',

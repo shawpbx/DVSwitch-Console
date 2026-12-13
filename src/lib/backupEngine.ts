@@ -77,7 +77,6 @@ type BackupRootKey =
   | 'dvswitch-default-env'
   | 'dvswitch-systemd'
   | 'asl-asterisk'
-  | 'asl-allmon3'
   | 'piper-state'
   | 'piper-audio'
   | 'piper-cron';
@@ -354,7 +353,6 @@ export function registerBackupRoutes(
       'dvswitch-default-env': '/etc/default',
       'dvswitch-systemd': '/etc/systemd/system',
       'asl-asterisk': '/etc/asterisk',
-      'asl-allmon3': '/etc/allmon3',
       'piper-state': dataDir,
       'piper-audio': live ? '/etc/asterisk/local/announcements' : path.join(dataDir, 'announcements'),
       'piper-cron': '/etc/cron.d',
@@ -542,7 +540,7 @@ export function registerBackupRoutes(
       });
     }
 
-    // 3. AllStarLink (Asterisk rpt.conf, rpt.d/*, iax/echolink/simpleusb/nodes/manager + allmon3)
+    // 3. AllStarLink (Asterisk rpt.conf, rpt.d/*, iax/echolink/simpleusb/nodes/manager)
     if (scopeSet.has('allstarlink') && live) {
       collectDirectory(entries, 'allstarlink', 'asl-asterisk', rootMap['asl-asterisk'], {
         maxDepth: 2,
@@ -554,10 +552,6 @@ export function registerBackupRoutes(
           }
           return false;
         },
-      });
-      collectDirectory(entries, 'allstarlink', 'asl-allmon3', rootMap['asl-allmon3'], {
-        maxDepth: 2,
-        filterRelPath: (_rel, name) => name.endsWith('.ini') || name.endsWith('.conf'),
       });
     }
 
@@ -830,8 +824,6 @@ export function registerBackupRoutes(
           return true;
         }
         return false;
-      case 'asl-allmon3':
-        return /\.(ini|conf)$/i.test(baseName);
       case 'piper-state':
         return entry.relPath === 'announcements-state.json';
       case 'piper-audio':

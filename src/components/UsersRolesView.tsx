@@ -390,7 +390,7 @@ export function UsersRolesView({ currentUsername, onNotice }: UsersRolesViewProp
             <span>Announcement Manager Role</span>
           </div>
           <p className="mt-1 text-xs text-[#94A3B8]">
-            Scoped to Announcement Manager and optionally Weather Alerts (SkywarnPlus-NG) configuration. Strictly restricted to assigned <span className="font-mono text-[#CBD5E1]">siteId:nodeNumber</span> and local ASL3 nodes; all other console APIs return 403 Forbidden.
+            Scoped to Announcement Manager and optionally Weather &amp; Hazard Alerts configuration. Strictly restricted to assigned <span className="font-mono text-[#CBD5E1]">siteId:nodeNumber</span> and local ASL3 nodes; all other console APIs return 403 Forbidden.
           </p>
         </div>
       </div>
@@ -765,14 +765,14 @@ export function UsersRolesView({ currentUsername, onNotice }: UsersRolesViewProp
                 </div>
               )}
 
-              {/* Weather Alerts (SkywarnPlus-NG) Access & Strict ASL3 Node Restrictions */}
+              {/* Weather & Hazard Alerts Access & Strict ASL3 Node Restrictions */}
               {formRole === 'announcement_manager' && (
                 <div className="rounded-md border border-[#222B38] bg-[#0B0F14] p-4 space-y-3">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
                       <div className="flex items-center gap-2 text-xs font-semibold text-[#EEF2F6]">
                         <CloudLightning className="h-3.5 w-3.5 text-[#38BDF8]" />
-                        <span>Weather Alerts (SkywarnPlus-NG) Configuration Access</span>
+                        <span>Weather &amp; Hazard Alerts Configuration Access</span>
                       </div>
                       <div className="mt-0.5 text-[11px] text-[#94A3B8]">
                         Allow this operator to configure NWS zones, alert filters, test injections, and weather broadcasts, with strict per-node ASL3 restrictions.

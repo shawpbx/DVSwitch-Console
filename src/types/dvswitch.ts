@@ -202,7 +202,6 @@ export interface InstallerOptions {
   installLocalAllStarLink: boolean;
   installAsl3UpdateNodelist?: boolean;
   aslNodeLookupMethod?: AslNodeLookupMethod;
-  installAllmon3: boolean;
   aslIaxPort: number;
   installWebGuiService: boolean;
   webGuiPort: number;
@@ -1044,70 +1043,6 @@ export interface ReflectorDashboardResponse {
   recentHeard: ReflectorHeardEntry[];
 }
 
-export interface Allmon3NodeEntry {
-  id: string;
-  nodeNumber: string;
-  host: string;
-  port: number;
-  user: string;
-  pass: string;
-  pollInterval: number;
-  retryInterval: number;
-  multinodes: string;
-  voters: string;
-  overrideLabel: string;
-}
-
-export interface Allmon3MenuItem {
-  id: string;
-  label: string;
-  target: string;
-}
-
-export interface Allmon3MenuSection {
-  id: string;
-  name: string;
-  type: 'single' | 'menu';
-  heading: string;
-  items: Allmon3MenuItem[];
-}
-
-export interface Allmon3SysCmd {
-  id: string;
-  label: string;
-  command: string;
-}
-
-export interface Allmon3VoterTitle {
-  id: string;
-  nodeNumber: string;
-  title: string;
-}
-
-export interface Allmon3UserSummary {
-  username: string;
-  hashScheme: string;
-}
-
-export interface Allmon3Config {
-  enableAtBoot: boolean;
-  webProtocol: 'http' | 'https';
-  webHost: string;
-  webPort: number;
-  webPath: string;
-  headerTitle: string;
-  footerText: string;
-  logoImg?: string;
-  wsBindAddr?: string;
-  syscmds?: Allmon3SysCmd[];
-  voterTitles?: Allmon3VoterTitle[];
-  webUseRaw?: boolean;
-  webCustomRaw?: string;
-  menuEnabled?: boolean;
-  menuSections?: Allmon3MenuSection[];
-  nodes: Allmon3NodeEntry[];
-}
-
 export type Sa818ToneMode = 'none' | 'ctcss' | 'dcs';
 export type Sa818DcsPolarity = 'N' | 'I';
 
@@ -1167,7 +1102,6 @@ export interface ConsoleSnapshot {
   station: StationIdentity;
   bridges: BridgeConfig[];
   allstar: AllStarConfig;
-  allmon3: Allmon3Config;
   sa818: Sa818Config;
   sa818Radios: Sa818RadioConfig[];
   qx18b: Qx18bConfig;
@@ -1629,7 +1563,7 @@ export interface EnabledModulesConfig {
   backupRestore: boolean;
   /** Module 7: Remote Control (Reverse HTTPS Web Console & SSH Tunnel to Satellites) */
   remoteControl: boolean;
-  /** Module 8: SkywarnPlus-NG Weather Alerts (Live NOAA/NWS Alerts, SayAlert & Tailmessage) */
+  /** Module 8: Weather & Hazard Alerts (Live NOAA/NWS Alerts, SayAlert & Tailmessage) */
   weatherAlerts: boolean;
   /** Module 9: Internal PBX (Local SIP Extensions via Asterisk PJSIP — No PSTN/Trunks) */
   pbx?: boolean;
@@ -2169,7 +2103,7 @@ export interface WebPyucServiceGroupStatus {
 }
 
 // ============================================================================
-// Module 8: Weather Alerts (SkywarnPlus-NG Integrated NWS Engine)
+// Module 8: Weather & Hazard Alerts (Integrated NWS Engine)
 // ============================================================================
 
 export type WeatherAlertSeverity = 'Extreme' | 'Severe' | 'Moderate' | 'Minor' | 'Unknown';

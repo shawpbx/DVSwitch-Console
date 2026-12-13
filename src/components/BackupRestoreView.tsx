@@ -50,7 +50,7 @@ const SCOPE_META: {
   {
     id: 'allstarlink',
     label: 'AllStarLink',
-    description: 'rpt.conf, rpt.d nodes, iax.conf, EchoLink, SimpleUSB, nodes.conf, Allmon3',
+    description: 'rpt.conf, rpt.d nodes, iax.conf, EchoLink, SimpleUSB, nodes.conf',
   },
   {
     id: 'dvswitch',

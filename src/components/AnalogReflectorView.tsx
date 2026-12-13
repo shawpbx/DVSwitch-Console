@@ -101,7 +101,7 @@ export function AnalogReflectorView({
     }
     if (ws === 80 || ws === 443) {
       warns.push(
-        `wsPort (${ws}) may conflict with Apache / Allmon3 on Debian 13. Use a dedicated port like 8082 if Allmon3 is installed.`
+        `wsPort (${ws}) may conflict with an existing HTTP/HTTPS web server on Debian 13. Use a dedicated port like 8082.`
       );
     }
     if (draft.dmrID.trim() === '1234567' && station.dmrId && station.dmrId !== '1234567') {

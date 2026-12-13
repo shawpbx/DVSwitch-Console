@@ -1,10 +1,4 @@
 import type {
-  Allmon3Config,
-  Allmon3MenuItem,
-  Allmon3MenuSection,
-  Allmon3NodeEntry,
-  Allmon3SysCmd,
-  Allmon3VoterTitle,
   AllStarConfig,
   AllStarNodeConfig,
   AnalogReflectorAbBridge,
@@ -3282,7 +3276,6 @@ export function generateDebian13InstallerScript(
   const installAsl3 = Boolean(options.installLocalAllStarLink);
   const installAsl3UpdateNodelist = Boolean(installAsl3 && options.installAsl3UpdateNodelist);
   const aslNodeLookupMethod = sanitizeAslNodeLookupMethod(options.aslNodeLookupMethod, 'dns');
-  const installAllmon = false;
   const installDvReflectors = Boolean(
     options.installDvReflectors ||
       options.installP25Reflector ||
@@ -3352,7 +3345,6 @@ export function generateDebian13InstallerScript(
     enabledUnits.push(getStfuUnitName(b));
   }
   if (installAsl3) enabledUnits.push('asterisk.service');
-  if (installAllmon) enabledUnits.push('allmon3.service');
   if (options.installAnalogBridge && enabledBridges.length > 0) {
     for (const b of enabledBridges) {
       enabledUnits.push(getAnalogBridgeUnitName(b));
@@ -3491,7 +3483,7 @@ echo "==> Detecting host environment..."
 echo "    OS Codename : \${CODENAME}"
 echo "    Architecture: \${ARCH}"
 echo "    Station     : ${station.callsign} / DMR ${station.dmrId}${station.repeaterSuffix}"
-echo "    Local ASL3  : ${installAsl3 ? `Enabled (asterisk.service, IAX2 UDP ${aslIaxPort}${installAllmon ? ', Allmon3' : ''})` : 'Disabled (Remote AllStarLink mode only)'}"
+echo "    Local ASL3  : ${installAsl3 ? `Enabled (asterisk.service, IAX2 UDP ${aslIaxPort})` : 'Disabled (Remote AllStarLink mode only)'}"
 
 if [[ "\${CODENAME}" != "trixie" ]]; then
   echo "[WARN] Expected Debian 13 (trixie), detected '\${CODENAME}'. Proceeding with Trixie-safe APT keyring setup."
@@ -3604,8 +3596,8 @@ fi
 ${
   installAsl3
     ? `
-echo "    Installing local AllStarLink 3 service (asl3${installAsl3UpdateNodelist ? ' + asl3-update-nodelist' : ''}${installAllmon ? ' + allmon3' : ''})..."
-apt-get install -y -o Dpkg::Options::="--force-confmiss" -o Dpkg::Options::="--force-confold" asl3${installAsl3UpdateNodelist ? ' asl3-update-nodelist' : ''}${installAllmon ? ' allmon3' : ''}
+echo "    Installing local AllStarLink 3 service (asl3${installAsl3UpdateNodelist ? ' + asl3-update-nodelist' : ''})..."
+apt-get install -y -o Dpkg::Options::="--force-confmiss" -o Dpkg::Options::="--force-confold" asl3${installAsl3UpdateNodelist ? ' asl3-update-nodelist' : ''}
 if [[ ! -f /etc/asterisk/asterisk.conf || ! -f /etc/asterisk/rpt.conf || ! -f /etc/asterisk/extensions.conf ]]; then
   echo "    Restoring missing /etc/asterisk/*.conf files via asl3-asterisk-config..."
   apt-get install -y --reinstall -o Dpkg::Options::="--force-confmiss" -o Dpkg::Options::="--force-confold" asl3-asterisk-config asl3-asterisk asl3-asterisk-modules
@@ -4028,7 +4020,7 @@ if command -v ufw >/dev/null 2>&1; then
   for port in ${sortedUdpPorts.join(' ')}; do
     ufw allow "\${port}/udp" comment "DVSwitch bridge UDP" >/dev/null || true
   done
-${installAsl3 ? `  ufw allow "${aslIaxPort}/udp" comment "AllStarLink 3 IAX2" >/dev/null || true` : ''}${installAnalogReflector ? `\n  ufw allow "${arWsPort}/tcp" comment "Analog_Reflector WebSocket/hUC" >/dev/null || true\n  ufw allow "${arMobilePort}/udp" comment "Analog_Reflector DVSwitch Mobile" >/dev/null || true` : ''}${installAllmon ? `\n  ufw allow "80/tcp" comment "Allmon3 Web Dashboard" >/dev/null || true` : ''}${options.installWebGuiService ? `\n  ufw allow "${options.webGuiPort}/tcp" comment "DVSwitch WebGUI HTTP" >/dev/null || true` : ''}${options.installWebGuiService && webGuiHttpsEnabled && webGuiHttpsPort !== options.webGuiPort ? `\n  ufw allow "${webGuiHttpsPort}/tcp" comment "DVSwitch WebGUI HTTPS" >/dev/null || true` : ''}
+${installAsl3 ? `  ufw allow "${aslIaxPort}/udp" comment "AllStarLink 3 IAX2" >/dev/null || true` : ''}${installAnalogReflector ? `\n  ufw allow "${arWsPort}/tcp" comment "Analog_Reflector WebSocket/hUC" >/dev/null || true\n  ufw allow "${arMobilePort}/udp" comment "Analog_Reflector DVSwitch Mobile" >/dev/null || true` : ''}${options.installWebGuiService ? `\n  ufw allow "${options.webGuiPort}/tcp" comment "DVSwitch WebGUI HTTP" >/dev/null || true` : ''}${options.installWebGuiService && webGuiHttpsEnabled && webGuiHttpsPort !== options.webGuiPort ? `\n  ufw allow "${webGuiHttpsPort}/tcp" comment "DVSwitch WebGUI HTTPS" >/dev/null || true` : ''}
 fi
 `
     : ''
@@ -4704,423 +4696,6 @@ export function createDefaultReflectorInstance(
     fileRoot: overrides.fileRoot ?? defaultFileRoot(label),
     debug: overrides.debug ?? false,
   };
-}
-
-export function buildAllmon3Url(
-  config?: Partial<Allmon3Config> | null,
-  hostLocalIp?: string,
-  fallbackHostname?: string
-): string {
-  const protocol: 'http' | 'https' = config?.webProtocol === 'https' ? 'https' : 'http';
-  const rawHost =
-    (config?.webHost ?? '').trim() ||
-    (hostLocalIp && hostLocalIp !== '127.0.0.1' ? hostLocalIp.trim() : '') ||
-    (fallbackHostname ?? '').trim() ||
-    hostLocalIp?.trim() ||
-    '127.0.0.1';
-  const safeHost = rawHost.replace(/[^a-zA-Z0-9.-]/g, '') || '127.0.0.1';
-  const defaultPort = protocol === 'https' ? 443 : 80;
-  const parsedPort = Number(config?.webPort);
-  const port =
-    Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535
-      ? parsedPort
-      : defaultPort;
-  const portSuffix = port === defaultPort ? '' : `:${port}`;
-  const rawPath = (config?.webPath ?? '/allmon3/').replace(/[\r\n\s]+/g, '').trim() || '/allmon3/';
-  const safePath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
-  return `${protocol}://${safeHost}${portSuffix}${safePath}`;
-}
-
-export function generateAllmon3Ini(config: Allmon3Config): string {
-  const lines: string[] = [
-    '; /etc/allmon3/allmon3.ini',
-    '; Generated by DVSwitch WebGUI',
-    '; Restart allmon3.service after changes: sudo systemctl restart allmon3',
-    '',
-  ];
-
-  const nodes = config.nodes.length > 0 ? config.nodes : [];
-  for (const node of nodes) {
-    const nodeNum = sanitizeIniLine(node.nodeNumber, '').replace(/[^0-9]/g, '');
-    if (!nodeNum) continue;
-    const host = sanitizeIniLine(node.host, '127.0.0.1').replace(/[^a-zA-Z0-9.-]/g, '') || '127.0.0.1';
-    const port = Math.max(1, Math.min(65535, Math.round(Number(node.port) || 5038)));
-    const user = sanitizeIniLine(node.user, 'admin');
-    const pass = sanitizeIniLine(node.pass, 'llcgi');
-    const poll = Number.isFinite(Number(node.pollInterval))
-      ? Math.max(0.25, Math.min(60, Number(node.pollInterval)))
-      : 1;
-    const retry = Math.max(1, Math.min(300, Math.round(Number(node.retryInterval) || 15)));
-    const multinodes = sanitizeIniLine(node.multinodes, '').replace(/[^0-9,\s]/g, '').trim();
-    const voters = sanitizeIniLine(node.voters, '').replace(/[^0-9,\s]/g, '').trim();
-
-    lines.push(`[${nodeNum}]`);
-    lines.push(`host = ${host}`);
-    lines.push(`port = ${port}`);
-    lines.push(`user = ${user}`);
-    lines.push(`pass = ${pass}`);
-    lines.push(`pollinterval = ${poll}`);
-    lines.push(`retryinterval = ${retry}`);
-    if (multinodes) lines.push(`multinodes = ${multinodes}`);
-    if (voters) lines.push(`voters = ${voters}`);
-    lines.push('');
-  }
-
-  return `${lines.join('\n').trimEnd()}\n`;
-}
-
-export const DEFAULT_ALLMON3_SYSCMDS: Allmon3SysCmd[] = [
-  { id: 'syscmd-time', label: 'Say Time (*81)', command: 'rpt fun @ *81' },
-  { id: 'syscmd-status', label: 'Node Status (*70)', command: 'rpt fun @ *70' },
-  { id: 'syscmd-disc', label: 'Disconnect All (*76)', command: 'rpt fun @ *76' },
-];
-
-function sanitizeIniKey(raw: string, fallback = ''): string {
-  return (raw || fallback)
-    .replace(/[\r\n\x00-\x1f\x7f=[\]]/g, '')
-    .trim()
-    .slice(0, 80);
-}
-
-function sanitizeIniSectionName(raw: string, fallback = 'Section'): string {
-  const cleaned = (raw || '')
-    .replace(/[\r\n\x00-\x1f\x7f[\]]/g, '')
-    .trim()
-    .slice(0, 64);
-  return cleaned || fallback;
-}
-
-export function generateAllmon3WebIniStructured(config: Allmon3Config): string {
-  const headerTitle = sanitizeIniLine(config.headerTitle, 'AllStarLink 3 — Allmon3 Dashboard');
-  const footerText = sanitizeIniLine(config.footerText, 'Managed by DVSwitch Console');
-  const logoImg = sanitizeIniLine(config.logoImg ?? '', '');
-  const wsBindAddr = sanitizeIniLine(config.wsBindAddr ?? '', '').replace(/[^a-zA-Z0-9.:-]/g, '');
-
-  const lines: string[] = [
-    '; /etc/allmon3/web.ini',
-    '; Generated by DVSwitch WebGUI',
-    '',
-    '[web]',
-    `CONFIG_HEADER_TITLE = ${headerTitle}`,
-    `CONFIG_FOOTER = ${footerText}`,
-  ];
-  if (logoImg) lines.push(`CONFIG_LOGO_IMG = ${logoImg}`);
-  if (wsBindAddr) lines.push(`WS_BIND_ADDR = ${wsBindAddr}`);
-  lines.push('');
-
-  const syscmds = (config.syscmds ?? [])
-    .map((cmd) => ({
-      label: sanitizeIniKey(cmd.label),
-      command: sanitizeIniLine(cmd.command, ''),
-    }))
-    .filter((cmd) => cmd.label && cmd.command);
-
-  if (syscmds.length > 0) {
-    lines.push('[syscmds]');
-    for (const cmd of syscmds) {
-      lines.push(`${cmd.label} = ${cmd.command}`);
-    }
-    lines.push('');
-  }
-
-  const overrides = config.nodes
-    .map((n) => ({
-      nodeNumber: sanitizeIniLine(n.nodeNumber, '').replace(/[^0-9]/g, ''),
-      label: sanitizeIniLine(n.overrideLabel, ''),
-    }))
-    .filter((o) => o.nodeNumber && o.label);
-
-  if (overrides.length > 0) {
-    lines.push('[node-overrides]');
-    for (const o of overrides) {
-      lines.push(`${o.nodeNumber} = ${o.label}`);
-    }
-    lines.push('');
-  }
-
-  const voterTitles = (config.voterTitles ?? [])
-    .map((vt) => ({
-      nodeNumber: sanitizeIniLine(vt.nodeNumber, '').replace(/[^0-9]/g, ''),
-      title: sanitizeIniLine(vt.title, ''),
-    }))
-    .filter((vt) => vt.nodeNumber && vt.title);
-
-  lines.push(';; This section must exist even if it\'s empty');
-  lines.push('[voter-titles]');
-  if (voterTitles.length > 0) {
-    for (const vt of voterTitles) {
-      lines.push(`${vt.nodeNumber} = ${vt.title}`);
-    }
-  } else {
-    lines.push(';1999 = Voter #1999');
-  }
-  lines.push('');
-
-  return `${lines.join('\n').trimEnd()}\n`;
-}
-
-export function generateAllmon3WebIni(config: Allmon3Config): string {
-  if (config.webUseRaw && typeof config.webCustomRaw === 'string' && config.webCustomRaw.trim()) {
-    const cleaned = config.webCustomRaw.replace(/\x00/g, '').replace(/\r\n/g, '\n');
-    return `${cleaned.trimEnd()}\n`;
-  }
-  return generateAllmon3WebIniStructured(config);
-}
-
-export function buildAutoAllmon3MenuSections(
-  nodes: Allmon3NodeEntry[],
-  station?: StationIdentity,
-  webGuiUrl?: string
-): Allmon3MenuSection[] {
-  const validNodes = nodes
-    .map((n) => ({
-      nodeNumber: n.nodeNumber.replace(/[^0-9]/g, '').trim(),
-      label: n.overrideLabel.trim(),
-    }))
-    .filter((n) => n.nodeNumber);
-
-  const sections: Allmon3MenuSection[] = [];
-
-  if (validNodes.length === 1) {
-    const single = validNodes[0];
-    sections.push({
-      id: `menu-single-${single.nodeNumber}`,
-      name: single.nodeNumber,
-      type: 'single',
-      heading: '',
-      items: [
-        {
-          id: `menu-item-${single.nodeNumber}`,
-          label: single.nodeNumber,
-          target: single.nodeNumber,
-        },
-      ],
-    });
-  } else if (validNodes.length > 1) {
-    const groupTitle = station?.callsign?.trim()
-      ? `${station.callsign.trim().toUpperCase()} Nodes`
-      : 'Local Nodes';
-    sections.push({
-      id: 'menu-local-nodes',
-      name: 'Local-Nodes',
-      type: 'menu',
-      heading: groupTitle,
-      items: validNodes.map((n, idx) => ({
-        id: `menu-node-item-${idx + 1}`,
-        label: n.nodeNumber,
-        target: n.label || `ASL3 Node ${n.nodeNumber}`,
-      })),
-    });
-  }
-
-  const linkItems: Allmon3MenuItem[] = [
-    {
-      id: 'menu-link-asl',
-      label: 'AllStarLink Portal',
-      target: 'https://www.allstarlink.org',
-    },
-    {
-      id: 'menu-link-stats',
-      label: 'AllStarLink Stats',
-      target: 'https://stats.allstarlink.org',
-    },
-  ];
-  if (webGuiUrl && /^https?:\/\//i.test(webGuiUrl)) {
-    linkItems.unshift({
-      id: 'menu-link-dvswitch',
-      label: 'DVSwitch Console',
-      target: webGuiUrl,
-    });
-  }
-
-  sections.push({
-    id: 'menu-links',
-    name: 'Links',
-    type: 'menu',
-    heading: 'Useful Links',
-    items: linkItems,
-  });
-
-  return sections;
-}
-
-export function generateAllmon3MenuIni(config: Allmon3Config): string {
-  const lines: string[] = [
-    '; /etc/allmon3/menu.ini',
-    '; Generated by DVSwitch WebGUI',
-    '; Controls navigation menu sections and links in the Allmon3 dashboard.',
-    '; Restart allmon3.service after changes: sudo systemctl restart allmon3',
-    '',
-  ];
-
-  const sections = config.menuSections ?? [];
-  if (sections.length === 0) {
-    lines.push('; No custom menu sections configured. Allmon3 will list nodes from allmon3.ini.');
-    return `${lines.join('\n')}\n`;
-  }
-
-  for (let i = 0; i < sections.length; i++) {
-    const sec = sections[i];
-    const sectionName = sanitizeIniSectionName(sec.name, `Menu-${i + 1}`);
-    const type: 'single' | 'menu' = sec.type === 'single' ? 'single' : 'menu';
-    const heading = sanitizeIniLine(sec.heading, '');
-
-    lines.push(`[${sectionName}]`);
-    lines.push(`type = ${type}`);
-    if (type === 'menu' && heading) {
-      lines.push(`heading = ${heading}`);
-    }
-    for (const item of sec.items ?? []) {
-      const k = sanitizeIniKey(item.label);
-      const v = sanitizeIniLine(item.target, '');
-      if (k && v) {
-        lines.push(`${k} = ${v}`);
-      }
-    }
-    lines.push('');
-  }
-
-  return `${lines.join('\n').trimEnd()}\n`;
-}
-
-export function parseAllmon3MenuIni(raw: string, current: Allmon3Config): Allmon3Config {
-  try {
-    const sections = parseIniSections(raw);
-    const parsedSections: Allmon3MenuSection[] = [];
-    let sIdx = 1;
-    for (const [sectionName, kv] of Object.entries(sections)) {
-      if (Object.keys(kv).length === 0) continue;
-      const cleanName = sanitizeIniSectionName(sectionName, `Menu-${sIdx}`);
-      const rawType = (kv.type ?? kv.Type ?? '').trim().toLowerCase();
-      const type: 'single' | 'menu' = rawType === 'single' ? 'single' : 'menu';
-      const heading = sanitizeIniLine(kv.heading ?? kv.Heading ?? '', '');
-      const items: Allmon3MenuItem[] = [];
-      let iIdx = 1;
-      for (const [k, v] of Object.entries(kv)) {
-        const lower = k.trim().toLowerCase();
-        if (lower === 'type' || lower === 'heading') continue;
-        const cleanKey = sanitizeIniKey(k);
-        const cleanVal = sanitizeIniLine(v, '');
-        if (cleanKey && cleanVal) {
-          items.push({
-            id: `menu-item-${sIdx}-${iIdx++}`,
-            label: cleanKey,
-            target: cleanVal,
-          });
-        }
-      }
-      parsedSections.push({
-        id: `menu-sec-${sIdx++}`,
-        name: cleanName,
-        type,
-        heading,
-        items,
-      });
-    }
-    return {
-      ...current,
-      menuEnabled: parsedSections.length > 0 ? true : current.menuEnabled,
-      menuSections: parsedSections.length > 0 ? parsedSections : current.menuSections,
-    };
-  } catch {
-    return current;
-  }
-}
-
-export function parseAllmon3Ini(
-  raw: string,
-  fallback: Allmon3Config
-): Allmon3Config | null {
-  try {
-    const sections = parseIniSections(raw);
-    const parsedNodes: Allmon3NodeEntry[] = [];
-    let idx = 1;
-    for (const [sectionName, kv] of Object.entries(sections)) {
-      const cleanNodeNum = sectionName.replace(/[^0-9]/g, '');
-      if (!cleanNodeNum) continue;
-      const existing = fallback.nodes.find((n) => n.nodeNumber === cleanNodeNum);
-      const parsedPort = Number(kv.port ?? kv.Port);
-      const parsedPoll = Number(kv.pollinterval ?? kv.pollInterval);
-      const parsedRetry = Number(kv.retryinterval ?? kv.retryInterval);
-      parsedNodes.push({
-        id: existing?.id ?? `allmon-node-${idx++}`,
-        nodeNumber: cleanNodeNum,
-        host: sanitizeIniLine(kv.host ?? kv.Host ?? '', existing?.host ?? '127.0.0.1'),
-        port:
-          Number.isFinite(parsedPort) && parsedPort >= 1 && parsedPort <= 65535
-            ? Math.round(parsedPort)
-            : existing?.port ?? 5038,
-        user: sanitizeIniLine(kv.user ?? kv.User ?? '', existing?.user ?? 'admin'),
-        pass: sanitizeIniLine(kv.pass ?? kv.Pass ?? '', existing?.pass ?? 'llcgi'),
-        pollInterval:
-          Number.isFinite(parsedPoll) && parsedPoll >= 0.25 && parsedPoll <= 60
-            ? parsedPoll
-            : existing?.pollInterval ?? 1,
-        retryInterval:
-          Number.isFinite(parsedRetry) && parsedRetry >= 1 && parsedRetry <= 300
-            ? Math.round(parsedRetry)
-            : existing?.retryInterval ?? 15,
-        multinodes: sanitizeIniLine(kv.multinodes ?? '', existing?.multinodes ?? ''),
-        voters: sanitizeIniLine(kv.voters ?? '', existing?.voters ?? ''),
-        overrideLabel: existing?.overrideLabel ?? '',
-      });
-    }
-    return {
-      ...fallback,
-      nodes: parsedNodes.length > 0 ? parsedNodes : fallback.nodes,
-    };
-  } catch {
-    return null;
-  }
-}
-
-export function parseAllmon3WebIni(raw: string, current: Allmon3Config): Allmon3Config {
-  try {
-    const sections = parseIniSections(raw);
-    const web = sections['web'] ?? {};
-    const overrides = sections['node-overrides'] ?? {};
-    const rawSyscmds = sections['syscmds'] ?? {};
-    const rawVoters = sections['voter-titles'] ?? {};
-
-    const parsedSyscmds: Allmon3SysCmd[] = Object.entries(rawSyscmds)
-      .map(([label, command], idx) => ({
-        id: `syscmd-imp-${idx + 1}`,
-        label: sanitizeIniKey(label),
-        command: sanitizeIniLine(command, ''),
-      }))
-      .filter((c) => c.label && c.command);
-
-    const parsedVoters: Allmon3VoterTitle[] = Object.entries(rawVoters)
-      .map(([nodeNumber, title], idx) => ({
-        id: `voter-imp-${idx + 1}`,
-        nodeNumber: nodeNumber.replace(/[^0-9]/g, ''),
-        title: sanitizeIniLine(title, ''),
-      }))
-      .filter((v) => v.nodeNumber && v.title);
-
-    return {
-      ...current,
-      headerTitle: sanitizeIniLine(web.CONFIG_HEADER_TITLE ?? '', current.headerTitle),
-      footerText: sanitizeIniLine(web.CONFIG_FOOTER ?? '', current.footerText),
-      logoImg: web.CONFIG_LOGO_IMG !== undefined ? sanitizeIniLine(web.CONFIG_LOGO_IMG, '') : current.logoImg,
-      wsBindAddr:
-        web.WS_BIND_ADDR !== undefined
-          ? sanitizeIniLine(web.WS_BIND_ADDR, '').replace(/[^a-zA-Z0-9.:-]/g, '')
-          : current.wsBindAddr,
-      syscmds: parsedSyscmds.length > 0 ? parsedSyscmds : current.syscmds,
-      voterTitles: parsedVoters.length > 0 ? parsedVoters : current.voterTitles,
-      webCustomRaw: raw,
-      nodes: current.nodes.map((node) => ({
-        ...node,
-        overrideLabel:
-          overrides[node.nodeNumber] !== undefined
-            ? sanitizeIniLine(overrides[node.nodeNumber], node.overrideLabel)
-            : node.overrideLabel,
-      })),
-    };
-  } catch {
-    return current;
-  }
 }
 
 export function isSimpleUsbChannel(rxChannel: AslRxChannelType): boolean {

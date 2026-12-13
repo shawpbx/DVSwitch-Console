@@ -40,7 +40,7 @@ const SAFE_NODE_RE = /^\d{4,7}$/;
 const SAFE_WX_AUDIO_RE = /^wx_[a-zA-Z0-9_-]{2,80}$/;
 const SAFE_NWS_FORECAST_PATH_RE = /^\/gridpoints\/[A-Z0-9]{2,6}\/\d{1,4},\d{1,4}\/forecast$/i;
 const HHMM_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
-const STATUS_JSON_PATH = '/tmp/skywarn_alert_status.json';
+const STATUS_JSON_PATH = '/tmp/wx_alert_status.json';
 
 const SEVERITY_RANK: Record<WeatherAlertSeverity, number> = {
   Extreme: 4,
@@ -105,7 +105,7 @@ export const DEFAULT_WEATHER_ALERTS_CONFIG: WeatherAlertsConfig = {
   sayAllClear: true,
   allClearText:
     'Attention all stations. All National Weather Service alerts for our area have expired. Normal operations resumed.',
-  alertPrefixText: 'Skywarn weather alert.',
+  alertPrefixText: 'Weather alert.',
   sayCountyNames: true,
   sayAlertSuffix: true,
   alertSuffixText: 'Monitor local NOAA Weather Radio for updates.',
@@ -1304,7 +1304,7 @@ export function buildAlertSpeechScript(
       segments.push(config.alertSuffixText.trim());
     }
   } else {
-    // Combined SkywarnPlus-NG Tailmessage summarizing ALL active alerts per area in one reminder
+    // Combined Tailmessage summarizing ALL active alerts per area in one reminder
     const anyTest = sorted.some((a) => a.injected);
     const groups = groupAlertsByTargetArea(sorted, config.zones, config.priorityEvents);
 
@@ -1315,8 +1315,8 @@ export function buildAlertSpeechScript(
           ? 'Test weather alerts active'
           : 'Test weather alert active'
         : uniqueEvents.length > 1
-        ? 'Skywarn active alerts'
-        : 'Skywarn active alert';
+        ? 'Active weather alerts'
+        : 'Active weather alert';
       segments.push(`${leadLabel}: ${joinNaturalList(uniqueEvents, ', ', 'and ')}.`);
     } else if (groups.length === 1) {
       const group = groups[0];
@@ -1330,8 +1330,8 @@ export function buildAlertSpeechScript(
           ? 'Test weather alerts active'
           : 'Test weather alert active'
         : uniqueEvents.length > 1
-        ? 'Skywarn active alerts'
-        : 'Skywarn active alert';
+        ? 'Active weather alerts'
+        : 'Active weather alert';
       if (group.alerts.length === 1) {
         const exp = formatSpokenExpiry(group.alerts[0].expires, timeZone);
         segments.push(
@@ -1343,7 +1343,7 @@ export function buildAlertSpeechScript(
         );
       }
     } else {
-      const leadLabel = anyTest ? 'Test weather alerts active' : 'Skywarn active alerts';
+      const leadLabel = anyTest ? 'Test weather alerts active' : 'Active weather alerts';
       const areaSummaries = groups.map((group) => {
         const uniqueEvents = Array.from(new Set(group.alerts.map((a) => a.event)));
         const areaText =
@@ -1639,12 +1639,12 @@ export function registerWeatherAlertsRoutes(
       ...(extra?.audioFilename ? { audioFilename: extra.audioFilename } : {}),
     };
     store.logs = [entry, ...store.logs].slice(0, 120);
-    deps.appendConsoleLog('skywarn-wx', level, message);
+    deps.appendConsoleLog('weather-alerts', level, message);
   };
 
   const getUserAgent = (): string => {
     const call = cleanText(deps.getStationIdentity().callsign, 16, 'N0CALL') || 'N0CALL';
-    return `DVSwitch-Console-SkywarnPlusNG/1.0 (Amateur Radio Station ${call})`;
+    return `DVSwitch-Console-WX/1.0 (Amateur Radio Station ${call})`;
   };
 
   const getForecastUserAgent = (): string => {
@@ -2624,7 +2624,7 @@ export function registerWeatherAlertsRoutes(
         );
       }
 
-      // Trigger SkywarnPlus-NG SayAlert for newly detected alerts
+      // Trigger SayAlert for newly detected alerts
       if (
         !opts?.suppressBroadcast &&
         !deps.isDemoMode() &&
@@ -2690,7 +2690,7 @@ export function registerWeatherAlertsRoutes(
         markAlertsAnnounced(newlyArrived);
       }
 
-      // Trigger SkywarnPlus-NG SayAllClear when transitioning from active alerts -> 0 alerts
+      // Trigger SayAllClear when transitioning from active alerts -> 0 alerts
       if (
         !opts?.suppressBroadcast &&
         !deps.isDemoMode() &&
@@ -3397,7 +3397,7 @@ export function registerWeatherAlertsRoutes(
       `Weather Alerts settings saved by ${sess.username} (${nextConfig.enabled ? 'Enabled' : 'Paused'}, ${feedTags.join(', ')}, ${nextConfig.targetNodes.length} ASL3 node(s)).`
     );
     // Explicitly trigger auto-backup ONLY when operator saves configuration
-    persistStore({ triggerAutoBackup: true, reason: 'Weather Alerts (SkywarnPlus-NG) settings updated' });
+    persistStore({ triggerAutoBackup: true, reason: 'Weather & Hazard Alerts settings updated' });
     reconcileSchedulers();
 
     const hasAnyFeed =
@@ -3665,7 +3665,7 @@ export function registerWeatherAlertsRoutes(
       `TEST ${event} issued for ${areaDesc} until ${new Date(Date.now() + durationMin * 60_000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
     const description =
       cleanText(body.description, 1200) ||
-      `This is a SkywarnPlus-NG test alert injected from DVSwitch Console to verify alert filtering, TTS synthesis, tailmessage generation, and AllStarLink 3 node playback.`;
+      `This is a weather test alert injected from DVSwitch Console to verify alert filtering, TTS synthesis, tailmessage generation, and AllStarLink 3 node playback.`;
     const instruction =
       cleanText(body.instruction, 600) ||
       'This is only a test. No emergency action is required.';
@@ -3693,9 +3693,9 @@ export function registerWeatherAlertsRoutes(
         ? 'USGS Test Injector'
         : source === 'nifc'
         ? 'NIFC WFIGS Test Injector'
-        : 'SkywarnPlus-NG Test Injector';
+        : 'Weather Alert Test Injector';
     const injectedItem: WeatherAlertItem = {
-      id: `urn:dvswitch:skywarn:test:${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
+      id: `urn:dvswitch:wx:test:${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
       source,
       event,
       severity: severity === 'Unknown' ? 'Severe' : severity,

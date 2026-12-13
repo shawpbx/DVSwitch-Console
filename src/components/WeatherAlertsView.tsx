@@ -597,7 +597,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
       const savedDf = body.state.config.dailyForecast ?? FALLBACK_DAILY_FORECAST;
       setForecastLatInput(savedDf.latitude !== null && savedDf.latitude !== undefined ? String(savedDf.latitude) : '');
       setForecastLonInput(savedDf.longitude !== null && savedDf.longitude !== undefined ? String(savedDf.longitude) : '');
-      onNotice?.('Weather Alerts (SkywarnPlus-NG) settings saved.');
+      onNotice?.('Weather & Hazard Alerts settings saved.');
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to save Weather Alerts settings.');
     } finally {
@@ -964,7 +964,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
             <div className="flex items-center gap-2.5">
               <CloudLightning className="h-4 w-4 text-[#38BDF8]" />
               <h2 className="text-sm font-semibold text-[#EEF2F6]">
-                Weather &amp; Hazard Alerts (SkywarnPlus-NG)
+                Weather &amp; Hazard Alerts
               </h2>
               <span className="font-mono text-xs text-[#64748B]">·</span>
               <span
@@ -1183,7 +1183,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
           <div className="flex items-center justify-between border-b border-[#1E2734] pb-3">
             <div className="flex items-center gap-2 text-xs font-semibold text-[#EEF2F6]">
               <FlaskConical className="h-4 w-4 text-[#38BDF8]" />
-              <span>SkywarnPlus-NG Test Alert Injector</span>
+              <span>Test Alert Injector</span>
             </div>
             <button
               type="button"
@@ -2451,11 +2451,11 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
       {/* ==================================================================== */}
       {subTab === 'audio' && draft && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Left 6 cols: ASL3 Nodes & SkywarnPlus-NG Behavior */}
+          {/* Left 6 cols: ASL3 Nodes & Alert Behavior */}
           <div className="lg:col-span-6 rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4 text-xs">
             <div className="border-b border-[#1E2734] pb-3">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-[#EEF2F6]">
-                AllStarLink 3 Node Routing &amp; Skywarn Behavior
+                AllStarLink 3 Node Routing &amp; Alert Behavior
               </h3>
               <p className="mt-0.5 text-[11px] text-[#94A3B8]">
                 Choose which local ASL3 nodes broadcast automated weather alerts and how tailmessages rotate while alerts remain active.
@@ -2665,7 +2665,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                 {
                   key: 'sayAlertSuffix' as const,
                   title: 'Append closing advisory suffix',
-                  desc: 'Appends the Skywarn suffix text after active alert headlines.',
+                  desc: 'Appends the closing suffix text after active alert headlines.',
                 },
                 {
                   key: 'showOnPublicDashboard' as const,
@@ -2674,8 +2674,8 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
                 },
                 {
                   key: 'exportStatusJson' as const,
-                  title: 'Export live status JSON (/tmp/skywarn_alert_status.json)',
-                  desc: 'Allows external Asterisk scripts or Allmon3 widgets to read active alert state.',
+                  title: 'Export live status JSON (/tmp/wx_alert_status.json)',
+                  desc: 'Allows external Asterisk scripts or dashboard widgets to read active alert state.',
                 },
               ].map((item) => {
                 if (item.key === 'groupAlertsByArea') {
@@ -3764,7 +3764,7 @@ export function WeatherAlertsView({ onNotice }: WeatherAlertsViewProps) {
         <div className="rounded-md border border-[#222B38] bg-[#11161D]">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2734] px-5 py-3">
             <div className="text-xs font-semibold uppercase tracking-wider text-[#EEF2F6]">
-              SkywarnPlus-NG Activity &amp; Broadcast Log
+              Weather Alerts Activity &amp; Broadcast Log
             </div>
             <div className="flex flex-wrap items-center gap-1">
               {(

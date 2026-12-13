@@ -124,12 +124,6 @@ function buildApprovedRootSpecs(options: FileManagerOptions): ApprovedRootSpec[]
       path: '/var/lib/mmdvm',
     },
     {
-      id: 'allmon3',
-      label: '/etc/allmon3',
-      description: 'Allmon3 dashboard configuration files',
-      path: '/etc/allmon3',
-    },
-    {
       id: 'caddy',
       label: '/etc/caddy',
       description: 'Caddy reverse-proxy Caddyfile & sites-available / sites-enabled configurations',

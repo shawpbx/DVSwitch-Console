@@ -1,6 +1,6 @@
 # Raspberry Pi Hardware & OS Requirements
 
-This guide covers the minimum and recommended hardware requirements for running **DVSwitch Debian 13 Console** smoothly on a **Raspberry Pi 4** or **Raspberry Pi 5** alongside **AllStarLink 3 (ASL3)**, **Allmon3**, **DVSwitch** (`MMDVM_Bridge`, multi-instance `Analog_Bridge`, `md380-emu`, digital gateways/reflectors), and **Piper TTS** scheduled announcements.
+This guide covers the minimum and recommended hardware requirements for running **DVSwitch Debian 13 Console** smoothly on a **Raspberry Pi 4** or **Raspberry Pi 5** alongside **AllStarLink 3 (ASL3)**, **DVSwitch** (`MMDVM_Bridge`, multi-instance `Analog_Bridge`, `md380-emu`, digital gateways/reflectors), and **Piper TTS** scheduled announcements.
 
 ---
 
@@ -20,13 +20,13 @@ This guide covers the minimum and recommended hardware requirements for running 
 ## Detailed Breakdown
 
 ### 1. Board & CPU
-- **Raspberry Pi 4 Model B** and **Raspberry Pi 5** both provide more than enough CPU performance for Asterisk/ASL3, multiple `Analog_Bridge` / `MMDVM_Bridge` instances, Allmon3, and the WebGUI console simultaneously.
+- **Raspberry Pi 4 Model B** and **Raspberry Pi 5** both provide more than enough CPU performance for Asterisk/ASL3, multiple `Analog_Bridge` / `MMDVM_Bridge` instances, and the WebGUI console simultaneously.
 - **`md380-emu` on 64-bit ARM (`arm64`)**: Because `md380-emu` is distributed as an `armhf` (32-bit ARM) binary, the console's **Systems Installer** automatically enables `armhf` multiarch / `qemu-user-static` compatibility on `arm64`. This runs smoothly with low CPU overhead on both Pi 4 and Pi 5. (If you use a hardware AMBE3000 USB vocoder stick, `md380-emu` CPU usage is eliminated altogether.)
 - **Piper TTS**: Text-to-speech announcement generation is CPU-bound during synthesis (a few seconds on Pi 4; near-instant on Pi 5) and uses zero CPU when idle.
 
 ### 2. Memory (RAM)
 Typical steady-state memory usage:
-- **OS + Asterisk (ASL3) + Allmon3**: ~120–200 MB
+- **OS + Asterisk (ASL3)**: ~120–200 MB
 - **DVSwitch Console (`node` / `tsx` production server)**: ~80–150 MB
 - **DVSwitch Bridges (`MMDVM_Bridge`, `Analog_Bridge`, `md380-emu`, gateways)**: ~50–150 MB (scales modestly per extra bridge instance)
 - **Peak spikes**:
@@ -46,7 +46,7 @@ echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 
 ### 3. Storage
 - **Base footprint**: ~4–6 GB (Debian 13 Lite, ASL3, DVSwitch packages, Node.js, `node_modules`, and a few Piper voice models at ~60–120 MB each).
-- **Endurance**: Asterisk, Allmon3, and MMDVM voice logs write frequently to `/var/log/`. Use a **32 GB+ High-Endurance A2 microSD card**, a **USB 3.0 SSD** (Pi 4), or an **NVMe HAT SSD** (Pi 5) for reliable 24/7 repeater operation.
+- **Endurance**: Asterisk and MMDVM voice logs write frequently to `/var/log/`. Use a **32 GB+ High-Endurance A2 microSD card**, a **USB 3.0 SSD** (Pi 4), or an **NVMe HAT SSD** (Pi 5) for reliable 24/7 repeater operation.
 
 ### 4. Operating System & Architecture
 - **Use 64-bit (`arm64` / `aarch64`)**: Install **Raspberry Pi OS Lite (64-bit)** based on **Debian 13 (Trixie)** (headless, no desktop environment needed).
