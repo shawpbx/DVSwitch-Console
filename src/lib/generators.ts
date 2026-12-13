@@ -5816,8 +5816,8 @@ WantedBy=multi-user.target
 
 export const WEB_PYUC_TARGET_UNIT = 'dvswitch-web-pyuc.target';
 export const WEB_PYUC_ASL_NODE_NUMBER = '1801';
-export const WEB_PYUC_USRP_TX_PORT = 34801;
-export const WEB_PYUC_USRP_RX_PORT = 32801;
+export const WEB_PYUC_USRP_RX_PORT = 50001; // Analog_Bridge [USRP] txPort -> Web pyUC UDP RX listener
+export const WEB_PYUC_USRP_TX_PORT = 50002; // Web pyUC UDP TX -> Analog_Bridge [USRP] rxPort
 export const WEB_PYUC_MANAGED_NODE_ID = 'asl-node-web-pyuc-1801';
 export const WEB_PYUC_MANAGED_BRIDGE_ID = 'web-pyuc-service-group';
 export const WEB_PYUC_INACTIVITY_TIMEOUT_SEC = 600; // 10 minutes
@@ -5900,10 +5900,11 @@ export function generateWebPyucAnalogBridgeIni(
   // Crossed TLV ports: MMDVM_Bridge txPort -> Analog_Bridge rxPort, MMDVM_Bridge rxPort -> Analog_Bridge txPort
   const tlvTxPort = pyucPorts[modeKey].tlvRx;
   const tlvRxPort = pyucPorts[modeKey].tlvTx;
-  // Crossed USRP ports with assigned ASL3 node: ASL txPort -> AB rxPort, ASL rxPort -> AB txPort
+  // Direct pyUC USRP loopback pair (decoupled from Asterisk chan_usrp and cross-mode bridges):
+  // Analog_Bridge txPort -> Web pyUC Node UDP RX listener (50001)
+  // Web pyUC Node UDP TX -> Analog_Bridge rxPort (50002)
   const usrpTxPort = webPyuc.usrpRxPort || WEB_PYUC_USRP_RX_PORT;
   const usrpRxPort = webPyuc.usrpTxPort || WEB_PYUC_USRP_TX_PORT;
-  const aslNode = (webPyuc.aslNodeNumber || WEB_PYUC_ASL_NODE_NUMBER).replace(/\D/g, '') || WEB_PYUC_ASL_NODE_NUMBER;
   const dmrId = resolveWebPyucDmrId(station, webPyuc);
   const repeaterId = resolveWebPyucRepeaterId(station, webPyuc);
   const ambeMode =
@@ -5922,21 +5923,21 @@ export function generateWebPyucAnalogBridgeIni(
       : webPyuc.activeMode === 'ASL'
       ? '91'
       : sanitizeIniValue(webPyuc.activeTalkgroup || '91').replace(/\D/g, '') || '91';
-  const useEmulator = webPyuc.vocoderEngine === 'md380-emu';
   const useSerial = webPyuc.vocoderEngine === 'ambe3000-usb';
+  const useRemoteAmbe = webPyuc.vocoderEngine === 'ambe-server';
   const vocoderPort =
     Number.isInteger(webPyuc.vocoderPort) && webPyuc.vocoderPort >= 1024 && webPyuc.vocoderPort <= 65535
       ? webPyuc.vocoderPort
-      : 2480;
+      : 2470;
   const dv3000Block = useSerial
     ? `address = /dev/ttyUSB0\nbaud = 460800\nserial = true`
-    : `address = 127.0.0.1\nrxPort = ${useEmulator ? 2460 : vocoderPort}\nserial = false`;
+    : `address = 127.0.0.1\nrxPort = ${useRemoteAmbe ? vocoderPort : 2460}\nserial = false`;
 
-  return `; Analog_Bridge.ini — Standalone DVSwitch USRP Client (Web pyUC) Service Group
+  return `; Analog_Bridge.ini — Standalone DVSwitch USRP Client (Web pyUC)
 ; Target Path : /opt/Analog_Bridge/Analog_Bridge.ini
-; Systemd Unit: analog_bridge.service (PartOf=${WEB_PYUC_TARGET_UNIT})
-; Assigned ASL: Local ASL3 Node ${aslNode} (ASL USRP TX ${usrpRxPort} / RX ${usrpTxPort})
-; Completely isolated from cross-mode analog_bridge@<slug> instances.
+; Systemd Unit: analog_bridge.service (disabled at boot by default)
+; Direct USRP : Analog_Bridge txPort=${usrpTxPort} -> Web pyUC RX · Web pyUC TX -> Analog_Bridge rxPort=${usrpRxPort}
+; Completely isolated from Asterisk chan_usrp and cross-mode analog_bridge@<slug> instances.
 
 [GENERAL]
 logLevel = 2
@@ -5944,7 +5945,7 @@ subscriberFile = /var/lib/dvswitch/subscriber_ids.csv
 exportMetadata = true
 transferRootDir = /tmp
 decoderFallBack = true
-useEmulator = ${useEmulator ? 'true' : 'false'}
+useEmulator = false
 emulatorAddress = 127.0.0.1:${vocoderPort}
 
 [AMBE_AUDIO]
@@ -5975,18 +5976,17 @@ ${dv3000Block}
 }
 
 export function generateWebPyucTargetUnit(webPyuc?: Partial<WebPyucConfig>): string {
-  const aslNode = (webPyuc?.aslNodeNumber || WEB_PYUC_ASL_NODE_NUMBER).replace(/\D/g, '') || WEB_PYUC_ASL_NODE_NUMBER;
   const txPort = webPyuc?.usrpTxPort || WEB_PYUC_USRP_TX_PORT;
   const rxPort = webPyuc?.usrpRxPort || WEB_PYUC_USRP_RX_PORT;
   return `# /etc/systemd/system/${WEB_PYUC_TARGET_UNIT}
 # Dedicated on-demand systemd service group for DVSwitch USRP Client (Web pyUC)
-# Exclusive ASL3 USRP Audio Node: ${aslNode} (USRP TX ${txPort} / RX ${rxPort})
-# Completely decoupled from Analog_Bridge cross-mode (@<slug>) instances.
+# Direct USRP Loopback Pair: RX ${rxPort} / TX ${txPort}
+# Completely decoupled from Asterisk and Analog_Bridge cross-mode (@<slug>) instances.
 # Intentionally NOT enabled at boot; started on demand from Web pyUC and auto-stopped after 10 min of inactivity.
 
 [Unit]
-Description=DVSwitch USRP Client (Web pyUC) Dedicated Service Group (ASL3 Node ${aslNode})
-After=network-online.target asterisk.service
+Description=DVSwitch USRP Client (Web pyUC) Dedicated Service Group
+After=network-online.target
 Wants=analog_reflector.service analog_bridge.service mmdvm_bridge.service ysfgateway.service p25gateway.service nxdngateway.service
 StopWhenUnneeded=no
 
