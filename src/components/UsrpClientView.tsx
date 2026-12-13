@@ -449,6 +449,7 @@ export function UsrpClientView({
   const gainNodeRef = useRef<GainNode | null>(null);
   const nextPlayTimeRef = useRef<number>(0);
   const receivingTimerRef = useRef<number | null>(null);
+  const userMutedAudioRef = useRef<boolean>(false);
 
   const pttActiveRef = useRef(false);
   const latchTxRef = useRef(false);
@@ -598,16 +599,36 @@ export function UsrpClientView({
   };
 
   // Dedicated standalone Web pyUC audio stream & PTT TX endpoints (never coupled to /api/bridges/*)
-  const audioStreamUrl = '/api/usrp-client/audio-stream';
+  const audioModeParam = activeMode === 'ASL' ? 'ASL' : 'DIGITAL';
+  const audioStreamUrl = `/api/usrp-client/audio-stream?mode=${audioModeParam}`;
   const usrpTxUrl = '/api/usrp-client/usrp-tx';
+
+  const enableMonitorAudioFromGesture = useCallback(() => {
+    if (monitorAudioOn || userMutedAudioRef.current) return;
+    const ctx = ensureAudioContext();
+    if (!ctx) return;
+    try {
+      const unlockBuf = ctx.createBuffer(1, 1, ctx.sampleRate);
+      const unlockSrc = ctx.createBufferSource();
+      unlockSrc.buffer = unlockBuf;
+      unlockSrc.connect(ctx.destination);
+      unlockSrc.start(0);
+    } catch {
+      // Non-fatal
+    }
+    setMonitorError(null);
+    setMonitorAudioOn(true);
+  }, [monitorAudioOn]);
 
   const handleToggleMonitorAudio = () => {
     if (monitorAudioOn) {
+      userMutedAudioRef.current = true;
       setMonitorAudioOn(false);
       setMonitorStatus('off');
       setMonitorError(null);
       return;
     }
+    userMutedAudioRef.current = false;
     const ctx = ensureAudioContext();
     if (!ctx) {
       setMonitorStatus('error');
@@ -821,7 +842,7 @@ export function UsrpClientView({
         receivingTimerRef.current = null;
       }
     };
-  }, [monitorAudioOn, pushLocalScope]);
+  }, [audioStreamUrl, monitorAudioOn, pushLocalScope]);
 
   // Browser Microphone TX capture & USRP PTT
   const cleanupBrowserTxNodes = useCallback(() => {
@@ -1001,6 +1022,10 @@ export function UsrpClientView({
     const currentlyActive = Boolean(serviceGroup?.active);
     setServiceGroupBusy(currentlyActive ? 'stopping' : 'starting');
     setServiceGroupError(null);
+    if (!currentlyActive && isLiveHost) {
+      // Starting the stack is a user gesture — unlock & connect RX audio automatically unless manually muted
+      enableMonitorAudioFromGesture();
+    }
     try {
       if (currentlyActive && pttActiveRef.current) {
         await stopPtt();
@@ -1050,6 +1075,9 @@ export function UsrpClientView({
             payload.status?.aslNodeNumber || assignedAslNodeNumber
           } — auto-stops after 10 min of inactivity${warnSuffix}.`
         );
+        // Refresh unit badges smoothly after non-blocking systemd startup settles
+        window.setTimeout(() => void fetchServiceGroup(true), 1500);
+        window.setTimeout(() => void fetchServiceGroup(true), 4500);
       }
       void onRefreshSnapshot?.();
     } catch (err) {
@@ -1197,6 +1225,10 @@ export function UsrpClientView({
   const handleTuneTarget = async (target: string, label?: string, isUnlinkPreset = false) => {
     const clean = target.trim();
     void reportServiceGroupActivity(`Tuned Web pyUC ${clean || 'target'}`);
+    if (isLiveHost && !isUnlinkPreset) {
+      // Tuning a target is a user gesture — unlock & connect RX audio automatically unless manually muted
+      enableMonitorAudioFromGesture();
+    }
 
     if (activeMode === 'ASL') {
       if (isUnlinkPreset) {
@@ -1283,6 +1315,7 @@ export function UsrpClientView({
         setTuneWarning(body.warnings.join(' · '));
       }
       onNotice?.(body.message || `Tuned Web pyUC → ${body.webPyuc.activeTalkgroupLabel || clean}`);
+      window.setTimeout(() => void fetchServiceGroup(true), 1500);
     } catch (err) {
       setTuneError((err as Error).message || 'Unable to send Web pyUC tune command.');
     } finally {

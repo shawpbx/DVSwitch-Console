@@ -52,7 +52,7 @@ interface RadioIdDirectoryCache {
 
 const MAX_TAIL_BYTES = 256 * 1024;
 const ACTIVE_SESSION_MAX_AGE_MS = 180_000;
-const MAX_FILES_PER_GROUP = 2;
+const MAX_FILES_PER_GROUP = 4;
 
 const fileReadCache = new Map<string, ParsedFileCache>();
 let dmrIdDirCache: RadioIdDirectoryCache | null = null;
@@ -373,9 +373,9 @@ const LOG_LINE_RE =
 
 // DMR patterns (MMDVMHost / MMDVM_Bridge RX + local TX)
 const DMR_START_RE =
-  /^DMR(?:\s+Slot\s+([12]))?,\s*received (network|RF) (?:voice header|late entry) from ([^\s,]+) to (TG\s+\d+|[^\s,]+)/i;
+  /^DMR(?:\s+Slot\s+([12]))?,\s*received (network|RF) (?:voice header|late entry) from (.+?)\s+to\s+(TG\s+\d+|[^\s,]+)/i;
 const DMR_END_RE =
-  /^DMR(?:\s+Slot\s+([12]))?,\s*(?:received (network|RF) end of voice transmission|(network) watchdog has expired|(RF) voice transmission lost)(?: from ([^\s,]+) to (TG\s+\d+|[^\s,]+))?,\s*([\d.]+)\s*seconds?(?:,\s*([\d.]+)%\s*packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i;
+  /^DMR(?:\s+Slot\s+([12]))?,\s*(?:received (network|RF) end of voice transmission|(network) watchdog has expired|(RF) voice transmission lost)(?: from (.+?)\s+to\s+(TG\s+\d+|[^\s,]+))?,\s*([\d.]+)\s*seconds?(?:,\s*([\d.]+)%\s*packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i;
 const DMR_LOCAL_TX_BEGIN_RE =
   /^DMR,\s*Begin\s+TX:\s*src\s*=\s*([^\s,]+)(?:.*?\bdst\s*=\s*(\d+))?(?:.*?\bslot\s*=\s*([12]))?(?:.*?\bmetadata\s*=\s*([^\s,]+))?/i;
 const DMR_LOCAL_TX_END_RE =
@@ -459,7 +459,7 @@ export function parseMmdvmLogDirectory(
   // Group daily logs by instance slug (or __default__ for MMDVM_Bridge-YYYY-MM-DD.log)
   const grouped = new Map<
     string,
-    { slug: string | null; fullPath: string; dateStr: string }[]
+    { slug: string | null; fullPath: string; dateStr: string; mtimeMs: number }[]
   >();
   const seenPaths = new Set<string>();
 
@@ -497,9 +497,16 @@ export function parseMmdvmLogDirectory(
       if (seenPaths.has(fullPath)) continue;
       seenPaths.add(fullPath);
 
+      let mtimeMs = 0;
+      try {
+        mtimeMs = fs.statSync(fullPath).mtimeMs;
+      } catch {
+        continue;
+      }
+
       const key = slug ? slug.toLowerCase() : '__default__';
       const list = grouped.get(key) ?? [];
-      list.push({ slug, fullPath, dateStr });
+      list.push({ slug, fullPath, dateStr, mtimeMs });
       grouped.set(key, list);
     }
   }
@@ -515,9 +522,9 @@ export function parseMmdvmLogDirectory(
   const nowMs = Date.now();
 
   for (const [groupKey, files] of grouped.entries()) {
-    // Keep the most recent N daily log files, then scan oldest -> newest
+    // Keep the most recently updated N log files (by real mtimeMs, then dateStr), then scan oldest -> newest
     const recentFiles = files
-      .sort((a, b) => b.dateStr.localeCompare(a.dateStr))
+      .sort((a, b) => (b.mtimeMs - a.mtimeMs) || b.dateStr.localeCompare(a.dateStr))
       .slice(0, MAX_FILES_PER_GROUP)
       .reverse();
 

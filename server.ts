@@ -6979,6 +6979,7 @@ except Exception:
 const USRP_AUDIO_TAP_PYTHON = `
 import socket, struct, sys
 
+dst_only = '--dst-only' in sys.argv[1:]
 ports = {int(p) for p in sys.argv[1:] if p.isdigit()}
 if not ports:
     sys.stderr.write("No valid USRP UDP ports supplied\\n")
@@ -7034,7 +7035,10 @@ while True:
         continue
 
     src_port, dst_port, udp_len = struct.unpack('!HHH', pkt[udp_off:udp_off + 6])
-    if dst_port not in ports and src_port not in ports:
+    if dst_only:
+        if dst_port not in ports:
+            continue
+    elif dst_port not in ports and src_port not in ports:
         continue
     payload_off = udp_off + 8
     payload_end = len(pkt) if udp_len == 0 else min(len(pkt), udp_off + udp_len)
@@ -20840,9 +20844,11 @@ async function startServer() {
 
   async function provisionWebPyucServiceGroupFiles(): Promise<{
     writtenFiles: string[];
+    changedUnits: Set<string>;
     warnings: string[];
   }> {
     const writtenFiles: string[] = [];
+    const changedUnits = new Set<string>();
     const warnings: string[] = [];
     const { node: pyucNode } = syncWebPyucAslNode1801();
     const pyucCfg = sanitizeWebPyucConfig(state.webPyuc);
@@ -20865,15 +20871,20 @@ async function startServer() {
           )
         ) {
           systemdChanged = true;
+          changedUnits.add('md380-emu@web_pyuc.service');
         }
         const md380EnvContent = `# /etc/default/md380-emu-web_pyuc\n# Dedicated md380-emu vocoder port for Web pyUC Analog_Bridge\nMD380_EMU_PORT=${pyucCfg.vocoderPort || 2480}\n`;
-        writeFileIfChangedInDir(
-          '/etc/default',
-          'md380-emu-web_pyuc',
-          md380EnvContent,
-          writtenFiles,
-          warnings
-        );
+        if (
+          writeFileIfChangedInDir(
+            '/etc/default',
+            'md380-emu-web_pyuc',
+            md380EnvContent,
+            writtenFiles,
+            warnings
+          )
+        ) {
+          changedUnits.add('md380-emu@web_pyuc.service');
+        }
       }
 
       for (const unit of WEB_PYUC_SERVICE_GROUP_UNITS) {
@@ -20891,9 +20902,9 @@ async function startServer() {
         }
       }
 
-      // Deploy exclusive ASL3 node rpt stanza so Asterisk routes USRP audio for Web pyUC
+      // Deploy exclusive ASL3 node rpt stanza only when Asterisk is installed and stanza is missing
       const rptNodePath = `/etc/asterisk/rpt.d/rpt_${pyucNode.nodeNumber}.conf`;
-      if (!fs.existsSync(rptNodePath)) {
+      if (fs.existsSync('/etc/asterisk') && !fs.existsSync(rptNodePath)) {
         try {
           const aslDeploy = await deployAllStarConfigurations(false);
           for (const f of aslDeploy.writtenFiles) {
@@ -20909,61 +20920,86 @@ async function startServer() {
 
       // Write standalone, isolated INI configs strictly for the Web pyUC Service Group
       if (fs.existsSync('/opt/Analog_Bridge')) {
-        writeFileIfChangedInDir(
-          '/opt/Analog_Bridge',
-          'Analog_Bridge.ini',
-          generateWebPyucAnalogBridgeIni(state.station, pyucCfg, state.bridges),
-          writtenFiles,
-          warnings
-        );
+        if (
+          writeFileIfChangedInDir(
+            '/opt/Analog_Bridge',
+            'Analog_Bridge.ini',
+            generateWebPyucAnalogBridgeIni(state.station, pyucCfg, state.bridges),
+            writtenFiles,
+            warnings
+          )
+        ) {
+          changedUnits.add('analog_bridge.service');
+        }
       }
       if (fs.existsSync('/opt/MMDVM_Bridge')) {
-        writeFileIfChangedInDir(
-          '/opt/MMDVM_Bridge',
-          'MMDVM_Bridge.ini',
-          generateMmdvmBridgeIni(state.station, state.bridges, pyucCfg),
-          writtenFiles,
-          warnings
-        );
-        writeFileIfChangedInDir(
-          '/opt/MMDVM_Bridge',
-          'DVSwitch.ini',
-          generateDvswitchIni(state.bridges, state.station, pyucCfg),
-          writtenFiles,
-          warnings
-        );
+        if (
+          writeFileIfChangedInDir(
+            '/opt/MMDVM_Bridge',
+            'MMDVM_Bridge.ini',
+            generateMmdvmBridgeIni(state.station, state.bridges, pyucCfg),
+            writtenFiles,
+            warnings
+          )
+        ) {
+          changedUnits.add('mmdvm_bridge.service');
+        }
+        if (
+          writeFileIfChangedInDir(
+            '/opt/MMDVM_Bridge',
+            'DVSwitch.ini',
+            generateDvswitchIni(state.bridges, state.station, pyucCfg),
+            writtenFiles,
+            warnings
+          )
+        ) {
+          changedUnits.add('mmdvm_bridge.service');
+        }
       }
       if (fs.existsSync('/opt/YSFGateway')) {
-        writeFileIfChangedInDir(
-          '/opt/YSFGateway',
-          'YSFGateway.ini',
-          generateYsfGatewayIni(state.station, state.bridges),
-          writtenFiles,
-          warnings
-        );
+        if (
+          writeFileIfChangedInDir(
+            '/opt/YSFGateway',
+            'YSFGateway.ini',
+            generateYsfGatewayIni(state.station, state.bridges),
+            writtenFiles,
+            warnings
+          )
+        ) {
+          changedUnits.add('ysfgateway.service');
+        }
       }
       if (fs.existsSync('/opt/P25Gateway')) {
-        writeFileIfChangedInDir(
-          '/opt/P25Gateway',
-          'P25Gateway.ini',
-          generateP25GatewayIni(state.station, state.bridges),
-          writtenFiles,
-          warnings
-        );
+        if (
+          writeFileIfChangedInDir(
+            '/opt/P25Gateway',
+            'P25Gateway.ini',
+            generateP25GatewayIni(state.station, state.bridges),
+            writtenFiles,
+            warnings
+          )
+        ) {
+          changedUnits.add('p25gateway.service');
+        }
       }
       if (fs.existsSync('/opt/NXDNGateway')) {
-        writeFileIfChangedInDir(
-          '/opt/NXDNGateway',
-          'NXDNGateway.ini',
-          generateNxdnGatewayIni(state.station, state.bridges),
-          writtenFiles,
-          warnings
-        );
+        if (
+          writeFileIfChangedInDir(
+            '/opt/NXDNGateway',
+            'NXDNGateway.ini',
+            generateNxdnGatewayIni(state.station, state.bridges),
+            writtenFiles,
+            warnings
+          )
+        ) {
+          changedUnits.add('nxdngateway.service');
+        }
       }
 
       if (fs.existsSync('/opt/Analog_Reflector') && !fs.existsSync('/opt/Analog_Reflector/Analog_Reflector.json')) {
         try {
           await deployAnalogReflectorConfiguration(false);
+          changedUnits.add('analog_reflector.service');
         } catch (err) {
           warnings.push(`Analog_Reflector config sync warning: ${(err as Error).message}`);
         }
@@ -21004,7 +21040,7 @@ async function startServer() {
     }
 
     invalidateUsrpPortMapCache();
-    return { writtenFiles, warnings };
+    return { writtenFiles, changedUnits, warnings };
   }
 
   async function startWebPyucServiceGroup(requestedBy = 'Web pyUC'): Promise<{
@@ -21027,51 +21063,84 @@ async function startServer() {
       if (hostEnv.mode === 'live-debian') {
         await refreshWebPyucSystemdUnits(true);
 
-        const startUnitFast = async (unit: string) => {
+        const failedToReset: string[] = [];
+        const coreUnitsToStart: string[] = [];
+        const coreUnitsToRestart: string[] = [];
+        const auxUnitsToStart: string[] = [];
+        const auxUnitsToRestart: string[] = [];
+        const coreSet = new Set<string>([
+          'md380-emu@web_pyuc.service',
+          'mmdvm_bridge.service',
+          'analog_bridge.service',
+        ]);
+
+        for (const unit of WEB_PYUC_START_ORDER) {
           if (unit === 'md380-emu@web_pyuc.service' && pyucCfg.vocoderEngine !== 'md380-emu') {
             skippedUnits.push(unit);
-            return;
+            continue;
           }
           const svc = state.services.find((s) => s.unit === unit);
           if (svc?.loadState === 'not-found') {
             skippedUnits.push(unit);
-            return;
+            continue;
           }
-          try {
-            if (svc?.status === 'error') {
-              await execFileAsync('systemctl', ['reset-failed', unit], { timeout: 5_000 }).catch(
-                () => undefined
-              );
-            }
-            // Restart if its config was just updated while already running, otherwise start
-            const action =
-              svc?.status === 'running' && prov.writtenFiles.length > 0 ? 'restart' : 'start';
-            await execFileAsync('systemctl', [action, unit], { timeout: 10_000 });
-            startedUnits.push(unit);
-          } catch (err) {
-            warnings.push(`${unit}: ${(err as Error).message}`);
+          if (svc?.status === 'error') {
+            failedToReset.push(unit);
           }
-        };
+          const isRunning = svc?.status === 'running';
+          const needsRestart = isRunning && prov.changedUnits.has(unit);
+          if (coreSet.has(unit)) {
+            if (needsRestart) coreUnitsToRestart.push(unit);
+            else if (!isRunning) coreUnitsToStart.push(unit);
+          } else {
+            if (needsRestart) auxUnitsToRestart.push(unit);
+            else if (!isRunning) auxUnitsToStart.push(unit);
+          }
+          startedUnits.push(unit);
+        }
 
-        // Stage 1: Vocoder + independent protocol gateways in parallel
+        if (failedToReset.length > 0) {
+          await execFileAsync('systemctl', ['reset-failed', ...failedToReset], { timeout: 4_000 }).catch(
+            () => undefined
+          );
+        }
+
+        // Start md380-emu vocoder first when needed (fast ~100ms) so Analog_Bridge connects immediately
+        if (coreUnitsToRestart.includes('md380-emu@web_pyuc.service')) {
+          await execFileAsync('systemctl', ['restart', 'md380-emu@web_pyuc.service'], { timeout: 5_000 }).catch(
+            (err) => warnings.push(`md380-emu@web_pyuc.service: ${(err as Error).message}`)
+          );
+        } else if (coreUnitsToStart.includes('md380-emu@web_pyuc.service')) {
+          await execFileAsync('systemctl', ['start', 'md380-emu@web_pyuc.service'], { timeout: 5_000 }).catch(
+            (err) => warnings.push(`md380-emu@web_pyuc.service: ${(err as Error).message}`)
+          );
+        }
+
+        // Launch MMDVM_Bridge, Analog_Bridge, optional gateways, and target with --no-block so Start returns in <1s
+        const nonBlockStart = [
+          ...coreUnitsToStart.filter((u) => u !== 'md380-emu@web_pyuc.service'),
+          ...auxUnitsToStart,
+          WEB_PYUC_TARGET_UNIT,
+        ];
+        const nonBlockRestart = [
+          ...coreUnitsToRestart.filter((u) => u !== 'md380-emu@web_pyuc.service'),
+          ...auxUnitsToRestart,
+        ];
+
         await Promise.all([
-          startUnitFast('md380-emu@web_pyuc.service'),
-          startUnitFast('ysfgateway.service'),
-          startUnitFast('p25gateway.service'),
-          startUnitFast('nxdngateway.service'),
+          nonBlockStart.length > 0
+            ? execFileAsync('systemctl', ['start', '--no-block', ...nonBlockStart], { timeout: 5_000 }).catch(
+                (err) => warnings.push(`systemctl start: ${(err as Error).message}`)
+              )
+            : Promise.resolve(),
+          nonBlockRestart.length > 0
+            ? execFileAsync('systemctl', ['restart', '--no-block', ...nonBlockRestart], { timeout: 5_000 }).catch(
+                (err) => warnings.push(`systemctl restart: ${(err as Error).message}`)
+              )
+            : Promise.resolve(),
         ]);
 
-        // Stage 2: MMDVM_Bridge, Analog_Bridge, and Analog_Reflector in parallel
-        await Promise.all([
-          startUnitFast('mmdvm_bridge.service'),
-          startUnitFast('analog_bridge.service'),
-          startUnitFast('analog_reflector.service'),
-        ]);
-
-        await execFileAsync('systemctl', ['start', WEB_PYUC_TARGET_UNIT], { timeout: 6_000 }).catch(
-          () => undefined
-        );
-        await new Promise((r) => setTimeout(r, 250));
+        await new Promise((r) => setTimeout(r, 300));
         await refreshWebPyucSystemdUnits(true);
       } else {
         for (const unit of WEB_PYUC_START_ORDER) {
@@ -21382,6 +21451,279 @@ async function startServer() {
     });
   });
 
+  // Single-flight cancellable sequence counter for Web pyUC background digital tune + BrandMeister activation
+  let webPyucTuneJobSeq = 0;
+
+  function readLatestWebPyucMmdvmLogTail(maxBytes = 32768): string {
+    const todayUtc = new Date().toISOString().slice(0, 10);
+    const yesterdayUtc = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+    const candidates = [
+      path.join(MMDVM_LOG_DIR, `MMDVM_Bridge-${todayUtc}.log`),
+      `/var/log/mmdvm/MMDVM_Bridge-${todayUtc}.log`,
+      `/var/log/mmdvm/MMDVM_Bridge-${yesterdayUtc}.log`,
+      '/var/log/mmdvm/MMDVM_Bridge.log',
+    ];
+    for (const filePath of Array.from(new Set(candidates))) {
+      try {
+        if (!fs.existsSync(filePath)) continue;
+        const st = fs.statSync(filePath);
+        if (st.size === 0) continue;
+        const readLen = Math.min(st.size, maxBytes);
+        const fd = fs.openSync(filePath, 'r');
+        try {
+          const buf = Buffer.alloc(readLen);
+          fs.readSync(fd, buf, 0, readLen, Math.max(0, st.size - readLen));
+          return buf.toString('utf8');
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch {
+        // Try next candidate
+      }
+    }
+    return '';
+  }
+
+  function checkWebPyucMmdvmBmLoginStatus(): {
+    loggedIn: boolean;
+    authFailed: boolean;
+  } {
+    const raw = readLatestWebPyucMmdvmLogTail(32768);
+    if (!raw) return { loggedIn: false, authFailed: false };
+    const lines = raw.split(/\r?\n/);
+    // Scan backward to the latest startup marker so stale logins from a previous run don't fool us
+    let startIdx = 0;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (/Opening DMR Network|MMDVM_Bridge-\d|Starting MMDVM_Bridge/i.test(lines[i])) {
+        startIdx = i;
+        break;
+      }
+    }
+    let loggedIn = false;
+    let authFailed = false;
+    for (let i = startIdx; i < lines.length; i++) {
+      const line = lines[i];
+      if (/Logged into the master successfully/i.test(line)) {
+        loggedIn = true;
+        authFailed = false;
+      } else if (/Login to the master has failed|Closing DMR Network/i.test(line)) {
+        loggedIn = false;
+        if (/Login to the master has failed/i.test(line)) authFailed = true;
+      }
+    }
+    return { loggedIn, authFailed };
+  }
+
+  function hasWebPyucDmrTxCompletedSince(sinceMs: number, targetTg: string): boolean {
+    const raw = readLatestWebPyucMmdvmLogTail(24576);
+    if (!raw) return false;
+    const numericTg = targetTg.replace(/\D/g, '');
+    const threshold = sinceMs - 2500;
+    let sawBegin = false;
+    let sawOff = false;
+    for (const line of raw.split(/\r?\n/)) {
+      const ts = parseMmdvmLogLineTimestampMs(line);
+      if (ts === null || ts < threshold) continue;
+      if (
+        /DMR,\s*Begin\s+TX:/i.test(line) &&
+        (!numericTg || new RegExp(`\\bdst\\s*=\\s*${numericTg}\\b`).test(line))
+      ) {
+        sawBegin = true;
+      }
+      if (/DMR,\s*TX\s+state\s*=\s*OFF/i.test(line) && sawBegin) {
+        sawOff = true;
+      }
+    }
+    return sawBegin && sawOff;
+  }
+
+  function readLiveStandaloneAnalogBridgeTxPort(): number | null {
+    try {
+      const iniPath = '/opt/Analog_Bridge/Analog_Bridge.ini';
+      if (!fs.existsSync(iniPath)) return null;
+      const raw = fs.readFileSync(iniPath, 'utf8');
+      let inUsrp = false;
+      for (const line of raw.split(/\r?\n/)) {
+        const clean = line.split(/[;#]/)[0].trim();
+        if (!clean) continue;
+        if (clean.startsWith('[') && clean.endsWith(']')) {
+          inUsrp = clean.toLowerCase() === '[usrp]';
+          continue;
+        }
+        if (inUsrp) {
+          const m = /^txPort\s*=\s*(\d+)/i.exec(clean);
+          if (m) {
+            const p = Number(m[1]);
+            if (Number.isInteger(p) && p >= 1024 && p <= 65535) return p;
+          }
+        }
+      }
+    } catch {
+      // Ignore read errors
+    }
+    return null;
+  }
+
+  async function executeWebPyucDigitalTuneJob(
+    jobSeq: number,
+    nextMode: Exclude<WebPyucMode, 'ASL'>,
+    nextTg: string,
+    modeOnly: boolean
+  ): Promise<void> {
+    const isCancelled = () => jobSeq !== webPyucTuneJobSeq;
+    const pyucPorts = getWebPyucStackPorts(state.bridges);
+    const dvswitchBin = findDvswitchScript();
+
+    // 1. Wait up to 8s for Analog_Bridge to write /tmp/ABInfo_*.json (instant if already running)
+    let pyucAbInfo = findWebPyucAbInfoFile(state.webPyuc, pyucPorts);
+    if (!pyucAbInfo) {
+      const abDeadline = Date.now() + 8_000;
+      while (!pyucAbInfo && Date.now() < abDeadline) {
+        if (isCancelled()) return;
+        await new Promise((r) => setTimeout(r, 200));
+        pyucAbInfo = findWebPyucAbInfoFile(state.webPyuc, pyucPorts);
+      }
+    }
+    if (isCancelled()) return;
+
+    // 2. Switch Analog_Bridge AMBE mode ONLY if its live ABInfo mode differs
+    if (dvswitchBin && pyucAbInfo) {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        ABINFO: pyucAbInfo,
+        DVSWITCH: '/opt/MMDVM_Bridge/DVSwitch.ini',
+      };
+      const dvModeArg = nextMode === 'DSTAR' ? 'DSTAR' : nextMode;
+      let currentAbMode = '';
+      try {
+        const parsedAb = JSON.parse(fs.readFileSync(pyucAbInfo, 'utf8')) as {
+          tlv?: { ambe_mode?: string };
+        };
+        currentAbMode = String(parsedAb?.tlv?.ambe_mode || '').toUpperCase();
+      } catch {
+        // Ignore parse error
+      }
+      if (!currentAbMode || !currentAbMode.startsWith(dvModeArg)) {
+        try {
+          await execFileAsync(dvswitchBin, ['mode', dvModeArg], { env, timeout: 4000 });
+          appendLog('analog_bridge.service', 'INFO', `Web pyUC switched Analog_Bridge mode -> ${dvModeArg}`);
+        } catch (err) {
+          appendLog('analog_bridge.service', 'WARN', `Web pyUC dvswitch.sh mode ${dvModeArg} failed: ${(err as Error).message}`);
+        }
+      }
+      if (isCancelled() || modeOnly) return;
+
+      // 3. For DMR: ALWAYS verify MMDVM_Bridge has finished BrandMeister login (handles both cold start and recent Start Service Group!)
+      if (nextMode === 'DMR' && nextTg && /^\d+$/.test(nextTg)) {
+        let loginStatus = checkWebPyucMmdvmBmLoginStatus();
+        let waitedForLogin = false;
+        if (!loginStatus.loggedIn && !loginStatus.authFailed) {
+          waitedForLogin = true;
+          const loginDeadline = Date.now() + 25_000;
+          while (Date.now() < loginDeadline) {
+            if (isCancelled()) return;
+            await new Promise((r) => setTimeout(r, 400));
+            loginStatus = checkWebPyucMmdvmBmLoginStatus();
+            if (loginStatus.loggedIn || loginStatus.authFailed) break;
+          }
+        }
+        if (isCancelled()) return;
+        if (loginStatus.authFailed) {
+          appendLog(
+            'mmdvm_bridge.service',
+            'ERROR',
+            `Web pyUC BrandMeister login failed — verify DMR Hotspot Password and unique BrandMeister SSID in Station Identity / Module Settings.`
+          );
+          return;
+        }
+        if (waitedForLogin && loginStatus.loggedIn) {
+          // Give BrandMeister ~1s after RPTC ACK before transmitting the TG activation Group Call
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+        if (isCancelled()) return;
+      }
+
+      // 4. Send target talkgroup / reflector tune command
+      if (nextMode === 'YSF' && nextTg) {
+        const { command, fallbackTuneArg } = await buildYsfGatewayCommand(nextTg);
+        if (isCancelled()) return;
+        if (command) {
+          await sendUdpCommand(pyucPorts.ysf.remotePort, command).catch((err) =>
+            appendLog('ysfgateway.service', 'WARN', `Web pyUC YSFGateway ${command} failed: ${(err as Error).message}`)
+          );
+        } else if (fallbackTuneArg) {
+          await execFileAsync(dvswitchBin, ['tune', fallbackTuneArg], { env, timeout: 4000 }).catch((err) =>
+            appendLog('analog_bridge.service', 'WARN', `Web pyUC dvswitch.sh tune ${fallbackTuneArg} failed: ${(err as Error).message}`)
+          );
+        }
+        return;
+      }
+
+      if (nextTg) {
+        try {
+          await execFileAsync(dvswitchBin, ['tune', nextTg], { env, timeout: 4000 });
+          appendLog('analog_bridge.service', 'INFO', `Web pyUC executed dvswitch.sh tune ${nextTg}`);
+        } catch (err) {
+          appendLog('analog_bridge.service', 'WARN', `Web pyUC dvswitch.sh tune ${nextTg} failed: ${(err as Error).message}`);
+        }
+      }
+      if (isCancelled()) return;
+
+      // 5. For DMR: send verified USRP PTT activation keyup so BrandMeister links the dynamic TG
+      if (nextMode === 'DMR' && nextTg && /^\d+$/.test(nextTg)) {
+        const { syntheticBridge } = buildWebPyucSyntheticTarget();
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          if (isCancelled()) return;
+          if (attempt === 1) {
+            await new Promise((r) => setTimeout(r, 500));
+          } else {
+            // Retry after clearing MMDVM_Bridge's 3s ModeHang / CallHang
+            await new Promise((r) => setTimeout(r, 3500));
+            if (isCancelled()) return;
+            await execFileAsync(dvswitchBin, ['tune', nextTg], { env, timeout: 4000 }).catch(() => undefined);
+            await new Promise((r) => setTimeout(r, 500));
+          }
+          if (isCancelled()) return;
+          const kerchunkStart = Date.now();
+          await sendUsrpPttKerchunk(syntheticBridge, nextTg);
+          if (isCancelled()) return;
+          // Wait for Analog_Bridge minTxTimeMS (~2.5s) + MMDVM_Bridge TX state = OFF
+          await new Promise((r) => setTimeout(r, 2800));
+          refreshLiveMmdvmLastHeard();
+          if (hasWebPyucDmrTxCompletedSince(kerchunkStart, nextTg)) {
+            appendLog(
+              'mmdvm_bridge.service',
+              'INFO',
+              `Web pyUC verified BrandMeister DMR TG ${nextTg} activation (Begin TX -> TX state = OFF)`
+            );
+            return;
+          }
+          if (attempt === 1) {
+            appendLog(
+              'analog_bridge.service',
+              'WARN',
+              `Web pyUC DMR TG ${nextTg} activation pulse did not complete on attempt 1 (likely TX/Call hang) — retrying`
+            );
+          }
+        }
+      }
+    } else if (!modeOnly && fs.existsSync('/opt/Analog_Bridge')) {
+      // Fallback if ABInfo is still missing: write Analog_Bridge.ini and restart analog_bridge.service non-blocking
+      const written: string[] = [];
+      const warns: string[] = [];
+      safeWriteFileInDir(
+        '/opt/Analog_Bridge',
+        'Analog_Bridge.ini',
+        generateWebPyucAnalogBridgeIni(state.station, state.webPyuc, state.bridges),
+        written,
+        warns
+      );
+      await execFileAsync('systemctl', ['restart', '--no-block', 'analog_bridge.service'], { timeout: 5000 }).catch(
+        () => undefined
+      );
+    }
+  }
+
   // Standalone Web pyUC Mode & Talkgroup Tune (NEVER modifies or tunes cross-mode state.bridges)
   app.post('/api/usrp-client/tune', async (req, res) => {
     const ALLOWED_MODES: WebPyucMode[] = ['ASL', 'DMR', 'YSF', 'P25', 'NXDN', 'DSTAR'];
@@ -21396,7 +21738,8 @@ async function startServer() {
     const nextMode: WebPyucMode = ALLOWED_MODES.includes(reqModeRaw as WebPyucMode)
       ? (reqModeRaw as WebPyucMode)
       : prev.activeMode;
-    const isExplicitTune = typeof body?.talkgroup === 'string' && body.talkgroup.trim().length > 0;
+    const isModeOnly = Boolean(body?.modeOnly);
+    const isExplicitTune = !isModeOnly && typeof body?.talkgroup === 'string' && body.talkgroup.trim().length > 0;
 
     const cleanTg =
       typeof body?.talkgroup === 'string'
@@ -21430,17 +21773,6 @@ async function startServer() {
     const warnings: string[] = [];
 
     if (nextMode !== 'ASL' && hostEnv.mode === 'live-debian') {
-      const pyucPorts = getWebPyucStackPorts(state.bridges);
-      await refreshWebPyucSystemdUnits(false);
-      const abSvc = state.services.find((s) => s.unit === 'analog_bridge.service');
-      const mmdvmSvc = state.services.find((s) => s.unit === 'mmdvm_bridge.service');
-      const md380Svc = state.services.find((s) => s.unit === 'md380-emu@web_pyuc.service');
-      const needsMd380 = state.webPyuc.vocoderEngine === 'md380-emu';
-      const coreStackRunning =
-        abSvc?.status === 'running' &&
-        mmdvmSvc?.status === 'running' &&
-        (!needsMd380 || md380Svc?.status === 'running');
-
       // Warn clearly if DMR is tuned without a BrandMeister hotspot password configured anywhere
       if (nextMode === 'DMR') {
         const hasDmrPw = Boolean(
@@ -21455,177 +21787,43 @@ async function startServer() {
         }
       }
 
-      // Auto-start the isolated Web pyUC Service Group when the operator explicitly tunes a digital talkgroup while stopped
-      let justStartedStack = false;
-      if (!coreStackRunning && (isExplicitTune || !body?.modeOnly)) {
-        const started = await startWebPyucServiceGroup(`Web pyUC Tune (${nextMode} ${nextTg})`);
-        justStartedStack = true;
-        actions.push(`auto-started service group (${started.startedUnits.length} units)`);
-        if (started.warnings.length > 0) {
-          warnings.push(...started.warnings);
+      if (!isModeOnly) {
+        await refreshWebPyucSystemdUnits(false);
+        const abSvc = state.services.find((s) => s.unit === 'analog_bridge.service');
+        const mmdvmSvc = state.services.find((s) => s.unit === 'mmdvm_bridge.service');
+        const md380Svc = state.services.find((s) => s.unit === 'md380-emu@web_pyuc.service');
+        const needsMd380 = state.webPyuc.vocoderEngine === 'md380-emu';
+        const coreStackRunning =
+          (abSvc?.status === 'running' || abSvc?.status === 'restarting') &&
+          (mmdvmSvc?.status === 'running' || mmdvmSvc?.status === 'restarting') &&
+          (!needsMd380 || md380Svc?.status === 'running' || md380Svc?.status === 'restarting');
+
+        // Auto-start the isolated Web pyUC Service Group when stopped (now fast <1s via --no-block)
+        if (!coreStackRunning && (isExplicitTune || !isModeOnly)) {
+          const started = await startWebPyucServiceGroup(`Web pyUC Tune (${nextMode} ${nextTg})`);
+          actions.push(`auto-started service group (${started.startedUnits.length} units)`);
+          if (started.warnings.length > 0) {
+            warnings.push(...started.warnings);
+          }
         }
       }
 
-      const dvswitchBin = findDvswitchScript();
-      let pyucAbInfo = findWebPyucAbInfoFile(state.webPyuc, pyucPorts);
-      // If stack just started, wait briefly (up to 2.5s) for Analog_Bridge to write /tmp/ABInfo_*.json
-      if (!pyucAbInfo && justStartedStack) {
-        for (let i = 0; i < 10; i++) {
-          await new Promise((r) => setTimeout(r, 250));
-          pyucAbInfo = findWebPyucAbInfoFile(state.webPyuc, pyucPorts);
-          if (pyucAbInfo) break;
-        }
-      }
-
-      let dvswitchTuned = false;
-      if (dvswitchBin && pyucAbInfo) {
-        const env: NodeJS.ProcessEnv = {
-          ...process.env,
-          ABINFO: pyucAbInfo,
-          DVSWITCH: '/opt/MMDVM_Bridge/DVSwitch.ini',
-        };
-        const dvModeArg = nextMode === 'DSTAR' ? 'DSTAR' : nextMode;
-        try {
-          let currentAbMode = '';
-          try {
-            const parsedAb = JSON.parse(fs.readFileSync(pyucAbInfo, 'utf8')) as {
-              tlv?: { ambe_mode?: string };
-            };
-            currentAbMode = String(parsedAb?.tlv?.ambe_mode || '').toUpperCase();
-          } catch {
-            // Ignore parse error
-          }
-          const needsModeSwitch =
-            nextMode !== prev.activeMode ||
-            (currentAbMode !== '' && !currentAbMode.startsWith(dvModeArg));
-          if (needsModeSwitch) {
-            await execFileAsync(dvswitchBin, ['mode', dvModeArg], { env, timeout: 4000 });
-            actions.push(`dvswitch.sh mode ${dvModeArg}`);
-          }
-        } catch (err) {
-          const msg = `dvswitch.sh mode ${dvModeArg} failed: ${(err as Error).message}`;
-          warnings.push(msg);
-          appendLog('analog_bridge.service', 'WARN', `Web pyUC ${msg}`);
-        }
-
-        if (nextMode === 'YSF' && nextTg) {
-          const { command, fallbackTuneArg } = await buildYsfGatewayCommand(nextTg);
-          if (command) {
-            try {
-              await sendUdpCommand(pyucPorts.ysf.remotePort, command);
-              actions.push(`YSFGateway ${command}`);
-              dvswitchTuned = true;
-            } catch (err) {
-              warnings.push(`YSFGateway UDP command failed: ${(err as Error).message}`);
-            }
-          } else if (fallbackTuneArg) {
-            try {
-              await execFileAsync(dvswitchBin, ['tune', fallbackTuneArg], { env, timeout: 4000 });
-              actions.push(`dvswitch.sh tune ${fallbackTuneArg}`);
-              dvswitchTuned = true;
-            } catch (err) {
-              warnings.push(`dvswitch.sh tune ${fallbackTuneArg} failed: ${(err as Error).message}`);
-            }
-          }
-        } else if (nextTg) {
-          try {
-            await execFileAsync(dvswitchBin, ['tune', nextTg], { env, timeout: 4000 });
-            actions.push(`dvswitch.sh tune ${nextTg}`);
-            dvswitchTuned = true;
-          } catch (err) {
-            const msg = `dvswitch.sh tune ${nextTg} failed: ${(err as Error).message}`;
-            warnings.push(msg);
-            appendLog('analog_bridge.service', 'WARN', `Web pyUC ${msg}`);
-          }
-        }
-      } else if (fs.existsSync('/opt/Analog_Bridge')) {
-        // Fallback: persist updated standalone Analog_Bridge.ini and restart analog_bridge.service so txTg takes effect
-        const written: string[] = [];
-        const warns: string[] = [];
-        safeWriteFileInDir(
-          '/opt/Analog_Bridge',
-          'Analog_Bridge.ini',
-          generateWebPyucAnalogBridgeIni(state.station, state.webPyuc, state.bridges),
-          written,
-          warns
+      // Dispatch tune + BrandMeister login wait + verified DMR PTT activation in a cancellable background job
+      // so the HTTP response returns immediately (<100ms when running, <1s on cold start).
+      if (!isModeOnly || webPyucGroupState.active) {
+        const jobSeq = ++webPyucTuneJobSeq;
+        void executeWebPyucDigitalTuneJob(jobSeq, nextMode, nextTg, isModeOnly);
+        actions.push(
+          isModeOnly
+            ? `switching Analog_Bridge mode to ${nextMode}`
+            : nextMode === 'DMR'
+            ? `linking BrandMeister DMR TG ${nextTg}`
+            : `tuning ${nextMode} ${nextTg}`
         );
-        if (written.length > 0) actions.push('updated standalone Analog_Bridge.ini');
-        if (coreStackRunning || justStartedStack) {
-          try {
-            await execFileAsync('systemctl', ['restart', 'analog_bridge.service'], { timeout: 8000 });
-            actions.push('restarted analog_bridge.service');
-            dvswitchTuned = true;
-          } catch (err) {
-            warnings.push(`Could not restart analog_bridge.service: ${(err as Error).message}`);
-          }
-        }
       }
-
-      // For DMR: send a brief 1.2s USRP PTT keyup in the background so BrandMeister activates the dynamic TG
-      // immediately with the valid 7-digit DMR ID (without blocking the HTTP tune response).
-      // When the stack was just started, MMDVM_Bridge takes ~10-12s to load DMRIds.dat and finish BM login,
-      // so wait until the log shows "Logged into the master successfully" (up to 20s) before pulsing PTT.
-      if (nextMode === 'DMR' && nextTg && /^\d+$/.test(nextTg) && (dvswitchTuned || justStartedStack)) {
-        const { syntheticBridge } = buildWebPyucSyntheticTarget();
-        const tuneStartedAtMs = Date.now();
-        const runDmrActivationPulse = async () => {
-          if (justStartedStack) {
-            const deadline = Date.now() + 20_000;
-            while (Date.now() < deadline) {
-              try {
-                const todayUtc = new Date().toISOString().slice(0, 10);
-                const logCandidates = [
-                  `/var/log/mmdvm/MMDVM_Bridge-${todayUtc}.log`,
-                  '/var/log/dvswitch/Analog_Bridge.log',
-                ];
-                let loggedIn = false;
-                for (const lf of logCandidates) {
-                  if (!fs.existsSync(lf)) continue;
-                  const st = fs.statSync(lf);
-                  if (st.mtimeMs < tuneStartedAtMs - 15_000) continue;
-                  const tailStart = Math.max(0, st.size - 8192);
-                  const fd = fs.openSync(lf, 'r');
-                  try {
-                    const buf = Buffer.alloc(st.size - tailStart);
-                    fs.readSync(fd, buf, 0, buf.length, tailStart);
-                    const txt = buf.toString('utf8');
-                    if (
-                      txt.includes('Logged into the master successfully') ||
-                      txt.includes('"login success"')
-                    ) {
-                      loggedIn = true;
-                      break;
-                    }
-                  } finally {
-                    fs.closeSync(fd);
-                  }
-                }
-                if (loggedIn) {
-                  await new Promise((r) => setTimeout(r, 600));
-                  break;
-                }
-              } catch {
-                // Ignore transient file read errors while daemon starts
-              }
-              await new Promise((r) => setTimeout(r, 500));
-            }
-            // Re-apply dvswitch.sh tune after BM login in case AB wasn't ready yet
-            const refreshedAbInfo = findWebPyucAbInfoFile(state.webPyuc, pyucPorts);
-            if (dvswitchBin && refreshedAbInfo) {
-              await execFileAsync(dvswitchBin, ['tune', nextTg], {
-                env: { ...process.env, ABINFO: refreshedAbInfo, DVSWITCH: '/opt/MMDVM_Bridge/DVSwitch.ini' },
-                timeout: 4000,
-              }).catch(() => undefined);
-              await new Promise((r) => setTimeout(r, 250));
-            }
-          } else {
-            await new Promise((r) => setTimeout(r, 350));
-          }
-          await sendUsrpPttKerchunk(syntheticBridge, nextTg);
-        };
-        void runDmrActivationPulse();
-        actions.push(`queued DMR TG ${nextTg} BrandMeister activation pulse`);
-      }
+    } else if (nextMode === 'ASL') {
+      // Cancel any pending digital DMR kerchunk when switching back to ASL
+      webPyucTuneJobSeq += 1;
     }
 
     touchWebPyucActivity(`Tuned Web pyUC to ${nextMode} · ${nextLabel}`);
@@ -21645,11 +21843,13 @@ async function startServer() {
       message:
         nextMode === 'ASL'
           ? `Web pyUC set to AllStarLink mode (ASL3 Node ${state.webPyuc.aslNodeNumber})`
-          : `Web pyUC tuned to ${nextMode} · ${nextLabel}`,
+          : isModeOnly
+          ? `Switched Web pyUC to ${nextMode} mode`
+          : `Tuning Web pyUC → ${nextMode} · ${nextLabel}`,
     });
   });
 
-  // Standalone Web pyUC Live 8kHz s16le PCM USRP Audio Stream (taps ONLY Web pyUC's isolated ASL3 USRP ports)
+  // Standalone Web pyUC Live 8kHz s16le PCM USRP Audio Stream (taps ONLY Web pyUC's active RX USRP port)
   app.get('/api/usrp-client/audio-stream', (req, res) => {
     if (process.platform !== 'linux') {
       res.status(503).json({
@@ -21659,7 +21859,32 @@ async function startServer() {
       return;
     }
 
-    const { config: pyucCfg, tapPorts } = buildWebPyucSyntheticTarget();
+    const { config: pyucCfg } = buildWebPyucSyntheticTarget();
+    const pyucNode = getAllStarNodes(state.allstar).find((n) =>
+      isWebPyucManagedNode(n, pyucCfg.aslNodeNumber)
+    );
+    const aslTxPort = Number(pyucNode?.usrpTxPort || pyucCfg.usrpTxPort || WEB_PYUC_USRP_TX_PORT);
+    const aslRxPort = Number(pyucNode?.usrpRxPort || pyucCfg.usrpRxPort || WEB_PYUC_USRP_RX_PORT);
+    const reqModeParam = String(req.query.mode ?? '').trim().toUpperCase();
+    const isAslAudio =
+      reqModeParam === 'ASL' ? true : reqModeParam === 'DIGITAL' ? false : pyucCfg.activeMode === 'ASL';
+    // In digital modes, Analog_Bridge sends decoded RX audio to dst_port = aslRxPort (32801) (also check live INI txPort).
+    // In ASL mode, Asterisk sends RX audio to dst_port = aslTxPort (34801).
+    const rxPorts = new Set<number>();
+    if (isAslAudio) {
+      if (Number.isInteger(aslTxPort) && aslTxPort >= 1024 && aslTxPort <= 65535) {
+        rxPorts.add(aslTxPort);
+      }
+    } else {
+      if (Number.isInteger(aslRxPort) && aslRxPort >= 1024 && aslRxPort <= 65535) {
+        rxPorts.add(aslRxPort);
+      }
+      const liveIniTxPort = readLiveStandaloneAnalogBridgeTxPort();
+      if (liveIniTxPort) {
+        rxPorts.add(liveIniTxPort);
+      }
+    }
+    const tapPorts = Array.from(rxPorts).map(String);
     if (tapPorts.length === 0) {
       res.status(400).json({ error: 'Web pyUC has no valid isolated USRP UDP ports configured.' });
       return;
@@ -21668,7 +21893,7 @@ async function startServer() {
     req.setTimeout(0);
     res.setTimeout(0);
 
-    const child = spawn('python3', ['-u', '-c', USRP_AUDIO_TAP_PYTHON, ...tapPorts], {
+    const child = spawn('python3', ['-u', '-c', USRP_AUDIO_TAP_PYTHON, '--dst-only', ...tapPorts], {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 

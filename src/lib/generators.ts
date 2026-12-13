@@ -1145,7 +1145,7 @@ Enable=${enableDmr}
 ColorCode=${dmrColorCode}
 EmbeddedLCOnly=0
 DumpTAData=1
-CallHang=10
+CallHang=3
 ModeHang=3
 
 [DMR Network]
