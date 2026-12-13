@@ -82,6 +82,7 @@ import type {
   StationTimezoneMode,
   TlsStatusInfo,
   WebPyucConfig,
+  PortBrokerReservation,
   WebPyucMode,
   WebPyucServiceGroupStatus,
   WebPyucServiceGroupUnitStatus,
@@ -94,6 +95,7 @@ import {
   isValidIanaTimezone,
 } from './src/lib/timezone.ts';
 import { createWebPyucEngine } from './src/lib/webPyucEngine.ts';
+import { createPortBroker, sanitizePortReservations } from './src/lib/portBroker.ts';
 import {
   applyCaddySslConfig,
   buildPublicLandingPayload,
@@ -266,7 +268,10 @@ import {
   suggestNextPrivateAslNode,
   upsertRptConfLocalNodes,
   WEB_PYUC_ASL_NODE_NUMBER,
+  WEB_PYUC_DEFAULT_VOCODER_PORT,
   WEB_PYUC_INACTIVITY_TIMEOUT_SEC,
+  WEB_PYUC_INSTANCE_DIR,
+  WEB_PYUC_INSTANCE_SLUG,
   WEB_PYUC_MANAGED_BRIDGE_ID,
   WEB_PYUC_MANAGED_NODE_ID,
   WEB_PYUC_SERVICE_GROUP_META,
@@ -274,7 +279,8 @@ import {
   WEB_PYUC_TARGET_UNIT,
   WEB_PYUC_USRP_RX_PORT,
   WEB_PYUC_USRP_TX_PORT,
-  generateWebPyucAnalogBridgeIni,
+  WEB_PYUC_VOCODER_POOL_END,
+  WEB_PYUC_VOCODER_POOL_START,
   generateWebPyucMemberDropIn,
   generateWebPyucTargetUnit,
   getWebPyucStackPorts,
@@ -1596,6 +1602,7 @@ function createInitialState(): {
   landingPage: LandingPageConfig;
   demoServer: DemoServerConfig;
   webPyuc: WebPyucConfig;
+  portReservations: PortBrokerReservation[];
   services: ServiceUnit[];
   heard: HeardEntry[];
   logs: LogEntry[];
@@ -1781,7 +1788,7 @@ function createInitialState(): {
         dmrTimeslot: 2,
         dmrColorCode: 1,
         vocoderEngine: 'md380-emu',
-        vocoderPort: 2480,
+        vocoderPort: WEB_PYUC_DEFAULT_VOCODER_PORT,
         rxFrequency: initialPyucFreq,
         txFrequency: initialPyucFreq,
         callsignOverride: '',
@@ -1790,6 +1797,7 @@ function createInitialState(): {
         txAudioGain: 0,
       } as WebPyucConfig;
     })(),
+    portReservations: [],
     services: [
       {
         unit: 'mmdvm_bridge.service',
@@ -2627,6 +2635,9 @@ function loadState() {
             }
             return loadedPyuc;
           })(),
+          portReservations: sanitizePortReservations(
+            (parsed as { portReservations?: unknown }).portReservations
+          ),
         } as ReturnType<typeof createInitialState>;
       }
     }
@@ -2852,7 +2863,7 @@ function sanitizeWebPyucConfig(
     dmrTimeslot: 2,
     dmrColorCode: 1,
     vocoderEngine: 'md380-emu',
-    vocoderPort: 2470,
+    vocoderPort: WEB_PYUC_DEFAULT_VOCODER_PORT,
     rxFrequency: 438_212_500,
     txFrequency: 438_212_500,
     callsignOverride: '',
@@ -2919,6 +2930,12 @@ function sanitizeWebPyucConfig(
     activeTalkgroupLabel = 'Unlinked (TG 4000)';
   }
 
+  let vocoderPort = cleanPort(obj.vocoderPort, base.vocoderPort);
+  // Migrate legacy default 2470 / 2480 to isolated @webpyuc default 2479 (Port Broker auto-scans 2470-2499 if busy)
+  if (vocoderPort === 2470 || vocoderPort === 2480) {
+    vocoderPort = WEB_PYUC_DEFAULT_VOCODER_PORT;
+  }
+
   return {
     enabled: typeof obj.enabled === 'boolean' ? obj.enabled : base.enabled,
     aslNodeNumber,
@@ -2933,7 +2950,7 @@ function sanitizeWebPyucConfig(
     dmrTimeslot,
     dmrColorCode,
     vocoderEngine,
-    vocoderPort: cleanPort(obj.vocoderPort, base.vocoderPort),
+    vocoderPort,
     rxFrequency,
     txFrequency,
     callsignOverride: cleanStr(obj.callsignOverride, 16, base.callsignOverride ?? '').toUpperCase(),
@@ -3540,29 +3557,86 @@ function syncAnalogBridgeServices() {
     }
   }
 
-  // Register standalone analog_bridge.service dedicated exclusively to the Web pyUC Service Group
-  const prevStandaloneAb = existingByUnit.get('analog_bridge.service');
+  // Register the 6 isolated @webpyuc templated services dedicated exclusively to Web pyUC
   const pyucCfgForSvc = sanitizeWebPyucConfig(state.webPyuc);
   const pyucPortsForSvc = getWebPyucStackPorts(state.bridges);
-  const standaloneWebPyucAbUnit: ServiceUnit = {
-    unit: 'analog_bridge.service',
-    label: 'Analog_Bridge (Web pyUC)',
-    description: `Standalone USRP <-> TLV transcoder for Web pyUC (ASL3 Node ${pyucCfgForSvc.aslNodeNumber} · isolated from cross-modes)`,
-    status: prevStandaloneAb ? prevStandaloneAb.status : 'stopped',
-    loadState: prevStandaloneAb?.loadState,
-    subState: prevStandaloneAb?.subState,
-    pid: prevStandaloneAb ? prevStandaloneAb.pid : null,
-    memoryMb: prevStandaloneAb ? prevStandaloneAb.memoryMb : 0,
-    cpuPct: prevStandaloneAb ? prevStandaloneAb.cpuPct : 0,
-    uptimeSec: prevStandaloneAb ? prevStandaloneAb.uptimeSec : 0,
-    ports: [
-      `USRP ${pyucCfgForSvc.usrpTxPort}/${pyucCfgForSvc.usrpRxPort}`,
-      `TLV ${pyucPortsForSvc.dmr.tlvRx}/${pyucPortsForSvc.dmr.tlvTx}`,
-    ],
-    configPath: '/opt/Analog_Bridge/Analog_Bridge.ini',
+  const pyucSlug = WEB_PYUC_INSTANCE_SLUG;
+  const makeWebPyucSvc = (
+    unit: string,
+    label: string,
+    description: string,
+    ports: string[],
+    configPath: string
+  ): ServiceUnit => {
+    const prev = existingByUnit.get(unit);
+    return {
+      unit,
+      label,
+      description,
+      status: prev ? prev.status : 'stopped',
+      loadState: prev?.loadState,
+      subState: prev?.subState,
+      pid: prev ? prev.pid : null,
+      memoryMb: prev ? prev.memoryMb : 0,
+      cpuPct: prev ? prev.cpuPct : 0,
+      uptimeSec: prev ? prev.uptimeSec : 0,
+      ports,
+      configPath,
+    };
   };
 
-  // Place per-mode MMDVM_Bridge instances, Analog_Bridge & md380-emu instances, YSFGateway / P25Gateway / NXDNGateway instances, AllStarLink, Reflectors, then Web pyUC / legacy services
+  const webPyucUnits: ServiceUnit[] = [
+    makeWebPyucSvc(
+      `md380-emu@${pyucSlug}.service`,
+      `md380-emu (@${pyucSlug})`,
+      `Dedicated software AMBE+2 vocoder for Web pyUC (@${pyucSlug} · managed by Port Broker)`,
+      [`UDP ${pyucCfgForSvc.vocoderPort || WEB_PYUC_DEFAULT_VOCODER_PORT}`],
+      `${WEB_PYUC_INSTANCE_DIR}/md380-emu-${pyucSlug}.env`
+    ),
+    makeWebPyucSvc(
+      `analog_bridge@${pyucSlug}.service`,
+      `Analog_Bridge (@${pyucSlug})`,
+      `Isolated USRP <-> TLV transcoder for Web pyUC (@${pyucSlug})`,
+      [
+        `USRP ${pyucCfgForSvc.usrpTxPort}/${pyucCfgForSvc.usrpRxPort}`,
+        `TLV ${pyucPortsForSvc.dmr.tlvRx}/${pyucPortsForSvc.dmr.tlvTx}`,
+      ],
+      `${WEB_PYUC_INSTANCE_DIR}/Analog_Bridge_${pyucSlug}.ini`
+    ),
+    makeWebPyucSvc(
+      `mmdvm_bridge@${pyucSlug}.service`,
+      `MMDVM_Bridge (@${pyucSlug})`,
+      `Isolated multi-mode digital voice bridge for Web pyUC (@${pyucSlug})`,
+      [
+        `UDP ${pyucCfgForSvc.dmrMasterPort || 62031}`,
+        `TLV ${pyucPortsForSvc.dmr.tlvTx}/${pyucPortsForSvc.dmr.tlvRx}`,
+      ],
+      `${WEB_PYUC_INSTANCE_DIR}/mmdvm_bridge-${pyucSlug}.ini`
+    ),
+    makeWebPyucSvc(
+      `ysfgateway@${pyucSlug}.service`,
+      `YSFGateway (@${pyucSlug})`,
+      `Isolated YSF reflector gateway for Web pyUC (@${pyucSlug})`,
+      [`UDP ${pyucPortsForSvc.ysf.rptPort}/${pyucPortsForSvc.ysf.localPort}`],
+      `${WEB_PYUC_INSTANCE_DIR}/YSFGateway-${pyucSlug}.ini`
+    ),
+    makeWebPyucSvc(
+      `p25gateway@${pyucSlug}.service`,
+      `P25Gateway (@${pyucSlug})`,
+      `Isolated P25 reflector gateway for Web pyUC (@${pyucSlug})`,
+      [`UDP ${pyucPortsForSvc.p25.rptPort}/${pyucPortsForSvc.p25.localPort}`],
+      `${WEB_PYUC_INSTANCE_DIR}/P25Gateway-${pyucSlug}.ini`
+    ),
+    makeWebPyucSvc(
+      `nxdngateway@${pyucSlug}.service`,
+      `NXDNGateway (@${pyucSlug})`,
+      `Isolated NXDN reflector gateway for Web pyUC (@${pyucSlug})`,
+      [`UDP ${pyucPortsForSvc.nxdn.rptPort}/${pyucPortsForSvc.nxdn.localPort}`],
+      `${WEB_PYUC_INSTANCE_DIR}/NXDNGateway-${pyucSlug}.ini`
+    ),
+  ];
+
+  // Place per-mode MMDVM_Bridge instances, Analog_Bridge & md380-emu instances, YSFGateway / P25Gateway / NXDNGateway instances, AllStarLink, Reflectors, then isolated Web pyUC @webpyuc services
   const mmdvm = nonManaged.find((s) => s.unit === 'mmdvm_bridge.service');
   const rest = nonManaged.filter((s) => s.unit !== 'mmdvm_bridge.service');
   state.services = [
@@ -3575,7 +3649,7 @@ function syncAnalogBridgeServices() {
     ...nxdnGatewayInstanceUnits,
     ...aslUnits,
     ...reflectorUnits,
-    standaloneWebPyucAbUnit,
+    ...webPyucUnits,
     ...(mmdvm ? [mmdvm] : []),
     ...rest,
   ];
@@ -3862,7 +3936,7 @@ function provisionBridgeInstanceFiles(
       safeWriteFileInDir(
         '/opt/MMDVM_Bridge',
         'DVSwitch.ini',
-        generateDvswitchIni(state.bridges, state.station),
+        generateDvswitchIni(state.bridges, state.station, state.webPyuc),
         writtenFiles,
         warnings
       );
@@ -3977,7 +4051,7 @@ function provisionBridgeInstanceFiles(
       safeWriteFileInDir(
         DEPLOYED_CONFIG_DIR,
         'DVSwitch.ini',
-        generateDvswitchIni(state.bridges, state.station),
+        generateDvswitchIni(state.bridges, state.station, state.webPyuc),
         writtenFiles,
         warnings
       );
@@ -6402,7 +6476,7 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
   const enabledBridges = state.bridges.filter((b) => b.enabled);
   const primaryBridge = enabledBridges[0] ?? state.bridges[0];
   const mmdvmContent = generateMmdvmBridgeIni(state.station, state.bridges, state.webPyuc);
-  const dvswitchContent = generateDvswitchIni(state.bridges, state.station);
+  const dvswitchContent = generateDvswitchIni(state.bridges, state.station, state.webPyuc);
   const templateUnitContent = generateAnalogBridgeTemplateUnit();
   const md380Cmd = resolveMd380EmuCommand();
   const md380TemplateUnitContent = generateMd380EmuTemplateUnit(
@@ -6454,12 +6528,8 @@ async function deployAllConfigurations(restartServices: boolean): Promise<Deploy
     if (state.bridges.some((b) => b.mode === 'NXDN')) {
       writeSystemdUnitIfChanged('nxdngateway@.service', nxdnTemplateUnitContent, writtenFiles, warnings);
     }
-    if (primaryBridge) {
-      writeFileSafe(
-        '/opt/Analog_Bridge/Analog_Bridge.ini',
-        generateAnalogBridgeIni(state.station, primaryBridge)
-      );
-    }
+    // Web pyUC runs in its own isolated /opt/dvswitch/instances/webpyuc/ directory (@webpyuc),
+    // and cross-mode bridges run from /opt/dvswitch/instances/<slug>/ — never overwrite /opt/Analog_Bridge/Analog_Bridge.ini.
     for (const bridge of state.bridges) {
       const prov = provisionBridgeInstanceFiles(bridge, {
         writePrimaryAnalogIni: false,
@@ -9880,6 +9950,7 @@ async function startServer() {
       landingPage: state.landingPage,
       demoServer: state.demoServer,
       webPyuc: sanitizeWebPyucConfig(state.webPyuc),
+      portReservations: state.portReservations ?? [],
       services: state.services,
       heard: state.heard,
       logs: state.logs,
@@ -9915,6 +9986,35 @@ async function startServer() {
     requireAdmin: requireAdminSession,
     appendConsoleLog: (unit, level, message) => appendLog(unit, level, message),
   });
+
+  // ============================================================================
+  // Central Port Broker / Global Port Allocation Registry
+  // ============================================================================
+  const portBroker = createPortBroker({
+    isLiveHost: () => hostEnv.mode === 'live-debian',
+    isDemoMode: () => IS_DEMO_MODE,
+    getBridges: () => state.bridges,
+    getWebPyuc: () => sanitizeWebPyucConfig(state.webPyuc),
+    getAllstar: () => state.allstar,
+    getAnalogReflector: () => state.analogReflector,
+    getReflectors: () => state.reflectors,
+    getInstaller: () => state.installer,
+    getModules: () => state.modules,
+    getSslProxy: () => state.sslProxy,
+    getDemoServer: () => state.demoServer,
+    getQx18b: () => state.qx18b,
+    getPbxConfig: () => pbxEngine?.getConfig() ?? null,
+    getServices: () => state.services,
+    getReservations: () => state.portReservations ?? [],
+    setReservations: (next) => {
+      state.portReservations = sanitizePortReservations(next);
+    },
+    persistState: (reason) => persistState(reason),
+    appendLog: (unit, level, message) => appendLog(unit, level, message),
+    requireAdminSession: (req, res) => requireAdminSession(req, res),
+    getSessionUsername: (req) => getSessionFromRequest(req)?.username || 'admin',
+  });
+  app.use('/api/port-broker', portBroker.router);
 
   const getActiveDemoCaddyTarget = () =>
     state.demoServer.enabled && state.demoServer.domain
@@ -18177,11 +18277,12 @@ async function startServer() {
     const resolvedVocoderEngine = input.vocoderEngine ?? 'md380-emu';
     const needsMd380Emu = mode !== 'P25' && resolvedVocoderEngine === 'md380-emu';
     const requestedVocoderPort = Number(input.vocoderPort);
-    const usedMd380Ports = new Set(
-      state.bridges
+    const usedMd380Ports = new Set<number>([
+      ...portBroker.getOccupiedPorts('UDP'),
+      ...state.bridges
         .filter((b) => bridgeUsesMd380Emu(b))
-        .map((b) => b.vocoderPort)
-    );
+        .map((b) => b.vocoderPort),
+    ]);
     const resolvedVocoderPort =
       needsMd380Emu
         ? Number.isInteger(requestedVocoderPort) &&
@@ -18189,7 +18290,7 @@ async function startServer() {
           requestedVocoderPort <= 65535 &&
           !usedMd380Ports.has(requestedVocoderPort)
           ? requestedVocoderPort
-          : findNextFreeVocoderPort(state.bridges)
+          : findNextFreeVocoderPort(state.bridges, undefined, 2470, portBroker.getOccupiedPorts('UDP'))
         : Number.isInteger(requestedVocoderPort) &&
           requestedVocoderPort >= 1 &&
           requestedVocoderPort <= 65535
@@ -18691,7 +18792,10 @@ async function startServer() {
 
       const assignedFreq = pickRandomBridgeFrequencyHz(usedBridgeFreqs);
       usedBridgeFreqs.add(assignedFreq);
-      const vocoderPort = mode === 'P25' ? 2460 : findNextFreeVocoderPort(state.bridges);
+      const vocoderPort =
+        mode === 'P25'
+          ? 2460
+          : findNextFreeVocoderPort(state.bridges, undefined, 2470, portBroker.getOccupiedPorts('UDP'));
 
       const cleanTg =
         typeof leg.talkgroup === 'string' && leg.talkgroup.trim()
@@ -19073,7 +19177,12 @@ async function startServer() {
       bridgeUsesMd380Emu(updated) &&
       (!Number.isInteger(updated.vocoderPort) || updated.vocoderPort < 1024 || updated.vocoderPort > 65535)
     ) {
-      updated.vocoderPort = findNextFreeVocoderPort(state.bridges, existing.id);
+      updated.vocoderPort = findNextFreeVocoderPort(
+        state.bridges,
+        existing.id,
+        2470,
+        portBroker.getOccupiedPorts('UDP', `bridge:${existing.id}`)
+      );
     }
     if (isLocalAslBridge(updated) && updated.usrpTxPort === updated.usrpRxPort) {
       const nextRx = updated.usrpTxPort + 2000 <= 65535 ? updated.usrpTxPort + 2000 : updated.usrpTxPort + 1;
@@ -19515,7 +19624,7 @@ async function startServer() {
         );
         fs.writeFileSync(
           '/opt/MMDVM_Bridge/DVSwitch.ini',
-          generateDvswitchIni(state.bridges, state.station),
+          generateDvswitchIni(state.bridges, state.station, state.webPyuc),
           'utf8'
         );
         if (fs.existsSync('/etc/asterisk/rpt.d')) {
@@ -20362,6 +20471,41 @@ async function startServer() {
         }
       }
     },
+    checkPortAvailability: async (port, protocol, ignoreOwnerId) => {
+      const check = await portBroker.checkPort({
+        port,
+        protocol,
+        ignoreOwnerId,
+        includeHostScan: false,
+      });
+      return {
+        available: check.available,
+        detail: check.conflicts[0]?.detail,
+      };
+    },
+    resolveVocoderPort: async (preferredPort) => {
+      const ownerId = `web-pyuc:${WEB_PYUC_INSTANCE_SLUG}`;
+      const check = await portBroker.checkPort({
+        port: preferredPort,
+        protocol: 'UDP',
+        ignoreOwnerId: ownerId,
+        includeHostScan: true,
+      });
+      if (check.available) {
+        return { port: preferredPort, autoScanned: false };
+      }
+      const nextFree = await portBroker.findNextFreePort({
+        protocol: 'UDP',
+        startPort: WEB_PYUC_VOCODER_POOL_START,
+        endPort: WEB_PYUC_VOCODER_POOL_END,
+        ignoreOwnerId: ownerId,
+        includeHostScan: true,
+      });
+      return {
+        port: nextFree ?? preferredPort,
+        autoScanned: Boolean(nextFree && nextFree !== preferredPort),
+      };
+    },
   });
 
   app.use('/api/web-pyuc', webPyucEngine.router);
@@ -20998,7 +21142,7 @@ async function startServer() {
           const w: string[] = [];
           const f: string[] = [];
           safeWriteFileInDir('/opt/MMDVM_Bridge', 'MMDVM_Bridge.ini', generateMmdvmBridgeIni(state.station, state.bridges, state.webPyuc), f, w);
-          safeWriteFileInDir('/opt/MMDVM_Bridge', 'DVSwitch.ini', generateDvswitchIni(state.bridges, state.station), f, w);
+          safeWriteFileInDir('/opt/MMDVM_Bridge', 'DVSwitch.ini', generateDvswitchIni(state.bridges, state.station, state.webPyuc), f, w);
         } else if (unit === 'ysfgateway.service' && fs.existsSync('/opt/YSFGateway')) {
           const w: string[] = [];
           const f: string[] = [];

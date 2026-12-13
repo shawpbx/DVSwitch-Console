@@ -1115,6 +1115,7 @@ export interface ConsoleSnapshot {
   landingPage: LandingPageConfig;
   demoServer?: DemoServerConfig;
   webPyuc?: WebPyucConfig;
+  portReservations?: PortBrokerReservation[];
   services: ServiceUnit[];
   heard: HeardEntry[];
   logs: LogEntry[];
@@ -2571,5 +2572,156 @@ export interface CaddySitesStateResponse {
   sites: CaddyManagedSite[];
   warning?: string | null;
 }
+
+// ============================================================================
+// Central Port Broker / Global Port Allocation Registry
+// ============================================================================
+
+export type PortProtocol = 'UDP' | 'TCP';
+
+export type PortOwnerCategory =
+  | 'bridge'
+  | 'web-pyuc'
+  | 'gateway'
+  | 'reflector'
+  | 'analog-reflector'
+  | 'allstar'
+  | 'pbx'
+  | 'console'
+  | 'plugin'
+  | 'custom'
+  | 'system';
+
+export interface PortBrokerReservation {
+  id: string;
+  port: number;
+  protocol: PortProtocol;
+  ownerId: string;
+  ownerName: string;
+  ownerCategory: Exclude<PortOwnerCategory, 'system'>;
+  role: string;
+  unit?: string;
+  notes?: string;
+  createdAt: string;
+  createdBy?: string;
+}
+
+export interface PortBrokerAllocation {
+  id: string;
+  port: number;
+  protocol: PortProtocol;
+  ownerId: string;
+  ownerName: string;
+  ownerCategory: PortOwnerCategory;
+  role: string;
+  unit?: string;
+  source: 'derived' | 'reservation';
+  enabled: boolean;
+  reservationId?: string;
+  notes?: string;
+  hostBound: boolean;
+  hostProcess: string | null;
+  hostPid: number | null;
+  hostAddress: string | null;
+  conflict: boolean;
+}
+
+export interface PortBrokerConflict {
+  port: number;
+  protocol: PortProtocol;
+  severity: 'error' | 'warning';
+  reason: string;
+  allocations: Array<{
+    id: string;
+    ownerId: string;
+    ownerName: string;
+    ownerCategory: PortOwnerCategory;
+    role: string;
+    source: 'derived' | 'reservation';
+  }>;
+}
+
+export interface PortBrokerExternalSocket {
+  port: number;
+  protocol: PortProtocol;
+  processName: string;
+  pid: number | null;
+  localAddress: string;
+}
+
+export interface PortBrokerPoolSummary {
+  id: string;
+  label: string;
+  protocol: PortProtocol;
+  rangeStart: number;
+  rangeEnd: number;
+  usedCount: number;
+  nextAvailablePort: number | null;
+  description: string;
+}
+
+export interface PortBrokerSnapshot {
+  checkedAt: string;
+  mode: 'live-debian' | 'workbench';
+  summary: {
+    totalAllocations: number;
+    enabledAllocations: number;
+    udpCount: number;
+    tcpCount: number;
+    conflictCount: number;
+    hostBoundCount: number;
+    reservationCount: number;
+    externalListenerCount: number;
+  };
+  allocations: PortBrokerAllocation[];
+  conflicts: PortBrokerConflict[];
+  externalListeners: PortBrokerExternalSocket[];
+  reservations: PortBrokerReservation[];
+  pools: PortBrokerPoolSummary[];
+}
+
+export interface PortBrokerCheckResult {
+  port: number;
+  protocol: PortProtocol;
+  available: boolean;
+  conflicts: Array<{
+    ownerId: string;
+    ownerName: string;
+    ownerCategory: PortOwnerCategory;
+    role: string;
+    source: 'derived' | 'reservation' | 'host-socket';
+    detail: string;
+  }>;
+  hostListener: PortBrokerExternalSocket | null;
+  suggestedPort: number | null;
+}
+
+export interface PortBrokerAllocateRequest {
+  ownerId: string;
+  ownerName: string;
+  ownerCategory?: Exclude<PortOwnerCategory, 'system'>;
+  role: string;
+  protocol: PortProtocol;
+  preferredPort?: number;
+  rangeStart?: number;
+  rangeEnd?: number;
+  step?: number;
+  unit?: string;
+  notes?: string;
+  persist?: boolean;
+  replaceExistingForRole?: boolean;
+}
+
+export interface PortBrokerAllocateResult {
+  ok: boolean;
+  port: number | null;
+  protocol: PortProtocol;
+  autoScanned: boolean;
+  reservation: PortBrokerReservation | null;
+  message: string;
+  error?: string;
+  conflicts?: PortBrokerCheckResult['conflicts'];
+}
+
 
 

@@ -627,9 +627,10 @@ export function getMd380EmuEnvFileName(bridge: BridgeConfig): string {
 export function findNextFreeVocoderPort(
   bridges: BridgeConfig[],
   excludeBridgeId?: string,
-  startPort = 2470
+  startPort = 2470,
+  extraUsedPorts?: Iterable<number>
 ): number {
-  const used = new Set<number>();
+  const used = new Set<number>(extraUsedPorts ?? []);
   for (const b of bridges) {
     if (excludeBridgeId && b.id === excludeBridgeId) continue;
     if ((bridgeUsesMd380Emu(b) || b.vocoderEngine === 'ambe3000-server') && b.vocoderPort > 0) {
@@ -1065,11 +1066,18 @@ export function resolveWebPyucRepeaterId(
 export function generateMmdvmBridgeIni(
   station: StationIdentity,
   bridges: BridgeConfig[],
-  webPyuc?: WebPyucConfig
+  webPyuc?: WebPyucConfig,
+  options?: { instanceSlug?: string }
 ): string {
   const repeaterId = resolveWebPyucRepeaterId(station, webPyuc);
   const mmdvmCallsign = sanitizeIniValue(webPyuc?.callsignOverride?.trim() || station.callsign || 'N0CALL').toUpperCase();
   const pyucPorts = getWebPyucStackPorts(bridges);
+  const slug = options?.instanceSlug?.trim() || '';
+  const targetPath = slug
+    ? `/opt/dvswitch/instances/${slug}/mmdvm_bridge-${slug}.ini`
+    : '/opt/MMDVM_Bridge/MMDVM_Bridge.ini';
+  const logFilePath = slug ? `/opt/dvswitch/instances/${slug}/logs` : '/var/log/mmdvm';
+  const logFileRoot = slug ? `MMDVM_Bridge_${slug}` : 'MMDVM_Bridge';
 
   const fallbackDmrBridge =
     bridges.find((b) => b.mode === 'DMR' && b.enabled && b.masterPassword?.trim()) ??
@@ -1105,8 +1113,8 @@ export function generateMmdvmBridgeIni(
   const enableNxdn = 1;
   const enableDstar = webPyuc?.activeMode === 'DSTAR' ? 1 : 0;
 
-  return `; MMDVM_Bridge.ini — Generated for Debian 13 (Trixie) — Standalone Web pyUC Service Group
-; Target Path: /opt/MMDVM_Bridge/MMDVM_Bridge.ini
+  return `; mmdvm_bridge${slug ? `-${slug}` : ''}.ini — Generated for Debian 13 (Trixie) — Web pyUC Service Group${slug ? ` (@${slug})` : ''}
+; Target Path: ${targetPath}
 ; Dedicated isolated stack decoupled from Analog_Bridge cross-mode @<slug> instances.
 
 [General]
@@ -1129,8 +1137,8 @@ URL=https://www.qrz.com/db/${mmdvmCallsign}
 [Log]
 DisplayLevel=1
 FileLevel=1
-FilePath=/var/log/mmdvm
-FileRoot=MMDVM_Bridge
+FilePath=${logFilePath}
+FileRoot=${logFileRoot}
 
 [DMR Id Lookup]
 File=/var/lib/mmdvm/DMRIds.dat
@@ -1474,9 +1482,14 @@ LogLevel = ${stfuLogLevel}
 export function generateDvswitchIni(
   bridges: BridgeConfig[],
   station?: StationIdentity,
-  webPyuc?: WebPyucConfig
+  webPyuc?: WebPyucConfig,
+  options?: { instanceSlug?: string }
 ): string {
   const pyucPorts = getWebPyucStackPorts(bridges);
+  const slug = options?.instanceSlug?.trim() || '';
+  const targetPath = slug
+    ? `/opt/dvswitch/instances/${slug}/DVSwitch_${slug}.ini`
+    : '/opt/MMDVM_Bridge/DVSwitch.ini';
   const dmr = { rx: pyucPorts.dmr.tlvRx, tx: pyucPorts.dmr.tlvTx, tg: webPyuc?.activeMode === 'DMR' && webPyuc.activeTalkgroup ? sanitizeIniValue(webPyuc.activeTalkgroup) : '4000' };
   const ysf = { rx: pyucPorts.ysf.tlvRx, tx: pyucPorts.ysf.tlvTx, tg: '9' };
   const dstar = { rx: pyucPorts.dstar.tlvRx, tx: pyucPorts.dstar.tlvTx, tg: '9' };
@@ -1510,8 +1523,8 @@ export function generateDvswitchIni(
   const stfuAlias = sanitizeIniValue(`${callsign} ${station?.location || ''}`).slice(0, 27);
   const stfuStartTg = dmr.tg.replace(/\D/g, '') || '91';
 
-  return `; DVSwitch.ini — Standalone Web pyUC TLV Interconnect Map (Isolated from Cross-Mode Bridges)
-; Target Path: /opt/MMDVM_Bridge/DVSwitch.ini
+  return `; DVSwitch${slug ? `_${slug}` : ''}.ini — Web pyUC TLV Interconnect Map (Isolated from Cross-Mode Bridges)
+; Target Path: ${targetPath}
 
 [DMR]
 address = 127.0.0.1
@@ -1667,7 +1680,8 @@ Port=${ports.remotePort}
 
 export function generateP25GatewayIni(
   station: StationIdentity,
-  bridges: BridgeConfig[]
+  bridges: BridgeConfig[],
+  options?: { instanceSlug?: string }
 ): string {
   const p25Bridge =
     bridges.find((b) => b.mode === 'P25' && b.enabled) ??
@@ -1676,9 +1690,15 @@ export function generateP25GatewayIni(
   const startupTg = getP25StartupTalkgroup(p25Bridge);
   const pyucPorts = getWebPyucStackPorts(bridges);
   const voiceEnabled = p25Bridge?.p25VoiceEnabled !== false;
+  const slug = options?.instanceSlug?.trim() || '';
+  const targetPath = slug
+    ? `/opt/dvswitch/instances/${slug}/P25Gateway-${slug}.ini`
+    : '/opt/P25Gateway/P25Gateway.ini';
+  const logFilePath = slug ? `/opt/dvswitch/instances/${slug}/logs` : '/var/log/mmdvm';
+  const logFileRoot = slug ? `P25Gateway_${slug}` : 'P25Gateway';
 
-  return `; P25Gateway.ini — Generated for Debian 13 (Trixie) — Web pyUC Service Group
-; Target Path : /opt/P25Gateway/P25Gateway.ini
+  return `; P25Gateway${slug ? `-${slug}` : ''}.ini — Generated for Debian 13 (Trixie) — Web pyUC Service Group${slug ? ` (@${slug})` : ''}
+; Target Path : ${targetPath}
 
 [General]
 Callsign=${resolved.callsign}
@@ -1700,8 +1720,8 @@ Directory=/opt/P25Gateway/Audio
 [Log]
 DisplayLevel=1
 FileLevel=1
-FilePath=/var/log/mmdvm
-FileRoot=P25Gateway
+FilePath=${logFilePath}
+FileRoot=${logFileRoot}
 
 [Network]
 Port=${pyucPorts.p25.networkPort}
@@ -1793,7 +1813,8 @@ Port=${ports.remotePort}
 
 export function generateNxdnGatewayIni(
   station: StationIdentity,
-  bridges: BridgeConfig[]
+  bridges: BridgeConfig[],
+  options?: { instanceSlug?: string }
 ): string {
   const nxdnBridge =
     bridges.find((b) => b.mode === 'NXDN' && b.enabled) ??
@@ -1801,9 +1822,15 @@ export function generateNxdnGatewayIni(
   const resolved = resolveBridgeStation(station, nxdnBridge);
   const startupTg = getNxdnStartupTalkgroup(nxdnBridge);
   const pyucPorts = getWebPyucStackPorts(bridges);
+  const slug = options?.instanceSlug?.trim() || '';
+  const targetPath = slug
+    ? `/opt/dvswitch/instances/${slug}/NXDNGateway-${slug}.ini`
+    : '/opt/NXDNGateway/NXDNGateway.ini';
+  const logFilePath = slug ? `/opt/dvswitch/instances/${slug}/logs` : '/var/log/mmdvm';
+  const logFileRoot = slug ? `NXDNGateway_${slug}` : 'NXDNGateway';
 
-  return `; NXDNGateway.ini — Generated for Debian 13 (Trixie) — Web pyUC Service Group
-; Target Path : /opt/NXDNGateway/NXDNGateway.ini
+  return `; NXDNGateway${slug ? `-${slug}` : ''}.ini — Generated for Debian 13 (Trixie) — Web pyUC Service Group${slug ? ` (@${slug})` : ''}
+; Target Path : ${targetPath}
 
 [General]
 Callsign=${resolved.callsign}
@@ -1826,8 +1853,8 @@ Directory=/opt/NXDNGateway/Audio
 [Log]
 DisplayLevel=1
 FileLevel=1
-FilePath=/var/log/mmdvm
-FileRoot=NXDNGateway
+FilePath=${logFilePath}
+FileRoot=${logFileRoot}
 
 [Network]
 Port=${pyucPorts.nxdn.networkPort}
@@ -1917,7 +1944,8 @@ Port=${ports.remotePort}
 
 export function generateYsfGatewayIni(
   station: StationIdentity,
-  bridges: BridgeConfig[]
+  bridges: BridgeConfig[],
+  options?: { instanceSlug?: string }
 ): string {
   const repeaterId = `${station.dmrId}${station.repeaterSuffix.padStart(2, '0')}`;
   const ysfBridge =
@@ -1926,9 +1954,15 @@ export function generateYsfGatewayIni(
   const { base, suffix, full } = getYsfCallsignParts(station, ysfBridge);
   const startupName = getYsfStartupReflector(ysfBridge);
   const pyucPorts = getWebPyucStackPorts(bridges);
+  const slug = options?.instanceSlug?.trim() || '';
+  const targetPath = slug
+    ? `/opt/dvswitch/instances/${slug}/YSFGateway-${slug}.ini`
+    : '/opt/YSFGateway/YSFGateway.ini';
+  const logFilePath = slug ? `/opt/dvswitch/instances/${slug}/logs` : '/var/log/mmdvm';
+  const logFileRoot = slug ? `YSFGateway_${slug}` : 'YSFGateway';
 
-  return `; YSFGateway.ini — Generated for Debian 13 (Trixie) — Web pyUC Service Group
-; Target Path : /opt/YSFGateway/YSFGateway.ini
+  return `; YSFGateway${slug ? `-${slug}` : ''}.ini — Generated for Debian 13 (Trixie) — Web pyUC Service Group${slug ? ` (@${slug})` : ''}
+; Target Path : ${targetPath}
 ; YSF Callsign: ${full}
 
 [General]
@@ -1956,8 +1990,8 @@ Description=DVSwitch Debian 13 YSF Bridge (${full})
 [Log]
 DisplayLevel=1
 FileLevel=1
-FilePath=/var/log/mmdvm
-FileRoot=YSFGateway
+FilePath=${logFilePath}
+FileRoot=${logFileRoot}
 
 [Network]
 ${startupName ? `Startup=${startupName}` : '# Startup=US-AmericaLink'}
@@ -5814,6 +5848,13 @@ WantedBy=multi-user.target
 // Dedicated Service Group for DVSwitch USRP Client (Web pyUC) + ASL3 Node 1801
 // ============================================================================
 
+export const WEB_PYUC_INSTANCE_SLUG = 'webpyuc';
+export const WEB_PYUC_INSTANCE_DIR = `/opt/dvswitch/instances/${WEB_PYUC_INSTANCE_SLUG}`;
+export const WEB_PYUC_INSTANCE_LOG_DIR = `${WEB_PYUC_INSTANCE_DIR}/logs`;
+export const WEB_PYUC_DEFAULT_VOCODER_PORT = 2479;
+export const WEB_PYUC_VOCODER_POOL_START = 2470;
+export const WEB_PYUC_VOCODER_POOL_END = 2499;
+
 export const WEB_PYUC_TARGET_UNIT = 'dvswitch-web-pyuc.target';
 export const WEB_PYUC_ASL_NODE_NUMBER = '1801';
 export const WEB_PYUC_USRP_RX_PORT = 50001; // Analog_Bridge [USRP] txPort -> Web pyUC UDP RX listener
@@ -5823,49 +5864,60 @@ export const WEB_PYUC_MANAGED_BRIDGE_ID = 'web-pyuc-service-group';
 export const WEB_PYUC_INACTIVITY_TIMEOUT_SEC = 600; // 10 minutes
 
 export const WEB_PYUC_SERVICE_GROUP_UNITS = [
-  'analog_reflector.service',
-  'analog_bridge.service',
-  'mmdvm_bridge.service',
-  'ysfgateway.service',
-  'p25gateway.service',
-  'nxdngateway.service',
+  `md380-emu@${WEB_PYUC_INSTANCE_SLUG}.service`,
+  `analog_bridge@${WEB_PYUC_INSTANCE_SLUG}.service`,
+  `mmdvm_bridge@${WEB_PYUC_INSTANCE_SLUG}.service`,
+  `ysfgateway@${WEB_PYUC_INSTANCE_SLUG}.service`,
+  `p25gateway@${WEB_PYUC_INSTANCE_SLUG}.service`,
+  `nxdngateway@${WEB_PYUC_INSTANCE_SLUG}.service`,
 ] as const;
 
 export const WEB_PYUC_SERVICE_GROUP_META: Record<
   (typeof WEB_PYUC_SERVICE_GROUP_UNITS)[number],
   { label: string; shortLabel: string; description: string }
 > = {
-  'analog_reflector.service': {
-    label: 'Analog_Reflector',
-    shortLabel: 'AR',
-    description: 'Web pyUC / HTML5 USRP client reflector frontend',
+  'md380-emu@webpyuc.service': {
+    label: 'md380-emu (@webpyuc)',
+    shortLabel: 'EMU',
+    description: 'Dedicated isolated AMBE software vocoder for Web pyUC (Port Broker managed)',
   },
-  'analog_bridge.service': {
-    label: 'Analog_Bridge (Web pyUC)',
+  'analog_bridge@webpyuc.service': {
+    label: 'Analog_Bridge (@webpyuc)',
     shortLabel: 'AB',
-    description: 'Standalone USRP <-> TLV audio transcoder dedicated to Web pyUC',
+    description: 'Isolated USRP <-> TLV audio transcoder dedicated to Web pyUC',
   },
-  'mmdvm_bridge.service': {
-    label: 'MMDVM_Bridge',
+  'mmdvm_bridge@webpyuc.service': {
+    label: 'MMDVM_Bridge (@webpyuc)',
     shortLabel: 'MMDVM',
-    description: 'Standalone multi-mode digital voice bridge for Web pyUC',
+    description: 'Isolated multi-mode digital voice bridge for Web pyUC',
   },
-  'ysfgateway.service': {
-    label: 'YSFGateway',
+  'ysfgateway@webpyuc.service': {
+    label: 'YSFGateway (@webpyuc)',
     shortLabel: 'YSF',
-    description: 'Yaesu System Fusion reflector gateway for Web pyUC',
+    description: 'Isolated Yaesu System Fusion reflector gateway for Web pyUC',
   },
-  'p25gateway.service': {
-    label: 'P25Gateway',
+  'p25gateway@webpyuc.service': {
+    label: 'P25Gateway (@webpyuc)',
     shortLabel: 'P25',
-    description: 'APCO Project 25 reflector gateway for Web pyUC',
+    description: 'Isolated APCO Project 25 reflector gateway for Web pyUC',
   },
-  'nxdngateway.service': {
-    label: 'NXDNGateway',
+  'nxdngateway@webpyuc.service': {
+    label: 'NXDNGateway (@webpyuc)',
     shortLabel: 'NXDN',
-    description: 'NXDN reflector gateway for Web pyUC',
+    description: 'Isolated NXDN reflector gateway for Web pyUC',
   },
 };
+
+export function generateWebPyucMd380EmuEnvFile(vocoderPort = WEB_PYUC_DEFAULT_VOCODER_PORT): string {
+  const safePort =
+    Number.isInteger(vocoderPort) && vocoderPort >= 1024 && vocoderPort <= 65535
+      ? vocoderPort
+      : WEB_PYUC_DEFAULT_VOCODER_PORT;
+  return `# ${WEB_PYUC_INSTANCE_DIR}/md380-emu-${WEB_PYUC_INSTANCE_SLUG}.env
+# Dedicated md380-emu vocoder port for Web pyUC (@${WEB_PYUC_INSTANCE_SLUG}) — managed by Central Port Broker
+MD380_EMU_PORT=${safePort}
+`;
+}
 
 export function isWebPyucManagedNode(
   node: Pick<AllStarNodeConfig, 'id' | 'managedByBridgeId' | 'nodeNumber'> | null | undefined,
@@ -5884,7 +5936,8 @@ export function isWebPyucManagedNode(
 export function generateWebPyucAnalogBridgeIni(
   station: StationIdentity,
   webPyuc: WebPyucConfig,
-  bridges: BridgeConfig[]
+  bridges: BridgeConfig[],
+  options?: { emulatorAvailable?: boolean }
 ): string {
   const pyucPorts = getWebPyucStackPorts(bridges);
   const modeKey =
@@ -5925,20 +5978,24 @@ export function generateWebPyucAnalogBridgeIni(
       : sanitizeIniValue(webPyuc.activeTalkgroup || '4000').replace(/\D/g, '') || '4000';
   const useSerial = webPyuc.vocoderEngine === 'ambe3000-usb';
   const useRemoteAmbe = webPyuc.vocoderEngine === 'ambe-server';
-  const useEmulator = !useSerial && !useRemoteAmbe;
+  // Point Analog_Bridge at dedicated md380-emu@webpyuc when it is listening on vocoderPort;
+  // otherwise set useEmulator = false + decoderFallBack = true so RX AMBE decoding never deadlocks.
+  const emulatorAvailable = options?.emulatorAvailable ?? false;
+  const useEmulator = !useSerial && !useRemoteAmbe && emulatorAvailable;
   const vocoderPort =
     Number.isInteger(webPyuc.vocoderPort) && webPyuc.vocoderPort >= 1024 && webPyuc.vocoderPort <= 65535
       ? webPyuc.vocoderPort
-      : 2470;
+      : WEB_PYUC_DEFAULT_VOCODER_PORT;
   const dv3000Block = useSerial
     ? `address = /dev/ttyUSB0\nbaud = 460800\nserial = true`
     : `address = 127.0.0.1\nrxPort = ${useRemoteAmbe ? vocoderPort : 2460}\nserial = false`;
 
-  return `; Analog_Bridge.ini — Standalone DVSwitch USRP Client (Web pyUC)
-; Target Path : /opt/Analog_Bridge/Analog_Bridge.ini
-; Systemd Unit: analog_bridge.service (disabled at boot by default)
+  return `; Analog_Bridge_${WEB_PYUC_INSTANCE_SLUG}.ini — Isolated DVSwitch USRP Client (Web pyUC @${WEB_PYUC_INSTANCE_SLUG})
+; Target Path : ${WEB_PYUC_INSTANCE_DIR}/Analog_Bridge_${WEB_PYUC_INSTANCE_SLUG}.ini
+; Systemd Unit: analog_bridge@${WEB_PYUC_INSTANCE_SLUG}.service (disabled at boot by default)
 ; Direct USRP : Analog_Bridge txPort=${usrpTxPort} -> Web pyUC RX · Web pyUC TX -> Analog_Bridge rxPort=${usrpRxPort}
-; Completely isolated from Asterisk chan_usrp and cross-mode analog_bridge@<slug> instances.
+; Vocoder     : ${useSerial ? 'DV3000 Serial' : useRemoteAmbe ? `AMBEserver :${vocoderPort}` : useEmulator ? `md380-emu@${WEB_PYUC_INSTANCE_SLUG} :${vocoderPort}` : `Built-in Software Vocoder (md380-emu :${vocoderPort} standby, decoderFallBack=true)`}
+; Completely isolated from default /opt/Analog_Bridge configs, Asterisk chan_usrp, and cross-mode @<slug> instances.
 
 [GENERAL]
 logLevel = 2
@@ -5979,16 +6036,17 @@ ${dv3000Block}
 export function generateWebPyucTargetUnit(webPyuc?: Partial<WebPyucConfig>): string {
   const txPort = webPyuc?.usrpTxPort || WEB_PYUC_USRP_TX_PORT;
   const rxPort = webPyuc?.usrpRxPort || WEB_PYUC_USRP_RX_PORT;
+  const vocoderPort = webPyuc?.vocoderPort || WEB_PYUC_DEFAULT_VOCODER_PORT;
   return `# /etc/systemd/system/${WEB_PYUC_TARGET_UNIT}
-# Dedicated on-demand systemd service group for DVSwitch USRP Client (Web pyUC)
-# Direct USRP Loopback Pair: RX ${rxPort} / TX ${txPort}
-# Completely decoupled from Asterisk and Analog_Bridge cross-mode (@<slug>) instances.
+# Dedicated on-demand systemd service group for DVSwitch USRP Client (Web pyUC @${WEB_PYUC_INSTANCE_SLUG})
+# Direct USRP Loopback Pair: RX ${rxPort} / TX ${txPort} · md380-emu@${WEB_PYUC_INSTANCE_SLUG}: UDP ${vocoderPort}
+# Completely decoupled from Asterisk, default single-instance units, and cross-mode (@<slug>) instances.
 # Intentionally NOT enabled at boot; started on demand from Web pyUC and auto-stopped after 10 min of inactivity.
 
 [Unit]
-Description=DVSwitch USRP Client (Web pyUC) Dedicated Service Group
+Description=DVSwitch USRP Client (Web pyUC @${WEB_PYUC_INSTANCE_SLUG}) Dedicated Service Group
 After=network-online.target
-Wants=analog_reflector.service analog_bridge.service mmdvm_bridge.service ysfgateway.service p25gateway.service nxdngateway.service
+Wants=${WEB_PYUC_SERVICE_GROUP_UNITS.join(' ')}
 StopWhenUnneeded=no
 
 [Install]
@@ -5998,7 +6056,7 @@ StopWhenUnneeded=no
 
 export function generateWebPyucMemberDropIn(unit: string): string {
   return `# /etc/systemd/system/${unit}.d/10-dvswitch-web-pyuc.conf
-# Binds ${unit} into the on-demand DVSwitch USRP Client (Web pyUC) service group
+# Binds ${unit} into the on-demand DVSwitch USRP Client (Web pyUC @${WEB_PYUC_INSTANCE_SLUG}) service group
 [Unit]
 PartOf=${WEB_PYUC_TARGET_UNIT}
 `;

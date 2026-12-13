@@ -5,14 +5,19 @@ import type {
   AnalogReflectorConfig,
   BridgeConfig,
   InstallerOptions,
+  PortBrokerReservation,
   Qx18bConfig,
   ReflectorInstance,
   ReflectorPortConflict,
   ReflectorType,
+  WebPyucConfig,
 } from '../types/dvswitch.ts';
 import {
+  getDmrLocalPort,
+  getNxdnInstancePorts,
   getP25InstancePorts,
   getReflectorBinaryName,
+  getWebPyucStackPorts,
   getYsfInstancePorts,
   REFLECTOR_DEFAULT_PORTS,
 } from './generators.ts';
@@ -26,6 +31,8 @@ export interface PortValidationStateInput {
   analogReflector: AnalogReflectorConfig;
   installer: InstallerOptions;
   qx18b?: Qx18bConfig;
+  webPyuc?: WebPyucConfig;
+  portReservations?: PortBrokerReservation[];
 }
 
 interface LiveSocketEntry {
@@ -140,12 +147,42 @@ export function collectConfiguredServicePorts(
       add(ysfPorts.localPort, 'udp', 'dvswitch', `YSFGateway (${bName})`, 'YSFGateway LocalPort');
       add(ysfPorts.remotePort, 'udp', 'dvswitch', `YSFGateway (${bName})`, 'YSFGateway Remote Commands');
     }
+    if (b.mode === 'DMR') {
+      add(getDmrLocalPort(b, state.bridges), 'udp', 'dvswitch', `MMDVM_Bridge (${bName})`, 'DMR Network Local port');
+    }
     if (b.mode === 'P25') {
       const p25Ports = getP25InstancePorts(b, state.bridges);
       add(p25Ports.networkPort, 'udp', 'dvswitch', `P25Gateway (${bName})`, 'P25Gateway [Network] Port');
       add(p25Ports.rptPort, 'udp', 'dvswitch', `P25Gateway (${bName})`, 'P25Gateway RptPort');
       add(p25Ports.localPort, 'udp', 'dvswitch', `P25Gateway (${bName})`, 'P25Gateway LocalPort');
       add(p25Ports.remotePort, 'udp', 'dvswitch', `P25Gateway (${bName})`, 'P25Gateway Remote Commands');
+    }
+    if (b.mode === 'NXDN') {
+      const nxdnPorts = getNxdnInstancePorts(b, state.bridges);
+      add(nxdnPorts.networkPort, 'udp', 'dvswitch', `NXDNGateway (${bName})`, 'NXDNGateway [Network] Port');
+      add(nxdnPorts.rptPort, 'udp', 'dvswitch', `NXDNGateway (${bName})`, 'NXDNGateway RptPort');
+      add(nxdnPorts.localPort, 'udp', 'dvswitch', `NXDNGateway (${bName})`, 'NXDNGateway LocalPort');
+      add(nxdnPorts.remotePort, 'udp', 'dvswitch', `NXDNGateway (${bName})`, 'NXDNGateway Remote Commands');
+    }
+  }
+
+  // 2b. Standalone Web pyUC stack
+  if (state.webPyuc && state.webPyuc.enabled !== false) {
+    add(state.webPyuc.usrpRxPort, 'udp', 'dvswitch', 'Web pyUC', 'Web pyUC Direct USRP RX');
+    add(state.webPyuc.usrpTxPort, 'udp', 'dvswitch', 'Web pyUC', 'Web pyUC Direct USRP TX');
+    if (state.webPyuc.vocoderPort) {
+      add(state.webPyuc.vocoderPort, 'udp', 'dvswitch', 'Web pyUC', 'Web pyUC Vocoder port');
+    }
+    const stack = getWebPyucStackPorts(state.bridges || []);
+    for (const p of [
+      stack.dmr.tlvTx, stack.dmr.tlvRx, stack.dmr.localPort,
+      stack.dstar.tlvTx, stack.dstar.tlvRx, stack.dstar.gatewayPort, stack.dstar.localPort,
+      stack.ysf.tlvTx, stack.ysf.tlvRx, stack.ysf.rptPort, stack.ysf.localPort, stack.ysf.networkPort, stack.ysf.remotePort,
+      stack.p25.tlvTx, stack.p25.tlvRx, stack.p25.rptPort, stack.p25.localPort, stack.p25.networkPort, stack.p25.remotePort,
+      stack.nxdn.tlvTx, stack.nxdn.tlvRx, stack.nxdn.rptPort, stack.nxdn.localPort, stack.nxdn.networkPort, stack.nxdn.remotePort,
+      stack.stfu.tlvTx, stack.stfu.tlvRx,
+    ]) {
+      add(p, 'udp', 'dvswitch', 'Web pyUC', 'Web pyUC isolated stack UDP port');
     }
   }
 
@@ -181,6 +218,17 @@ export function collectConfiguredServicePorts(
   if (state.qx18b?.enabled) {
     add(state.qx18b.usrpTxPort, 'udp', 'dvswitch', 'QX-18B USRP', 'QX-18B USRP TX port');
     add(state.qx18b.usrpRxPort, 'udp', 'dvswitch', 'QX-18B USRP', 'QX-18B USRP RX port');
+  }
+
+  // 7. Central Port Broker explicit leases / plugin reservations
+  for (const resv of state.portReservations || []) {
+    add(
+      resv.port,
+      resv.protocol.toLowerCase() as 'udp' | 'tcp',
+      'dvswitch',
+      resv.ownerName,
+      `Port Broker lease (${resv.role})`
+    );
   }
 
   return conflicts;

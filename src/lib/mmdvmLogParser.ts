@@ -367,19 +367,37 @@ function resolveBridgeForEvent(
   );
 }
 
-// Match lines like: M: 2026-11-29 19:42:15.123 <message>
+// Match lines like: M: 2026-11-29 19:42:15.123 <message> (also tolerates journalctl/syslog prefix)
 const LOG_LINE_RE =
-  /^[MIWED]:\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?\s+(.*)$/;
+  /(?:^|\s)[MIWED]:\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?\s+(.*)$/;
 
-// DMR patterns (MMDVMHost / MMDVM_Bridge RX + local TX)
+// DMR patterns (MMDVMHost / MMDVM_Bridge RX + local TX + Analog_Bridge Begin TX / End TX)
 const DMR_START_RE =
-  /^DMR(?:\s+Slot\s+([12]))?,\s*received (network|RF) (?:voice header|late entry) from (.+?)\s+to\s+(TG\s+\d+|[^\s,]+)/i;
+  /^DMR(?:\s+Slot\s+([12]))?,\s*received (network|RF) (?:voice header|late entry) from (.+?)\s+to\s+(TG\s+\d+|[^\s,.]+)/i;
 const DMR_END_RE =
-  /^DMR(?:\s+Slot\s+([12]))?,\s*(?:received (network|RF) end of voice transmission|(network) watchdog has expired|(RF) voice transmission lost)(?: from (.+?)\s+to\s+(TG\s+\d+|[^\s,]+))?,\s*([\d.]+)\s*seconds?(?:,\s*([\d.]+)%\s*packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i;
+  /^DMR(?:\s+Slot\s+([12]))?,\s*(?:received (network|RF) end of voice transmission|(network) watchdog has expired|(RF) voice transmission lost)(?: from (.+?)\s+to\s+(TG\s+\d+|[^\s,.]+))?,\s*([\d.]+)\s*seconds?(?:,\s*([\d.]+)%\s*packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i;
 const DMR_LOCAL_TX_BEGIN_RE =
-  /^DMR,\s*Begin\s+TX:\s*src\s*=\s*([^\s,]+)(?:.*?\bdst\s*=\s*(\d+))?(?:.*?\bslot\s*=\s*([12]))?(?:.*?\bmetadata\s*=\s*([^\s,]+))?/i;
+  /^(?:DMR,\s*)?Begin\s+TX:\s*(.+)$/i;
 const DMR_LOCAL_TX_END_RE =
-  /^DMR,\s*TX\s+state\s*=\s*OFF(?:,\s*DMR\s+frame\s+count\s+was\s+(\d+)\s+frames)?/i;
+  /^(?:(?:DMR,\s*)?TX\s+state\s*=\s*OFF(?:,\s*DMR\s+frame\s+count\s+was\s+(\d+)\s+frames)?|End\s+TX\b.*)/i;
+
+function parseBeginTxFields(detail: string): {
+  src: string;
+  dst: string;
+  slot: 1 | 2;
+  metadata: string;
+} {
+  const srcMatch = /\bsrc\s*=\s*([^\s,;]+)/i.exec(detail);
+  const dstMatch = /\bdst\s*=\s*([^\s,;]+)/i.exec(detail);
+  const slotMatch = /\bslot\s*=\s*([12])\b/i.exec(detail);
+  const metaMatch = /\b(?:metadata|call)\s*=\s*([^\s,;]+)/i.exec(detail);
+  return {
+    src: srcMatch ? srcMatch[1].trim() : '',
+    dst: dstMatch ? dstMatch[1].replace(/[^\dA-Za-z_-]/g, '').trim() : '',
+    slot: slotMatch?.[1] === '1' ? 1 : 2,
+    metadata: metaMatch ? metaMatch[1].trim() : '',
+  };
+}
 
 // YSF patterns
 const YSF_START_RE =
@@ -434,8 +452,10 @@ function discoverInstanceLogDirs(): string[] {
 export function parseMmdvmLogDirectory(
   logDir: string,
   bridges: BridgeConfig[],
-  station: StationIdentity
+  station: StationIdentity,
+  options?: { standaloneOnly?: boolean }
 ): MmdvmLogParseResult {
+  const standaloneOnly = Boolean(options?.standaloneOnly);
   const result: MmdvmLogParseResult = {
     logDir,
     filesScanned: [],
@@ -443,18 +463,28 @@ export function parseMmdvmLogDirectory(
     activeStreams: new Map(),
   };
 
-  // Scan primary logDir, standard DVSwitch/MMDVM directories, each bridge's instance log dir,
-  // and auto-discovered /opt/dvswitch/instances/*/logs folders so no active log file is missed.
-  const dirsToScan = Array.from(
-    new Set([
-      logDir,
-      '/var/log/mmdvm',
-      '/var/log/dvswitch',
-      '/opt/MMDVM_Bridge',
-      ...bridges.map((b) => getBridgeInstanceLogDir(b)),
-      ...discoverInstanceLogDirs(),
-    ])
-  );
+  // When standaloneOnly is true, scan ONLY Web pyUC's isolated @webpyuc log directory (plus legacy fallbacks)
+  // so busy cross-mode @<slug> bridges never evict or pollute Web pyUC Last Heard entries.
+  const dirsToScan = standaloneOnly
+    ? Array.from(
+        new Set([
+          '/opt/dvswitch/instances/webpyuc/logs',
+          logDir,
+          '/var/log/mmdvm',
+          '/var/log/dvswitch',
+          '/opt/MMDVM_Bridge',
+        ])
+      )
+    : Array.from(
+        new Set([
+          logDir,
+          '/var/log/mmdvm',
+          '/var/log/dvswitch',
+          '/opt/MMDVM_Bridge',
+          ...bridges.map((b) => getBridgeInstanceLogDir(b)),
+          ...discoverInstanceLogDirs(),
+        ])
+      );
 
   // Group daily logs by instance slug (or __default__ for MMDVM_Bridge-YYYY-MM-DD.log)
   const grouped = new Map<
@@ -493,6 +523,8 @@ export function parseMmdvmLogDirectory(
       }
 
       if (!dateStr) continue;
+      const isWebPyucSlug = Boolean(slug && slug.toLowerCase() === 'webpyuc');
+      if (standaloneOnly && slug && !isWebPyucSlug) continue;
       const fullPath = path.join(dir, fileName);
       if (seenPaths.has(fullPath)) continue;
       seenPaths.add(fullPath);
@@ -548,7 +580,10 @@ export function parseMmdvmLogDirectory(
       const rawSource = explicitSource?.trim() || prev?.rawSource || '';
       if (!rawSource) return;
 
-      const isStandaloneWebPyucLog = groupKey === '__default__' && !groupSlug;
+      const isStandaloneWebPyucLog =
+        (groupKey === '__default__' && !groupSlug) ||
+        groupKey === 'webpyuc' ||
+        groupSlug?.toLowerCase() === 'webpyuc';
       const bridge = isStandaloneWebPyucLog
         ? undefined
         : resolveBridgeForEvent(groupSlug, mode, bridges);
@@ -641,17 +676,18 @@ export function parseMmdvmLogDirectory(
         }
         m = DMR_LOCAL_TX_BEGIN_RE.exec(msg);
         if (m) {
-          const slot = m[3] === '1' ? 1 : 2;
-          const rawSrc = m[4]?.trim() || m[1].trim();
-          const rawDst = m[2]?.trim() || '';
-          activeSessions.set(`DMR_TX:${slot}`, {
-            mode: 'DMR',
-            slot,
-            direction: 'tx',
-            rawSource: rawSrc,
-            rawTarget: rawDst,
-            startedAtMs: tsMs,
-          });
+          const fields = parseBeginTxFields(m[1]);
+          const rawSrc = fields.metadata || fields.src;
+          if (rawSrc) {
+            activeSessions.set(`DMR_TX:${fields.slot}`, {
+              mode: 'DMR',
+              slot: fields.slot,
+              direction: 'tx',
+              rawSource: rawSrc,
+              rawTarget: fields.dst,
+              startedAtMs: tsMs,
+            });
+          }
           continue;
         }
         m = DMR_LOCAL_TX_END_RE.exec(msg);
@@ -806,7 +842,10 @@ export function parseMmdvmLogDirectory(
       if (ageMs > ACTIVE_SESSION_MAX_AGE_MS || ageMs < -60_000) {
         continue;
       }
-      const isStandaloneWebPyucLog = groupKey === '__default__' && !groupSlug;
+      const isStandaloneWebPyucLog =
+        (groupKey === '__default__' && !groupSlug) ||
+        groupKey === 'webpyuc' ||
+        groupSlug?.toLowerCase() === 'webpyuc';
       const bridge = isStandaloneWebPyucLog
         ? undefined
         : resolveBridgeForEvent(groupSlug, session.mode, bridges);
@@ -838,6 +877,281 @@ export function parseMmdvmLogDirectory(
   result.heard = allHeard.slice(0, 100);
 
   return result;
+}
+
+/**
+ * Parses raw log text from standalone `mmdvm_bridge.service` (file or journalctl)
+ * or `/var/log/dvswitch/Analog_Bridge.log` into Web pyUC Last Heard entries + active live stream.
+ */
+export function parseStandaloneWebPyucLogText(
+  rawText: string,
+  station: StationIdentity,
+  sourceTag = 'standalone',
+  defaultMode: DigitalMode = 'DMR'
+): { heard: HeardEntry[]; activeStream?: LiveLogActiveStream } {
+  const heard: HeardEntry[] = [];
+  if (!rawText) return { heard };
+
+  const dmrDir = loadDmrIdsDirectory();
+  const nxdnDir = loadNxdnIdsDirectory();
+  const activeSessions = new Map<string, ActiveSession>();
+  const seenIds = new Set<string>();
+  const nowMs = Date.now();
+
+  const recordCompleted = (
+    tsMs: number,
+    mode: DigitalMode,
+    slot: 1 | 2,
+    explicitSource: string | undefined,
+    explicitTarget: string | undefined,
+    durationSec: number,
+    lossPct: number,
+    berPct: number
+  ) => {
+    const sessionKey = `${mode}:${slot}`;
+    const prev = activeSessions.get(sessionKey);
+    activeSessions.delete(sessionKey);
+
+    const rawSource = explicitSource?.trim() || prev?.rawSource || '';
+    if (!rawSource) return;
+    const rawTarget = explicitTarget?.trim() || prev?.rawTarget || '';
+    const talkgroup = formatTargetLabel(mode, rawTarget, undefined);
+    const resolved = resolveStationDetails(rawSource, station, dmrDir, {
+      mode,
+      nxdnDir,
+    });
+    const id = `pyuc-${sourceTag}-${tsMs}-${mode}-${resolved.callsign}-${talkgroup}`;
+    if (seenIds.has(id)) return;
+    seenIds.add(id);
+
+    heard.push({
+      id,
+      timestamp: new Date(tsMs).toISOString(),
+      bridgeId: 'web-pyuc',
+      bridgeName: `Web pyUC (${mode})`,
+      mode,
+      callsign: resolved.callsign,
+      dmrId: resolved.dmrId,
+      operator: resolved.operator,
+      talkgroup,
+      durationSec: Number.isFinite(durationSec) ? Number(Math.max(0.1, durationSec).toFixed(1)) : 0,
+      lossPct: Number.isFinite(lossPct) ? Number(lossPct.toFixed(1)) : 0,
+      berPct: Number.isFinite(berPct) ? Number(berPct.toFixed(1)) : 0,
+    });
+  };
+
+  for (const line of rawText.split(/\r?\n/)) {
+    if (!line) continue;
+    const headerMatch = LOG_LINE_RE.exec(line);
+    if (!headerMatch) continue;
+    const tsMs = parseMmdvmTimestampMs(headerMatch[1], headerMatch[2], headerMatch[3]);
+    const msg = headerMatch[4].trim();
+
+    let m = DMR_START_RE.exec(msg);
+    if (m) {
+      const slot = m[1] === '1' ? 1 : 2;
+      activeSessions.set(`DMR:${slot}`, {
+        mode: 'DMR',
+        slot,
+        direction: m[2].toLowerCase() === 'rf' ? 'tx' : 'rx',
+        rawSource: m[3],
+        rawTarget: m[4],
+        startedAtMs: tsMs,
+      });
+      continue;
+    }
+    m = DMR_END_RE.exec(msg);
+    if (m) {
+      const slot = m[1] === '1' ? 1 : 2;
+      recordCompleted(
+        tsMs,
+        'DMR',
+        slot,
+        m[5],
+        m[6],
+        parseFloat(m[7] ?? '0'),
+        parseFloat(m[8] ?? '0'),
+        parseFloat(m[9] ?? '0')
+      );
+      continue;
+    }
+    m = DMR_LOCAL_TX_BEGIN_RE.exec(msg);
+    if (m) {
+      const fields = parseBeginTxFields(m[1]);
+      const rawSrc = fields.metadata || fields.src;
+      if (rawSrc) {
+        activeSessions.set(`DMR_TX:${fields.slot}`, {
+          mode: defaultMode,
+          slot: fields.slot,
+          direction: 'tx',
+          rawSource: rawSrc,
+          rawTarget: fields.dst,
+          startedAtMs: tsMs,
+        });
+      }
+      continue;
+    }
+    m = DMR_LOCAL_TX_END_RE.exec(msg);
+    if (m) {
+      const txSession = activeSessions.get('DMR_TX:2') ?? activeSessions.get('DMR_TX:1');
+      if (txSession) {
+        activeSessions.delete(`DMR_TX:${txSession.slot}`);
+        const frames = m[1] ? Number.parseInt(m[1], 10) : 0;
+        const elapsedSec =
+          tsMs >= txSession.startedAtMs && tsMs - txSession.startedAtMs < 600_000
+            ? (tsMs - txSession.startedAtMs) / 1000
+            : 0;
+        const durationSec = elapsedSec > 0 ? elapsedSec : frames > 0 ? frames * 0.06 : 0.2;
+        recordCompleted(
+          tsMs,
+          txSession.mode,
+          txSession.slot,
+          txSession.rawSource,
+          txSession.rawTarget,
+          durationSec,
+          0,
+          0
+        );
+      }
+      continue;
+    }
+    m = YSF_START_RE.exec(msg);
+    if (m) {
+      const dest = m[3].trim();
+      const atField = m[4]?.trim();
+      const chosenTarget =
+        dest.toUpperCase() === 'ALL' && atField && atField.toUpperCase() !== m[2].trim().toUpperCase()
+          ? atField
+          : dest;
+      activeSessions.set('YSF:1', {
+        mode: 'YSF',
+        slot: 1,
+        direction: m[1].toLowerCase() === 'rf' ? 'tx' : 'rx',
+        rawSource: m[2],
+        rawTarget: chosenTarget,
+        startedAtMs: tsMs,
+      });
+      continue;
+    }
+    m = YSF_END_RE.exec(msg);
+    if (m) {
+      recordCompleted(
+        tsMs,
+        'YSF',
+        1,
+        m[4],
+        m[5],
+        parseFloat(m[6] ?? '0'),
+        parseFloat(m[7] ?? '0'),
+        parseFloat(m[8] ?? '0')
+      );
+      continue;
+    }
+    m = P25_START_RE.exec(msg);
+    if (m) {
+      activeSessions.set('P25:1', {
+        mode: 'P25',
+        slot: 1,
+        direction: m[1].toLowerCase() === 'rf' ? 'tx' : 'rx',
+        rawSource: m[2],
+        rawTarget: m[3],
+        startedAtMs: tsMs,
+      });
+      continue;
+    }
+    m = P25_END_RE.exec(msg);
+    if (m) {
+      recordCompleted(
+        tsMs,
+        'P25',
+        1,
+        m[4],
+        m[5],
+        parseFloat(m[6] ?? '0'),
+        parseFloat(m[7] ?? '0'),
+        parseFloat(m[8] ?? '0')
+      );
+      continue;
+    }
+    m = DSTAR_START_RE.exec(msg);
+    if (m) {
+      activeSessions.set('DSTAR:1', {
+        mode: 'DSTAR',
+        slot: 1,
+        direction: m[1].toLowerCase() === 'rf' ? 'tx' : 'rx',
+        rawSource: m[2],
+        rawTarget: m[4]?.trim() || m[3].trim(),
+        startedAtMs: tsMs,
+      });
+      continue;
+    }
+    m = DSTAR_END_RE.exec(msg);
+    if (m) {
+      recordCompleted(
+        tsMs,
+        'DSTAR',
+        1,
+        m[4],
+        m[5],
+        parseFloat(m[6] ?? '0'),
+        parseFloat(m[7] ?? '0'),
+        parseFloat(m[8] ?? '0')
+      );
+      continue;
+    }
+    m = NXDN_START_RE.exec(msg);
+    if (m) {
+      activeSessions.set('NXDN:1', {
+        mode: 'NXDN',
+        slot: 1,
+        direction: m[1].toLowerCase() === 'rf' ? 'tx' : 'rx',
+        rawSource: m[2],
+        rawTarget: m[3],
+        startedAtMs: tsMs,
+      });
+      continue;
+    }
+    m = NXDN_END_RE.exec(msg);
+    if (m) {
+      recordCompleted(
+        tsMs,
+        'NXDN',
+        1,
+        m[4],
+        m[5],
+        parseFloat(m[6] ?? '0'),
+        parseFloat(m[7] ?? '0'),
+        parseFloat(m[8] ?? '0')
+      );
+      continue;
+    }
+  }
+
+  let activeStream: LiveLogActiveStream | undefined;
+  for (const session of activeSessions.values()) {
+    const ageMs = nowMs - session.startedAtMs;
+    if (ageMs > ACTIVE_SESSION_MAX_AGE_MS || ageMs < -60_000) continue;
+    const resolved = resolveStationDetails(session.rawSource, station, dmrDir, {
+      mode: session.mode,
+      nxdnDir,
+    });
+    if (!activeStream || session.startedAtMs > activeStream.startedAtMs) {
+      activeStream = {
+        bridgeId: 'web-pyuc',
+        mode: session.mode,
+        direction: session.direction,
+        callsign: resolved.callsign,
+        dmrId: resolved.dmrId,
+        operator: resolved.operator,
+        talkgroup: formatTargetLabel(session.mode, session.rawTarget, undefined),
+        slot: session.slot,
+        startedAtMs: session.startedAtMs,
+      };
+    }
+  }
+
+  heard.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+  return { heard: heard.slice(0, 60), activeStream };
 }
 
 // Match STFU log lines from either journalctl (with or without syslog prefix) or log files:

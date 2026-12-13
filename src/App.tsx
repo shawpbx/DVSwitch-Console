@@ -5,6 +5,7 @@ import {
   BadgeCheck,
   Bookmark,
   BookMarked,
+  Cable,
   ChevronRight,
   CloudLightning,
   ExternalLink,
@@ -93,6 +94,7 @@ import { HeaderClock } from './components/HeaderClock';
 import { UsrpClientView } from './components/UsrpClientView';
 import { WeatherAlertsView } from './components/WeatherAlertsView';
 import { PbxView } from './components/PbxView';
+import { PortBrokerView } from './components/PortBrokerView';
 import {
   DEFAULT_QX18B_CONFIG,
   getBridgeDisplayName,
@@ -134,6 +136,7 @@ type AdvancedSubTab =
   | 'asl-connections-list'
   | 'command-list'
   | 'services'
+  | 'port-broker'
   | 'network'
   | 'ufw-firewall'
   | 'config-files'
@@ -315,6 +318,12 @@ const ADVANCED_SUB_TABS: {
     label: 'Services & Logs',
     breadcrumb: 'Systemd Daemons & Journal',
     icon: Server,
+  },
+  {
+    id: 'port-broker',
+    label: 'Port Broker',
+    breadcrumb: 'Central Port Broker & Allocation Registry',
+    icon: Cable,
   },
   {
     id: 'network',
@@ -3219,6 +3228,13 @@ export default function App() {
                         onServiceAction={handleServiceAction}
                         onRefreshSnapshot={fetchSnapshot}
                         onNotice={showNotice}
+                      />
+                    )}
+
+                    {advancedSubTab === 'port-broker' && (
+                      <PortBrokerView
+                        onNotice={showNotice}
+                        onRefreshSnapshot={fetchSnapshot}
                       />
                     )}
 

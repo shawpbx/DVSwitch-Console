@@ -30,6 +30,8 @@ import {
   type PlaybackChain,
 } from '../lib/browserMicCapture';
 import {
+  WEB_PYUC_DEFAULT_VOCODER_PORT,
+  WEB_PYUC_INSTANCE_SLUG,
   WEB_PYUC_SERVICE_GROUP_META,
   WEB_PYUC_USRP_RX_PORT,
   WEB_PYUC_USRP_TX_PORT,
@@ -413,6 +415,7 @@ const WebPyucSettingsModal: React.FC<SettingsModalProps> = ({
   const [txFreqMhz, setTxFreqMhz] = useState((initialFreqs.txFrequency / 1_000_000).toFixed(4));
   const [usrpRxPort, setUsrpRxPort] = useState(String(currentConfig.usrpRxPort || WEB_PYUC_USRP_RX_PORT));
   const [usrpTxPort, setUsrpTxPort] = useState(String(currentConfig.usrpTxPort || WEB_PYUC_USRP_TX_PORT));
+  const [vocoderPort, setVocoderPort] = useState(String(currentConfig.vocoderPort || WEB_PYUC_DEFAULT_VOCODER_PORT));
   const [callsignOverride, setCallsignOverride] = useState(currentConfig.callsignOverride || '');
   const [dmrIdOverride, setDmrIdOverride] = useState(currentConfig.dmrIdOverride || '');
   const [rxAudioGain, setRxAudioGain] = useState(String(currentConfig.rxAudioGain ?? 0));
@@ -431,6 +434,7 @@ const WebPyucSettingsModal: React.FC<SettingsModalProps> = ({
     setTxFreqMhz((freqs.txFrequency / 1_000_000).toFixed(4));
     setUsrpRxPort(String(currentConfig.usrpRxPort || WEB_PYUC_USRP_RX_PORT));
     setUsrpTxPort(String(currentConfig.usrpTxPort || WEB_PYUC_USRP_TX_PORT));
+    setVocoderPort(String(currentConfig.vocoderPort || WEB_PYUC_DEFAULT_VOCODER_PORT));
     setCallsignOverride(currentConfig.callsignOverride || '');
     setDmrIdOverride(currentConfig.dmrIdOverride || '');
     setRxAudioGain(String(currentConfig.rxAudioGain ?? 0));
@@ -478,6 +482,7 @@ const WebPyucSettingsModal: React.FC<SettingsModalProps> = ({
           txFrequency: txHz,
           usrpRxPort: Number(usrpRxPort),
           usrpTxPort: Number(usrpTxPort),
+          vocoderPort: Number(vocoderPort),
           callsignOverride: callsignOverride.trim().toUpperCase(),
           dmrIdOverride: dmrIdOverride.replace(/\D/g, '').slice(0, 7),
           rxAudioGain: Number(rxAudioGain),
@@ -490,7 +495,7 @@ const WebPyucSettingsModal: React.FC<SettingsModalProps> = ({
         return;
       }
       onSaved(data.webPyuc as WebPyucConfig, data.snapshot as WebPyucLiveSnapshot | undefined);
-      onNotice('Standalone Web pyUC settings saved.');
+      onNotice(`Web pyUC @${WEB_PYUC_INSTANCE_SLUG} settings saved.`);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Network error saving settings.');
@@ -513,10 +518,10 @@ const WebPyucSettingsModal: React.FC<SettingsModalProps> = ({
         <div className="flex items-center justify-between px-5 py-4 border-b border-[#222B38]">
           <div>
             <h2 id="web-pyuc-settings-title" className="text-base font-semibold text-slate-100">
-              Web pyUC Standalone Settings
+              Web pyUC (@{WEB_PYUC_INSTANCE_SLUG}) Settings
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Isolated configuration for the 6-service Web pyUC stack (never alters cross-mode bridges).
+              Isolated configuration under /opt/dvswitch/instances/{WEB_PYUC_INSTANCE_SLUG} with Port-Broker-managed md380-emu.
             </p>
           </div>
           <button
@@ -653,12 +658,12 @@ const WebPyucSettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
-          {/* Direct Loopback USRP & Identity */}
+          {/* Direct Loopback USRP, md380-emu Vocoder & Identity */}
           <div className="space-y-3 pt-3 border-t border-[#1C2430]">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Direct USRP Loopback & Station Identity
+              Direct USRP, md380-emu Vocoder & Station Identity
             </h3>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
               <div>
                 <label className="block text-xs text-slate-400 mb-1">USRP RX Port</label>
                 <input
@@ -678,6 +683,18 @@ const WebPyucSettingsModal: React.FC<SettingsModalProps> = ({
                   onChange={(e) => setUsrpTxPort(e.target.value)}
                   min={1024}
                   max={65535}
+                  className="w-full rounded-md bg-[#0B0F14] border border-[#222B38] px-3 py-2 text-sm text-slate-100 font-mono tabular-nums focus:outline-none focus:border-cyan-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">md380-emu Port</label>
+                <input
+                  type="number"
+                  value={vocoderPort}
+                  onChange={(e) => setVocoderPort(e.target.value)}
+                  min={1024}
+                  max={65535}
+                  placeholder={String(WEB_PYUC_DEFAULT_VOCODER_PORT)}
                   className="w-full rounded-md bg-[#0B0F14] border border-[#222B38] px-3 py-2 text-sm text-slate-100 font-mono tabular-nums focus:outline-none focus:border-cyan-500"
                 />
               </div>
@@ -705,7 +722,7 @@ const WebPyucSettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </div>
             <p className="text-xs text-slate-500 font-mono tabular-nums">
-              Resolved DMR ID: {previewDmrId} · BrandMeister Hotspot SSID: {previewRepeaterId}
+              Resolved DMR ID: {previewDmrId} · BrandMeister Hotspot SSID: {previewRepeaterId} · Port Broker auto-scans 2470–2499 if md380-emu port is busy
             </p>
           </div>
 
@@ -1116,6 +1133,15 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
         src.start(rxNextPlayTimeRef.current);
         rxNextPlayTimeRef.current += audioBuf.duration;
       }
+      if (!controller.signal.aborted && !userMutedSpeakerRef.current) {
+        // Stream ended cleanly (e.g., reverse-proxy idle timeout) — reopen seamlessly while user wants RX audio on
+        rxAbortRef.current = null;
+        window.setTimeout(() => {
+          if (!userMutedSpeakerRef.current && !rxAbortRef.current) {
+            void startSpeakerStream();
+          }
+        }, 1200);
+      }
     } catch (err) {
       if (!controller.signal.aborted) {
         setAudioError(err instanceof Error ? err.message : 'RX audio interrupted');
@@ -1354,7 +1380,7 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
         setSelectedMode(normalizeMode(snap.webPyuc?.activeMode || 'DMR'));
         setTgInput(snap.webPyuc?.activeTalkgroup || '4000');
       }
-      onNotice('Started the 6 standalone Web pyUC services (DMR · Unlinked).');
+      onNotice(`Started the 6 isolated @${WEB_PYUC_INSTANCE_SLUG} Web pyUC services (DMR · Unlinked).`);
       if (onRefreshSnapshot) void onRefreshSnapshot();
     } catch (err) {
       onNotice(err instanceof Error ? err.message : 'Network error starting service group.');
@@ -1375,7 +1401,7 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
         return;
       }
       if (data.snapshot) applyIncomingSnapshot(data.snapshot as WebPyucLiveSnapshot);
-      onNotice('Stopped the 6 standalone Web pyUC services.');
+      onNotice(`Stopped the 6 isolated @${WEB_PYUC_INSTANCE_SLUG} Web pyUC services.`);
       if (onRefreshSnapshot) void onRefreshSnapshot();
     } catch (err) {
       onNotice(err instanceof Error ? err.message : 'Network error stopping service group.');
@@ -1496,7 +1522,7 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
     dmrTimeslot: 2,
     dmrColorCode: 1,
     vocoderEngine: 'md380-emu',
-    vocoderPort: 2470,
+    vocoderPort: WEB_PYUC_DEFAULT_VOCODER_PORT,
     rxAudioGain: 0,
     txAudioGain: 0,
   };
@@ -1598,6 +1624,10 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
               <span>
                 Direct USRP :{activeConfig.usrpRxPort || WEB_PYUC_USRP_RX_PORT}/
                 {activeConfig.usrpTxPort || WEB_PYUC_USRP_TX_PORT}
+              </span>
+              <span className="text-slate-600">·</span>
+              <span>
+                @{WEB_PYUC_INSTANCE_SLUG} · md380-emu :{activeConfig.vocoderPort || WEB_PYUC_DEFAULT_VOCODER_PORT}
               </span>
             </p>
           </div>
