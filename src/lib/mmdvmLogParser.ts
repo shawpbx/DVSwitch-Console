@@ -371,11 +371,15 @@ function resolveBridgeForEvent(
 const LOG_LINE_RE =
   /^[MIWED]:\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?\s+(.*)$/;
 
-// DMR patterns
+// DMR patterns (MMDVMHost / MMDVM_Bridge RX + local TX)
 const DMR_START_RE =
-  /^DMR Slot ([12]), received (network|RF) (?:voice header|late entry) from ([^\s,]+) to (TG\s+\d+|[^\s,]+)/i;
+  /^DMR(?:\s+Slot\s+([12]))?,\s*received (network|RF) (?:voice header|late entry) from ([^\s,]+) to (TG\s+\d+|[^\s,]+)/i;
 const DMR_END_RE =
-  /^DMR Slot ([12]), (?:received (network|RF) end of voice transmission|(network) watchdog has expired|(RF) voice transmission lost)(?: from ([^\s,]+) to (TG\s+\d+|[^\s,]+))?,\s*([\d.]+)\s*seconds?(?:,\s*([\d.]+)%\s*packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i;
+  /^DMR(?:\s+Slot\s+([12]))?,\s*(?:received (network|RF) end of voice transmission|(network) watchdog has expired|(RF) voice transmission lost)(?: from ([^\s,]+) to (TG\s+\d+|[^\s,]+))?,\s*([\d.]+)\s*seconds?(?:,\s*([\d.]+)%\s*packet loss)?(?:,\s*BER:\s*([\d.]+)%)?/i;
+const DMR_LOCAL_TX_BEGIN_RE =
+  /^DMR,\s*Begin\s+TX:\s*src\s*=\s*([^\s,]+)(?:.*?\bdst\s*=\s*(\d+))?(?:.*?\bslot\s*=\s*([12]))?(?:.*?\bmetadata\s*=\s*([^\s,]+))?/i;
+const DMR_LOCAL_TX_END_RE =
+  /^DMR,\s*TX\s+state\s*=\s*OFF(?:,\s*DMR\s+frame\s+count\s+was\s+(\d+)\s+frames)?/i;
 
 // YSF patterns
 const YSF_START_RE =
@@ -537,7 +541,10 @@ export function parseMmdvmLogDirectory(
       const rawSource = explicitSource?.trim() || prev?.rawSource || '';
       if (!rawSource) return;
 
-      const bridge = resolveBridgeForEvent(groupSlug, mode, bridges);
+      const isStandaloneWebPyucLog = groupKey === '__default__' && !groupSlug;
+      const bridge = isStandaloneWebPyucLog
+        ? undefined
+        : resolveBridgeForEvent(groupSlug, mode, bridges);
       const explicitTargetClean = explicitTarget?.trim() ?? '';
       const rawTarget =
         mode === 'YSF' &&
@@ -552,8 +559,12 @@ export function parseMmdvmLogDirectory(
         nxdnDir,
       });
 
-      const bridgeId = bridge?.id ?? `mmdvm-${groupKey}`;
-      const bridgeName = bridge?.name ?? (groupSlug ? `Analog_Bridge-${groupSlug}` : `MMDVM_Bridge (${mode})`);
+      const bridgeId = isStandaloneWebPyucLog
+        ? 'web-pyuc'
+        : bridge?.id ?? `mmdvm-${groupKey}`;
+      const bridgeName = isStandaloneWebPyucLog
+        ? `Web pyUC (${mode})`
+        : bridge?.name ?? (groupSlug ? `Analog_Bridge-${groupSlug}` : `MMDVM_Bridge (${mode})`);
       const id = `mmdvm-${groupKey}-${tsMs}-${mode}-${resolved.callsign}-${talkgroup}`;
       if (seenIds.has(id)) return;
       seenIds.add(id);
@@ -592,7 +603,7 @@ export function parseMmdvmLogDirectory(
         const tsMs = parseMmdvmTimestampMs(headerMatch[1], headerMatch[2], headerMatch[3]);
         const msg = headerMatch[4];
 
-        // 1. DMR
+        // 1. DMR (network/RF RX + MMDVM_Bridge local TX)
         let m = DMR_START_RE.exec(msg);
         if (m) {
           const slot = m[1] === '1' ? 1 : 2;
@@ -619,6 +630,45 @@ export function parseMmdvmLogDirectory(
             parseFloat(m[8] ?? '0'),
             parseFloat(m[9] ?? '0')
           );
+          continue;
+        }
+        m = DMR_LOCAL_TX_BEGIN_RE.exec(msg);
+        if (m) {
+          const slot = m[3] === '1' ? 1 : 2;
+          const rawSrc = m[4]?.trim() || m[1].trim();
+          const rawDst = m[2]?.trim() || '';
+          activeSessions.set(`DMR_TX:${slot}`, {
+            mode: 'DMR',
+            slot,
+            direction: 'tx',
+            rawSource: rawSrc,
+            rawTarget: rawDst,
+            startedAtMs: tsMs,
+          });
+          continue;
+        }
+        m = DMR_LOCAL_TX_END_RE.exec(msg);
+        if (m) {
+          const txSession = activeSessions.get('DMR_TX:2') ?? activeSessions.get('DMR_TX:1');
+          if (txSession) {
+            activeSessions.delete(`DMR_TX:${txSession.slot}`);
+            const frames = m[1] ? Number.parseInt(m[1], 10) : 0;
+            const elapsedSec =
+              tsMs >= txSession.startedAtMs && tsMs - txSession.startedAtMs < 600_000
+                ? (tsMs - txSession.startedAtMs) / 1000
+                : 0;
+            const durationSec = elapsedSec > 0 ? elapsedSec : frames > 0 ? frames * 0.06 : 0;
+            recordCompletedQso(
+              tsMs,
+              'DMR',
+              txSession.slot,
+              txSession.rawSource,
+              txSession.rawTarget,
+              durationSec,
+              0,
+              0
+            );
+          }
           continue;
         }
 
@@ -749,17 +799,21 @@ export function parseMmdvmLogDirectory(
       if (ageMs > ACTIVE_SESSION_MAX_AGE_MS || ageMs < -60_000) {
         continue;
       }
-      const bridge = resolveBridgeForEvent(groupSlug, session.mode, bridges);
-      if (!bridge || !bridge.enabled) continue;
+      const isStandaloneWebPyucLog = groupKey === '__default__' && !groupSlug;
+      const bridge = isStandaloneWebPyucLog
+        ? undefined
+        : resolveBridgeForEvent(groupSlug, session.mode, bridges);
+      if (!isStandaloneWebPyucLog && (!bridge || !bridge.enabled)) continue;
+      const targetBridgeId = isStandaloneWebPyucLog ? 'web-pyuc' : bridge!.id;
       const resolved = resolveStationDetails(session.rawSource, station, dmrDir, {
         mode: session.mode,
         bridge,
         nxdnDir,
       });
-      const existing = result.activeStreams.get(bridge.id);
+      const existing = result.activeStreams.get(targetBridgeId);
       if (!existing || session.startedAtMs > existing.startedAtMs) {
-        result.activeStreams.set(bridge.id, {
-          bridgeId: bridge.id,
+        result.activeStreams.set(targetBridgeId, {
+          bridgeId: targetBridgeId,
           mode: session.mode,
           direction: session.direction,
           callsign: resolved.callsign,

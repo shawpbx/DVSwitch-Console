@@ -7360,9 +7360,14 @@ function applyScopePacketTelemetry(
   }
 
   // Dedicated standalone Web pyUC telemetry mapping (isolated from cross-mode bridges)
-  if (portMap.webPyucTxPort > 0 && (dstPort === portMap.webPyucTxPort || srcPort === portMap.webPyucTxPort)) {
+  // In digital modes, Analog_Bridge sends incoming RX audio to webPyucRxPort (32801) and receives TX on webPyucTxPort (34801).
+  // In ASL mode, Asterisk sends RX audio on webPyucTxPort (34801) and receives TX on webPyucRxPort (32801).
+  const webPyucIsAsl = state.webPyuc?.activeMode === 'ASL';
+  const pyucRxCapturePort = webPyucIsAsl ? portMap.webPyucTxPort : portMap.webPyucRxPort;
+  const pyucTxCapturePort = webPyucIsAsl ? portMap.webPyucRxPort : portMap.webPyucTxPort;
+  if (pyucRxCapturePort > 0 && (dstPort === pyucRxCapturePort || srcPort === pyucRxCapturePort)) {
     updateTarget('web-pyuc', 'rx');
-  } else if (portMap.webPyucRxPort > 0 && (dstPort === portMap.webPyucRxPort || srcPort === portMap.webPyucRxPort)) {
+  } else if (pyucTxCapturePort > 0 && (dstPort === pyucTxCapturePort || srcPort === pyucTxCapturePort)) {
     updateTarget('web-pyuc', 'tx');
   }
 
@@ -8002,6 +8007,12 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
       activeUsrpTxSessions.get('web-pyuc') ??
       activeUsrpTxSessions.get(`local-asl-usrp-${pyucCfg.aslNodeNumber}`);
     const isPyucTx = Boolean(activePyucPtt && activePyucPtt.keyed);
+    const livePyucLog = pyucCfg.activeMode !== 'ASL' ? liveLogActiveStreams.get('web-pyuc') : undefined;
+    const isPyucLogRx = Boolean(!isPyucTx && livePyucLog && livePyucLog.direction === 'rx');
+    const isPyucLogTx = Boolean(!isPyucTx && livePyucLog && livePyucLog.direction === 'tx');
+    const liveLogDurationSec = livePyucLog
+      ? Number(Math.max(0, (now - livePyucLog.startedAtMs) / 1000).toFixed(1))
+      : 0;
 
     if (hasFreshPyucTap && pyucTap) {
       const rxDb = Number(Math.max(-60, Math.min(0, pyucTap.rxLevelDb)).toFixed(1));
@@ -8010,7 +8021,7 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
       pyucRt.txPeakDb = txDb >= pyucRt.txPeakDb ? txDb : Number(Math.max(txDb, pyucRt.txPeakDb - 0.6).toFixed(1));
       bridgeStreams.push({
         bridgeId: 'web-pyuc',
-        state: isPyucTx ? 'tx' : pyucTap.direction,
+        state: isPyucTx ? 'tx' : isPyucLogRx ? 'rx' : pyucTap.direction,
         rxLevelDb: rxDb,
         txLevelDb: txDb,
         rxPeakDb: pyucRt.rxPeakDb,
@@ -8022,15 +8033,28 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
         berPct: 0,
         bitrateKbps: pyucCfg.activeMode === 'ASL' ? 128 : pyucCfg.activeMode === 'P25' ? 7.2 : 3.6,
         sampleRateHz: 8000,
-        activeCallsign: isPyucTx && activePyucPtt ? activePyucPtt.callsign : null,
-        activeDmrId: isPyucTx && activePyucPtt ? activePyucPtt.subscriberId : null,
-        activeOperator: isPyucTx ? 'Web pyUC Operator TX' : null,
-        activeTalkgroup: pyucCfg.activeTalkgroupLabel || pyucCfg.activeTalkgroup || `ASL Node ${pyucCfg.aslNodeNumber}`,
-        activeSlot: pyucCfg.dmrTimeslot,
+        activeCallsign:
+          isPyucTx && activePyucPtt
+            ? activePyucPtt.callsign
+            : livePyucLog?.callsign ?? null,
+        activeDmrId:
+          isPyucTx && activePyucPtt
+            ? activePyucPtt.subscriberId
+            : livePyucLog?.dmrId ?? null,
+        activeOperator:
+          isPyucTx
+            ? 'Web pyUC Operator TX'
+            : livePyucLog?.operator || null,
+        activeTalkgroup:
+          livePyucLog?.talkgroup ||
+          pyucCfg.activeTalkgroupLabel ||
+          pyucCfg.activeTalkgroup ||
+          `ASL Node ${pyucCfg.aslNodeNumber}`,
+        activeSlot: livePyucLog?.slot ?? pyucCfg.dmrTimeslot,
         streamDurationSec:
           isPyucTx && activePyucPtt
             ? Number(Math.max(0, (now - activePyucPtt.keyedAt) / 1000).toFixed(1))
-            : 0,
+            : liveLogDurationSec,
         codecPipeline:
           pyucCfg.activeMode === 'ASL'
             ? `ASL3 Node ${pyucCfg.aslNodeNumber} USRP 8kHz PCM (Web pyUC)`
@@ -8041,29 +8065,43 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
     } else {
       pyucRt.rxPeakDb = Number(Math.max(-60, pyucRt.rxPeakDb - 0.6).toFixed(1));
       pyucRt.txPeakDb = Number(Math.max(-60, pyucRt.txPeakDb - 0.6).toFixed(1));
+      const logActiveState: 'idle' | 'rx' | 'tx' = isPyucTx || isPyucLogTx ? 'tx' : isPyucLogRx ? 'rx' : 'idle';
       bridgeStreams.push({
         bridgeId: 'web-pyuc',
-        state: isPyucTx ? 'tx' : 'idle',
-        rxLevelDb: -58,
-        txLevelDb: isPyucTx ? -18 : -58,
+        state: logActiveState,
+        rxLevelDb: isPyucLogRx ? -18 : -58,
+        txLevelDb: isPyucTx || isPyucLogTx ? -18 : -58,
         rxPeakDb: pyucRt.rxPeakDb,
         txPeakDb: pyucRt.txPeakDb,
         clipping: false,
-        vocoderLatencyMs: isPyucTx ? (pyucCfg.activeMode === 'ASL' ? 12.0 : 18.4) : 0,
-        jitterMs: isPyucTx ? 1.8 : 0.4,
+        vocoderLatencyMs: logActiveState !== 'idle' ? (pyucCfg.activeMode === 'ASL' ? 12.0 : 18.4) : 0,
+        jitterMs: logActiveState !== 'idle' ? 1.8 : 0.4,
         packetLossPct: 0,
         berPct: 0,
-        bitrateKbps: isPyucTx ? (pyucCfg.activeMode === 'ASL' ? 128 : 3.6) : 0,
+        bitrateKbps: logActiveState !== 'idle' ? (pyucCfg.activeMode === 'ASL' ? 128 : 3.6) : 0,
         sampleRateHz: 8000,
-        activeCallsign: isPyucTx && activePyucPtt ? activePyucPtt.callsign : null,
-        activeDmrId: isPyucTx && activePyucPtt ? activePyucPtt.subscriberId : null,
-        activeOperator: isPyucTx ? 'Web pyUC Operator TX' : null,
-        activeTalkgroup: pyucCfg.activeTalkgroupLabel || pyucCfg.activeTalkgroup || `ASL Node ${pyucCfg.aslNodeNumber}`,
-        activeSlot: pyucCfg.dmrTimeslot,
+        activeCallsign:
+          isPyucTx && activePyucPtt
+            ? activePyucPtt.callsign
+            : livePyucLog?.callsign ?? null,
+        activeDmrId:
+          isPyucTx && activePyucPtt
+            ? activePyucPtt.subscriberId
+            : livePyucLog?.dmrId ?? null,
+        activeOperator:
+          isPyucTx
+            ? 'Web pyUC Operator TX'
+            : livePyucLog?.operator || null,
+        activeTalkgroup:
+          livePyucLog?.talkgroup ||
+          pyucCfg.activeTalkgroupLabel ||
+          pyucCfg.activeTalkgroup ||
+          `ASL Node ${pyucCfg.aslNodeNumber}`,
+        activeSlot: livePyucLog?.slot ?? pyucCfg.dmrTimeslot,
         streamDurationSec:
           isPyucTx && activePyucPtt
             ? Number(Math.max(0, (now - activePyucPtt.keyedAt) / 1000).toFixed(1))
-            : 0,
+            : liveLogDurationSec,
         codecPipeline:
           pyucCfg.activeMode === 'ASL'
             ? `ASL3 Node ${pyucCfg.aslNodeNumber} USRP 8kHz PCM (Web pyUC)`
@@ -21525,12 +21563,67 @@ async function startServer() {
 
       // For DMR: send a brief 1.2s USRP PTT keyup in the background so BrandMeister activates the dynamic TG
       // immediately with the valid 7-digit DMR ID (without blocking the HTTP tune response).
+      // When the stack was just started, MMDVM_Bridge takes ~10-12s to load DMRIds.dat and finish BM login,
+      // so wait until the log shows "Logged into the master successfully" (up to 20s) before pulsing PTT.
       if (nextMode === 'DMR' && nextTg && /^\d+$/.test(nextTg) && (dvswitchTuned || justStartedStack)) {
         const { syntheticBridge } = buildWebPyucSyntheticTarget();
-        const delayMs = justStartedStack ? 2000 : 350;
-        setTimeout(() => {
-          void sendUsrpPttKerchunk(syntheticBridge, nextTg);
-        }, delayMs);
+        const tuneStartedAtMs = Date.now();
+        const runDmrActivationPulse = async () => {
+          if (justStartedStack) {
+            const deadline = Date.now() + 20_000;
+            while (Date.now() < deadline) {
+              try {
+                const todayUtc = new Date().toISOString().slice(0, 10);
+                const logCandidates = [
+                  `/var/log/mmdvm/MMDVM_Bridge-${todayUtc}.log`,
+                  '/var/log/dvswitch/Analog_Bridge.log',
+                ];
+                let loggedIn = false;
+                for (const lf of logCandidates) {
+                  if (!fs.existsSync(lf)) continue;
+                  const st = fs.statSync(lf);
+                  if (st.mtimeMs < tuneStartedAtMs - 15_000) continue;
+                  const tailStart = Math.max(0, st.size - 8192);
+                  const fd = fs.openSync(lf, 'r');
+                  try {
+                    const buf = Buffer.alloc(st.size - tailStart);
+                    fs.readSync(fd, buf, 0, buf.length, tailStart);
+                    const txt = buf.toString('utf8');
+                    if (
+                      txt.includes('Logged into the master successfully') ||
+                      txt.includes('"login success"')
+                    ) {
+                      loggedIn = true;
+                      break;
+                    }
+                  } finally {
+                    fs.closeSync(fd);
+                  }
+                }
+                if (loggedIn) {
+                  await new Promise((r) => setTimeout(r, 600));
+                  break;
+                }
+              } catch {
+                // Ignore transient file read errors while daemon starts
+              }
+              await new Promise((r) => setTimeout(r, 500));
+            }
+            // Re-apply dvswitch.sh tune after BM login in case AB wasn't ready yet
+            const refreshedAbInfo = findWebPyucAbInfoFile(state.webPyuc, pyucPorts);
+            if (dvswitchBin && refreshedAbInfo) {
+              await execFileAsync(dvswitchBin, ['tune', nextTg], {
+                env: { ...process.env, ABINFO: refreshedAbInfo, DVSWITCH: '/opt/MMDVM_Bridge/DVSwitch.ini' },
+                timeout: 4000,
+              }).catch(() => undefined);
+              await new Promise((r) => setTimeout(r, 250));
+            }
+          } else {
+            await new Promise((r) => setTimeout(r, 350));
+          }
+          await sendUsrpPttKerchunk(syntheticBridge, nextTg);
+        };
+        void runDmrActivationPulse();
         actions.push(`queued DMR TG ${nextTg} BrandMeister activation pulse`);
       }
     }
