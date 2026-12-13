@@ -1467,7 +1467,7 @@ export function UsrpClientView({
       updatedAt: localScope.updatedAt,
     };
 
-    if (localScope.direction === 'tx') {
+    if (localScope.direction === 'tx' && pttActive) {
       return {
         ...base,
         state: 'tx',
@@ -1476,6 +1476,10 @@ export function UsrpClientView({
         waveform: localScope.waveform,
         updatedAt: localScope.updatedAt,
       };
+    }
+
+    if (localScope.direction === 'tx') {
+      return base;
     }
 
     return {
@@ -1493,6 +1497,7 @@ export function UsrpClientView({
     config.activeTalkgroupLabel,
     config.dmrTimeslot,
     localScope,
+    pttActive,
     pyucTelemetry,
   ]);
 
@@ -2045,7 +2050,7 @@ export function UsrpClientView({
       )}
 
       {/* ===================================================================== */}
-      {/* DEDICATED WEB pyUC SERVICE GROUP STRIP (7 ISOLATED UNITS + ASL3 NODE) */}
+      {/* DEDICATED WEB pyUC SERVICE GROUP STRIP (6 ISOLATED UNITS + ASL3 NODE) */}
       {/* ===================================================================== */}
       <div className="rounded-md border border-[#222B38] bg-[#0F141B] px-4 py-3 space-y-2.5">
         <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
@@ -2117,7 +2122,6 @@ export function UsrpClientView({
         {/* Dedicated Isolated Member Services Row */}
         <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
           {(serviceGroup?.units ?? [
-            { unit: 'md380-emu@web_pyuc.service', label: 'MD380 Vocoder (Web pyUC)', shortLabel: 'EMU', status: 'stopped', uptimeSec: 0, memoryMb: 0 },
             { unit: 'analog_reflector.service', label: 'Analog_Reflector', shortLabel: 'AR', status: 'stopped', uptimeSec: 0, memoryMb: 0 },
             { unit: 'analog_bridge.service', label: 'Analog_Bridge (Web pyUC)', shortLabel: 'AB', status: 'stopped', uptimeSec: 0, memoryMb: 0 },
             { unit: 'mmdvm_bridge.service', label: 'MMDVM_Bridge', shortLabel: 'MMDVM', status: 'stopped', uptimeSec: 0, memoryMb: 0 },

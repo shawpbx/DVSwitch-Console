@@ -3542,22 +3542,6 @@ function syncAnalogBridgeServices() {
     configPath: '/opt/Analog_Bridge/Analog_Bridge.ini',
   };
 
-  const prevStandaloneMd380 = existingByUnit.get('md380-emu@web_pyuc.service');
-  const standaloneWebPyucMd380Unit: ServiceUnit = {
-    unit: 'md380-emu@web_pyuc.service',
-    label: 'md380-emu (Web pyUC)',
-    description: `Dedicated AMBE software vocoder for Web pyUC Analog_Bridge (UDP ${pyucCfgForSvc.vocoderPort})`,
-    status: prevStandaloneMd380 ? prevStandaloneMd380.status : 'stopped',
-    loadState: prevStandaloneMd380?.loadState,
-    subState: prevStandaloneMd380?.subState,
-    pid: prevStandaloneMd380 ? prevStandaloneMd380.pid : null,
-    memoryMb: prevStandaloneMd380 ? prevStandaloneMd380.memoryMb : 0,
-    cpuPct: prevStandaloneMd380 ? prevStandaloneMd380.cpuPct : 0,
-    uptimeSec: prevStandaloneMd380 ? prevStandaloneMd380.uptimeSec : 0,
-    ports: [`UDP ${pyucCfgForSvc.vocoderPort}`],
-    configPath: '/etc/default/md380-emu-web_pyuc',
-  };
-
   // Place per-mode MMDVM_Bridge instances, Analog_Bridge & md380-emu instances, YSFGateway / P25Gateway / NXDNGateway instances, AllStarLink, Reflectors, then Web pyUC / legacy services
   const mmdvm = nonManaged.find((s) => s.unit === 'mmdvm_bridge.service');
   const rest = nonManaged.filter((s) => s.unit !== 'mmdvm_bridge.service');
@@ -3571,7 +3555,6 @@ function syncAnalogBridgeServices() {
     ...nxdnGatewayInstanceUnits,
     ...aslUnits,
     ...reflectorUnits,
-    standaloneWebPyucMd380Unit,
     standaloneWebPyucAbUnit,
     ...(mmdvm ? [mmdvm] : []),
     ...rest,
@@ -6942,11 +6925,13 @@ interface LiveTapTelemetry {
   rxLevelDb: number;
   txLevelDb: number;
   direction: 'rx' | 'tx';
+  keyed?: boolean;
   waveform: number[];
   updatedAt: number;
 }
 
 const liveTapTelemetry = new Map<string, LiveTapTelemetry>();
+let webPyucLastStartedAtMs: number | null = null;
 
 // Shared Linux cBPF snippet for AF_PACKET + SOCK_DGRAM: accept only IPv4 UDP (proto 17) or IPv6 UDP (next-header 17)
 const PYTHON_ATTACH_UDP_BPF = `
@@ -7149,6 +7134,10 @@ while True:
     if now - last_emit.get(key_port, 0.0) < 0.075:
         continue
 
+    keyup_be = struct.unpack('!I', pkt[payload_off + 12:payload_off + 16])[0]
+    keyup_le = struct.unpack('<I', pkt[payload_off + 12:payload_off + 16])[0]
+    keyup = 1 if (keyup_be != 0 or keyup_le != 0) else 0
+
     ptype_be = struct.unpack('!I', pkt[payload_off + 20:payload_off + 24])[0]
     ptype_le = struct.unpack('<I', pkt[payload_off + 20:payload_off + 24])[0]
     if ptype_be == 0 or ptype_le == 0:
@@ -7170,6 +7159,9 @@ while True:
         sum_sq += nf * nf
     rms = math.sqrt(sum_sq / n_samples)
     db = max(-60.0, min(0.0, 20.0 * math.log10(rms))) if rms > 1e-5 else -60.0
+    # Ignore unkeyed idle/silence frames emitted on daemon startup so standby never falsely jumps to TX/RX Active
+    if keyup == 0 and db <= -50.0:
+        continue
     step = n_samples / 48.0
     wf = [round(samples[min(n_samples - 1, int(i * step))] / 32768.0, 3) for i in range(48)]
     last_emit[key_port] = now
@@ -7179,7 +7171,7 @@ while True:
         sys.stderr.write(f"FIRST_PKT iface={iface} {src_port}->{dst_port}\\n")
         sys.stderr.flush()
     try:
-        sys.stdout.write(json.dumps({"p": dst_port, "sp": src_port, "db": round(db, 1), "w": wf}, separators=(',', ':')) + "\\n")
+        sys.stdout.write(json.dumps({"p": dst_port, "sp": src_port, "db": round(db, 1), "k": keyup, "w": wf}, separators=(',', ':')) + "\\n")
         sys.stdout.flush()
     except BrokenPipeError:
         break
@@ -7325,7 +7317,8 @@ function applyScopePacketTelemetry(
   dstPort: number,
   srcPort: number,
   levelDb: number,
-  waveform: number[]
+  waveform: number[],
+  keyed = true
 ) {
   const now = Date.now();
   const portMap = getUsrpPortMapCache();
@@ -7336,6 +7329,7 @@ function applyScopePacketTelemetry(
       rxLevelDb: direction === 'rx' ? levelDb : prevFresh && prev ? prev.rxLevelDb : -60,
       txLevelDb: direction === 'tx' ? levelDb : prevFresh && prev ? prev.txLevelDb : -60,
       direction,
+      keyed,
       waveform,
       updatedAt: now,
     });
@@ -7366,20 +7360,27 @@ function applyScopePacketTelemetry(
   // Dedicated standalone Web pyUC telemetry mapping (isolated from cross-mode bridges)
   // In digital modes, Analog_Bridge sends incoming RX audio to webPyucRxPort (32801) and receives TX on webPyucTxPort (34801).
   // In ASL mode, Asterisk sends RX audio on webPyucTxPort (34801) and receives TX on webPyucRxPort (32801).
-  const webPyucIsAsl = state.webPyuc?.activeMode === 'ASL';
-  const pyucRxCapturePort = webPyucIsAsl ? portMap.webPyucTxPort : portMap.webPyucRxPort;
-  const pyucTxCapturePort = webPyucIsAsl ? portMap.webPyucRxPort : portMap.webPyucTxPort;
-  if (pyucRxCapturePort > 0 && (dstPort === pyucRxCapturePort || srcPort === pyucRxCapturePort)) {
-    updateTarget('web-pyuc', 'rx');
-  } else if (pyucTxCapturePort > 0 && (dstPort === pyucTxCapturePort || srcPort === pyucTxCapturePort)) {
-    updateTarget('web-pyuc', 'tx');
+  // Guard against unkeyed/silent packets or Analog_Bridge startup chatter falsely marking Web pyUC as TX Active.
+  if (keyed || levelDb > -48) {
+    const webPyucIsAsl = state.webPyuc?.activeMode === 'ASL';
+    const pyucRxCapturePort = webPyucIsAsl ? portMap.webPyucTxPort : portMap.webPyucRxPort;
+    const pyucTxCapturePort = webPyucIsAsl ? portMap.webPyucRxPort : portMap.webPyucTxPort;
+    if (pyucRxCapturePort > 0 && (dstPort === pyucRxCapturePort || srcPort === pyucRxCapturePort)) {
+      updateTarget('web-pyuc', 'rx');
+    } else if (pyucTxCapturePort > 0 && (dstPort === pyucTxCapturePort || srcPort === pyucTxCapturePort)) {
+      const pyucSessionKeyed = Boolean(activeUsrpTxSessions.get('web-pyuc')?.keyed);
+      // In ASL mode, 32801 is also Analog_Bridge's USRP txPort; only treat packets on it as Web pyUC TX when browser PTT is keyed.
+      if (!webPyucIsAsl ? keyed && levelDb > -48 : pyucSessionKeyed) {
+        updateTarget('web-pyuc', 'tx');
+      }
+    }
   }
 
   for (const node of portMap.aslNodes) {
     if (node.txPort > 0 && (dstPort === node.txPort || srcPort === node.txPort)) {
-      updateTarget(node.targetKey, 'rx');
+      if (keyed || levelDb > -48) updateTarget(node.targetKey, 'rx');
     } else if (node.rxPort > 0 && (dstPort === node.rxPort || srcPort === node.rxPort)) {
-      updateTarget(node.targetKey, 'tx');
+      if (keyed && levelDb > -48) updateTarget(node.targetKey, 'tx');
     }
   }
 }
@@ -7466,6 +7467,7 @@ function ensureUsrpScopeTapRunning() {
               p?: number;
               sp?: number;
               db?: number;
+              k?: number;
               w?: number[];
             };
             if (
@@ -7475,7 +7477,7 @@ function ensureUsrpScopeTapRunning() {
               Array.isArray(parsed.w) &&
               parsed.w.length === 48
             ) {
-              applyScopePacketTelemetry(parsed.p, parsed.sp, parsed.db, parsed.w);
+              applyScopePacketTelemetry(parsed.p, parsed.sp, parsed.db, parsed.w, parsed.k !== 0);
             }
           } catch {
             // Ignore malformed JSON telemetry line
@@ -8005,27 +8007,49 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
     const pyucRt = ensureRuntimeStream('web-pyuc');
     const pyucTap =
       liveTapTelemetry.get('web-pyuc') ??
-      liveTapTelemetry.get(`local-asl-usrp-${pyucCfg.aslNodeNumber}`);
+      (pyucCfg.activeMode === 'ASL' ? liveTapTelemetry.get(`local-asl-usrp-${pyucCfg.aslNodeNumber}`) : undefined);
     const hasFreshPyucTap = Boolean(pyucTap && now - pyucTap.updatedAt < 850);
     const activePyucPtt =
       activeUsrpTxSessions.get('web-pyuc') ??
       activeUsrpTxSessions.get(`local-asl-usrp-${pyucCfg.aslNodeNumber}`);
     const isPyucTx = Boolean(activePyucPtt && activePyucPtt.keyed);
-    const livePyucLog = pyucCfg.activeMode !== 'ASL' ? liveLogActiveStreams.get('web-pyuc') : undefined;
+    const rawLivePyucLog = pyucCfg.activeMode !== 'ASL' ? liveLogActiveStreams.get('web-pyuc') : undefined;
+    // Ignore stale log TX/RX entries that predate the current service group startup
+    const livePyucLog =
+      rawLivePyucLog &&
+      (!webPyucLastStartedAtMs || rawLivePyucLog.startedAtMs >= webPyucLastStartedAtMs - 1000)
+        ? rawLivePyucLog
+        : undefined;
     const isPyucLogRx = Boolean(!isPyucTx && livePyucLog && livePyucLog.direction === 'rx');
     const isPyucLogTx = Boolean(!isPyucTx && livePyucLog && livePyucLog.direction === 'tx');
+    const hasActiveTapTx = Boolean(
+      hasFreshPyucTap &&
+        pyucTap &&
+        pyucTap.direction === 'tx' &&
+        pyucTap.keyed === true &&
+        pyucTap.txLevelDb > -48 &&
+        pyucCfg.activeMode !== 'ASL'
+    );
+    const hasActiveTapRx = Boolean(
+      hasFreshPyucTap &&
+        pyucTap &&
+        pyucTap.direction === 'rx' &&
+        (pyucTap.keyed === true || pyucTap.rxLevelDb > -48)
+    );
+    const effectivePyucState: 'idle' | 'rx' | 'tx' =
+      isPyucTx || isPyucLogTx || hasActiveTapTx ? 'tx' : isPyucLogRx || hasActiveTapRx ? 'rx' : 'idle';
     const liveLogDurationSec = livePyucLog
       ? Number(Math.max(0, (now - livePyucLog.startedAtMs) / 1000).toFixed(1))
       : 0;
 
-    if (hasFreshPyucTap && pyucTap) {
+    if (hasFreshPyucTap && pyucTap && effectivePyucState !== 'idle') {
       const rxDb = Number(Math.max(-60, Math.min(0, pyucTap.rxLevelDb)).toFixed(1));
       const txDb = Number(Math.max(-60, Math.min(0, pyucTap.txLevelDb)).toFixed(1));
       pyucRt.rxPeakDb = rxDb >= pyucRt.rxPeakDb ? rxDb : Number(Math.max(rxDb, pyucRt.rxPeakDb - 0.6).toFixed(1));
       pyucRt.txPeakDb = txDb >= pyucRt.txPeakDb ? txDb : Number(Math.max(txDb, pyucRt.txPeakDb - 0.6).toFixed(1));
       bridgeStreams.push({
         bridgeId: 'web-pyuc',
-        state: isPyucTx ? 'tx' : isPyucLogRx ? 'rx' : pyucTap.direction,
+        state: effectivePyucState,
         rxLevelDb: rxDb,
         txLevelDb: txDb,
         rxPeakDb: pyucRt.rxPeakDb,
@@ -8069,7 +8093,7 @@ function buildTelemetrySnapshot(): AudioStreamTelemetry[] {
     } else {
       pyucRt.rxPeakDb = Number(Math.max(-60, pyucRt.rxPeakDb - 0.6).toFixed(1));
       pyucRt.txPeakDb = Number(Math.max(-60, pyucRt.txPeakDb - 0.6).toFixed(1));
-      const logActiveState: 'idle' | 'rx' | 'tx' = isPyucTx || isPyucLogTx ? 'tx' : isPyucLogRx ? 'rx' : 'idle';
+      const logActiveState: 'idle' | 'rx' | 'tx' = effectivePyucState;
       bridgeStreams.push({
         bridgeId: 'web-pyuc',
         state: logActiveState,
@@ -20471,8 +20495,8 @@ async function startServer() {
   // Dedicated Service Group & 10-Minute Inactivity Watchdog for Web pyUC
   // (100% Decoupled from Analog_Bridge Cross-Mode @<slug> Instances)
   // ============================================================================
+  // Strictly scoped to ONLY the 6 dedicated Web pyUC services (never touches @<slug> cross-mode instances)
   const WEB_PYUC_START_ORDER = [
-    'md380-emu@web_pyuc.service',
     'ysfgateway.service',
     'p25gateway.service',
     'nxdngateway.service',
@@ -20488,7 +20512,6 @@ async function startServer() {
     'ysfgateway.service',
     'p25gateway.service',
     'nxdngateway.service',
-    'md380-emu@web_pyuc.service',
   ] as const;
 
   const webPyucGroupState: {
@@ -20513,8 +20536,9 @@ async function startServer() {
 
   let webPyucStatusLastRefreshMs = 0;
   let webPyucStatusInFlight: Promise<void> | null = null;
+  let webPyucBootDisableApplied = false;
 
-  // Fast targeted systemctl status check for ONLY the 7 Web pyUC units (2.5s TTL + singleflight dedupe)
+  // Fast targeted systemctl status check for ONLY the 6 Web pyUC units (2.5s TTL + singleflight dedupe)
   async function refreshWebPyucSystemdUnits(force = false): Promise<void> {
     if (hostEnv.mode !== 'live-debian') return;
     const now = Date.now();
@@ -20859,32 +20883,16 @@ async function startServer() {
       if (writeSystemdUnitIfChanged(WEB_PYUC_TARGET_UNIT, targetContent, writtenFiles, warnings)) {
         systemdChanged = true;
       }
-      // Provision dedicated md380-emu@web_pyuc.service template & env file for Web pyUC's vocoderPort (default 2480)
-      if (pyucCfg.vocoderEngine === 'md380-emu') {
-        const md380Cmd = resolveMd380EmuCommand();
-        if (
-          writeSystemdUnitIfChanged(
-            'md380-emu@.service',
-            generateMd380EmuTemplateUnit(md380Cmd.binaryPath, md380Cmd.qemuWrapper),
-            writtenFiles,
-            warnings
-          )
-        ) {
+
+      // Clean up any legacy drop-in from md380-emu@web_pyuc.service so templated @ instances are never pulled into the 6-unit group
+      const staleMd380DropIn = '/etc/systemd/system/md380-emu@web_pyuc.service.d/10-dvswitch-web-pyuc.conf';
+      try {
+        if (fs.existsSync(staleMd380DropIn)) {
+          fs.unlinkSync(staleMd380DropIn);
           systemdChanged = true;
-          changedUnits.add('md380-emu@web_pyuc.service');
         }
-        const md380EnvContent = `# /etc/default/md380-emu-web_pyuc\n# Dedicated md380-emu vocoder port for Web pyUC Analog_Bridge\nMD380_EMU_PORT=${pyucCfg.vocoderPort || 2480}\n`;
-        if (
-          writeFileIfChangedInDir(
-            '/etc/default',
-            'md380-emu-web_pyuc',
-            md380EnvContent,
-            writtenFiles,
-            warnings
-          )
-        ) {
-          changedUnits.add('md380-emu@web_pyuc.service');
-        }
+      } catch {
+        // Non-fatal
       }
 
       for (const unit of WEB_PYUC_SERVICE_GROUP_UNITS) {
@@ -21005,21 +21013,19 @@ async function startServer() {
         }
       }
 
-      // Only reload systemd and batch-disable boot symlinks when systemd unit/drop-in files actually changed
+      // Reload systemd only when unit/drop-in files actually changed, and always ensure all 6 units are disabled at boot by default
       if (systemdChanged) {
         try {
           await execFileAsync('systemctl', ['daemon-reload'], { timeout: 10_000 });
         } catch (err) {
           warnings.push(`systemctl daemon-reload warning: ${(err as Error).message}`);
         }
-        const unitsToKeepDisabled = WEB_PYUC_SERVICE_GROUP_UNITS.filter(
-          (unit) => !(unit === 'analog_reflector.service' && state.analogReflector?.enableAtBoot)
+      }
+      if (systemdChanged || !webPyucBootDisableApplied) {
+        await execFileAsync('systemctl', ['disable', ...WEB_PYUC_SERVICE_GROUP_UNITS], { timeout: 10_000 }).catch(
+          () => undefined
         );
-        if (unitsToKeepDisabled.length > 0) {
-          await execFileAsync('systemctl', ['disable', ...unitsToKeepDisabled], { timeout: 10_000 }).catch(
-            () => undefined
-          );
-        }
+        webPyucBootDisableApplied = true;
       }
     } else {
       try {
@@ -21043,6 +21049,18 @@ async function startServer() {
     return { writtenFiles, changedUnits, warnings };
   }
 
+  function clearWebPyucTransientTxState(aslNodeNumber?: string) {
+    const cleanNode = (aslNodeNumber || sanitizeWebPyucConfig(state.webPyuc).aslNodeNumber || WEB_PYUC_ASL_NODE_NUMBER)
+      .replace(/\D/g, '');
+    stopUsrpTxSession('web-pyuc');
+    if (cleanNode) {
+      stopUsrpTxSession(`local-asl-usrp-${cleanNode}`);
+      liveTapTelemetry.delete(`local-asl-usrp-${cleanNode}`);
+    }
+    liveTapTelemetry.delete('web-pyuc');
+    liveLogActiveStreams.delete('web-pyuc');
+  }
+
   async function startWebPyucServiceGroup(requestedBy = 'Web pyUC'): Promise<{
     status: WebPyucServiceGroupStatus;
     startedUnits: string[];
@@ -21054,31 +21072,24 @@ async function startServer() {
     const skippedUnits: string[] = [];
     const warnings: string[] = [];
     try {
+      const pyucCfg = sanitizeWebPyucConfig(state.webPyuc);
+      // Reset any stale TX/RX/PTT state so startup always begins cleanly in Standby / Idle
+      clearWebPyucTransientTxState(pyucCfg.aslNodeNumber);
+
       const prov = await provisionWebPyucServiceGroupFiles();
       warnings.push(...prov.warnings);
 
       syncAnalogBridgeServices();
-      const pyucCfg = sanitizeWebPyucConfig(state.webPyuc);
 
       if (hostEnv.mode === 'live-debian') {
         await refreshWebPyucSystemdUnits(true);
 
         const failedToReset: string[] = [];
-        const coreUnitsToStart: string[] = [];
-        const coreUnitsToRestart: string[] = [];
-        const auxUnitsToStart: string[] = [];
-        const auxUnitsToRestart: string[] = [];
-        const coreSet = new Set<string>([
-          'md380-emu@web_pyuc.service',
-          'mmdvm_bridge.service',
-          'analog_bridge.service',
-        ]);
+        const unitsToStart: string[] = [];
+        const unitsToRestart: string[] = [];
 
+        // Strictly scope Start to ONLY the 6 dedicated units (never touch @<slug> cross-mode instances or unrelated services)
         for (const unit of WEB_PYUC_START_ORDER) {
-          if (unit === 'md380-emu@web_pyuc.service' && pyucCfg.vocoderEngine !== 'md380-emu') {
-            skippedUnits.push(unit);
-            continue;
-          }
           const svc = state.services.find((s) => s.unit === unit);
           if (svc?.loadState === 'not-found') {
             skippedUnits.push(unit);
@@ -21089,13 +21100,8 @@ async function startServer() {
           }
           const isRunning = svc?.status === 'running';
           const needsRestart = isRunning && prov.changedUnits.has(unit);
-          if (coreSet.has(unit)) {
-            if (needsRestart) coreUnitsToRestart.push(unit);
-            else if (!isRunning) coreUnitsToStart.push(unit);
-          } else {
-            if (needsRestart) auxUnitsToRestart.push(unit);
-            else if (!isRunning) auxUnitsToStart.push(unit);
-          }
+          if (needsRestart) unitsToRestart.push(unit);
+          else if (!isRunning) unitsToStart.push(unit);
           startedUnits.push(unit);
         }
 
@@ -21105,36 +21111,15 @@ async function startServer() {
           );
         }
 
-        // Start md380-emu vocoder first when needed (fast ~100ms) so Analog_Bridge connects immediately
-        if (coreUnitsToRestart.includes('md380-emu@web_pyuc.service')) {
-          await execFileAsync('systemctl', ['restart', 'md380-emu@web_pyuc.service'], { timeout: 5_000 }).catch(
-            (err) => warnings.push(`md380-emu@web_pyuc.service: ${(err as Error).message}`)
-          );
-        } else if (coreUnitsToStart.includes('md380-emu@web_pyuc.service')) {
-          await execFileAsync('systemctl', ['start', 'md380-emu@web_pyuc.service'], { timeout: 5_000 }).catch(
-            (err) => warnings.push(`md380-emu@web_pyuc.service: ${(err as Error).message}`)
-          );
-        }
-
-        // Launch MMDVM_Bridge, Analog_Bridge, optional gateways, and target with --no-block so Start returns in <1s
-        const nonBlockStart = [
-          ...coreUnitsToStart.filter((u) => u !== 'md380-emu@web_pyuc.service'),
-          ...auxUnitsToStart,
-          WEB_PYUC_TARGET_UNIT,
-        ];
-        const nonBlockRestart = [
-          ...coreUnitsToRestart.filter((u) => u !== 'md380-emu@web_pyuc.service'),
-          ...auxUnitsToRestart,
-        ];
-
+        // Launch strictly the installed subset of the 6 units with --no-block so Start returns fast
         await Promise.all([
-          nonBlockStart.length > 0
-            ? execFileAsync('systemctl', ['start', '--no-block', ...nonBlockStart], { timeout: 5_000 }).catch(
+          unitsToStart.length > 0
+            ? execFileAsync('systemctl', ['start', '--no-block', ...unitsToStart], { timeout: 5_000 }).catch(
                 (err) => warnings.push(`systemctl start: ${(err as Error).message}`)
               )
             : Promise.resolve(),
-          nonBlockRestart.length > 0
-            ? execFileAsync('systemctl', ['restart', '--no-block', ...nonBlockRestart], { timeout: 5_000 }).catch(
+          unitsToRestart.length > 0
+            ? execFileAsync('systemctl', ['restart', '--no-block', ...unitsToRestart], { timeout: 5_000 }).catch(
                 (err) => warnings.push(`systemctl restart: ${(err as Error).message}`)
               )
             : Promise.resolve(),
@@ -21175,15 +21160,18 @@ async function startServer() {
       webPyucGroupState.active = true;
       webPyucGroupState.managedByWatchdog = true;
       webPyucGroupState.startedAtMs = now;
+      webPyucLastStartedAtMs = now;
       webPyucGroupState.lastActivityAtMs = now;
       webPyucGroupState.lastActivityReason = `Started by ${requestedBy}`;
       webPyucGroupState.lastStopReason = null;
+      // Clear any startup burst captured during the 300ms settle window so UI stays cleanly in Standby
+      clearWebPyucTransientTxState(pyucCfg.aslNodeNumber);
       refreshUsrpScopeTapIfActive();
 
       appendLog(
         'analog_reflector.service',
         'INFO',
-        `Started Web pyUC service group (${WEB_PYUC_TARGET_UNIT} · ASL3 Node ${pyucCfg.aslNodeNumber}): ${startedUnits.join(', ') || 'none'} (10m auto-stop armed)`
+        `Started Web pyUC service group (6 dedicated units · ASL3 Node ${pyucCfg.aslNodeNumber}): ${startedUnits.join(', ') || 'none'} (10m auto-stop armed)`
       );
       return {
         status: getWebPyucServiceGroupStatus(),
@@ -21208,33 +21196,49 @@ async function startServer() {
     const stoppedUnits: string[] = [];
     const warnings: string[] = [];
     try {
-      stopUsrpTxSession('web-pyuc');
+      const pyucCfg = sanitizeWebPyucConfig(state.webPyuc);
+      clearWebPyucTransientTxState(pyucCfg.aslNodeNumber);
       if (hostEnv.mode === 'live-debian') {
-        // Batched stop in a single systemctl invocation for instant shutdown
-        try {
-          await execFileAsync(
-            'systemctl',
-            ['stop', WEB_PYUC_TARGET_UNIT, ...WEB_PYUC_STOP_ORDER],
-            { timeout: 10_000 }
-          );
-          stoppedUnits.push(...WEB_PYUC_STOP_ORDER);
-        } catch {
-          // Fallback individually if any unit was not loaded
-          await Promise.all(
-            WEB_PYUC_STOP_ORDER.map(async (unit) => {
-              try {
-                await execFileAsync('systemctl', ['stop', unit], { timeout: 6_000 });
-                stoppedUnits.push(unit);
-              } catch (err) {
-                const msg = (err as Error).message || '';
-                if (!/not loaded|not found/i.test(msg)) {
-                  warnings.push(`${unit}: ${msg}`);
-                }
-              }
-            })
-          );
-        }
         await refreshWebPyucSystemdUnits(true);
+        // Strictly scope Stop to ONLY the installed/loaded subset of the 6 dedicated units (never touch @<slug> instances or target cascades)
+        const installedUnitsToStop = WEB_PYUC_STOP_ORDER.filter((unit) => {
+          const svc = state.services.find((s) => s.unit === unit);
+          return svc?.loadState !== 'not-found';
+        });
+        if (installedUnitsToStop.length > 0) {
+          try {
+            await execFileAsync(
+              'systemctl',
+              ['stop', '--no-block', ...installedUnitsToStop],
+              { timeout: 6_000 }
+            );
+            stoppedUnits.push(...installedUnitsToStop);
+          } catch {
+            await Promise.all(
+              installedUnitsToStop.map(async (unit) => {
+                try {
+                  await execFileAsync('systemctl', ['stop', '--no-block', unit], { timeout: 4_000 });
+                  stoppedUnits.push(unit);
+                } catch (err) {
+                  const msg = (err as Error).message || '';
+                  if (!/not loaded|not found/i.test(msg)) {
+                    warnings.push(`${unit}: ${msg}`);
+                  }
+                }
+              })
+            );
+          }
+          // Briefly poll up to ~1.2s so systemd status reflects stopped units promptly without hanging
+          for (let i = 0; i < 4; i++) {
+            await new Promise((r) => setTimeout(r, 300));
+            await refreshWebPyucSystemdUnits(true);
+            const anyStillRunning = installedUnitsToStop.some((unit) => {
+              const svc = state.services.find((s) => s.unit === unit);
+              return svc && (svc.status === 'running' || svc.status === 'restarting');
+            });
+            if (!anyStillRunning) break;
+          }
+        }
       } else {
         for (const unit of WEB_PYUC_STOP_ORDER) {
           const svc = state.services.find((s) => s.unit === unit);
@@ -21252,18 +21256,20 @@ async function startServer() {
       webPyucGroupState.active = false;
       webPyucGroupState.managedByWatchdog = false;
       webPyucGroupState.startedAtMs = null;
+      webPyucLastStartedAtMs = null;
       webPyucGroupState.lastActivityAtMs = null;
       webPyucGroupState.lastActivityReason = null;
       webPyucGroupState.lastStopReason = reason;
       if (isAutoStop) {
         webPyucGroupState.lastAutoStoppedAt = new Date().toISOString();
       }
+      clearWebPyucTransientTxState(pyucCfg.aslNodeNumber);
       refreshUsrpScopeTapIfActive();
 
       appendLog(
         'analog_reflector.service',
         'INFO',
-        `Stopped Web pyUC service group (${WEB_PYUC_TARGET_UNIT}): ${reason}`
+        `Stopped Web pyUC service group (6 dedicated units): ${reason}`
       );
       return {
         status: getWebPyucServiceGroupStatus(),
@@ -21791,12 +21797,9 @@ async function startServer() {
         await refreshWebPyucSystemdUnits(false);
         const abSvc = state.services.find((s) => s.unit === 'analog_bridge.service');
         const mmdvmSvc = state.services.find((s) => s.unit === 'mmdvm_bridge.service');
-        const md380Svc = state.services.find((s) => s.unit === 'md380-emu@web_pyuc.service');
-        const needsMd380 = state.webPyuc.vocoderEngine === 'md380-emu';
         const coreStackRunning =
           (abSvc?.status === 'running' || abSvc?.status === 'restarting') &&
-          (mmdvmSvc?.status === 'running' || mmdvmSvc?.status === 'restarting') &&
-          (!needsMd380 || md380Svc?.status === 'running' || md380Svc?.status === 'restarting');
+          (mmdvmSvc?.status === 'running' || mmdvmSvc?.status === 'restarting');
 
         // Auto-start the isolated Web pyUC Service Group when stopped (now fast <1s via --no-block)
         if (!coreStackRunning && (isExplicitTune || !isModeOnly)) {
@@ -23729,27 +23732,36 @@ async function startServer() {
     // Apply single-service config & boot state without touching any other service
     if (comp.key === 'analog-reflector') {
       if (action === 'install') {
-        state.analogReflector.enableAtBoot = true;
+        // Keep Analog_Reflector disabled at boot by default (started on demand from Web pyUC Service Group)
+        state.analogReflector.enableAtBoot = false;
       }
-      const arResult = await deployAnalogReflectorConfiguration(true);
+      const arResult = await deployAnalogReflectorConfiguration(false);
       for (const w of arResult.warnings) {
         pushLog(`[WARN] ${w}`);
       }
-      if (arResult.restartedServices.includes('analog_reflector.service')) {
-        pushLog('Enabled and started analog_reflector.service.');
-      }
+      await runLoggedCommand('systemctl', ['disable', 'analog_reflector.service'], pushLog).catch(() => 0);
+      pushLog('Configured analog_reflector.service (disabled at boot by default; start on demand from Web pyUC).');
     } else if (comp.key === 'asl3' && action === 'install') {
       await runLoggedCommand('systemctl', ['enable', 'asterisk.service'], pushLog);
       await deployAllStarConfigurations(true);
     } else if (action === 'install') {
+      const isWebPyucDedicatedUnit = (WEB_PYUC_SERVICE_GROUP_UNITS as readonly string[]).includes(comp.unit);
       const multiInstanceKeys = new Set([
         'analog-bridge',
         'mmdvm-bridge',
         'md380-emu',
         'ysfgateway',
         'p25gateway',
+        'nxdngateway',
       ]);
-      if (multiInstanceKeys.has(comp.key) && state.bridges.some((b) => b.enabled)) {
+      if (isWebPyucDedicatedUnit) {
+        // Keep all 6 dedicated Web pyUC Service Group units disabled at boot by default
+        pushLog(`Keeping ${comp.unit} disabled at boot by default (managed on demand by Web pyUC Service Group)...`);
+        await runLoggedCommand('systemctl', ['disable', '--now', comp.unit], pushLog).catch(() => 0);
+        if (multiInstanceKeys.has(comp.key) && state.bridges.some((b) => b.enabled)) {
+          await deployAllConfigurations(true);
+        }
+      } else if (multiInstanceKeys.has(comp.key) && state.bridges.some((b) => b.enabled)) {
         // Avoid legacy single-instance daemon hijacking UDP ports; provision & start configured @<slug> instances instead
         pushLog(`Disabling legacy single-instance ${comp.unit} and provisioning configured multi-instance units...`);
         await runLoggedCommand('systemctl', ['disable', '--now', comp.unit], pushLog).catch(() => 0);
@@ -23926,7 +23938,7 @@ async function startServer() {
       state.installer.installP25Gateway = true;
       state.installer.installNxdnGateway = true;
       state.installer.installAnalogReflector = true;
-      state.analogReflector.enableAtBoot = true;
+      state.analogReflector.enableAtBoot = false;
       persistState();
     }
 
@@ -25753,6 +25765,24 @@ async function startServer() {
     } catch {
       // Non-fatal if /etc/asterisk/modules.conf is read-only
     }
+  }
+
+  // Ensure all 6 dedicated Web pyUC Service Group units remain disabled at system boot by default
+  if (hostEnv.mode === 'live-debian') {
+    void (async () => {
+      try {
+        const staleMd380DropIn = '/etc/systemd/system/md380-emu@web_pyuc.service.d/10-dvswitch-web-pyuc.conf';
+        if (fs.existsSync(staleMd380DropIn)) {
+          fs.unlinkSync(staleMd380DropIn);
+          await execFileAsync('systemctl', ['daemon-reload'], { timeout: 10_000 }).catch(() => undefined);
+        }
+        await execFileAsync('systemctl', ['disable', ...WEB_PYUC_SERVICE_GROUP_UNITS], { timeout: 10_000 }).catch(
+          () => undefined
+        );
+      } catch {
+        // Non-fatal
+      }
+    })();
   }
 
   // Keep ASL scheduled connection wrapper script & crontab synced on startup in live mode

@@ -3332,13 +3332,9 @@ export function generateDebian13InstallerScript(
       enabledUnits.push('md380-emu.service');
     }
   }
-  if (options.installMmdvmBridge) {
-    if (enabledMmdvmBridges.length > 0) {
-      for (const b of enabledMmdvmBridges) {
-        enabledUnits.push(getMmdvmBridgeUnitName(b));
-      }
-    } else if (enabledBridges.length === 0) {
-      enabledUnits.push('mmdvm_bridge.service');
+  if (options.installMmdvmBridge && enabledMmdvmBridges.length > 0) {
+    for (const b of enabledMmdvmBridges) {
+      enabledUnits.push(getMmdvmBridgeUnitName(b));
     }
   }
   for (const b of enabledStfuBridges) {
@@ -3350,38 +3346,23 @@ export function generateDebian13InstallerScript(
       enabledUnits.push(getAnalogBridgeUnitName(b));
     }
   }
-  if (options.installYsfGateway) {
-    if (enabledYsfBridges.length > 0) {
-      for (const b of enabledYsfBridges) {
-        enabledUnits.push(getYsfGatewayUnitName(b));
-      }
-    } else {
-      enabledUnits.push('ysfgateway.service');
+  if (options.installYsfGateway && enabledYsfBridges.length > 0) {
+    for (const b of enabledYsfBridges) {
+      enabledUnits.push(getYsfGatewayUnitName(b));
     }
   }
-  if (options.installP25Gateway) {
-    if (enabledP25Bridges.length > 0) {
-      for (const b of enabledP25Bridges) {
-        enabledUnits.push(getP25GatewayUnitName(b));
-      }
-    } else {
-      enabledUnits.push('p25gateway.service');
+  if (options.installP25Gateway && enabledP25Bridges.length > 0) {
+    for (const b of enabledP25Bridges) {
+      enabledUnits.push(getP25GatewayUnitName(b));
     }
   }
-  if (options.installNxdnGateway) {
-    if (enabledNxdnBridges.length > 0) {
-      for (const b of enabledNxdnBridges) {
-        enabledUnits.push(getNxdnGatewayUnitName(b));
-      }
-    } else {
-      enabledUnits.push('nxdngateway.service');
+  if (options.installNxdnGateway && enabledNxdnBridges.length > 0) {
+    for (const b of enabledNxdnBridges) {
+      enabledUnits.push(getNxdnGatewayUnitName(b));
     }
   }
   if (installDvReflectors) {
     enabledUnits.push('ysfreflector.service', 'p25reflector.service', 'nxdnreflector.service');
-  }
-  if (installAnalogReflector && analogReflectorEnableAtBoot) {
-    enabledUnits.push('analog_reflector.service');
   }
 
   const multiAnalogBlocks = enabledBridges
@@ -4034,28 +4015,14 @@ for unit in "\${UNITS[@]}"; do
     systemctl enable --now "\${unit}" || echo "[WARN] Service \${unit} failed to start; inspect with: journalctl -u \${unit} -n 40"
   fi
 done
-${
-  !analogReflectorEnableAtBoot
-    ? `
-# Analog_Reflector is configured disabled at boot
-if systemctl list-unit-files analog_reflector.service >/dev/null 2>&1; then
-  systemctl disable --now analog_reflector.service 2>/dev/null || true
-  systemctl reset-failed analog_reflector.service 2>/dev/null || true
-fi
-`
-    : ''
-}
-
-${
-  installAnalogReflector && analogReflectorEnableAtBoot
-    ? `sleep 2
-if [[ "$(systemctl is-active analog_reflector.service 2>/dev/null || true)" != "active" ]]; then
-  echo "[WARN] analog_reflector.service did not stay active; recent log output:"
-  tail -n 12 /var/log/dvswitch/Analog_Reflector.log 2>/dev/null || journalctl -u analog_reflector.service -n 12 --no-pager || true
-fi
-`
-    : ''
-}
+# Keep the 6 dedicated Web pyUC Service Group units disabled at system boot by default
+# (started on demand from the DVSwitch USRP Client console)
+for pyuc_unit in analog_reflector.service analog_bridge.service mmdvm_bridge.service ysfgateway.service p25gateway.service nxdngateway.service; do
+  if systemctl list-unit-files "\${pyuc_unit}" >/dev/null 2>&1; then
+    systemctl disable --now "\${pyuc_unit}" 2>/dev/null || true
+    systemctl reset-failed "\${pyuc_unit}" 2>/dev/null || true
+  fi
+done
 echo ""
 echo "=============================================================================="
 echo " DVSwitch${installAsl3 ? ' + Local AllStarLink 3' : ''} Debian 13 (Trixie) Installation Complete"
@@ -5856,7 +5823,6 @@ export const WEB_PYUC_MANAGED_BRIDGE_ID = 'web-pyuc-service-group';
 export const WEB_PYUC_INACTIVITY_TIMEOUT_SEC = 600; // 10 minutes
 
 export const WEB_PYUC_SERVICE_GROUP_UNITS = [
-  'md380-emu@web_pyuc.service',
   'analog_reflector.service',
   'analog_bridge.service',
   'mmdvm_bridge.service',
@@ -5869,11 +5835,6 @@ export const WEB_PYUC_SERVICE_GROUP_META: Record<
   (typeof WEB_PYUC_SERVICE_GROUP_UNITS)[number],
   { label: string; shortLabel: string; description: string }
 > = {
-  'md380-emu@web_pyuc.service': {
-    label: 'md380-emu (Web pyUC)',
-    shortLabel: 'EMU',
-    description: 'Dedicated AMBE software vocoder for Web pyUC Analog_Bridge (UDP 2480)',
-  },
   'analog_reflector.service': {
     label: 'Analog_Reflector',
     shortLabel: 'AR',
@@ -6026,7 +5987,7 @@ export function generateWebPyucTargetUnit(webPyuc?: Partial<WebPyucConfig>): str
 [Unit]
 Description=DVSwitch USRP Client (Web pyUC) Dedicated Service Group (ASL3 Node ${aslNode})
 After=network-online.target asterisk.service
-Wants=md380-emu@web_pyuc.service mmdvm_bridge.service analog_bridge.service ysfgateway.service p25gateway.service nxdngateway.service analog_reflector.service
+Wants=analog_reflector.service analog_bridge.service mmdvm_bridge.service ysfgateway.service p25gateway.service nxdngateway.service
 StopWhenUnneeded=no
 
 [Install]
