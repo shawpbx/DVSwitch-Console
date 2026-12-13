@@ -275,3 +275,9 @@ npm run dev
 ```
 
 By default, `npm run dev` runs on port `3000` (override with `PORT=8081 npm run dev`). Production mode (`NODE_ENV=production`) defaults to port `8081`.
+
+---
+
+## License
+
+This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see the [LICENSE](./LICENSE) file for the full license text.
