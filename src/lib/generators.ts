@@ -1477,12 +1477,12 @@ export function generateDvswitchIni(
   webPyuc?: WebPyucConfig
 ): string {
   const pyucPorts = getWebPyucStackPorts(bridges);
-  const dmr = { rx: pyucPorts.dmr.tlvRx, tx: pyucPorts.dmr.tlvTx, tg: webPyuc?.activeMode === 'DMR' && webPyuc.activeTalkgroup ? sanitizeIniValue(webPyuc.activeTalkgroup) : '91' };
+  const dmr = { rx: pyucPorts.dmr.tlvRx, tx: pyucPorts.dmr.tlvTx, tg: webPyuc?.activeMode === 'DMR' && webPyuc.activeTalkgroup ? sanitizeIniValue(webPyuc.activeTalkgroup) : '4000' };
   const ysf = { rx: pyucPorts.ysf.tlvRx, tx: pyucPorts.ysf.tlvTx, tg: '9' };
   const dstar = { rx: pyucPorts.dstar.tlvRx, tx: pyucPorts.dstar.tlvTx, tg: '9' };
-  const p25 = { rx: pyucPorts.p25.tlvRx, tx: pyucPorts.p25.tlvTx, tg: webPyuc?.activeMode === 'P25' && webPyuc.activeTalkgroup ? sanitizeIniValue(webPyuc.activeTalkgroup) : '10200' };
-  const nxdn = { rx: pyucPorts.nxdn.tlvRx, tx: pyucPorts.nxdn.tlvTx, tg: webPyuc?.activeMode === 'NXDN' && webPyuc.activeTalkgroup ? sanitizeIniValue(webPyuc.activeTalkgroup) : '65000' };
-  const stfu = { rx: pyucPorts.stfu.tlvRx, tx: pyucPorts.stfu.tlvTx, tg: '91' };
+  const p25 = { rx: pyucPorts.p25.tlvRx, tx: pyucPorts.p25.tlvTx, tg: webPyuc?.activeMode === 'P25' && webPyuc.activeTalkgroup ? sanitizeIniValue(webPyuc.activeTalkgroup) : '9999' };
+  const nxdn = { rx: pyucPorts.nxdn.tlvRx, tx: pyucPorts.nxdn.tlvTx, tg: webPyuc?.activeMode === 'NXDN' && webPyuc.activeTalkgroup ? sanitizeIniValue(webPyuc.activeTalkgroup) : '9999' };
+  const stfu = { rx: pyucPorts.stfu.tlvRx, tx: pyucPorts.stfu.tlvTx, tg: '4000' };
 
   const fallbackDmrBridge =
     bridges.find((b) => b.mode === 'DMR' && b.enabled && b.masterPassword?.trim()) ??
@@ -5921,10 +5921,11 @@ export function generateWebPyucAnalogBridgeIni(
     webPyuc.activeMode === 'YSF'
       ? '9'
       : webPyuc.activeMode === 'ASL'
-      ? '91'
-      : sanitizeIniValue(webPyuc.activeTalkgroup || '91').replace(/\D/g, '') || '91';
+      ? '4000'
+      : sanitizeIniValue(webPyuc.activeTalkgroup || '4000').replace(/\D/g, '') || '4000';
   const useSerial = webPyuc.vocoderEngine === 'ambe3000-usb';
   const useRemoteAmbe = webPyuc.vocoderEngine === 'ambe-server';
+  const useEmulator = !useSerial && !useRemoteAmbe;
   const vocoderPort =
     Number.isInteger(webPyuc.vocoderPort) && webPyuc.vocoderPort >= 1024 && webPyuc.vocoderPort <= 65535
       ? webPyuc.vocoderPort
@@ -5945,7 +5946,7 @@ subscriberFile = /var/lib/dvswitch/subscriber_ids.csv
 exportMetadata = true
 transferRootDir = /tmp
 decoderFallBack = true
-useEmulator = false
+useEmulator = ${useEmulator ? 'true' : 'false'}
 emulatorAddress = 127.0.0.1:${vocoderPort}
 
 [AMBE_AUDIO]

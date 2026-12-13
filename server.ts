@@ -2844,8 +2844,8 @@ function sanitizeWebPyucConfig(
     usrpTxPort: WEB_PYUC_USRP_TX_PORT,
     usrpRxPort: WEB_PYUC_USRP_RX_PORT,
     activeMode: 'DMR',
-    activeTalkgroup: '91',
-    activeTalkgroupLabel: 'Worldwide (TG 91)',
+    activeTalkgroup: '4000',
+    activeTalkgroupLabel: 'Unlinked (TG 4000)',
     dmrMasterAddress: '3102.master.brandmeister.network',
     dmrMasterPort: 62031,
     dmrMasterPassword: '',
@@ -2912,11 +2912,11 @@ function sanitizeWebPyucConfig(
     usrpRxPort = WEB_PYUC_USRP_RX_PORT;
   }
 
-  let activeTalkgroup = cleanStr(obj.activeTalkgroup, 64, base.activeTalkgroup) || '91';
+  let activeTalkgroup = cleanStr(obj.activeTalkgroup, 64, base.activeTalkgroup) || '4000';
   let activeTalkgroupLabel = cleanStr(obj.activeTalkgroupLabel, 80, base.activeTalkgroupLabel);
   if (rawMode === 'ASL' || activeTalkgroup === WEB_PYUC_ASL_NODE_NUMBER) {
-    activeTalkgroup = '91';
-    activeTalkgroupLabel = 'Worldwide (TG 91)';
+    activeTalkgroup = '4000';
+    activeTalkgroupLabel = 'Unlinked (TG 4000)';
   }
 
   return {

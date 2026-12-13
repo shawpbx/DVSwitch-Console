@@ -144,7 +144,7 @@ for (let i = 0; i < 256; i++) {
 function buildUsrpVoicePacket(
   seq: number,
   keyup: boolean,
-  talkgroup: number,
+  _talkgroup: number,
   pcmFrame: Buffer
 ): Buffer {
   const pkt = Buffer.alloc(32 + USRP_FRAME_BYTES);
@@ -152,7 +152,7 @@ function buildUsrpVoicePacket(
   pkt.writeUInt32BE(seq >>> 0, 4);
   pkt.writeUInt32BE(0, 8); // memory
   pkt.writeUInt32BE(keyup ? 1 : 0, 12);
-  pkt.writeUInt32BE(talkgroup >>> 0, 16);
+  pkt.writeUInt32BE(0, 16); // match chan_usrp/pyUC: let Analog_Bridge apply its active txTg
   pkt.writeUInt32BE(USRP_TYPE_VOICE, 20);
   pkt.writeUInt32BE(0, 24); // mpxid
   pkt.writeUInt32BE(0, 28); // reserved
@@ -166,40 +166,33 @@ function buildUsrpTextPacket(
   seq: number,
   callsign: string,
   dmrIdNum: number,
-  talkgroupNum: number,
-  timeslot: 1 | 2
+  _talkgroupNum: number,
+  _timeslot: 1 | 2
 ): Buffer {
-  // Standard DVSwitch USRP_TYPE_TEXT metadata payload (TLV 0x08 callsign/DMR metadata)
-  const cleanCall = callsign.replace(/[^A-Z0-9/-]/gi, '').toUpperCase().slice(0, 12) || 'N0CALL';
+  // Exact DVSwitch pyUC.py / Analog_Bridge USRP_TYPE_TEXT (TLV_TAG_SET_INFO = 0x08) wire format
+  const cleanCall = callsign.replace(/[^A-Z0-9/-]/gi, '').toUpperCase().slice(0, 10) || 'N0CALL';
   const callBytes = Buffer.from(cleanCall, 'ascii');
-  // DVSwitch TLV_TAG_SET_INFO (0x08): 3-byte src DMR ID (LE), 4-byte rpt ID (LE), 3-byte tg (LE), 1-byte cc, 1-byte ts, callsign\0
-  const metaLen = 14 + callBytes.length + 1;
-  const pkt = Buffer.alloc(32 + Math.max(metaLen, 32));
+  // TLV value length: 3 (srcId) + 4 (rptId) + 3 (tg) + 1 (cc) + 1 (ts) + call + 1 (NUL)
+  const tlvLen = 12 + callBytes.length + 1;
+  const pkt = Buffer.alloc(32 + 14 + callBytes.length + 1);
   USRP_MAGIC.copy(pkt, 0);
   pkt.writeUInt32BE(seq >>> 0, 4);
   pkt.writeUInt32BE(0, 8);
-  pkt.writeUInt32BE(0, 12);
-  pkt.writeUInt32BE(talkgroupNum >>> 0, 16);
-  pkt.writeUInt32BE(USRP_TYPE_TEXT, 20);
+  pkt.writeUInt32BE(0, 12); // keyup=0 for metadata packet
+  pkt.writeUInt32BE(0, 16); // talkgroup=0 so Analog_Bridge preserves active txTg
+  // Little-endian type=2 (bytes 02 00 00 00), matching pyUC.py `USRP_TYPE_TEXT << 24` in big-endian `>i`
+  pkt.writeUInt32LE(USRP_TYPE_TEXT, 20);
   pkt.writeUInt32BE(0, 24);
   pkt.writeUInt32BE(0, 28);
 
-  // TLV_TAG_SET_INFO = 0x08
-  pkt[32] = 0x08;
-  pkt[33] = Math.min(255, 12 + callBytes.length + 1);
-  // 3-byte source DMR ID (little-endian)
-  pkt[34] = dmrIdNum & 0xff;
-  pkt[35] = (dmrIdNum >> 8) & 0xff;
-  pkt[36] = (dmrIdNum >> 16) & 0xff;
-  // 4-byte repeater ID (0)
-  pkt.writeUInt32LE(0, 37);
-  // 3-byte destination talkgroup (little-endian)
-  pkt[41] = talkgroupNum & 0xff;
-  pkt[42] = (talkgroupNum >> 8) & 0xff;
-  pkt[43] = (talkgroupNum >> 16) & 0xff;
-  // color code + slot
-  pkt[44] = 1;
-  pkt[45] = timeslot === 1 ? 1 : 2;
+  const safeId = Math.max(0, Math.min(0xffffff, Math.floor(dmrIdNum)));
+  pkt[32] = 0x08; // TLV_TAG_SET_INFO
+  pkt[33] = tlvLen & 0xff;
+  // 3-byte source DMR ID (big-endian, matching Analog_Bridge / pyUC)
+  pkt[34] = (safeId >>> 16) & 0xff;
+  pkt[35] = (safeId >>> 8) & 0xff;
+  pkt[36] = safeId & 0xff;
+  // Bytes 37..45 remain 0 so Analog_Bridge preserves its configured repeaterID, txTg, txTs, and colorCode
   callBytes.copy(pkt, 46);
   pkt[46 + callBytes.length] = 0;
   return pkt;
@@ -215,8 +208,13 @@ function parseUsrpTextMetadata(pkt: Buffer): {
   const tag = pkt[32];
   // TLV_TAG_SET_INFO = 0x08
   if (tag === 0x08 && pkt.length >= 47) {
-    const srcId = pkt[34] | (pkt[35] << 8) | (pkt[36] << 16);
-    const dstTg = pkt[41] | (pkt[42] << 8) | (pkt[43] << 16);
+    // 3-byte big-endian DMR source ID & talkgroup (standard Analog_Bridge TLV format)
+    const srcIdBe = (pkt[34] << 16) | (pkt[35] << 8) | pkt[36];
+    const srcIdLe = pkt[34] | (pkt[35] << 8) | (pkt[36] << 16);
+    const srcId = srcIdBe >= 100_000 && srcIdBe <= 9_999_999 ? srcIdBe : srcIdLe >= 100_000 && srcIdLe <= 9_999_999 ? srcIdLe : srcIdBe;
+    const dstTgBe = (pkt[41] << 16) | (pkt[42] << 8) | pkt[43];
+    const dstTgLe = pkt[41] | (pkt[42] << 8) | (pkt[43] << 16);
+    const dstTg = dstTgBe > 0 && dstTgBe < 16_000_000 ? dstTgBe : dstTgLe;
     const ts = pkt[45] === 1 ? 1 : 2;
     let endIdx = 46;
     while (endIdx < pkt.length && pkt[endIdx] !== 0 && endIdx < 64) {
@@ -739,9 +737,9 @@ export function createWebPyucEngine(deps: WebPyucEngineDeps): {
   }
 
   /**
-   * Sends a short silent USRP keyup pulse directly to Analog_Bridge so BrandMeister
-   * registers a newly tuned dynamic DMR talkgroup. Intentionally does NOT flip `txKeyed`,
-   * so the UI stays in Standby while displaying tune progress ("Linking TG 91...").
+   * Sends a 1.2s low-level (-60 dBFS, 400 Hz in-band comfort tone) USRP voice burst directly
+   * to Analog_Bridge so BrandMeister registers (or unlinks on TG 4000) a dynamic DMR talkgroup.
+   * Intentionally does NOT flip `txKeyed`, so the operator UI stays in Standby while linking.
    */
   async function sendDmrActivationPulse(targetTg: string, isCancelled: () => boolean): Promise<void> {
     if (!ensureUsrpSocketBound()) return;
@@ -749,18 +747,27 @@ export function createWebPyucEngine(deps: WebPyucEngineDeps): {
     const cfg = deps.getConfig();
     const callsign = (cfg.callsignOverride || station.callsign || 'N0CALL').toUpperCase();
     const dmrIdNum = Number(resolveWebPyucDmrId(station, cfg).replace(/\D/g, '')) || 0;
-    const tgNum = Number(targetTg.replace(/\D/g, '')) || 91;
+    const tgNum = Number(targetTg.replace(/\D/g, '')) || 4000;
     const silence = Buffer.alloc(USRP_FRAME_BYTES);
 
-    sendRawUsrpPacket(buildUsrpTextPacket(usrpTxSeq++, callsign, dmrIdNum, tgNum, cfg.dmrTimeslot));
-    // 14 frames (~280ms) triggers Analog_Bridge minTxTimeMS (2500ms) -> BrandMeister dynamic TG link
-    for (let i = 0; i < 14; i++) {
+    if (dmrIdNum > 0) {
+      sendRawUsrpPacket(buildUsrpTextPacket(usrpTxSeq++, callsign, dmrIdNum, tgNum, cfg.dmrTimeslot));
+    }
+    // 60 frames (1200ms) with subtle -60 dBFS 400 Hz in-band tone so voice bandpass + md380-emu
+    // encode valid AMBE frames and MMDVM_Bridge transmits a full DMR Group Call header + terminator.
+    for (let i = 0; i < 60; i++) {
       if (isCancelled() || txKeyed) return;
-      sendRawUsrpPacket(buildUsrpVoicePacket(usrpTxSeq++, true, tgNum, silence));
+      const frame = Buffer.alloc(USRP_FRAME_BYTES);
+      const baseSample = i * USRP_FRAME_SAMPLES;
+      for (let s = 0; s < USRP_FRAME_SAMPLES; s++) {
+        const sample = Math.round(Math.sin((2 * Math.PI * 400 * (baseSample + s)) / 8000) * 32);
+        frame.writeInt16LE(sample, s * 2);
+      }
+      sendRawUsrpPacket(buildUsrpVoicePacket(usrpTxSeq++, true, 0, frame));
       await new Promise((r) => setTimeout(r, 20));
     }
-    for (let i = 0; i < 3; i++) {
-      sendRawUsrpPacket(buildUsrpVoicePacket(usrpTxSeq++, false, tgNum, silence));
+    for (let i = 0; i < 5; i++) {
+      sendRawUsrpPacket(buildUsrpVoicePacket(usrpTxSeq++, false, 0, silence));
       await new Promise((r) => setTimeout(r, 20));
     }
   }
@@ -878,17 +885,38 @@ export function createWebPyucEngine(deps: WebPyucEngineDeps): {
 
   function refreshStandaloneLastHeard(force = false): HeardEntry[] {
     const now = Date.now();
-    if (!force && now - lastHeardRefreshedMs < 2000) {
+    if (!force && now - lastHeardRefreshedMs < 1500) {
       return lastHeardCache;
     }
     lastHeardRefreshedMs = now;
 
     let parsedEntries: HeardEntry[] = [];
+    let activeLogStream: {
+      callsign: string;
+      dmrId: string;
+      operator: string;
+      mode: DigitalMode;
+      talkgroup: string;
+      slot: 1 | 2;
+      startedAtMs: number;
+    } | null = null;
+
     if (deps.isLiveHost()) {
       try {
         const parsed = parseMmdvmLogDirectory(deps.getMmdvmLogDir(), [], deps.getStation());
         // Keep ONLY standalone Web pyUC MMDVM_Bridge entries (never mix in cross-mode @<slug> bridges)
         parsedEntries = parsed.heard.filter((e) => e.bridgeId === 'web-pyuc');
+        const live = parsed.activeStreams.get('web-pyuc');
+        if (live) {
+          activeLogStream = live;
+          // Backfill USRP RX metadata from live MMDVM_Bridge log if USRP_TYPE_TEXT hasn't arrived yet
+          if (rxActive && !rxMetaCallsign && live.callsign) {
+            rxMetaCallsign = live.callsign;
+            if (live.dmrId && live.dmrId !== '—') rxMetaDmrId = live.dmrId;
+            if (live.talkgroup) rxMetaTalkgroup = live.talkgroup;
+            rxMetaSlot = live.slot;
+          }
+        }
       } catch {
         // Non-fatal
       }
@@ -905,6 +933,53 @@ export function createWebPyucEngine(deps: WebPyucEngineDeps): {
       );
       if (!dup) merged.push(u);
     }
+
+    // Surface an in-progress live QSO immediately at the top of Last Heard
+    if (activeLogStream) {
+      const liveDur = Math.max(0.1, Number(((now - activeLogStream.startedAtMs) / 1000).toFixed(1)));
+      const liveEntry: HeardEntry = {
+        id: `usrp-live-mmdvm-${activeLogStream.startedAtMs}-${activeLogStream.callsign}`,
+        timestamp: new Date(activeLogStream.startedAtMs).toISOString(),
+        bridgeId: 'web-pyuc',
+        bridgeName: `Web pyUC (${activeLogStream.mode})`,
+        mode: activeLogStream.mode,
+        callsign: activeLogStream.callsign,
+        dmrId: activeLogStream.dmrId,
+        operator: activeLogStream.operator,
+        talkgroup: activeLogStream.talkgroup,
+        durationSec: liveDur,
+        lossPct: 0,
+        berPct: 0,
+      };
+      const dupLive = merged.some(
+        (m) =>
+          m.callsign === liveEntry.callsign &&
+          Math.abs(Date.parse(m.timestamp) - activeLogStream!.startedAtMs) < 3_000
+      );
+      if (!dupLive) merged.unshift(liveEntry);
+    } else if (rxActive && rxMetaCallsign) {
+      const cfg = deps.getConfig();
+      const mode: DigitalMode =
+        cfg.activeMode === 'YSF' || cfg.activeMode === 'P25' || cfg.activeMode === 'NXDN' || cfg.activeMode === 'DSTAR'
+          ? cfg.activeMode
+          : 'DMR';
+      const liveDur = rxStartedAtMs > 0 ? Math.max(0.1, Number(((now - rxStartedAtMs) / 1000).toFixed(1))) : 0.1;
+      merged.unshift({
+        id: `usrp-live-udp-${rxStartedAtMs || now}-${rxMetaCallsign}`,
+        timestamp: new Date(rxStartedAtMs || now).toISOString(),
+        bridgeId: 'web-pyuc',
+        bridgeName: `Web pyUC (${mode})`,
+        mode,
+        callsign: rxMetaCallsign,
+        dmrId: rxMetaDmrId || '—',
+        operator: '',
+        talkgroup: rxMetaTalkgroup || cfg.activeTalkgroupLabel || cfg.activeTalkgroup,
+        durationSec: liveDur,
+        lossPct: 0,
+        berPct: 0,
+      });
+    }
+
     merged.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
     lastHeardCache = merged.slice(0, 60);
     return lastHeardCache;
@@ -1210,7 +1285,10 @@ export function createWebPyucEngine(deps: WebPyucEngineDeps): {
     return { writtenFiles, changedUnits, warnings };
   }
 
-  async function startServiceGroup(requestedBy = 'Web pyUC'): Promise<{
+  async function startServiceGroup(
+    requestedBy = 'Web pyUC',
+    options?: { resetToDmrUnlink?: boolean }
+  ): Promise<{
     status: WebPyucServiceGroupStatus;
     startedUnits: string[];
     skippedUnits: string[];
@@ -1221,6 +1299,17 @@ export function createWebPyucEngine(deps: WebPyucEngineDeps): {
     const skippedUnits: string[] = [];
     const warnings: string[] = [];
     try {
+      // Default startup state: DMR -> Unlink (disconnected) so it never auto-connects on startup
+      if (options?.resetToDmrUnlink) {
+        const current = deps.getConfig();
+        deps.setConfig({
+          ...current,
+          activeMode: 'DMR',
+          activeTalkgroup: '4000',
+          activeTalkgroupLabel: 'Unlinked (TG 4000)',
+        });
+      }
+
       // Guarantee clean Standby state before starting services
       resetTransceiverRuntimeState();
       tunePhase = 'starting';
@@ -1306,7 +1395,9 @@ export function createWebPyucEngine(deps: WebPyucEngineDeps): {
       resetTransceiverRuntimeState();
       refreshBrandMeisterStatusFromLog();
       tunePhase = 'idle';
-      tuneMessage = 'Service group active · Standby';
+      tuneMessage = options?.resetToDmrUnlink
+        ? 'Service group active · DMR Unlinked (Standby)'
+        : 'Service group active · Standby';
       broadcastSnapshot(true);
 
       deps.appendLog(
@@ -1556,71 +1647,109 @@ export function createWebPyucEngine(deps: WebPyucEngineDeps): {
       if (isCancelled()) return;
     }
 
-    // 4. Issue talkgroup / reflector tune command
+    // 4. Issue talkgroup / reflector tune or unlink command
+    const isUnlinkTarget =
+      (mode === 'DMR' && (targetTg === '4000' || /^unlink$/i.test(targetTg))) ||
+      (mode === 'YSF' && /^(unlink|disconnect)$/i.test(targetTg)) ||
+      ((mode === 'P25' || mode === 'NXDN') && (targetTg === '9999' || /^unlink$/i.test(targetTg))) ||
+      (mode === 'DSTAR' && /^(u|unlink)$/i.test(targetTg));
+
     tunePhase = 'linking';
-    tuneMessage = mode === 'DMR' && targetTg === '4000' ? 'Unlinking DMR talkgroups (TG 4000)...' : `Linking ${mode} ${targetTg}...`;
+    tuneMessage = isUnlinkTarget
+      ? `Unlinking ${mode}...`
+      : `Linking ${mode} ${targetTg}...`;
     broadcastSnapshot(true);
 
     if (mode === 'YSF') {
-      const { command, fallbackTuneArg } = lookupYsfHostCommand(targetTg);
-      if (command) {
-        await sendLocalUdpString(pyucPorts.ysf.remotePort, command).catch((err) =>
-          deps.appendLog('ysfgateway.service', 'WARN', `YSFGateway ${command} failed: ${(err as Error).message}`)
+      if (isUnlinkTarget) {
+        await sendLocalUdpString(pyucPorts.ysf.remotePort, 'UnLink').catch((err) =>
+          deps.appendLog('ysfgateway.service', 'WARN', `YSFGateway UnLink failed: ${(err as Error).message}`)
         );
-      } else if (fallbackTuneArg) {
-        await execFileAsync(dvswitchBin, ['tune', fallbackTuneArg], { env, timeout: 4000 }).catch(() => undefined);
+        await execFileAsync(dvswitchBin, ['tune', 'disconnect'], { env, timeout: 4000 }).catch(() => undefined);
+      } else {
+        const { command, fallbackTuneArg } = lookupYsfHostCommand(targetTg);
+        if (command) {
+          await sendLocalUdpString(pyucPorts.ysf.remotePort, command).catch((err) =>
+            deps.appendLog('ysfgateway.service', 'WARN', `YSFGateway ${command} failed: ${(err as Error).message}`)
+          );
+        } else if (fallbackTuneArg) {
+          await execFileAsync(dvswitchBin, ['tune', fallbackTuneArg], { env, timeout: 4000 }).catch(() => undefined);
+        }
       }
       if (!isCancelled()) {
         tunePhase = 'linked';
-        tuneMessage = `Tuned YSF ${targetTg}`;
+        tuneMessage = isUnlinkTarget ? 'Unlinked YSF reflector' : `Tuned YSF ${targetTg}`;
         broadcastSnapshot(true);
       }
       return;
     }
 
+    if (isUnlinkTarget && (mode === 'P25' || mode === 'NXDN')) {
+      const remotePort = mode === 'P25' ? pyucPorts.p25.remotePort : pyucPorts.nxdn.remotePort;
+      await sendLocalUdpString(remotePort, 'unlink').catch(() => undefined);
+      await execFileAsync(dvswitchBin, ['tune', '9999'], { env, timeout: 4000 }).catch(() => undefined);
+      if (!isCancelled()) {
+        tunePhase = 'linked';
+        tuneMessage = `Unlinked ${mode} (TG 9999)`;
+        broadcastSnapshot(true);
+      }
+      return;
+    }
+
+    if (isUnlinkTarget && mode === 'DSTAR') {
+      await execFileAsync(dvswitchBin, ['tune', 'U'], { env, timeout: 4000 }).catch(() => undefined);
+      if (!isCancelled()) {
+        tunePhase = 'linked';
+        tuneMessage = 'Unlinked D-STAR reflector';
+        broadcastSnapshot(true);
+      }
+      return;
+    }
+
+    const tuneArg = mode === 'DMR' && isUnlinkTarget ? '4000' : targetTg;
     try {
-      await execFileAsync(dvswitchBin, ['tune', targetTg], { env, timeout: 4000 });
-      deps.appendLog('analog_bridge.service', 'INFO', `Web pyUC dvswitch.sh tune ${targetTg}`);
+      await execFileAsync(dvswitchBin, ['tune', tuneArg], { env, timeout: 4000 });
+      deps.appendLog('analog_bridge.service', 'INFO', `Web pyUC dvswitch.sh tune ${tuneArg}`);
     } catch (err) {
-      deps.appendLog('analog_bridge.service', 'WARN', `Web pyUC dvswitch.sh tune ${targetTg} failed: ${(err as Error).message}`);
+      deps.appendLog('analog_bridge.service', 'WARN', `Web pyUC dvswitch.sh tune ${tuneArg} failed: ${(err as Error).message}`);
     }
     if (isCancelled()) return;
 
     // 5. For DMR: send verified native USRP activation pulse on our direct UDP socket
-    if (mode === 'DMR' && /^\d+$/.test(targetTg)) {
+    if (mode === 'DMR' && /^\d+$/.test(tuneArg)) {
       for (let attempt = 1; attempt <= 2; attempt++) {
         if (isCancelled()) return;
         await new Promise((r) => setTimeout(r, attempt === 1 ? 350 : 3200));
         if (isCancelled()) return;
         if (attempt === 2) {
-          await execFileAsync(dvswitchBin, ['tune', targetTg], { env, timeout: 4000 }).catch(() => undefined);
+          await execFileAsync(dvswitchBin, ['tune', tuneArg], { env, timeout: 4000 }).catch(() => undefined);
           await new Promise((r) => setTimeout(r, 350));
           if (isCancelled()) return;
         }
         const pulseStart = Date.now();
-        await sendDmrActivationPulse(targetTg, isCancelled);
+        await sendDmrActivationPulse(tuneArg, isCancelled);
         if (isCancelled()) return;
         await new Promise((r) => setTimeout(r, 2700));
         if (isCancelled()) return;
         refreshStandaloneLastHeard(true);
-        if (hasDmrTxCompletedSince(pulseStart, targetTg)) {
+        if (hasDmrTxCompletedSince(pulseStart, tuneArg)) {
           tunePhase = 'linked';
           tuneMessage =
-            targetTg === '4000'
+            tuneArg === '4000'
               ? 'Unlinked dynamic DMR talkgroups (TG 4000)'
-              : `Linked BrandMeister DMR TG ${targetTg}`;
+              : `Linked BrandMeister DMR TG ${tuneArg}`;
           broadcastSnapshot(true);
           return;
         }
       }
       if (!isCancelled()) {
         tunePhase = 'linked';
-        tuneMessage = `Tuned DMR TG ${targetTg} (ready)`;
+        tuneMessage = tuneArg === '4000' ? 'Unlinked DMR (TG 4000)' : `Tuned DMR TG ${tuneArg} (ready)`;
         broadcastSnapshot(true);
       }
     } else if (!isCancelled()) {
       tunePhase = 'linked';
-      tuneMessage = `Tuned ${mode} ${targetTg}`;
+      tuneMessage = `Tuned ${mode} ${tuneArg}`;
       broadcastSnapshot(true);
     }
   }
@@ -1723,6 +1852,10 @@ export function createWebPyucEngine(deps: WebPyucEngineDeps): {
     if (sseClients.size > 0 || groupActive) {
       if (deps.isLiveHost()) {
         void refreshUnitStatuses(false).then(() => {
+          const ab = unitStatuses.get('analog_bridge.service');
+          if (ab?.status === 'running' && !usrpSocket) {
+            ensureUsrpSocketBound();
+          }
           refreshBrandMeisterStatusFromLog();
           refreshStandaloneLastHeard(false);
           broadcastSnapshot(true);
@@ -1794,6 +1927,7 @@ export function createWebPyucEngine(deps: WebPyucEngineDeps): {
     }
 
     res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Encoding', 'identity');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('X-Accel-Buffering', 'no');
     res.setHeader('X-Audio-Format', 'pcm_s16le');
@@ -1804,12 +1938,21 @@ export function createWebPyucEngine(deps: WebPyucEngineDeps): {
 
     audioListeners.add(res);
     const keepalive = setInterval(() => {
-      // No-op check to prune closed sockets
       if (res.writableEnded) {
         clearInterval(keepalive);
         audioListeners.delete(res);
+        return;
       }
-    }, 15_000);
+      // Periodic 20ms silent keepalive frame when idle keeps reverse proxies & browser streams hot
+      if (!rxActive) {
+        try {
+          res.write(Buffer.alloc(USRP_FRAME_BYTES));
+        } catch {
+          clearInterval(keepalive);
+          audioListeners.delete(res);
+        }
+      }
+    }, 4_000);
 
     req.on('close', () => {
       clearInterval(keepalive);
@@ -1855,7 +1998,7 @@ export function createWebPyucEngine(deps: WebPyucEngineDeps): {
   );
 
   router.post('/service-group/start', async (req, res) => {
-    const result = await startServiceGroup(deps.getSessionUsername(req));
+    const result = await startServiceGroup(deps.getSessionUsername(req), { resetToDmrUnlink: true });
     res.json({ ok: true, ...result, snapshot: buildLiveSnapshot() });
   });
 
@@ -1871,6 +2014,50 @@ export function createWebPyucEngine(deps: WebPyucEngineDeps): {
         : 'Operator activity';
     recordActivity(reason || 'Operator activity');
     res.json({ ok: true, serviceGroup: getServiceGroupStatus() });
+  });
+
+  router.post('/unlink', async (req, res) => {
+    const prev = deps.getConfig();
+    const rawMode = typeof req.body?.mode === 'string' ? req.body.mode.trim().toUpperCase() : '';
+    const nextMode: WebPyucDigitalMode = (WEB_PYUC_DIGITAL_MODES as readonly string[]).includes(rawMode)
+      ? (rawMode as WebPyucDigitalMode)
+      : (WEB_PYUC_DIGITAL_MODES as readonly string[]).includes(prev.activeMode)
+      ? (prev.activeMode as WebPyucDigitalMode)
+      : 'DMR';
+
+    const unlinkTargetByMode: Record<WebPyucDigitalMode, { tg: string; label: string }> = {
+      DMR: { tg: '4000', label: 'Unlinked (TG 4000)' },
+      YSF: { tg: 'unlink', label: 'Unlinked' },
+      P25: { tg: '9999', label: 'Unlinked (TG 9999)' },
+      NXDN: { tg: '9999', label: 'Unlinked (TG 9999)' },
+      DSTAR: { tg: 'U', label: 'Unlinked (U)' },
+    };
+    const unlinkSpec = unlinkTargetByMode[nextMode];
+    const updatedCfg: WebPyucConfig = {
+      ...prev,
+      activeMode: nextMode,
+      activeTalkgroup: unlinkSpec.tg,
+      activeTalkgroupLabel: unlinkSpec.label,
+    };
+    deps.setConfig(updatedCfg);
+
+    if (deps.isLiveHost() && groupActive) {
+      const seq = ++tuneJobSeq;
+      void runDigitalTuneJob(seq, nextMode, unlinkSpec.tg, false);
+    } else {
+      tunePhase = 'linked';
+      tuneMessage = `Unlinked ${nextMode}`;
+    }
+
+    recordActivity(`Unlinked ${nextMode}`);
+    deps.persistState(`Web pyUC unlinked ${nextMode}`);
+    broadcastSnapshot(true);
+    res.json({
+      ok: true,
+      webPyuc: updatedCfg,
+      snapshot: buildLiveSnapshot(),
+      message: `Unlinking ${nextMode}...`,
+    });
   });
 
   router.post('/tune', async (req, res) => {
@@ -1899,18 +2086,24 @@ export function createWebPyucEngine(deps: WebPyucEngineDeps): {
         : '';
 
     const defaultTgByMode: Record<WebPyucDigitalMode, string> = {
-      DMR: '91',
-      YSF: '21493',
-      P25: '10200',
-      NXDN: '65000',
-      DSTAR: 'REF030C',
+      DMR: '4000',
+      YSF: 'unlink',
+      P25: '9999',
+      NXDN: '9999',
+      DSTAR: 'U',
     };
     const nextTg =
       cleanTg || (nextMode !== prev.activeMode ? defaultTgByMode[nextMode] : prev.activeTalkgroup) || defaultTgByMode[nextMode];
     const nextLabel =
       cleanLabel ||
       (nextMode === 'DMR' && nextTg === '4000'
-        ? 'Unlink (TG 4000)'
+        ? 'Unlinked (TG 4000)'
+        : nextMode === 'YSF' && /^(unlink|disconnect)$/i.test(nextTg)
+        ? 'Unlinked'
+        : (nextMode === 'P25' || nextMode === 'NXDN') && nextTg === '9999'
+        ? 'Unlinked (TG 9999)'
+        : nextMode === 'DSTAR' && /^(u|unlink)$/i.test(nextTg)
+        ? 'Unlinked (U)'
         : nextMode === 'DMR' || nextMode === 'P25' || nextMode === 'NXDN'
         ? `TG ${nextTg}`
         : nextTg);

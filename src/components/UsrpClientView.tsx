@@ -121,8 +121,29 @@ const MODE_LABELS: Record<DigitalTabMode, string> = {
   DSTAR: 'D-STAR',
 };
 
+const UNLINK_SPEC_BY_MODE: Record<
+  DigitalTabMode,
+  { tg: string; buttonLabel: string; statusLabel: string }
+> = {
+  DMR: { tg: '4000', buttonLabel: 'Unlink (4000)', statusLabel: 'Unlinked (TG 4000)' },
+  YSF: { tg: 'unlink', buttonLabel: 'Unlink', statusLabel: 'Unlinked' },
+  P25: { tg: '9999', buttonLabel: 'Unlink (9999)', statusLabel: 'Unlinked (TG 9999)' },
+  NXDN: { tg: '9999', buttonLabel: 'Unlink (9999)', statusLabel: 'Unlinked (TG 9999)' },
+  DSTAR: { tg: 'U', buttonLabel: 'Unlink (U)', statusLabel: 'Unlinked (U)' },
+};
+
+function isUnlinkedTarget(mode: DigitalTabMode, tg: string): boolean {
+  const clean = (tg || '').trim().toLowerCase();
+  if (!clean || clean === 'unlink' || clean === 'disconnect') return true;
+  if (mode === 'DMR' && clean === '4000') return true;
+  if ((mode === 'P25' || mode === 'NXDN') && clean === '9999') return true;
+  if (mode === 'DSTAR' && clean === 'u') return true;
+  return false;
+}
+
 const DEFAULT_PRESETS: Record<DigitalTabMode, TalkgroupPreset[]> = {
   DMR: [
+    { tg: '4000', label: 'Unlink' },
     { tg: '91', label: 'Worldwide' },
     { tg: '3100', label: 'USA Nationwide' },
     { tg: '3106', label: 'California' },
@@ -130,20 +151,24 @@ const DEFAULT_PRESETS: Record<DigitalTabMode, TalkgroupPreset[]> = {
     { tg: '9990', label: 'Parrot Echo' },
   ],
   YSF: [
+    { tg: 'unlink', label: 'Unlink' },
     { tg: 'ysf.americalink.net:42000', label: 'AmericaLink' },
     { tg: '21493', label: 'US America-Link' },
     { tg: '89604', label: 'US Parrot' },
   ],
   P25: [
+    { tg: '9999', label: 'Unlink' },
     { tg: '10200', label: 'WW Reflector' },
     { tg: '10100', label: 'North America' },
     { tg: '10', label: 'Parrot' },
   ],
   NXDN: [
+    { tg: '9999', label: 'Unlink' },
     { tg: '65000', label: 'WW NXDN' },
     { tg: '10', label: 'Parrot' },
   ],
   DSTAR: [
+    { tg: 'U', label: 'Unlink' },
     { tg: 'REF001C', label: 'REF001C Mega' },
     { tg: 'REF030C', label: 'REF030C US' },
     { tg: 'XRF001C', label: 'XRF001C' },
@@ -763,9 +788,9 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
   const [groupBusy, setGroupBusy] = useState<'starting' | 'stopping' | null>(null);
   const [tuneBusy, setTuneBusy] = useState(false);
   const [selectedMode, setSelectedMode] = useState<DigitalTabMode>(() =>
-    normalizeMode(propWebPyuc?.activeMode)
+    normalizeMode(propWebPyuc?.activeMode || 'DMR')
   );
-  const [tgInput, setTgInput] = useState(propWebPyuc?.activeTalkgroup || '91');
+  const [tgInput, setTgInput] = useState(propWebPyuc?.activeTalkgroup || '4000');
   const [customPresets, setCustomPresets] = useState<Record<DigitalTabMode, TalkgroupPreset[]>>(() =>
     loadCustomPresets()
   );
@@ -1003,9 +1028,24 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
 
   const startSpeakerStream = useCallback(async () => {
     setAudioError(null);
-    if (rxAbortRef.current) return;
+    if (rxAbortRef.current) {
+      if (rxCtxRef.current && rxCtxRef.current.state === 'suspended') {
+        await rxCtxRef.current.resume().catch(() => {});
+      }
+      return;
+    }
 
     const ctx = createGestureAudioContext();
+    // Unlock Web Audio playback synchronously inside the user gesture across Chrome/Safari/Firefox
+    try {
+      const unlockBuf = ctx.createBuffer(1, 1, 8000);
+      const unlockSrc = ctx.createBufferSource();
+      unlockSrc.buffer = unlockBuf;
+      unlockSrc.connect(ctx.destination);
+      unlockSrc.start(0);
+    } catch {
+      // Non-fatal unlock helper
+    }
     const chain = createBoostedPlaybackChain(ctx, txActiveRef.current ? 0 : speakerVolumeRef.current);
     rxCtxRef.current = ctx;
     rxChainRef.current = chain;
@@ -1016,6 +1056,9 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
     setSpeakerEnabled(true);
 
     try {
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => {});
+      }
       const res = await authFetch('/api/web-pyuc/audio', {
         signal: controller.signal,
         cache: 'no-store',
@@ -1240,32 +1283,49 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
     };
   }, [stopPtt, stopSpeakerStream]);
 
-  // Spacebar Push-To-Talk hotkey (ignored when typing in inputs or modal open)
+  // Spacebar Push-To-Talk hotkey: always prevent page scroll & accidental button activation
+  // (including OS key-repeat events while holding Spacebar) whenever not typing in an input/text field.
   useEffect(() => {
-    const isInputFocused = () => {
-      const el = document.activeElement;
+    const isEditableFocused = () => {
+      const el = document.activeElement as HTMLElement | null;
       if (!el) return false;
       const tag = el.tagName;
-      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (el as HTMLElement).isContentEditable;
+      return (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        el.isContentEditable
+      );
     };
 
+    const isSpaceEvent = (e: KeyboardEvent) =>
+      e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar';
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || e.repeat || settingsOpen || isInputFocused()) return;
-      if (!snapshot?.serviceGroup?.active) return;
+      if (!isSpaceEvent(e) || settingsOpen || isEditableFocused()) return;
+      // Always block page scroll and focused-button click, including on key repeats while holding PTT
       e.preventDefault();
+      e.stopPropagation();
+      if (document.activeElement instanceof HTMLButtonElement) {
+        document.activeElement.blur();
+      }
+      if (e.repeat) return;
+      if (!snapshot?.serviceGroup?.active) return;
       void startPtt();
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || pttLatched) return;
+      if (!isSpaceEvent(e) || settingsOpen || isEditableFocused()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (pttLatched) return;
       if (txActiveRef.current) {
-        e.preventDefault();
         stopPtt();
       }
     };
 
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('keydown', onKeyDown, { passive: false });
+    window.addEventListener('keyup', onKeyUp, { passive: false });
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
@@ -1288,8 +1348,13 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
         onNotice(data.error || 'Failed to start Web pyUC service group.');
         return;
       }
-      if (data.snapshot) applyIncomingSnapshot(data.snapshot as WebPyucLiveSnapshot);
-      onNotice('Started the 6 standalone Web pyUC services.');
+      if (data.snapshot) {
+        const snap = data.snapshot as WebPyucLiveSnapshot;
+        applyIncomingSnapshot(snap);
+        setSelectedMode(normalizeMode(snap.webPyuc?.activeMode || 'DMR'));
+        setTgInput(snap.webPyuc?.activeTalkgroup || '4000');
+      }
+      onNotice('Started the 6 standalone Web pyUC services (DMR · Unlinked).');
       if (onRefreshSnapshot) void onRefreshSnapshot();
     } catch (err) {
       onNotice(err instanceof Error ? err.message : 'Network error starting service group.');
@@ -1320,7 +1385,7 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
   };
 
   // --------------------------------------------------------------------------
-  // Tune Talkgroup / Switch Mode (POST /api/web-pyuc/tune)
+  // Tune Talkgroup / Unlink / Switch Mode
   // --------------------------------------------------------------------------
   const handleTune = async (mode: DigitalTabMode, talkgroup: string, label?: string, modeOnly = false) => {
     const cleanTg = talkgroup.trim();
@@ -1355,13 +1420,37 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
     }
   };
 
+  const handleUnlink = async (mode: DigitalTabMode) => {
+    const spec = UNLINK_SPEC_BY_MODE[mode];
+    setTgInput(spec.tg);
+    setTuneBusy(true);
+    setAudioError(null);
+    try {
+      const res = await authFetch('/api/web-pyuc/unlink', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        onNotice(data.error || `Failed to unlink ${MODE_LABELS[mode]}.`);
+        return;
+      }
+      if (data.snapshot) applyIncomingSnapshot(data.snapshot as WebPyucLiveSnapshot);
+      onNotice(data.message ? String(data.message) : `Unlinked ${MODE_LABELS[mode]}.`);
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : 'Network error unlinking Web pyUC.');
+    } finally {
+      setTuneBusy(false);
+    }
+  };
+
   const handleSelectModeTab = (mode: DigitalTabMode) => {
     setSelectedMode(mode);
-    const defaultFirst = DEFAULT_PRESETS[mode][0];
     if (mode === normalizeMode(activeConfig.activeMode)) {
-      setTgInput(activeConfig.activeTalkgroup || defaultFirst?.tg || '');
-    } else if (defaultFirst) {
-      setTgInput(defaultFirst.tg);
+      setTgInput(activeConfig.activeTalkgroup || UNLINK_SPEC_BY_MODE[mode].tg);
+    } else {
+      setTgInput(UNLINK_SPEC_BY_MODE[mode].tg);
     }
   };
 
@@ -1399,8 +1488,8 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
     usrpRxPort: WEB_PYUC_USRP_RX_PORT,
     usrpTxPort: WEB_PYUC_USRP_TX_PORT,
     activeMode: 'DMR',
-    activeTalkgroup: '91',
-    activeTalkgroupLabel: 'Worldwide (TG 91)',
+    activeTalkgroup: '4000',
+    activeTalkgroupLabel: 'Unlinked (TG 4000)',
     dmrMasterAddress: '3102.master.brandmeister.network',
     dmrMasterPort: 62031,
     dmrMasterPassword: '',
@@ -1704,19 +1793,14 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
               {tuneBusy ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : null}
               {tuneBusy ? 'Tuning...' : 'Tune'}
             </button>
-            {selectedMode === 'DMR' && (
-              <button
-                type="button"
-                disabled={tuneBusy}
-                onClick={() => {
-                  setTgInput('4000');
-                  void handleTune('DMR', '4000', 'Unlink (TG 4000)');
-                }}
-                className="px-3 py-2 rounded-md text-xs font-medium text-slate-300 bg-[#151C26] border border-[#263140] hover:bg-[#1C2532] disabled:opacity-50 transition-colors"
-              >
-                Unlink 4000
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={tuneBusy}
+              onClick={() => void handleUnlink(selectedMode)}
+              className="px-3 py-2 rounded-md text-xs font-medium text-slate-300 bg-[#151C26] border border-[#263140] hover:bg-[#1C2532] hover:text-slate-100 disabled:opacity-50 transition-colors whitespace-nowrap"
+            >
+              {UNLINK_SPEC_BY_MODE[selectedMode].buttonLabel}
+            </button>
           </form>
         </div>
 
@@ -1735,8 +1819,12 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
                   type="button"
                   disabled={tuneBusy}
                   onClick={() => {
-                    setTgInput(preset.tg);
-                    void handleTune(selectedMode, preset.tg, `${preset.label} (${preset.tg})`);
+                    if (isUnlinkedTarget(selectedMode, preset.tg)) {
+                      void handleUnlink(selectedMode);
+                    } else {
+                      setTgInput(preset.tg);
+                      void handleTune(selectedMode, preset.tg, `${preset.label} (${preset.tg})`);
+                    }
                   }}
                   className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors ${
                     isCurrent
@@ -1810,105 +1898,113 @@ export const UsrpClientView: React.FC<UsrpClientViewProps> = ({
       {/* 2-Column Transceiver Workspace                                     */}
       {/* ================================================================== */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
-        {/* LEFT COLUMN (5 cols): LCD Readout, Scope, PTT & Audio Controls */}
-        <section className="xl:col-span-5 rounded-lg bg-[#0F141B] border border-[#222B38] p-4 sm:p-5 flex flex-col justify-between gap-4">
+        {/* LEFT COLUMN (5 cols): LCD Readout, Scope/RX AF Meter, and PTT + Audio Controls directly underneath */}
+        <section className="xl:col-span-5 rounded-lg bg-[#0F141B] border border-[#222B38] p-4 sm:p-5 flex flex-col gap-3.5">
           {/* Transceiver LCD Readout */}
-          <div className="space-y-4">
-            <div className="rounded-lg bg-[#080C10] border border-[#1E2733] p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <span
-                    className={`w-2 h-2 rounded-full ${
-                      effectiveState === 'tx'
-                        ? 'bg-rose-500'
-                        : effectiveState === 'rx'
-                          ? 'bg-emerald-400'
-                          : 'bg-slate-600'
-                    }`}
-                  />
-                  <span
-                    className={`text-xs font-bold tracking-wider uppercase ${
-                      effectiveState === 'tx'
-                        ? 'text-rose-400'
-                        : effectiveState === 'rx'
-                          ? 'text-emerald-400'
-                          : 'text-slate-400'
-                    }`}
-                  >
-                    {effectiveState === 'tx'
-                      ? 'TX ACTIVE'
+          <div className="rounded-lg bg-[#080C10] border border-[#1E2733] p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    effectiveState === 'tx'
+                      ? 'bg-rose-500'
                       : effectiveState === 'rx'
-                        ? 'RX ACTIVE'
-                        : 'STANDBY'}
-                  </span>
-                </div>
-
-                <div className="text-xs font-mono tabular-nums text-slate-400">
-                  {MODE_LABELS[normalizeMode(activeConfig.activeMode)]}
-                  {normalizeMode(activeConfig.activeMode) === 'DMR'
-                    ? ` · TS${activeConfig.dmrTimeslot || 2} · CC${activeConfig.dmrColorCode || 1}`
-                    : ''}
-                </div>
-              </div>
-
-              {/* Primary Callsign / Talkgroup Readout */}
-              <div className="flex items-baseline justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="text-2xl sm:text-3xl font-bold font-mono tracking-tight text-slate-100 truncate">
-                    {effectiveState === 'tx'
-                      ? resolvedCallsign
-                      : effectiveState === 'rx' && activeCall?.callsign
-                        ? activeCall.callsign
-                        : `TG ${activeConfig.activeTalkgroup || '91'}`}
-                  </div>
-                  <div className="text-xs text-slate-400 mt-0.5 truncate font-mono tabular-nums">
-                    {effectiveState === 'tx'
-                      ? `Transmitting on ${activeConfig.activeTalkgroupLabel || `TG ${activeConfig.activeTalkgroup}`}`
-                      : effectiveState === 'rx' && activeCall
-                        ? `${activeCall.dmrId ? `ID ${activeCall.dmrId} · ` : ''}${activeCall.talkgroup}`
-                        : activeConfig.activeTalkgroupLabel || `Tuned ${activeConfig.activeMode} ${activeConfig.activeTalkgroup}`}
-                  </div>
-                </div>
-
-                <div className="text-right shrink-0">
-                  <div className="text-lg font-mono tabular-nums text-slate-200">
-                    {effectiveState !== 'standby' && activeCall
-                      ? formatDuration(activeCall.durationSec)
-                      : '00:00'}
-                  </div>
-                  <div className="text-[11px] font-mono tabular-nums text-slate-500">
-                    RX {snapshot?.rxPacketCount ?? 0} · TX {snapshot?.txPacketCount ?? 0}
-                  </div>
-                </div>
-              </div>
-
-              {/* Real-time Link / Tune Status Line */}
-              <div className="pt-2.5 border-t border-[#18202B] flex items-center justify-between gap-2 text-xs">
-                <span className="text-slate-400 truncate">
-                  {snapshot?.tuneMessage ||
-                    (groupActive
-                      ? snapshot?.bmDetail || 'Direct USRP connected — listening for traffic'
-                      : 'Service group stopped — click Start Service Group to connect')}
+                        ? 'bg-emerald-400'
+                        : 'bg-slate-600'
+                  }`}
+                />
+                <span
+                  className={`text-xs font-bold tracking-wider uppercase ${
+                    effectiveState === 'tx'
+                      ? 'text-rose-400'
+                      : effectiveState === 'rx'
+                        ? 'text-emerald-400'
+                        : 'text-slate-400'
+                  }`}
+                >
+                  {effectiveState === 'tx'
+                    ? 'TX ACTIVE'
+                    : effectiveState === 'rx'
+                      ? 'RX ACTIVE'
+                      : 'STANDBY'}
                 </span>
-                {snapshot?.udpBoundPort && (
-                  <span className="shrink-0 font-mono tabular-nums text-[11px] text-slate-500">
-                    UDP :{snapshot.udpBoundPort}
-                  </span>
-                )}
+              </div>
+
+              <div className="text-xs font-mono tabular-nums text-slate-400">
+                {MODE_LABELS[normalizeMode(activeConfig.activeMode)]}
+                {normalizeMode(activeConfig.activeMode) === 'DMR'
+                  ? ` · TS${activeConfig.dmrTimeslot || 2} · CC${activeConfig.dmrColorCode || 1}`
+                  : ''}
               </div>
             </div>
 
-            {/* Audio Scope & Level Meter */}
-            <AudioScopeCanvas
-              waveform={effectiveWaveform}
-              state={effectiveState}
-              rxDb={effectiveRxDb}
-              txDb={effectiveTxDb}
-            />
+            {/* Primary Callsign / Talkgroup Readout */}
+            <div className="flex items-baseline justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-2xl sm:text-3xl font-bold font-mono tracking-tight text-slate-100 truncate">
+                  {effectiveState === 'tx'
+                    ? resolvedCallsign
+                    : effectiveState === 'rx' && activeCall?.callsign
+                      ? activeCall.callsign
+                      : isUnlinkedTarget(
+                            normalizeMode(activeConfig.activeMode),
+                            activeConfig.activeTalkgroup
+                          )
+                        ? 'UNLINKED'
+                        : normalizeMode(activeConfig.activeMode) === 'DMR' ||
+                            normalizeMode(activeConfig.activeMode) === 'P25' ||
+                            normalizeMode(activeConfig.activeMode) === 'NXDN'
+                          ? `TG ${activeConfig.activeTalkgroup}`
+                          : activeConfig.activeTalkgroup}
+                </div>
+                <div className="text-xs text-slate-400 mt-0.5 truncate font-mono tabular-nums">
+                  {effectiveState === 'tx'
+                    ? `Transmitting on ${activeConfig.activeTalkgroupLabel || `TG ${activeConfig.activeTalkgroup}`}`
+                    : effectiveState === 'rx' && activeCall
+                      ? `${activeCall.dmrId ? `ID ${activeCall.dmrId} · ` : ''}${activeCall.talkgroup}`
+                      : activeConfig.activeTalkgroupLabel ||
+                        `${MODE_LABELS[normalizeMode(activeConfig.activeMode)]} · ${activeConfig.activeTalkgroup}`}
+                </div>
+              </div>
+
+              <div className="text-right shrink-0">
+                <div className="text-lg font-mono tabular-nums text-slate-200">
+                  {effectiveState !== 'standby' && activeCall
+                    ? formatDuration(activeCall.durationSec)
+                    : '00:00'}
+                </div>
+                <div className="text-[11px] font-mono tabular-nums text-slate-500">
+                  RX {snapshot?.rxPacketCount ?? 0} · TX {snapshot?.txPacketCount ?? 0}
+                </div>
+              </div>
+            </div>
+
+            {/* Real-time Link / Tune Status Line */}
+            <div className="pt-2.5 border-t border-[#18202B] flex items-center justify-between gap-2 text-xs">
+              <span className="text-slate-400 truncate">
+                {snapshot?.tuneMessage ||
+                  (groupActive
+                    ? snapshot?.bmDetail || 'Direct USRP connected — listening for traffic'
+                    : 'Service group stopped — click Start Service Group to connect')}
+              </span>
+              {snapshot?.udpBoundPort && (
+                <span className="shrink-0 font-mono tabular-nums text-[11px] text-slate-500">
+                  UDP :{snapshot.udpBoundPort}
+                </span>
+              )}
+            </div>
           </div>
 
-          {/* Push-To-Talk Controls */}
-          <div className="space-y-3">
+          {/* Audio Scope & RX AF Meter */}
+          <AudioScopeCanvas
+            waveform={effectiveWaveform}
+            state={effectiveState}
+            rxDb={effectiveRxDb}
+            txDb={effectiveTxDb}
+          />
+
+          {/* Relocated directly underneath RX AF meter: PTT, RX Audio, Microphone Input & Mic Gain */}
+          <div className="space-y-3 pt-1">
             {audioError && (
               <div className="flex items-start gap-2 rounded-md bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-300">
                 <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
