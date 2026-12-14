@@ -15,6 +15,7 @@
 - **AutoSkyWarn (ASW)** — Created by Steve Mahler (KF5VH) around 2017 for AllStar DIAL; a shell-script suite using Festival and SoX to monitor and announce 49 types of NWS warnings, watches, advisories, and special weather statements.
 - **Allmon, Allmon2 & Allmon3** — Allmon (AllStar Monitor) was originally created by Tim Sawyer (WD6AWP) in the early 2010s during the ACID and Limey Linux era of AllStarLink, with Allmon3 primarily developed by Jason McCormick (N8EI).
 - **Supermon** — Built directly on top of Allmon2's codebase; Supermon (and later Supermon2, maintained by Paul Aidukas / KN2R and Dave / KB4FXC) added administrative shortcuts, system status metrics, log viewers, and external links, becoming a standard dashboard for HamVoIP users.
+- **[Announcement Manager](https://github.com/n5ad/announcement-manager)** — Created by James Carnathan (N5AD). Thank you for your hard work building Announcement Manager and adding multi-node support.
 
 ## Public Data Feeds & TTS Engines
 
