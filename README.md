@@ -278,6 +278,10 @@ By default, `npm run dev` runs on port `3000` (override with `PORT=8081 npm run 
 
 ---
 
+## Security
+
+See [SECURITY.md](./SECURITY.md) for our vulnerability reporting process and recommended node hardening practices.
+
 ## Credits & Acknowledgments
 
 See [CREDITS.md](./CREDITS.md) for full project acknowledgments, ecosystem integrations, public data feeds, and amateur radio contributor credits.
