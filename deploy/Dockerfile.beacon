@@ -1,0 +1,52 @@
+# Standalone / DockStar Ham Radio Node Discovery Beacon Container
+#
+# Build:
+#   docker build -f deploy/Dockerfile.beacon -t radio-beacon:latest .
+#
+# Run (host networking is required so UDP multicast 239.255.42.99:49888 crosses the LAN):
+#   docker run -d --name radio-beacon \
+#     --network=host \
+#     --restart=unless-stopped \
+#     -v /var/run/docker.sock:/var/run/docker.sock:ro \
+#     -v /etc/asterisk:/etc/asterisk:ro \
+#     -v /etc/MMDVM.ini:/etc/MMDVM.ini:ro \
+#     -v /opt/Analog_Bridge:/opt/Analog_Bridge:ro \
+#     -v /etc/radio-beacon:/data \
+#     -e BEACON_DATA_DIR=/data \
+#     -e BEACON_HTTP_PORT=3099 \
+#     radio-beacon:latest
+#
+# Optional DockStar radio container labels auto-discovered via /var/run/docker.sock:
+#   --label com.radio.callsign=W1AW \
+#   --label com.radio.node_id=20802 \
+#   --label com.radio.software=DockStar,ASL3,DVSwitch \
+#   --label com.radio.modes=ASL3,DMR \
+#   --label com.radio.rx_freq=438.8000 \
+#   --label com.radio.tx_freq=438.8000 \
+#   --label com.radio.tone_or_cc=CC1 \
+#   --label com.radio.webui_url=http://192.168.1.50:8082
+
+FROM node:22-bookworm-slim
+
+WORKDIR /app
+
+COPY package.json package-lock.json* ./
+RUN npm ci
+
+COPY tsconfig.json ./
+COPY src/lib/fleet ./src/lib/fleet
+COPY scripts/radio-beacon-standalone.ts ./scripts/radio-beacon-standalone.ts
+
+ENV NODE_ENV=production
+ENV BEACON_HTTP_PORT=3099
+ENV BEACON_PORT=49888
+ENV BEACON_MULTICAST_GROUP=239.255.42.99
+ENV BEACON_USE_BROADCAST=false
+ENV BEACON_DATA_DIR=/data
+
+VOLUME ["/data"]
+
+EXPOSE 3099/tcp
+EXPOSE 49888/udp
+
+CMD ["npx", "tsx", "scripts/radio-beacon-standalone.ts"]

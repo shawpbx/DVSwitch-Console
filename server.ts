@@ -96,6 +96,7 @@ import {
 } from './src/lib/timezone.ts';
 import { createWebPyucEngine } from './src/lib/webPyucEngine.ts';
 import { createPortBroker, sanitizePortReservations } from './src/lib/portBroker.ts';
+import { createBeaconDaemon } from './src/lib/fleet/beaconDaemon.ts';
 import {
   applyCaddySslConfig,
   buildPublicLandingPayload,
@@ -10015,6 +10016,112 @@ async function startServer() {
     getSessionUsername: (req) => getSessionFromRequest(req)?.username || 'admin',
   });
   app.use('/api/port-broker', portBroker.router);
+
+  // ============================================================================
+  // Local Ham Radio Fleet Discovery Beacon (UDP Multicast 239.255.42.99:49888)
+  // ============================================================================
+  const beaconDaemon = createBeaconDaemon({
+    dataDir: __dirname,
+    webUiPort: Number(process.env.PORT) || PORT || 3000,
+    requireAuth: (req, res) => requireAdminSession(req, res),
+    isDemoMode: () => IS_DEMO_MODE,
+    appendLog: (unit, level, message) =>
+      appendLog(unit, level.toUpperCase() as LogEntry['level'], message),
+    getHostEnrichment: () => {
+      const software = new Set<string>();
+      const activeModes = new Set<string>();
+      const ports: Record<string, number> = {};
+
+      const primaryAslNode =
+        state.allstar.nodes?.[0]?.nodeNumber ||
+        state.allstar.nodeNumber ||
+        '';
+      if (primaryAslNode) {
+        software.add('ASL3');
+        activeModes.add('ASL3');
+      }
+      if (state.allstar.iaxPort) {
+        ports.iax2 = state.allstar.iaxPort;
+      }
+      if (state.allstar.usrpRxPort) ports.asl_usrp_rx = state.allstar.usrpRxPort;
+      if (state.allstar.usrpTxPort) ports.asl_usrp_tx = state.allstar.usrpTxPort;
+      if (state.allstar.echolink?.enabled) {
+        activeModes.add('ECHOLINK');
+        ports.echolink_udp = 5198;
+      }
+
+      const enabledBridges = state.bridges.filter((b) => b.enabled);
+      if (enabledBridges.length > 0) {
+        software.add('DVSwitch');
+        software.add('Analog_Bridge');
+        for (const b of enabledBridges) {
+          activeModes.add(b.mode === 'DSTAR' ? 'D-STAR' : b.mode);
+          const slug = (b.instanceSlug || b.mode).toLowerCase().replace(/[^a-z0-9]+/g, '_');
+          if (b.usrpRxPort) ports[`ab_${slug}_usrp_rx`] = b.usrpRxPort;
+          if (b.usrpTxPort) ports[`ab_${slug}_usrp_tx`] = b.usrpTxPort;
+          if (b.tlvRxPort) ports[`ab_${slug}_tlv_rx`] = b.tlvRxPort;
+          if (b.masterPort) ports[`${slug}_master`] = b.masterPort;
+        }
+      }
+
+      const enabledReflectors = state.reflectors;
+      if (enabledReflectors.length > 0) {
+        software.add('DVReflectors');
+        for (const r of enabledReflectors) {
+          const slug = r.type.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+          if (r.port) ports[`ref_${slug}_${r.port}`] = r.port;
+        }
+      }
+
+      if (state.webPyuc?.enabled) {
+        software.add('Web pyUC');
+        if (state.webPyuc.usrpRxPort) ports.webpyuc_rx = state.webPyuc.usrpRxPort;
+      }
+
+      const firstRadio = state.sa818Radios?.[0];
+      let rxFreqMhz: number | null = null;
+      let txFreqMhz: number | null = null;
+      let toneOrCc: string | null = null;
+
+      if (firstRadio && Number(firstRadio.rxFrequency) > 0) {
+        activeModes.add('FM');
+        rxFreqMhz = Number(Number(firstRadio.rxFrequency).toFixed(5));
+        const offsetVal = Number(firstRadio.offset) || 0;
+        txFreqMhz = Number((rxFreqMhz + offsetVal).toFixed(5));
+        if (firstRadio.toneMode === 'ctcss' && firstRadio.rxCtcss) {
+          toneOrCc = `PL ${firstRadio.rxCtcss}`;
+        } else if (firstRadio.toneMode === 'dcs' && firstRadio.rxDcsCode) {
+          toneOrCc = `DCS ${firstRadio.rxDcsCode}${firstRadio.rxDcsPolarity || 'N'}`;
+        }
+      } else if (state.station.rxFrequency > 0) {
+        const rxRaw = state.station.rxFrequency;
+        const txRaw = state.station.txFrequency || rxRaw;
+        rxFreqMhz = Number((rxRaw >= 1_000_000 ? rxRaw / 1_000_000 : rxRaw).toFixed(5));
+        txFreqMhz = Number((txRaw >= 1_000_000 ? txRaw / 1_000_000 : txRaw).toFixed(5));
+        if (enabledBridges[0]?.colorCode) {
+          toneOrCc = `CC${enabledBridges[0].colorCode}`;
+        }
+      }
+
+      const backendPort = Number(process.env.PORT) || PORT || 3000;
+      ports.webui = backendPort;
+
+      return {
+        callsign: state.station.callsign || undefined,
+        nodeId: primaryAslNode || undefined,
+        dmrId: state.station.dmrId || undefined,
+        dmrSsid: state.station.repeaterSuffix || undefined,
+        software: Array.from(software),
+        activeModes: Array.from(activeModes),
+        rf: { rxFreqMhz, txFreqMhz, toneOrCc },
+        ports,
+        ipAddress: hostEnv.localIp || undefined,
+        webUiUrl: hostEnv.localIp ? `http://${hostEnv.localIp}:${backendPort}` : undefined,
+        siteNote: [state.station.clubName, state.station.location].filter(Boolean).join(' · ') || undefined,
+      };
+    },
+  });
+  app.use('/api/fleet', beaconDaemon.router);
 
   const getActiveDemoCaddyTarget = () =>
     state.demoServer.enabled && state.demoServer.domain

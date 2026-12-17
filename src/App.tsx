@@ -25,6 +25,7 @@ import {
   Phone,
   PhoneCall,
   Plus,
+  Radar,
   Radio,
   RefreshCw,
   Server,
@@ -95,6 +96,7 @@ import { UsrpClientView } from './components/UsrpClientView';
 import { WeatherAlertsView } from './components/WeatherAlertsView';
 import { PbxView } from './components/PbxView';
 import { PortBrokerView } from './components/PortBrokerView';
+import { FleetStatusPage } from './components/FleetStatusPage';
 import {
   DEFAULT_QX18B_CONFIG,
   getBridgeDisplayName,
@@ -113,7 +115,8 @@ type PrimaryTab =
   | 'monitor'
   | 'asl-config'
   | 'announcements'
-  | 'weather-alerts';
+  | 'weather-alerts'
+  | 'fleet-status';
 
 type AslConfigSubTab =
   | AslConfigSection
@@ -181,6 +184,12 @@ const PRIMARY_NAV_ITEMS: {
     label: 'Weather Alerts',
     breadcrumb: 'Weather & Hazard Alerts',
     icon: CloudLightning,
+  },
+  {
+    id: 'fleet-status',
+    label: 'Fleet Status',
+    breadcrumb: 'Local Fleet Discovery & Conflict Monitor',
+    icon: Radar,
   },
 ];
 
@@ -2710,6 +2719,10 @@ export default function App() {
               <>
                 {activeTab === 'weather-alerts' && (
                   <WeatherAlertsView onNotice={showNotice} />
+                )}
+
+                {activeTab === 'fleet-status' && (
+                  <FleetStatusPage onNotice={showNotice} />
                 )}
 
                 {activeTab === 'usrp-client' && (
