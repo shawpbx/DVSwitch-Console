@@ -10,10 +10,19 @@ import type {
   NetworkIpMethod,
   NetworkStatusResponse,
   WifiAccessPoint,
+  WifiApBand,
+  WifiApFallbackStatus,
   WifiSavedProfile,
 } from '../types/dvswitch';
 
 const execFileAsync = promisify(execFile);
+
+const AP_FALLBACK_PROFILE_NAME = 'dvswitch-fallback-ap';
+const AP_FALLBACK_DEFAULT_PRIORITY = -100;
+const CLIENT_WIFI_MIN_PRIORITY = 10;
+const AP_FALLBACK_DEFAULT_IP = '10.42.0.1';
+const AP_FALLBACK_DEFAULT_PREFIX = 24;
+const ALLOWED_5GHZ_CHANNELS = new Set([36, 40, 44, 48, 149, 153, 157, 161, 165]);
 
 const IFACE_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,14}$/;
 const IPV4_REGEX =
@@ -258,6 +267,7 @@ interface WorkbenchNetworkState {
   interfaces: NetworkInterfaceInfo[];
   savedWifiProfiles: WifiSavedProfile[];
   availableNetworks: WifiAccessPoint[];
+  apFallback: WifiApFallbackStatus;
   lastScannedAt: string | null;
 }
 
@@ -394,6 +404,24 @@ function getWorkbenchState(): WorkbenchNetworkState {
         saved: false,
       },
     ],
+    apFallback: {
+      enabled: false,
+      active: false,
+      profileExists: false,
+      profileName: AP_FALLBACK_PROFILE_NAME,
+      ssid: `${hostName}-AP`.slice(0, 32),
+      security: 'wpa',
+      hasPassphrase: false,
+      band: 'bg',
+      channel: 6,
+      ipv4Address: AP_FALLBACK_DEFAULT_IP,
+      ipv4Prefix: AP_FALLBACK_DEFAULT_PREFIX,
+      iface: 'wlan0',
+      apPriority: AP_FALLBACK_DEFAULT_PRIORITY,
+      clientMinPriority: CLIENT_WIFI_MIN_PRIORITY,
+      higherPriorityWifiCount: 1,
+      dnsmasqAvailable: true,
+    },
     lastScannedAt: new Date().toISOString(),
   };
 
@@ -404,6 +432,10 @@ function buildWorkbenchResponse(): NetworkStatusResponse {
   const wb = getWorkbenchState();
   const connected = wb.interfaces.find((i) => i.state === 'connected') ?? wb.interfaces[0];
   const wifiIface = wb.interfaces.find((i) => i.type === 'wifi') ?? null;
+
+  const higherPriorityWifiCount = wb.savedWifiProfiles.filter(
+    (p) => p.autoconnect && p.priority > wb.apFallback.apPriority
+  ).length;
 
   return {
     hostMode: 'workbench',
@@ -429,6 +461,11 @@ function buildWorkbenchResponse(): NetworkStatusResponse {
           inUse: wifiIface?.state === 'connected' && wifiIface.ssid === n.ssid,
         }))
       : [],
+    apFallback: {
+      ...wb.apFallback,
+      iface: wifiIface?.name ?? wb.apFallback.iface,
+      higherPriorityWifiCount,
+    },
     lastScannedAt: wb.lastScannedAt,
     warning:
       'Running in workbench/preview mode — changes update the local preview state only. On a live Debian 13 / Raspberry Pi host running as root, NetworkManager (nmcli) applies live Ethernet and WiFi settings.',
@@ -527,7 +564,7 @@ async function inspectLiveNetworkManager(
   const wifiRadioEnabled = radioRes.ok && radioRes.stdout.trim().toLowerCase() === 'enabled';
 
   // Parse saved WiFi connection profiles
-  const savedWifiProfiles: WifiSavedProfile[] = [];
+  const allWifiProfiles: Array<WifiSavedProfile & { mode?: string }> = [];
   if (connRes.ok) {
     for (const line of connRes.stdout.split(/\r?\n/)) {
       if (!line.trim()) continue;
@@ -535,7 +572,7 @@ async function inspectLiveNetworkManager(
       if (cols.length < 6) continue;
       const [name, type, autoStr, prioStr, activeStr, dev] = cols;
       if (type !== '802-11-wireless' && type !== 'wifi') continue;
-      savedWifiProfiles.push({
+      allWifiProfiles.push({
         name,
         ssid: name,
         iface: dev && dev !== '--' ? dev : null,
@@ -547,14 +584,14 @@ async function inspectLiveNetworkManager(
     }
   }
 
-  // Enrich saved profiles with actual SSID and key-mgmt (NEVER query secrets!)
-  for (const prof of savedWifiProfiles) {
+  // Enrich saved profiles with actual SSID, mode, and key-mgmt (NEVER query secrets!)
+  for (const prof of allWifiProfiles) {
     const det = await runCmd(
       nmcliBin,
       [
         '-t',
         '-g',
-        '802-11-wireless.ssid,802-11-wireless-security.key-mgmt',
+        '802-11-wireless.ssid,802-11-wireless-security.key-mgmt,802-11-wireless.mode',
         'connection',
         'show',
         'id',
@@ -570,8 +607,14 @@ async function inspectLiveNetworkManager(
       else if (km.includes('sae')) prof.security = 'WPA3';
       else if (km.includes('wpa-psk')) prof.security = 'WPA2/WPA3';
       else prof.security = km.toUpperCase();
+      prof.mode = lines[2]?.trim().toLowerCase() || 'infrastructure';
     }
   }
+
+  const apFallbackProf = allWifiProfiles.find((p) => p.name === AP_FALLBACK_PROFILE_NAME) ?? null;
+  const savedWifiProfiles: WifiSavedProfile[] = allWifiProfiles
+    .filter((p) => p.name !== AP_FALLBACK_PROFILE_NAME)
+    .map(({ mode: _mode, ...rest }) => rest);
 
   const savedSsids = new Set(savedWifiProfiles.map((p) => p.ssid));
 
@@ -726,6 +769,92 @@ async function inspectLiveNetworkManager(
       ? connectedPrimary.dnsServers
       : resolvDns;
 
+  const defaultApSsid = `${(validateHostname(os.hostname()) || 'DVSwitch-Node')}-AP`.slice(0, 32);
+  const dnsmasqAvailable = Boolean(
+    findBinary(['/usr/sbin/dnsmasq', '/sbin/dnsmasq', '/usr/bin/dnsmasq'])
+  );
+
+  let apFallback: WifiApFallbackStatus = {
+    enabled: false,
+    active: false,
+    profileExists: false,
+    profileName: AP_FALLBACK_PROFILE_NAME,
+    ssid: defaultApSsid,
+    security: 'wpa',
+    hasPassphrase: false,
+    band: 'bg',
+    channel: 6,
+    ipv4Address: AP_FALLBACK_DEFAULT_IP,
+    ipv4Prefix: AP_FALLBACK_DEFAULT_PREFIX,
+    iface: wifiIface?.name ?? null,
+    apPriority: AP_FALLBACK_DEFAULT_PRIORITY,
+    clientMinPriority: CLIENT_WIFI_MIN_PRIORITY,
+    higherPriorityWifiCount: savedWifiProfiles.filter(
+      (p) => p.autoconnect && p.priority > AP_FALLBACK_DEFAULT_PRIORITY
+    ).length,
+    dnsmasqAvailable,
+  };
+
+  if (apFallbackProf) {
+    const apDet = await runCmd(
+      nmcliBin,
+      [
+        '-t',
+        '-g',
+        '802-11-wireless.band,802-11-wireless.channel,ipv4.addresses,connection.interface-name',
+        'connection',
+        'show',
+        'id',
+        AP_FALLBACK_PROFILE_NAME,
+      ],
+      4000
+    );
+    let band: WifiApBand = 'bg';
+    let channel = 6;
+    let ipv4Address = AP_FALLBACK_DEFAULT_IP;
+    let ipv4Prefix = AP_FALLBACK_DEFAULT_PREFIX;
+    let iface = apFallbackProf.iface ?? wifiIface?.name ?? null;
+
+    if (apDet.ok) {
+      const lines = apDet.stdout.split(/\r?\n/);
+      const rawBand = lines[0]?.trim().toLowerCase();
+      if (rawBand === 'a') band = 'a';
+      const rawChan = Number.parseInt(lines[1]?.trim() ?? '', 10);
+      if (Number.isInteger(rawChan) && rawChan > 0) channel = rawChan;
+      const rawAddr = (lines[2]?.trim() ?? '').split(',')[0]?.trim() ?? '';
+      if (rawAddr.includes('/')) {
+        const [ipPart, prefPart] = rawAddr.split('/');
+        const validIp = validateIpv4(ipPart);
+        const validPref = validatePrefix(prefPart);
+        if (validIp) ipv4Address = validIp;
+        if (validPref) ipv4Prefix = validPref;
+      }
+      if (lines[3]?.trim()) iface = lines[3].trim();
+    }
+
+    const apSec: 'wpa' | 'open' = apFallbackProf.security === 'Open' ? 'open' : 'wpa';
+    apFallback = {
+      enabled: apFallbackProf.autoconnect,
+      active: apFallbackProf.active,
+      profileExists: true,
+      profileName: AP_FALLBACK_PROFILE_NAME,
+      ssid: apFallbackProf.ssid || defaultApSsid,
+      security: apSec,
+      hasPassphrase: apSec === 'wpa',
+      band,
+      channel,
+      ipv4Address,
+      ipv4Prefix,
+      iface,
+      apPriority: apFallbackProf.priority,
+      clientMinPriority: CLIENT_WIFI_MIN_PRIORITY,
+      higherPriorityWifiCount: savedWifiProfiles.filter(
+        (p) => p.autoconnect && p.priority > apFallbackProf.priority
+      ).length,
+      dnsmasqAvailable,
+    };
+  }
+
   return {
     hostMode: 'live-debian',
     canApply,
@@ -744,6 +873,7 @@ async function inspectLiveNetworkManager(
     interfaces,
     savedWifiProfiles,
     availableNetworks,
+    apFallback,
     lastScannedAt: lastLiveScanAt,
     warning: canApply
       ? null
@@ -927,7 +1057,7 @@ export async function installAndEnableNetworkManager(
 
     const installRes = await runCmd(
       aptGetBin,
-      ['install', '-y', 'network-manager'],
+      ['install', '-y', 'network-manager', 'dnsmasq-base'],
       180_000,
       { DEBIAN_FRONTEND: 'noninteractive' }
     );
@@ -1075,11 +1205,14 @@ export async function connectWifiNetwork(
     input.security === 'open' || input.security === 'Open' ? 'open' : 'wpa';
   const hidden = Boolean(input.hidden);
   const autoconnect = input.autoconnect !== false;
-  const rawPriority = Number(input.priority ?? 0);
+  const rawPriority =
+    input.priority === undefined || input.priority === null || input.priority === ''
+      ? CLIENT_WIFI_MIN_PRIORITY
+      : Number(input.priority);
   const priority =
-    Number.isInteger(rawPriority) && rawPriority >= -100 && rawPriority <= 100
+    Number.isInteger(rawPriority) && rawPriority >= -99 && rawPriority <= 100
       ? rawPriority
-      : 0;
+      : CLIENT_WIFI_MIN_PRIORITY;
 
   const ipMethod: 'dhcp' | 'static' = input.ipMethod === 'static' ? 'static' : 'dhcp';
   let ipv4Address: string | null = null;
@@ -1866,6 +1999,476 @@ export async function setSystemHostname(
   return {
     ok: true,
     message: `System hostname updated to "${hostname}".`,
+    status: updated,
+  };
+}
+
+export interface ConfigureApFallbackInput {
+  enabled: boolean;
+  ssid?: unknown;
+  security?: unknown;
+  passphrase?: unknown;
+  band?: unknown;
+  channel?: unknown;
+  ipv4Address?: unknown;
+  ipv4Prefix?: unknown;
+  iface?: unknown;
+}
+
+export async function configureApFallback(
+  isLiveHost: boolean,
+  canApplyLive: boolean,
+  input: ConfigureApFallbackInput
+): Promise<NetworkActionResult> {
+  const enabled = Boolean(input.enabled);
+  const currentStatus = await inspectNetworkStatus(isLiveHost, canApplyLive);
+  const currentAp = currentStatus.apFallback;
+
+  const fallbackSsid =
+    currentAp?.ssid || `${validateHostname(currentStatus.hostname) || 'DVSwitch-Node'}-AP`.slice(0, 32);
+  const ssid =
+    input.ssid !== undefined && String(input.ssid).trim() !== ''
+      ? validateWifiSsid(input.ssid)
+      : fallbackSsid;
+  if (!ssid) {
+    return {
+      ok: false,
+      message: 'Invalid Access Point SSID.',
+      error: 'AP SSID must be 1–32 UTF-8 bytes without control characters.',
+      status: currentStatus,
+    };
+  }
+
+  const security: 'wpa' | 'open' =
+    input.security === 'open'
+      ? 'open'
+      : input.security === 'wpa'
+      ? 'wpa'
+      : currentAp?.security ?? 'wpa';
+
+  const passphraseSupplied = typeof input.passphrase === 'string' && input.passphrase.length > 0;
+  let validatedPassphrase = '';
+  if (security === 'wpa' && (passphraseSupplied || (enabled && !currentAp?.hasPassphrase))) {
+    const passCheck = validateWifiPassphrase(input.passphrase, 'wpa');
+    if (!passCheck.ok) {
+      return {
+        ok: false,
+        message: passCheck.error,
+        error: passCheck.error,
+        status: currentStatus,
+      };
+    }
+    validatedPassphrase = passCheck.value;
+  }
+
+  const band: WifiApBand =
+    input.band === 'a' ? 'a' : input.band === 'bg' ? 'bg' : currentAp?.band ?? 'bg';
+
+  const defaultChan = band === 'a' ? 36 : 6;
+  const parsedChan =
+    input.channel !== undefined && input.channel !== ''
+      ? Number.parseInt(String(input.channel), 10)
+      : currentAp?.band === band
+      ? currentAp.channel
+      : defaultChan;
+  const channelValid =
+    band === 'bg'
+      ? Number.isInteger(parsedChan) && parsedChan >= 1 && parsedChan <= 13
+      : ALLOWED_5GHZ_CHANNELS.has(parsedChan);
+  if (!channelValid) {
+    return {
+      ok: false,
+      message: 'Invalid WiFi channel for selected band.',
+      error:
+        band === 'bg'
+          ? '2.4 GHz (bg) channel must be between 1 and 13.'
+          : '5 GHz (a) channel must be 36, 40, 44, 48, 149, 153, 157, 161, or 165.',
+      status: currentStatus,
+    };
+  }
+
+  const ipv4Address =
+    input.ipv4Address !== undefined && String(input.ipv4Address).trim() !== ''
+      ? validateIpv4(input.ipv4Address)
+      : currentAp?.ipv4Address ?? AP_FALLBACK_DEFAULT_IP;
+  if (!ipv4Address) {
+    return {
+      ok: false,
+      message: 'Invalid Hotspot Gateway IPv4 address.',
+      error: 'Enter a valid private IPv4 address (for example, 10.42.0.1 or 192.168.4.1).',
+      status: currentStatus,
+    };
+  }
+
+  const ipv4Prefix =
+    input.ipv4Prefix !== undefined && String(input.ipv4Prefix).trim() !== ''
+      ? validatePrefix(input.ipv4Prefix)
+      : currentAp?.ipv4Prefix ?? AP_FALLBACK_DEFAULT_PREFIX;
+  if (!ipv4Prefix || ipv4Prefix < 16 || ipv4Prefix > 30) {
+    return {
+      ok: false,
+      message: 'Invalid Hotspot CIDR prefix.',
+      error: 'Hotspot subnet prefix must be between /16 and /30 (recommended: /24).',
+      status: currentStatus,
+    };
+  }
+
+  const requestedIface = input.iface ? validateInterfaceName(input.iface) : null;
+  if (input.iface && !requestedIface) {
+    return {
+      ok: false,
+      message: 'Invalid wireless interface name.',
+      error: 'Wireless interface name contains invalid characters.',
+      status: currentStatus,
+    };
+  }
+
+  const targetIface =
+    requestedIface ??
+    currentAp?.iface ??
+    currentStatus.wifiInterface ??
+    currentStatus.interfaces.find((i) => i.type === 'wifi')?.name ??
+    null;
+
+  if (!targetIface) {
+    return {
+      ok: false,
+      message: 'No WiFi adapter detected.',
+      error: 'A wireless interface (such as wlan0) is required for Access Point fallback.',
+      status: currentStatus,
+    };
+  }
+
+  if (!isLiveHost) {
+    const wb = getWorkbenchState();
+    if (enabled) {
+      for (const p of wb.savedWifiProfiles) {
+        if (p.autoconnect && p.priority < CLIENT_WIFI_MIN_PRIORITY) {
+          p.priority = CLIENT_WIFI_MIN_PRIORITY;
+        }
+      }
+    }
+    const wifiIface = wb.interfaces.find((i) => i.type === 'wifi');
+    if (!enabled && wb.apFallback.active && wifiIface) {
+      wifiIface.state = 'disconnected';
+      wifiIface.connectionName = null;
+      wifiIface.ssid = null;
+      wifiIface.ipv4Address = null;
+      wifiIface.ipv4Prefix = null;
+    }
+    wb.apFallback = {
+      ...wb.apFallback,
+      enabled,
+      active: enabled ? wb.apFallback.active : false,
+      profileExists: true,
+      ssid,
+      security,
+      hasPassphrase: security === 'wpa' ? Boolean(validatedPassphrase || wb.apFallback.hasPassphrase) : false,
+      band,
+      channel: parsedChan,
+      ipv4Address,
+      ipv4Prefix,
+      iface: targetIface,
+      apPriority: AP_FALLBACK_DEFAULT_PRIORITY,
+      clientMinPriority: CLIENT_WIFI_MIN_PRIORITY,
+    };
+    return {
+      ok: true,
+      message: enabled
+        ? `Enabled automatic Access Point fallback "${ssid}" (priority ${AP_FALLBACK_DEFAULT_PRIORITY}, gateway ${ipv4Address}/${ipv4Prefix}) [Preview].`
+        : `Disabled automatic Access Point fallback "${ssid}" [Preview].`,
+      status: buildWorkbenchResponse(),
+    };
+  }
+
+  if (!canApplyLive) {
+    return {
+      ok: false,
+      message: 'Root privileges are required to configure NetworkManager AP fallback.',
+      error: 'Run DVSwitch Console as root with DVSWITCH_LIVE_MODE=true.',
+      status: currentStatus,
+    };
+  }
+
+  const nmcliBin = findBinary(['/usr/bin/nmcli', '/bin/nmcli']);
+  if (!nmcliBin || currentStatus.backend !== 'networkmanager') {
+    return {
+      ok: false,
+      message: 'NetworkManager (nmcli) is not active.',
+      error: 'Install and enable NetworkManager before configuring automatic Access Point fallback.',
+      status: currentStatus,
+    };
+  }
+
+  const profileExists = Boolean(currentAp?.profileExists);
+
+  if (!enabled) {
+    if (profileExists) {
+      const modOff = await runCmd(
+        nmcliBin,
+        [
+          'connection',
+          'modify',
+          'id',
+          AP_FALLBACK_PROFILE_NAME,
+          'connection.autoconnect',
+          'no',
+          '802-11-wireless.ssid',
+          ssid,
+          '802-11-wireless.band',
+          band,
+          '802-11-wireless.channel',
+          String(parsedChan),
+          'ipv4.addresses',
+          `${ipv4Address}/${ipv4Prefix}`,
+        ],
+        10_000
+      );
+      if (!modOff.ok) {
+        const updated = await inspectNetworkStatus(isLiveHost, canApplyLive);
+        return {
+          ok: false,
+          message: 'Failed to disable Access Point fallback profile.',
+          error: modOff.error,
+          status: updated,
+        };
+      }
+      if (currentAp?.active) {
+        await runCmd(nmcliBin, ['connection', 'down', 'id', AP_FALLBACK_PROFILE_NAME], 15_000);
+      }
+    }
+    const updated = await inspectNetworkStatus(isLiveHost, canApplyLive);
+    return {
+      ok: true,
+      message: 'Disabled automatic Access Point fallback (autoconnect set to no).',
+      status: updated,
+    };
+  }
+
+  // Ensure all saved client WiFi profiles have higher autoconnect-priority than the AP fallback
+  for (const prof of currentStatus.savedWifiProfiles) {
+    if (prof.autoconnect && prof.priority < CLIENT_WIFI_MIN_PRIORITY) {
+      await runCmd(
+        nmcliBin,
+        [
+          'connection',
+          'modify',
+          'id',
+          prof.name,
+          'connection.autoconnect-priority',
+          String(CLIENT_WIFI_MIN_PRIORITY),
+        ],
+        6000
+      );
+    }
+  }
+
+  // Create AP fallback profile if it does not exist yet
+  if (!profileExists) {
+    const addRes = await runCmd(
+      nmcliBin,
+      [
+        'connection',
+        'add',
+        'type',
+        'wifi',
+        'ifname',
+        targetIface,
+        'con-name',
+        AP_FALLBACK_PROFILE_NAME,
+        'autoconnect',
+        'yes',
+        'ssid',
+        ssid,
+      ],
+      10_000
+    );
+    if (!addRes.ok) {
+      const updated = await inspectNetworkStatus(isLiveHost, canApplyLive);
+      return {
+        ok: false,
+        message: 'Failed to create NetworkManager Access Point fallback profile.',
+        error: addRes.error,
+        status: updated,
+      };
+    }
+  }
+
+  // Configure AP mode, shared DHCP subnet, low fallback priority (-100), and security
+  const modifyArgs: string[] = [
+    'connection',
+    'modify',
+    'id',
+    AP_FALLBACK_PROFILE_NAME,
+    'connection.interface-name',
+    targetIface,
+    'connection.autoconnect',
+    'yes',
+    'connection.autoconnect-priority',
+    String(AP_FALLBACK_DEFAULT_PRIORITY),
+    'connection.autoconnect-retries',
+    '0',
+    '802-11-wireless.ssid',
+    ssid,
+    '802-11-wireless.mode',
+    'ap',
+    '802-11-wireless.band',
+    band,
+    '802-11-wireless.channel',
+    String(parsedChan),
+    'ipv4.method',
+    'shared',
+    'ipv4.addresses',
+    `${ipv4Address}/${ipv4Prefix}`,
+    'ipv6.method',
+    'disabled',
+  ];
+
+  if (security === 'wpa') {
+    modifyArgs.push(
+      '802-11-wireless-security.key-mgmt',
+      'wpa-psk',
+      '802-11-wireless-security.proto',
+      'rsn',
+      '802-11-wireless-security.pairwise',
+      'ccmp',
+      '802-11-wireless-security.group',
+      'ccmp'
+    );
+    if (validatedPassphrase) {
+      modifyArgs.push('802-11-wireless-security.psk', validatedPassphrase);
+    }
+  }
+
+  const modRes = await runCmd(nmcliBin, modifyArgs, 12_000);
+  if (!modRes.ok) {
+    const updated = await inspectNetworkStatus(isLiveHost, canApplyLive);
+    return {
+      ok: false,
+      message: 'Failed to apply NetworkManager Access Point fallback settings.',
+      error: 'NetworkManager rejected the AP profile parameters. Verify SSID, passphrase, channel, and IPv4 subnet.',
+      status: updated,
+    };
+  }
+
+  if (security === 'open') {
+    await runCmd(
+      nmcliBin,
+      ['connection', 'modify', 'id', AP_FALLBACK_PROFILE_NAME, 'remove', '802-11-wireless-security'],
+      8000
+    );
+  }
+
+  // Ensure WiFi radio is enabled so NetworkManager can evaluate priority profiles
+  await runCmd(nmcliBin, ['radio', 'wifi', 'on'], 6000);
+
+  const updated = await inspectNetworkStatus(isLiveHost, canApplyLive);
+  return {
+    ok: true,
+    message: `Enabled automatic Access Point fallback "${ssid}" (priority ${AP_FALLBACK_DEFAULT_PRIORITY}, gateway ${ipv4Address}/${ipv4Prefix}). NetworkManager will activate it automatically whenever no saved WiFi network is available.`,
+    status: updated,
+  };
+}
+
+export async function setApFallbackActive(
+  isLiveHost: boolean,
+  canApplyLive: boolean,
+  active: boolean
+): Promise<NetworkActionResult> {
+  const currentStatus = await inspectNetworkStatus(isLiveHost, canApplyLive);
+  const currentAp = currentStatus.apFallback;
+
+  if (!currentAp?.profileExists) {
+    return {
+      ok: false,
+      message: 'Save or enable the Access Point fallback profile first.',
+      error: 'The fallback AP profile has not been created yet.',
+      status: currentStatus,
+    };
+  }
+
+  if (!isLiveHost) {
+    const wb = getWorkbenchState();
+    const wifiIface = wb.interfaces.find((i) => i.type === 'wifi');
+    if (active) {
+      for (const p of wb.savedWifiProfiles) p.active = false;
+      wb.apFallback.active = true;
+      if (wifiIface) {
+        wifiIface.state = 'connected';
+        wifiIface.connectionName = AP_FALLBACK_PROFILE_NAME;
+        wifiIface.ssid = wb.apFallback.ssid;
+        wifiIface.ipv4Address = wb.apFallback.ipv4Address;
+        wifiIface.ipv4Prefix = wb.apFallback.ipv4Prefix;
+        wifiIface.ipv4Gateway = null;
+        wifiIface.method = 'static';
+        wifiIface.signal = 100;
+        wifiIface.frequencyMhz = wb.apFallback.band === 'a' ? 5180 : 2437;
+      }
+      return {
+        ok: true,
+        message: `Started Access Point "${wb.apFallback.ssid}" on ${wb.apFallback.ipv4Address}/${wb.apFallback.ipv4Prefix} [Preview].`,
+        status: buildWorkbenchResponse(),
+      };
+    }
+
+    wb.apFallback.active = false;
+    if (wifiIface) {
+      wifiIface.state = 'disconnected';
+      wifiIface.connectionName = null;
+      wifiIface.ssid = null;
+      wifiIface.ipv4Address = null;
+      wifiIface.ipv4Prefix = null;
+      wifiIface.signal = null;
+      wifiIface.frequencyMhz = null;
+    }
+    return {
+      ok: true,
+      message: 'Stopped Access Point mode; WiFi adapter returned to client standby [Preview].',
+      status: buildWorkbenchResponse(),
+    };
+  }
+
+  if (!canApplyLive) {
+    return {
+      ok: false,
+      message: 'Root privileges required.',
+      error: 'Run DVSwitch Console as root with DVSWITCH_LIVE_MODE=true to toggle AP mode.',
+      status: currentStatus,
+    };
+  }
+
+  const nmcliBin = findBinary(['/usr/bin/nmcli', '/bin/nmcli']);
+  if (!nmcliBin || currentStatus.backend !== 'networkmanager') {
+    return {
+      ok: false,
+      message: 'NetworkManager (nmcli) is not active.',
+      error: 'NetworkManager must be running to activate or deactivate the fallback AP.',
+      status: currentStatus,
+    };
+  }
+
+  const res = await runCmd(
+    nmcliBin,
+    ['connection', active ? 'up' : 'down', 'id', AP_FALLBACK_PROFILE_NAME],
+    20_000
+  );
+  const updated = await inspectNetworkStatus(isLiveHost, canApplyLive);
+  if (!res.ok) {
+    return {
+      ok: false,
+      message: active
+        ? `Failed to start Access Point "${currentAp.ssid}".`
+        : 'Failed to stop Access Point mode.',
+      error: res.error,
+      status: updated,
+    };
+  }
+
+  return {
+    ok: true,
+    message: active
+      ? `Access Point "${currentAp.ssid}" is now broadcasting on ${currentAp.ipv4Address}/${currentAp.ipv4Prefix}.`
+      : 'Stopped Access Point mode; NetworkManager will reconnect to available saved WiFi networks.',
     status: updated,
   };
 }

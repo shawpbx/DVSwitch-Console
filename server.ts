@@ -143,6 +143,7 @@ import {
   type RemoteControlHandle,
 } from './src/lib/remoteControlEngine.ts';
 import {
+  configureApFallback,
   configureNetworkInterface,
   connectWifiNetwork,
   deleteWifiProfile,
@@ -150,6 +151,7 @@ import {
   inspectNetworkStatus,
   installAndEnableNetworkManager,
   scanWifiNetworks,
+  setApFallbackActive,
   setSystemHostname,
   setWifiCountry,
   setWifiRadio,
@@ -10851,6 +10853,42 @@ async function startServer() {
       'dvswitch-webgui.service',
       result.ok ? 'INFO' : 'ERROR',
       `NetworkManager setup: ${result.message}`
+    );
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/network/ap-fallback', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const result = await configureApFallback(isLiveNetworkHost(), canRunLiveNetwork(), {
+      enabled: Boolean(req.body?.enabled),
+      ssid: req.body?.ssid,
+      security: req.body?.security,
+      passphrase: req.body?.passphrase,
+      band: req.body?.band,
+      channel: req.body?.channel,
+      ipv4Address: req.body?.ipv4Address,
+      ipv4Prefix: req.body?.ipv4Prefix,
+      iface: req.body?.iface,
+    });
+    appendLog(
+      'dvswitch-webgui.service',
+      result.ok ? 'INFO' : 'ERROR',
+      `Network AP fallback: ${result.message}`
+    );
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/network/ap-fallback/toggle-active', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const result = await setApFallbackActive(
+      isLiveNetworkHost(),
+      canRunLiveNetwork(),
+      Boolean(req.body?.active)
+    );
+    appendLog(
+      'dvswitch-webgui.service',
+      result.ok ? 'INFO' : 'ERROR',
+      `Network AP fallback toggle: ${result.message}`
     );
     res.status(result.ok ? 200 : 400).json(result);
   });

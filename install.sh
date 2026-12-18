@@ -325,11 +325,14 @@ apt-get install -y --no-install-recommends \
   ca-certificates curl git gnupg lsb-release jq procps iproute2 ufw openssl python3 sudo
 
 if ! dpkg -s network-manager >/dev/null 2>&1 || ! command -v nmcli >/dev/null 2>&1; then
-  echo "    NetworkManager not found — installing network-manager..."
+  echo "    NetworkManager not found — installing network-manager and dnsmasq-base..."
   apt-get update -qq
-  apt-get install -y network-manager
+  apt-get install -y network-manager dnsmasq-base
 else
   echo "    NetworkManager (network-manager) is already installed."
+  if ! dpkg -s dnsmasq-base >/dev/null 2>&1; then
+    apt-get install -y --no-install-recommends dnsmasq-base || true
+  fi
 fi
 systemctl enable --now NetworkManager
 

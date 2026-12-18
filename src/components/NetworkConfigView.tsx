@@ -26,6 +26,7 @@ import type {
   NetworkIpMethod,
   NetworkStatusResponse,
   WifiAccessPoint,
+  WifiApBand,
 } from '../types/dvswitch';
 import { authFetch } from '../lib/auth';
 
@@ -140,13 +141,38 @@ export function NetworkConfigView({
     autoconnect: true,
   });
 
+  // Automatic AP Fallback (NetworkManager priority profile) form state
+  const [apSsid, setApSsid] = useState('');
+  const [apSecurity, setApSecurity] = useState<'wpa' | 'open'>('wpa');
+  const [apPassphrase, setApPassphrase] = useState('');
+  const [showApPassphrase, setShowApPassphrase] = useState(false);
+  const [apBand, setApBand] = useState<WifiApBand>('bg');
+  const [apChannel, setApChannel] = useState('6');
+  const [apIpv4, setApIpv4] = useState('10.42.0.1');
+  const [apPrefix, setApPrefix] = useState('24');
+  const [apHydrated, setApHydrated] = useState(false);
+
+  const hydrateApForm = useCallback((next: NetworkStatusResponse, force = false) => {
+    const ap = next.apFallback;
+    if (!ap) return;
+    if (!force && apHydrated) return;
+    setApSsid(ap.ssid);
+    setApSecurity(ap.security);
+    setApBand(ap.band);
+    setApChannel(String(ap.channel));
+    setApIpv4(ap.ipv4Address);
+    setApPrefix(String(ap.ipv4Prefix));
+    setApHydrated(true);
+  }, [apHydrated]);
+
   const applyStatusUpdate = useCallback((next: NetworkStatusResponse) => {
     setStatus(next);
     setHostnameInput((prev) => prev || next.hostname);
     if (next.wifiCountry) {
       setCountryInput(next.wifiCountry);
     }
-  }, []);
+    hydrateApForm(next, false);
+  }, [hydrateApForm]);
 
   const fetchStatus = useCallback(async () => {
     setLoading(true);
@@ -163,6 +189,15 @@ export function NetworkConfigView({
       setHostnameInput(data.hostname);
       if (data.wifiCountry) {
         setCountryInput(data.wifiCountry);
+      }
+      if (data.apFallback) {
+        setApSsid(data.apFallback.ssid);
+        setApSecurity(data.apFallback.security);
+        setApBand(data.apFallback.band);
+        setApChannel(String(data.apFallback.channel));
+        setApIpv4(data.apFallback.ipv4Address);
+        setApPrefix(String(data.apFallback.ipv4Prefix));
+        setApHydrated(true);
       }
     } catch (err) {
       setError(
@@ -324,6 +359,98 @@ export function NetworkConfigView({
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to install or enable NetworkManager.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const submitApFallbackConfig = async (nextEnabled: boolean, actionTag: string) => {
+    setBusyAction(actionTag);
+    setError(null);
+    try {
+      const res = await authFetch('/api/network/ap-fallback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: nextEnabled,
+          ssid: apSsid.trim() || undefined,
+          security: apSecurity,
+          passphrase: apSecurity === 'wpa' ? apPassphrase : '',
+          band: apBand,
+          channel: Number.parseInt(apChannel, 10) || (apBand === 'a' ? 36 : 6),
+          ipv4Address: apIpv4.trim() || '10.42.0.1',
+          ipv4Prefix: Number.parseInt(apPrefix, 10) || 24,
+          iface: wifiIface?.name,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as NetworkActionResult;
+      if (data.status) applyStatusUpdate(data.status);
+      if (!res.ok || !data.ok) {
+        setError(data.error ?? data.message ?? 'Failed to update Access Point fallback settings.');
+      } else {
+        setApPassphrase('');
+        onNotice?.(data.message);
+        void onRefreshSnapshot?.();
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to update Access Point fallback settings.'
+      );
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleToggleApFallbackSwitch = async () => {
+    const currentlyEnabled = Boolean(status?.apFallback?.enabled);
+    const nextEnabled = !currentlyEnabled;
+    if (
+      nextEnabled &&
+      apSecurity === 'wpa' &&
+      !status?.apFallback?.hasPassphrase &&
+      apPassphrase.length < 8
+    ) {
+      setError(
+        'Enter an 8–63 character WPA2 passphrase for the fallback Access Point (or switch Security to Open), then toggle the switch or click Save.'
+      );
+      return;
+    }
+    await submitApFallbackConfig(nextEnabled, 'ap-fallback-toggle');
+  };
+
+  const handleSaveApFallback = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetEnabled = status?.apFallback?.profileExists
+      ? Boolean(status.apFallback.enabled)
+      : true;
+    await submitApFallbackConfig(targetEnabled, 'ap-fallback-save');
+  };
+
+  const handleToggleApActive = async (active: boolean) => {
+    setBusyAction('ap-fallback-active');
+    setError(null);
+    try {
+      const res = await authFetch('/api/network/ap-fallback/toggle-active', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ active }),
+      });
+      const data = (await res.json().catch(() => ({}))) as NetworkActionResult;
+      if (data.status) applyStatusUpdate(data.status);
+      if (!res.ok || !data.ok) {
+        setError(
+          data.error ??
+            data.message ??
+            (active ? 'Failed to start Access Point.' : 'Failed to stop Access Point.')
+        );
+      } else {
+        onNotice?.(data.message);
+        void onRefreshSnapshot?.();
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to toggle Access Point broadcasting state.'
+      );
     } finally {
       setBusyAction(null);
     }
@@ -1169,6 +1296,281 @@ export function NetworkConfigView({
           </div>
         )}
       </section>
+
+      {/* Automatic Access Point Fallback (NetworkManager Priority Profiles) */}
+      {status?.wifiSupported && (
+        <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-1 max-w-2xl">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <Radio className="h-4 w-4 text-[#38BDF8]" />
+                <h3 className="text-sm font-semibold text-[#EEF2F6]">
+                  Automatic Access Point Fallback (Hotspot Mode)
+                </h3>
+                {status.apFallback?.active ? (
+                  <span className="font-mono text-[11px] font-semibold text-[#F59E0B]">
+                    Broadcasting ({status.apFallback.ipv4Address}/{status.apFallback.ipv4Prefix})
+                  </span>
+                ) : status.apFallback?.enabled ? (
+                  <span className="font-mono text-[11px] font-semibold text-[#22C55E]">
+                    Armed · Priority {status.apFallback.apPriority}
+                  </span>
+                ) : (
+                  <span className="font-mono text-[11px] text-[#64748B]">Disabled</span>
+                )}
+              </div>
+              <p className="text-xs leading-relaxed text-[#94A3B8]">
+                Automatically switch to a local WiFi Access Point when no saved WiFi network is available using NetworkManager (<span className="font-mono text-[#CBD5E1]">nmcli</span>) autoconnect priority profiles. Saved client WiFi profiles stay at priority &ge;{status.apFallback?.clientMinPriority ?? 10} while the fallback AP runs at priority {status.apFallback?.apPriority ?? -100}.
+              </p>
+              {status.apFallback && (
+                <div className="pt-1 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] tabular-nums text-[#94A3B8]">
+                  <span>
+                    Profile:{' '}
+                    <span className="text-[#CBD5E1]">{status.apFallback.profileName}</span>
+                  </span>
+                  <span>
+                    Priority Order:{' '}
+                    <span className="text-[#EEF2F6]">
+                      {status.apFallback.higherPriorityWifiCount} WiFi (&ge;{status.apFallback.clientMinPriority}) &rarr; AP ({status.apFallback.apPriority})
+                    </span>
+                  </span>
+                  <span>
+                    Hotspot Portal:{' '}
+                    <span className="text-[#38BDF8]">
+                      http://{status.apFallback.ipv4Address}
+                    </span>
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Primary Auto-AP Fallback Switch */}
+            <div className="flex items-center gap-3">
+              <span className="text-xs font-medium text-[#CBD5E1]">
+                {status.apFallback?.enabled ? 'Auto-AP ON' : 'Auto-AP OFF'}
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={Boolean(status.apFallback?.enabled)}
+                aria-label="Automatically switch to Access Point when no WiFi connection is available"
+                disabled={busy || (status.hostMode === 'live-debian' && status.backend !== 'networkmanager')}
+                onClick={() => void handleToggleApFallbackSwitch()}
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer disabled:opacity-40 ${
+                  status.apFallback?.enabled
+                    ? 'border-[#38BDF8] bg-[#0284C7]'
+                    : 'border-[#334155] bg-[#0B0F14]'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-[#EEF2F6] transition-transform ${
+                    status.apFallback?.enabled ? 'translate-x-5' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
+
+          {status.hostMode === 'live-debian' && status.apFallback && !status.apFallback.dnsmasqAvailable && (
+            <div className="flex items-start gap-2.5 rounded border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-3.5 py-2 text-xs text-[#FCD34D]">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-[#F59E0B]" />
+              <span>
+                <span className="font-mono">dnsmasq-base</span> was not detected. NetworkManager&apos;s{' '}
+                <span className="font-mono">ipv4.method=shared</span> needs{' '}
+                <span className="font-mono">dnsmasq-base</span> (<span className="font-mono">sudo apt install -y dnsmasq-base</span>) to hand out DHCP addresses to phones/laptops connected to the fallback AP.
+              </span>
+            </div>
+          )}
+
+          <form
+            onSubmit={(e) => void handleSaveApFallback(e)}
+            className="grid grid-cols-1 gap-3 border-t border-[#222B38] pt-4 sm:grid-cols-2 lg:grid-cols-4"
+          >
+            <label className="space-y-1">
+              <span className="block text-[11px] font-medium text-[#CBD5E1]">
+                Hotspot SSID
+              </span>
+              <input
+                type="text"
+                value={apSsid}
+                onChange={(e) => setApSsid(e.target.value)}
+                placeholder="DVSwitch-Node-AP"
+                maxLength={32}
+                className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] placeholder-[#475569] focus:border-[#38BDF8] focus:outline-none"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <span className="block text-[11px] font-medium text-[#CBD5E1]">
+                Security
+              </span>
+              <select
+                value={apSecurity}
+                onChange={(e) => setApSecurity(e.target.value === 'open' ? 'open' : 'wpa')}
+                className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              >
+                <option value="wpa">WPA2-PSK (RSN / AES)</option>
+                <option value="open">Open (No Password)</option>
+              </select>
+            </label>
+
+            <div className="space-y-1 sm:col-span-2">
+              <label
+                htmlFor="ap-fallback-psk"
+                className="block text-[11px] font-medium text-[#CBD5E1]"
+              >
+                WPA2 Passphrase (8–63 chars)
+              </label>
+              <div className="relative">
+                <input
+                  id="ap-fallback-psk"
+                  type={showApPassphrase ? 'text' : 'password'}
+                  disabled={apSecurity === 'open'}
+                  value={apPassphrase}
+                  onChange={(e) => setApPassphrase(e.target.value)}
+                  placeholder={
+                    apSecurity === 'open'
+                      ? 'Disabled for Open hotspot'
+                      : status.apFallback?.hasPassphrase
+                      ? '•••••••• (saved — leave blank to keep)'
+                      : 'Enter WPA2 hotspot passphrase'
+                  }
+                  className="w-full rounded border border-[#222B38] bg-[#0B0F14] py-1.5 pl-2.5 pr-8 font-mono text-xs text-[#EEF2F6] placeholder-[#475569] focus:border-[#38BDF8] focus:outline-none disabled:opacity-40"
+                />
+                {apSecurity === 'wpa' && (
+                  <button
+                    type="button"
+                    onClick={() => setShowApPassphrase((v) => !v)}
+                    aria-label={showApPassphrase ? 'Hide AP passphrase' : 'Show AP passphrase'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-[#64748B] hover:text-[#CBD5E1] cursor-pointer"
+                  >
+                    {showApPassphrase ? (
+                      <EyeOff className="h-3.5 w-3.5" />
+                    ) : (
+                      <Eye className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <label className="space-y-1">
+              <span className="block text-[11px] font-medium text-[#CBD5E1]">
+                WiFi Band
+              </span>
+              <select
+                value={apBand}
+                onChange={(e) => {
+                  const nextBand: WifiApBand = e.target.value === 'a' ? 'a' : 'bg';
+                  setApBand(nextBand);
+                  setApChannel(nextBand === 'a' ? '36' : '6');
+                }}
+                className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              >
+                <option value="bg">2.4 GHz (bg — Best Compatibility)</option>
+                <option value="a">5 GHz (a)</option>
+              </select>
+            </label>
+
+            <label className="space-y-1">
+              <span className="block text-[11px] font-medium text-[#CBD5E1]">
+                Channel
+              </span>
+              <select
+                value={apChannel}
+                onChange={(e) => setApChannel(e.target.value)}
+                className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              >
+                {apBand === 'bg'
+                  ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((ch) => (
+                      <option key={ch} value={String(ch)}>
+                        Channel {ch}
+                      </option>
+                    ))
+                  : [36, 40, 44, 48, 149, 153, 157, 161, 165].map((ch) => (
+                      <option key={ch} value={String(ch)}>
+                        Channel {ch}
+                      </option>
+                    ))}
+              </select>
+            </label>
+
+            <label className="space-y-1">
+              <span className="block text-[11px] font-medium text-[#CBD5E1]">
+                Hotspot Gateway IP
+              </span>
+              <input
+                type="text"
+                value={apIpv4}
+                onChange={(e) => setApIpv4(e.target.value)}
+                placeholder="10.42.0.1"
+                className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <span className="block text-[11px] font-medium text-[#CBD5E1]">
+                Subnet Prefix (CIDR)
+              </span>
+              <input
+                type="number"
+                min={16}
+                max={30}
+                value={apPrefix}
+                onChange={(e) => setApPrefix(e.target.value)}
+                className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+              />
+            </label>
+
+            <div className="sm:col-span-2 lg:col-span-4 flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-2">
+                {status.apFallback?.profileExists && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleToggleApActive(!status.apFallback?.active)}
+                    className={`inline-flex items-center gap-1.5 rounded border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer disabled:opacity-40 ${
+                      status.apFallback.active
+                        ? 'border-[#22C55E]/40 bg-[#22C55E]/10 text-[#86EFAC] hover:bg-[#22C55E]/20'
+                        : 'border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#FCD34D] hover:bg-[#F59E0B]/20'
+                    }`}
+                  >
+                    <Power className="h-3.5 w-3.5" />
+                    <span>
+                      {busyAction === 'ap-fallback-active'
+                        ? status.apFallback.active
+                          ? 'Stopping AP...'
+                          : 'Starting AP...'
+                        : status.apFallback.active
+                        ? 'Stop AP & Reconnect WiFi'
+                        : 'Test / Start AP Now'}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={
+                  busy ||
+                  !apSsid.trim() ||
+                  (status.hostMode === 'live-debian' && status.backend !== 'networkmanager')
+                }
+                className="inline-flex items-center gap-1.5 rounded bg-[#0284C7] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0369A1] transition-colors cursor-pointer disabled:opacity-40"
+              >
+                <Save className="h-3.5 w-3.5" />
+                <span>
+                  {busyAction === 'ap-fallback-save'
+                    ? 'Saving AP Profile...'
+                    : status.apFallback?.profileExists
+                    ? 'Save AP Settings'
+                    : 'Create & Enable AP Fallback'}
+                </span>
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
 
       {/* Network Interfaces (Ethernet & WiFi IPv4 Settings) */}
       <section className="rounded-md border border-[#222B38] bg-[#11161D] p-5 space-y-4">

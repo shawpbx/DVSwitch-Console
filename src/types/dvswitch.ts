@@ -2488,6 +2488,27 @@ export interface WifiSavedProfile {
   security: string;
 }
 
+export type WifiApBand = 'bg' | 'a';
+
+export interface WifiApFallbackStatus {
+  enabled: boolean;
+  active: boolean;
+  profileExists: boolean;
+  profileName: string;
+  ssid: string;
+  security: 'wpa' | 'open';
+  hasPassphrase: boolean;
+  band: WifiApBand;
+  channel: number;
+  ipv4Address: string;
+  ipv4Prefix: number;
+  iface: string | null;
+  apPriority: number;
+  clientMinPriority: number;
+  higherPriorityWifiCount: number;
+  dnsmasqAvailable: boolean;
+}
+
 export interface NetworkStatusResponse {
   hostMode: 'live-debian' | 'workbench';
   canApply: boolean;
@@ -2506,6 +2527,7 @@ export interface NetworkStatusResponse {
   interfaces: NetworkInterfaceInfo[];
   savedWifiProfiles: WifiSavedProfile[];
   availableNetworks: WifiAccessPoint[];
+  apFallback?: WifiApFallbackStatus;
   lastScannedAt: string | null;
   warning: string | null;
 }
