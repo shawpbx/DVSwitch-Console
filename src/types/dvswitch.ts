@@ -2493,6 +2493,8 @@ export interface NetworkStatusResponse {
   canApply: boolean;
   backend: NetworkBackend;
   backendVersion: string | null;
+  networkManagerInstalled?: boolean;
+  networkManagerActive?: boolean;
   hostname: string;
   defaultGateway: string | null;
   primaryIp: string | null;

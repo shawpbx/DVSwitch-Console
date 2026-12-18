@@ -3510,6 +3510,15 @@ apt-get update -qq
 apt-get install -y --no-install-recommends \\
   ca-certificates curl gnupg lsb-release jq procps iproute2 ufw openssl python3${installDvReflectors ? ' git build-essential' : ''}
 
+if ! dpkg -s network-manager >/dev/null 2>&1 || ! command -v nmcli >/dev/null 2>&1; then
+  echo "    NetworkManager not found — installing network-manager..."
+  apt-get update -qq
+  apt-get install -y network-manager
+else
+  echo "    NetworkManager (network-manager) is already installed."
+fi
+systemctl enable --now NetworkManager
+
 ${
   needsArmhfCompat
     ? `echo "==> Step 2/7: Enabling armhf / qemu-user-static compatibility for md380-emu on \${ARCH}..."

@@ -324,6 +324,15 @@ apt-get update -qq
 apt-get install -y --no-install-recommends \
   ca-certificates curl git gnupg lsb-release jq procps iproute2 ufw openssl python3 sudo
 
+if ! dpkg -s network-manager >/dev/null 2>&1 || ! command -v nmcli >/dev/null 2>&1; then
+  echo "    NetworkManager not found — installing network-manager..."
+  apt-get update -qq
+  apt-get install -y network-manager
+else
+  echo "    NetworkManager (network-manager) is already installed."
+fi
+systemctl enable --now NetworkManager
+
 if [[ "${INSTALL_WEATHER_ALERTS}" -eq 1 || "${INSTALL_ANNOUNCEMENTS}" -eq 1 ]]; then
   echo "    Installing audio conversion tools (sox, ffmpeg) for Weather Alerts / Announcements..."
   apt-get install -y --no-install-recommends sox ffmpeg || \

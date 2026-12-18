@@ -148,6 +148,7 @@ import {
   deleteWifiProfile,
   disconnectWifi,
   inspectNetworkStatus,
+  installAndEnableNetworkManager,
   scanWifiNetworks,
   setSystemHostname,
   setWifiCountry,
@@ -10835,6 +10836,23 @@ async function startServer() {
     if (!requireAdminSession(req, res)) return;
     const status = await inspectNetworkStatus(isLiveNetworkHost(), canRunLiveNetwork());
     res.json(status);
+  });
+
+  app.post('/api/network/network-manager/install', async (req, res) => {
+    if (!requireAdminSession(req, res)) return;
+    const result = await installAndEnableNetworkManager(
+      isLiveNetworkHost(),
+      canRunLiveNetwork()
+    );
+    if (result.ok && result.status?.primaryIp && isLiveNetworkHost()) {
+      hostEnv.localIp = result.status.primaryIp;
+    }
+    appendLog(
+      'dvswitch-webgui.service',
+      result.ok ? 'INFO' : 'ERROR',
+      `NetworkManager setup: ${result.message}`
+    );
+    res.status(result.ok ? 200 : 400).json(result);
   });
 
   app.post('/api/network/wifi/scan', async (req, res) => {

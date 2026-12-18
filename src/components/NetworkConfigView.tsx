@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Cable,
   CheckCircle2,
+  Download,
   Eye,
   EyeOff,
   Globe,
@@ -306,6 +307,28 @@ export function NetworkConfigView({
     }
   };
 
+  const handleInstallNetworkManager = async () => {
+    setBusyAction('install-nm');
+    setError(null);
+    try {
+      const res = await authFetch('/api/network/network-manager/install', {
+        method: 'POST',
+      });
+      const data = (await res.json().catch(() => ({}))) as NetworkActionResult;
+      if (data.status) applyStatusUpdate(data.status);
+      if (!res.ok || !data.ok) {
+        setError(data.error ?? data.message ?? 'Failed to install or enable NetworkManager.');
+      } else {
+        onNotice?.(data.message);
+        void onRefreshSnapshot?.();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to install or enable NetworkManager.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleDisconnectWifi = async () => {
     setBusyAction('wifi-disconnect');
     setError(null);
@@ -550,9 +573,34 @@ export function NetworkConfigView({
         </div>
 
         {status?.warning && (
-          <div className="flex items-start gap-2.5 rounded border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-3.5 py-2.5 text-xs text-[#FCD34D]">
-            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-[#F59E0B]" />
-            <span className="leading-relaxed">{status.warning}</span>
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-3.5 py-2.5 text-xs text-[#FCD34D]">
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-[#F59E0B]" />
+              <span className="leading-relaxed">{status.warning}</span>
+            </div>
+            {status.hostMode === 'live-debian' && status.backend !== 'networkmanager' && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleInstallNetworkManager()}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded border border-[#F59E0B]/50 bg-[#1B160D] px-3 py-1.5 text-xs font-medium text-[#FEF3C7] hover:border-[#F59E0B] hover:bg-[#F59E0B]/20 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {busyAction === 'install-nm' ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {busyAction === 'install-nm'
+                    ? status.networkManagerInstalled
+                      ? 'Enabling NetworkManager...'
+                      : 'Installing NetworkManager...'
+                    : status.networkManagerInstalled
+                    ? 'Enable & Start NetworkManager'
+                    : 'Install & Enable NetworkManager'}
+                </span>
+              </button>
+            )}
           </div>
         )}
 

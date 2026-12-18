@@ -166,13 +166,14 @@ function findBinary(candidates: string[]): string | null {
 async function runCmd(
   binary: string,
   args: string[],
-  timeout = 12_000
+  timeout = 12_000,
+  extraEnv?: Record<string, string>
 ): Promise<{ ok: boolean; stdout: string; stderr: string; error?: string }> {
   try {
     const { stdout, stderr } = await execFileAsync(binary, args, {
       timeout,
       maxBuffer: 2 * 1024 * 1024,
-      env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
+      env: { ...process.env, LC_ALL: 'C', LANG: 'C', ...(extraEnv ?? {}) },
     });
     return {
       ok: true,
@@ -188,6 +189,22 @@ async function runCmd(
       error: String(e?.stderr || e?.message || 'Command failed').trim(),
     };
   }
+}
+
+async function isNetworkManagerInstalledLive(): Promise<boolean> {
+  const nmcliBin = findBinary(['/usr/bin/nmcli', '/bin/nmcli']);
+  const dpkgQueryBin = findBinary(['/usr/bin/dpkg-query', '/bin/dpkg-query']);
+  if (dpkgQueryBin) {
+    const res = await runCmd(
+      dpkgQueryBin,
+      ['-W', '-f=${Status}', 'network-manager'],
+      5000
+    );
+    if (res.ok && res.stdout.includes('install ok installed')) {
+      return true;
+    }
+  }
+  return Boolean(nmcliBin);
 }
 
 function parseResolvConfDns(): string[] {
@@ -393,6 +410,8 @@ function buildWorkbenchResponse(): NetworkStatusResponse {
     canApply: false,
     backend: 'workbench',
     backendVersion: 'Preview Simulation',
+    networkManagerInstalled: true,
+    networkManagerActive: true,
     hostname: wb.hostname,
     defaultGateway: connected?.ipv4Gateway ?? null,
     primaryIp: connected?.ipv4Address ?? null,
@@ -712,6 +731,8 @@ async function inspectLiveNetworkManager(
     canApply,
     backend: 'networkmanager',
     backendVersion,
+    networkManagerInstalled: true,
+    networkManagerActive: true,
     hostname: os.hostname(),
     defaultGateway: connectedPrimary?.ipv4Gateway ?? null,
     primaryIp: connectedPrimary?.ipv4Address ?? null,
@@ -798,11 +819,15 @@ async function inspectLiveFallbackIproute2(
   const wifiCountry = await readWifiCountryLive(iwBin);
   const primary = interfaces.find((i) => i.state === 'connected') ?? interfaces[0] ?? null;
 
+  const nmInstalled = await isNetworkManagerInstalledLive();
+
   return {
     hostMode: 'live-debian',
     canApply: false,
     backend: 'iproute2',
     backendVersion: 'iproute2 (read-only fallback)',
+    networkManagerInstalled: nmInstalled,
+    networkManagerActive: false,
     hostname: os.hostname(),
     defaultGateway,
     primaryIp: primary?.ipv4Address ?? null,
@@ -815,8 +840,9 @@ async function inspectLiveFallbackIproute2(
     savedWifiProfiles: [],
     availableNetworks: [],
     lastScannedAt: null,
-    warning:
-      'NetworkManager (nmcli) was not detected or is inactive on this host. Install and enable network-manager (`apt install network-manager && systemctl enable --now NetworkManager`) to manage Ethernet and WiFi settings from the WebGUI.',
+    warning: nmInstalled
+      ? 'NetworkManager is installed, but the NetworkManager service is inactive. Enable and start NetworkManager (`systemctl enable --now NetworkManager`) to manage Ethernet and WiFi settings from the WebGUI.'
+      : 'NetworkManager (network-manager) is not installed on this host. Install and enable it (`apt update && apt install -y network-manager && systemctl enable --now NetworkManager`) to manage Ethernet and WiFi settings from the WebGUI.',
   };
 }
 
@@ -845,6 +871,119 @@ export async function inspectNetworkStatus(
   }
 
   return inspectLiveFallbackIproute2(canApplyLive, iwBin);
+}
+
+export async function installAndEnableNetworkManager(
+  isLiveHost: boolean,
+  canApplyLive: boolean
+): Promise<NetworkActionResult> {
+  if (!isLiveHost) {
+    return {
+      ok: true,
+      message: 'NetworkManager is already installed and active [Preview].',
+      status: buildWorkbenchResponse(),
+    };
+  }
+
+  const initialStatus = await inspectNetworkStatus(isLiveHost, canApplyLive);
+  if (!canApplyLive) {
+    return {
+      ok: false,
+      message: 'Root privileges are required to install or enable NetworkManager.',
+      error: 'Run DVSwitch Console as root with DVSWITCH_LIVE_MODE=true to install network-manager.',
+      status: initialStatus,
+    };
+  }
+
+  const alreadyInstalled = await isNetworkManagerInstalledLive();
+  let installedNow = false;
+
+  if (!alreadyInstalled) {
+    const aptGetBin = findBinary(['/usr/bin/apt-get', '/bin/apt-get']);
+    if (!aptGetBin) {
+      return {
+        ok: false,
+        message: 'apt-get was not found on this host.',
+        error: 'Cannot install network-manager automatically without apt-get.',
+        status: initialStatus,
+      };
+    }
+
+    const updateRes = await runCmd(
+      aptGetBin,
+      ['update'],
+      120_000,
+      { DEBIAN_FRONTEND: 'noninteractive' }
+    );
+    if (!updateRes.ok) {
+      const updated = await inspectNetworkStatus(isLiveHost, canApplyLive);
+      return {
+        ok: false,
+        message: 'apt-get update failed while preparing to install network-manager.',
+        error: updateRes.error || 'apt-get update returned a non-zero exit code.',
+        status: updated,
+      };
+    }
+
+    const installRes = await runCmd(
+      aptGetBin,
+      ['install', '-y', 'network-manager'],
+      180_000,
+      { DEBIAN_FRONTEND: 'noninteractive' }
+    );
+    if (!installRes.ok) {
+      const updated = await inspectNetworkStatus(isLiveHost, canApplyLive);
+      return {
+        ok: false,
+        message: 'Failed to install the network-manager package.',
+        error: installRes.error || 'apt-get install -y network-manager failed.',
+        status: updated,
+      };
+    }
+    installedNow = true;
+  }
+
+  const systemctlBin = findBinary(['/usr/bin/systemctl', '/bin/systemctl']);
+  if (!systemctlBin) {
+    const updated = await inspectNetworkStatus(isLiveHost, canApplyLive);
+    return {
+      ok: false,
+      message: installedNow
+        ? 'Installed network-manager, but systemctl was not found to enable NetworkManager.'
+        : 'systemctl was not found on this host.',
+      error: 'Run `systemctl enable --now NetworkManager` manually on the host.',
+      status: updated,
+    };
+  }
+
+  const enableRes = await runCmd(
+    systemctlBin,
+    ['enable', '--now', 'NetworkManager'],
+    30_000
+  );
+
+  // Brief pause so NetworkManager finishes initializing its D-Bus interface
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+
+  const updated = await inspectNetworkStatus(isLiveHost, canApplyLive);
+  if (!enableRes.ok) {
+    return {
+      ok: false,
+      message: installedNow
+        ? 'Installed network-manager, but enabling NetworkManager.service failed.'
+        : 'Failed to enable and start NetworkManager.service.',
+      error: enableRes.error || 'systemctl enable --now NetworkManager failed.',
+      status: updated,
+    };
+  }
+
+  return {
+    ok: true,
+    message: installedNow
+      ? 'Installed network-manager and enabled NetworkManager.service.'
+      : 'NetworkManager was already installed and has been enabled and started.',
+    status: updated,
+  };
 }
 
 export async function scanWifiNetworks(
