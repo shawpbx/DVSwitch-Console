@@ -18,6 +18,10 @@ import type {
 const execFileAsync = promisify(execFile);
 
 const AP_FALLBACK_PROFILE_NAME = 'dvswitch-fallback-ap';
+const AP_FALLBACK_DEFAULT_SSID = 'DVSwitch-Console';
+const AP_FALLBACK_DEFAULT_SECURITY: 'open' | 'wpa' = 'open';
+const AP_FALLBACK_DEFAULT_BAND: WifiApBand = 'bg';
+const AP_FALLBACK_DEFAULT_CHANNEL = 6;
 const AP_FALLBACK_DEFAULT_PRIORITY = -100;
 const CLIENT_WIFI_MIN_PRIORITY = 10;
 const AP_FALLBACK_DEFAULT_IP = '10.42.0.1';
@@ -405,15 +409,15 @@ function getWorkbenchState(): WorkbenchNetworkState {
       },
     ],
     apFallback: {
-      enabled: false,
+      enabled: true,
       active: false,
-      profileExists: false,
+      profileExists: true,
       profileName: AP_FALLBACK_PROFILE_NAME,
-      ssid: `${hostName}-AP`.slice(0, 32),
-      security: 'wpa',
+      ssid: AP_FALLBACK_DEFAULT_SSID,
+      security: AP_FALLBACK_DEFAULT_SECURITY,
       hasPassphrase: false,
-      band: 'bg',
-      channel: 6,
+      band: AP_FALLBACK_DEFAULT_BAND,
+      channel: AP_FALLBACK_DEFAULT_CHANNEL,
       ipv4Address: AP_FALLBACK_DEFAULT_IP,
       ipv4Prefix: AP_FALLBACK_DEFAULT_PREFIX,
       iface: 'wlan0',
@@ -590,8 +594,8 @@ async function inspectLiveNetworkManager(
       nmcliBin,
       [
         '-t',
-        '-g',
-        '802-11-wireless.ssid,802-11-wireless-security.key-mgmt,802-11-wireless.mode',
+        '-f',
+        '802-11-wireless.ssid,802-11-wireless.mode,802-11-wireless-security.key-mgmt',
         'connection',
         'show',
         'id',
@@ -600,14 +604,25 @@ async function inspectLiveNetworkManager(
       4000
     );
     if (det.ok) {
-      const lines = det.stdout.split(/\r?\n/);
-      if (lines[0]?.trim()) prof.ssid = lines[0].trim();
-      const km = lines[1]?.trim().toLowerCase() ?? '';
-      if (!km) prof.security = 'Open';
+      let km = '';
+      for (const line of det.stdout.split(/\r?\n/)) {
+        const idx = line.indexOf(':');
+        if (idx <= 0) continue;
+        const field = line.slice(0, idx).trim();
+        const val = line.slice(idx + 1).trim();
+        if (field === '802-11-wireless.ssid' && val) {
+          prof.ssid = val;
+        } else if (field === '802-11-wireless.mode' && val) {
+          prof.mode = val.toLowerCase();
+        } else if (field === '802-11-wireless-security.key-mgmt') {
+          km = val.toLowerCase();
+        }
+      }
+      if (!km || km === '--') prof.security = 'Open';
       else if (km.includes('sae')) prof.security = 'WPA3';
       else if (km.includes('wpa-psk')) prof.security = 'WPA2/WPA3';
       else prof.security = km.toUpperCase();
-      prof.mode = lines[2]?.trim().toLowerCase() || 'infrastructure';
+      if (!prof.mode) prof.mode = 'infrastructure';
     }
   }
 
@@ -769,7 +784,7 @@ async function inspectLiveNetworkManager(
       ? connectedPrimary.dnsServers
       : resolvDns;
 
-  const defaultApSsid = `${(validateHostname(os.hostname()) || 'DVSwitch-Node')}-AP`.slice(0, 32);
+  const defaultApSsid = AP_FALLBACK_DEFAULT_SSID;
   const dnsmasqAvailable = Boolean(
     findBinary(['/usr/sbin/dnsmasq', '/sbin/dnsmasq', '/usr/bin/dnsmasq'])
   );
@@ -780,10 +795,10 @@ async function inspectLiveNetworkManager(
     profileExists: false,
     profileName: AP_FALLBACK_PROFILE_NAME,
     ssid: defaultApSsid,
-    security: 'wpa',
+    security: AP_FALLBACK_DEFAULT_SECURITY,
     hasPassphrase: false,
-    band: 'bg',
-    channel: 6,
+    band: AP_FALLBACK_DEFAULT_BAND,
+    channel: AP_FALLBACK_DEFAULT_CHANNEL,
     ipv4Address: AP_FALLBACK_DEFAULT_IP,
     ipv4Prefix: AP_FALLBACK_DEFAULT_PREFIX,
     iface: wifiIface?.name ?? null,
@@ -1095,7 +1110,7 @@ export async function installAndEnableNetworkManager(
   // Brief pause so NetworkManager finishes initializing its D-Bus interface
   await new Promise((resolve) => setTimeout(resolve, 1200));
 
-  const updated = await inspectNetworkStatus(isLiveHost, canApplyLive);
+  let updated = await inspectNetworkStatus(isLiveHost, canApplyLive);
   if (!enableRes.ok) {
     return {
       ok: false,
@@ -1107,10 +1122,32 @@ export async function installAndEnableNetworkManager(
     };
   }
 
+  // Provision default open Auto-AP fallback hotspot ("DVSwitch-Console", 2.4 GHz) if WiFi is present and no profile exists yet
+  let apProvisioned = false;
+  if (updated.backend === 'networkmanager' && updated.wifiSupported && !updated.apFallback?.profileExists) {
+    const apRes = await configureApFallback(isLiveHost, canApplyLive, {
+      enabled: true,
+      ssid: AP_FALLBACK_DEFAULT_SSID,
+      security: AP_FALLBACK_DEFAULT_SECURITY,
+      band: AP_FALLBACK_DEFAULT_BAND,
+      channel: AP_FALLBACK_DEFAULT_CHANNEL,
+      ipv4Address: AP_FALLBACK_DEFAULT_IP,
+      ipv4Prefix: AP_FALLBACK_DEFAULT_PREFIX,
+    });
+    if (apRes.ok && apRes.status) {
+      updated = apRes.status;
+      apProvisioned = true;
+    }
+  }
+
   return {
     ok: true,
     message: installedNow
-      ? 'Installed network-manager and enabled NetworkManager.service.'
+      ? apProvisioned
+        ? `Installed network-manager, enabled NetworkManager.service, and armed default open Auto-AP fallback ("${AP_FALLBACK_DEFAULT_SSID}", 2.4 GHz).`
+        : 'Installed network-manager and enabled NetworkManager.service.'
+      : apProvisioned
+      ? `NetworkManager is active and default open Auto-AP fallback ("${AP_FALLBACK_DEFAULT_SSID}", 2.4 GHz) is armed.`
       : 'NetworkManager was already installed and has been enabled and started.',
     status: updated,
   };
@@ -2024,8 +2061,7 @@ export async function configureApFallback(
   const currentStatus = await inspectNetworkStatus(isLiveHost, canApplyLive);
   const currentAp = currentStatus.apFallback;
 
-  const fallbackSsid =
-    currentAp?.ssid || `${validateHostname(currentStatus.hostname) || 'DVSwitch-Node'}-AP`.slice(0, 32);
+  const fallbackSsid = currentAp?.ssid || AP_FALLBACK_DEFAULT_SSID;
   const ssid =
     input.ssid !== undefined && String(input.ssid).trim() !== ''
       ? validateWifiSsid(input.ssid)
@@ -2044,7 +2080,7 @@ export async function configureApFallback(
       ? 'open'
       : input.security === 'wpa'
       ? 'wpa'
-      : currentAp?.security ?? 'wpa';
+      : currentAp?.security ?? AP_FALLBACK_DEFAULT_SECURITY;
 
   const passphraseSupplied = typeof input.passphrase === 'string' && input.passphrase.length > 0;
   let validatedPassphrase = '';

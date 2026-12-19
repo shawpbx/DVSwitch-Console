@@ -3522,6 +3522,38 @@ else
 fi
 systemctl enable --now NetworkManager
 
+# Default Automatic Access Point Fallback (Hotspot Mode) for first-time Wi-Fi setup
+# Auto-AP: ON | SSID: DVSwitch-Console | Band: 2.4 GHz (bg) | Security: Open (No Password)
+if command -v nmcli >/dev/null 2>&1; then
+  WIFI_IFACE="$(nmcli -t -f DEVICE,TYPE device status 2>/dev/null | awk -F: '$2=="wifi" && $1!="" {print $1; exit}' || true)"
+  if [[ -n "\${WIFI_IFACE}" ]]; then
+    while IFS=: read -r con_prio con_type con_name; do
+      if [[ "\${con_type}" == "802-11-wireless" && "\${con_name}" != "dvswitch-fallback-ap" ]]; then
+        if [[ -z "\${con_prio}" || "\${con_prio}" -lt 10 ]] 2>/dev/null; then
+          nmcli connection modify id "\${con_name}" connection.autoconnect-priority 10 >/dev/null 2>&1 || true
+        fi
+      fi
+    done < <(nmcli -t -f AUTOCONNECT-PRIORITY,TYPE,NAME connection show 2>/dev/null || true)
+
+    if ! nmcli -t -f NAME connection show 2>/dev/null | grep -Fxq "dvswitch-fallback-ap"; then
+      echo "    Configuring default open Auto-AP fallback ('DVSwitch-Console', 2.4 GHz, 10.42.0.1/24) on \${WIFI_IFACE}..."
+      nmcli connection add type wifi ifname "\${WIFI_IFACE}" con-name dvswitch-fallback-ap autoconnect yes ssid DVSwitch-Console >/dev/null 2>&1 && \\
+      nmcli connection modify id dvswitch-fallback-ap \\
+        connection.autoconnect yes \\
+        connection.autoconnect-priority -100 \\
+        connection.autoconnect-retries 0 \\
+        802-11-wireless.mode ap \\
+        802-11-wireless.band bg \\
+        802-11-wireless.channel 6 \\
+        ipv4.method shared \\
+        ipv4.addresses 10.42.0.1/24 \\
+        ipv6.method disabled >/dev/null 2>&1 || \\
+        echo "[WARN] Could not pre-configure dvswitch-fallback-ap profile; configure it in Advanced Settings -> Network."
+      nmcli radio wifi on >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+
 ${
   needsArmhfCompat
     ? `echo "==> Step 2/7: Enabling armhf / qemu-user-static compatibility for md380-emu on \${ARCH}..."

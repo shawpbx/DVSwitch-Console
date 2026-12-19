@@ -31,6 +31,7 @@ If you want to build directly from the official **Raspberry Pi OS Lite (64-bit, 
 1. Flash **Raspberry Pi OS Lite (64-bit)** using Raspberry Pi Imager and set your hostname, Wi-Fi, SSH, and user account in **OS Customization**.
 2. Before ejecting the SD card, merge the `packages` and `runcmd` sections from [`user-data.yaml`](./user-data.yaml) into the `user-data` file on the `bootfs` partition.
 3. Boot the Pi — `install.sh --non-interactive --port 8081` runs automatically on first boot and logs progress to `/var/log/dvswitch-firstboot.log`.
+4. **First-Time Wi-Fi Setup Hotspot:** If no Wi-Fi credentials were set in OS Customization (or no saved Wi-Fi is in range), the Pi automatically opens a **2.4 GHz** open hotspot named **`DVSwitch-Console`** (no password). Join it from your phone or laptop and open **`http://10.42.0.1:8081`** to configure your station and Wi-Fi (you can add a WPA2 passphrase or disable Auto-AP anytime under **Advanced Settings → Network**).
 
 ---
 

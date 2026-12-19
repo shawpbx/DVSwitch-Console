@@ -289,7 +289,7 @@ export function InstallerView({
       os_list: [
         {
           name: 'DVSwitch Debian 13 Console (Full Suite — 64-bit Lite)',
-          description: `Pre-configured Raspberry Pi OS Lite 64-bit (Debian 13 Trixie) with AllStarLink 3 (ASL3), DVSwitch Server Suite, NetworkManager + Auto-AP Fallback, and DVSwitch Console WebUI on port ${port}.`,
+          description: `Pre-configured Raspberry Pi OS Lite 64-bit (Debian 13 Trixie) with AllStarLink 3 (ASL3), DVSwitch Server Suite, NetworkManager + open 2.4 GHz Auto-AP setup hotspot ("DVSwitch-Console"), and DVSwitch Console WebUI on port ${port}.`,
           url: safeUrl,
           icon: 'https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/public/favicon.svg',
           release_date: rpiReleaseDate.trim() || '2026-12-19',
@@ -330,6 +330,7 @@ export function InstallerView({
     return `#cloud-config
 # DVSwitch Debian 13 Console — Raspberry Pi OS (Trixie) First-Boot Provisioning
 # Merge into bootfs/user-data after flashing Raspberry Pi OS Lite (64-bit)
+# Auto-AP Fallback: ON | SSID: DVSwitch-Console | 2.4 GHz | Open (No Password) | http://10.42.0.1:${port}
 
 package_update: true
 package_upgrade: false
@@ -342,6 +343,33 @@ packages:
 
 runcmd:
   - [ systemctl, enable, --now, NetworkManager ]
+  - |
+    if command -v nmcli >/dev/null 2>&1; then
+      WIFI_IFACE="$(nmcli -t -f DEVICE,TYPE device status 2>/dev/null | awk -F: '$2=="wifi" && $1!="" {print $1; exit}' || true)"
+      if [ -n "$WIFI_IFACE" ]; then
+        nmcli -t -f AUTOCONNECT-PRIORITY,TYPE,NAME connection show 2>/dev/null | while IFS=: read -r con_prio con_type con_name; do
+          if [ "$con_type" = "802-11-wireless" ] && [ "$con_name" != "dvswitch-fallback-ap" ]; then
+            if [ -z "$con_prio" ] || [ "$con_prio" -lt 10 ] 2>/dev/null; then
+              nmcli connection modify id "$con_name" connection.autoconnect-priority 10 >/dev/null 2>&1 || true
+            fi
+          fi
+        done
+        if ! nmcli -t -f NAME connection show 2>/dev/null | grep -Fxq "dvswitch-fallback-ap"; then
+          nmcli connection add type wifi ifname "$WIFI_IFACE" con-name dvswitch-fallback-ap autoconnect yes ssid DVSwitch-Console >/dev/null 2>&1 && \\
+          nmcli connection modify id dvswitch-fallback-ap \\
+            connection.autoconnect yes \\
+            connection.autoconnect-priority -100 \\
+            connection.autoconnect-retries 0 \\
+            802-11-wireless.mode ap \\
+            802-11-wireless.band bg \\
+            802-11-wireless.channel 6 \\
+            ipv4.method shared \\
+            ipv4.addresses 10.42.0.1/24 \\
+            ipv6.method disabled >/dev/null 2>&1 || true
+          nmcli radio wifi on >/dev/null 2>&1 || true
+        fi
+      fi
+    fi
   - |
     if [ ! -f /var/lib/dvswitch-firstboot.done ]; then
       exec > /var/log/dvswitch-firstboot.log 2>&1

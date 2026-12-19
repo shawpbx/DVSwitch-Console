@@ -6,7 +6,7 @@
   "os_list": [
     {
       "name": "DVSwitch Debian 13 Console (Full Suite — 64-bit Lite)",
-      "description": "Pre-configured Raspberry Pi OS Lite 64-bit (Debian 13 Trixie) with AllStarLink 3 (ASL3), DVSwitch Server Suite, NetworkManager + Auto-AP Fallback, and DVSwitch Console WebUI on port 8081.",
+      "description": "Pre-configured Raspberry Pi OS Lite 64-bit (Debian 13 Trixie) with AllStarLink 3 (ASL3), DVSwitch Server Suite, NetworkManager + open 2.4 GHz Auto-AP setup hotspot (\"DVSwitch-Console\"), and DVSwitch Console WebUI on port 8081.",
       "url": "https://github.com/shawpbx/DVSwitch-Console/releases/latest/download/dvswitch-console-debian13-arm64.img.xz",
       "icon": "https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/public/favicon.svg",
       "release_date": "2026-12-19",
@@ -29,7 +29,7 @@
     },
     {
       "name": "DVSwitch Console Only (Modular 64-bit Lite)",
-      "description": "Lightweight Raspberry Pi OS Lite 64-bit (Debian 13 Trixie) with DVSwitch Console WebUI, NetworkManager + Auto-AP Fallback, and Systems Installer ready to add ASL3, DVSwitch, or Reflectors on first login.",
+      "description": "Lightweight Raspberry Pi OS Lite 64-bit (Debian 13 Trixie) with DVSwitch Console WebUI, NetworkManager + open 2.4 GHz Auto-AP setup hotspot (\"DVSwitch-Console\"), and Systems Installer ready to add ASL3, DVSwitch, or Reflectors on first login.",
       "url": "https://github.com/shawpbx/DVSwitch-Console/releases/latest/download/dvswitch-console-minimal-debian13-arm64.img.xz",
       "icon": "https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/public/favicon.svg",
       "release_date": "2026-12-19",

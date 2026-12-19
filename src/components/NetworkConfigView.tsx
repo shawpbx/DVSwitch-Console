@@ -142,8 +142,8 @@ export function NetworkConfigView({
   });
 
   // Automatic AP Fallback (NetworkManager priority profile) form state
-  const [apSsid, setApSsid] = useState('');
-  const [apSecurity, setApSecurity] = useState<'wpa' | 'open'>('wpa');
+  const [apSsid, setApSsid] = useState('DVSwitch-Console');
+  const [apSecurity, setApSecurity] = useState<'wpa' | 'open'>('open');
   const [apPassphrase, setApPassphrase] = useState('');
   const [showApPassphrase, setShowApPassphrase] = useState(false);
   const [apBand, setApBand] = useState<WifiApBand>('bg');
@@ -1320,7 +1320,7 @@ export function NetworkConfigView({
                 )}
               </div>
               <p className="text-xs leading-relaxed text-[#94A3B8]">
-                Automatically switch to a local WiFi Access Point when no saved WiFi network is available using NetworkManager (<span className="font-mono text-[#CBD5E1]">nmcli</span>) autoconnect priority profiles. Saved client WiFi profiles stay at priority &ge;{status.apFallback?.clientMinPriority ?? 10} while the fallback AP runs at priority {status.apFallback?.apPriority ?? -100}.
+                Enabled by default as an open 2.4 GHz setup hotspot (<span className="font-mono text-[#CBD5E1]">DVSwitch-Console</span>) so you can connect via WiFi for initial configuration whenever no saved WiFi network is available. NetworkManager (<span className="font-mono text-[#CBD5E1]">nmcli</span>) keeps saved WiFi profiles at priority &ge;{status.apFallback?.clientMinPriority ?? 10} while the fallback AP runs at priority {status.apFallback?.apPriority ?? -100}.
               </p>
               {status.apFallback && (
                 <div className="pt-1 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] tabular-nums text-[#94A3B8]">
@@ -1335,9 +1335,9 @@ export function NetworkConfigView({
                     </span>
                   </span>
                   <span>
-                    Hotspot Portal:{' '}
+                    First-Setup Portal:{' '}
                     <span className="text-[#38BDF8]">
-                      http://{status.apFallback.ipv4Address}
+                      http://{status.apFallback.ipv4Address}:8081
                     </span>
                   </span>
                 </div>
@@ -1394,7 +1394,7 @@ export function NetworkConfigView({
                 type="text"
                 value={apSsid}
                 onChange={(e) => setApSsid(e.target.value)}
-                placeholder="DVSwitch-Node-AP"
+                placeholder="DVSwitch-Console"
                 maxLength={32}
                 className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] placeholder-[#475569] focus:border-[#38BDF8] focus:outline-none"
               />
@@ -1409,8 +1409,8 @@ export function NetworkConfigView({
                 onChange={(e) => setApSecurity(e.target.value === 'open' ? 'open' : 'wpa')}
                 className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
               >
+                <option value="open">Open (No Password — First Setup)</option>
                 <option value="wpa">WPA2-PSK (RSN / AES)</option>
-                <option value="open">Open (No Password)</option>
               </select>
             </label>
 
@@ -1419,7 +1419,7 @@ export function NetworkConfigView({
                 htmlFor="ap-fallback-psk"
                 className="block text-[11px] font-medium text-[#CBD5E1]"
               >
-                WPA2 Passphrase (8–63 chars)
+                WPA2 Passphrase (Optional — Open by Default)
               </label>
               <div className="relative">
                 <input
@@ -1430,10 +1430,10 @@ export function NetworkConfigView({
                   onChange={(e) => setApPassphrase(e.target.value)}
                   placeholder={
                     apSecurity === 'open'
-                      ? 'Disabled for Open hotspot'
+                      ? 'Open (No Password — ready for first-time WiFi setup)'
                       : status.apFallback?.hasPassphrase
                       ? '•••••••• (saved — leave blank to keep)'
-                      : 'Enter WPA2 hotspot passphrase'
+                      : 'Enter WPA2 hotspot passphrase (8–63 chars)'
                   }
                   className="w-full rounded border border-[#222B38] bg-[#0B0F14] py-1.5 pl-2.5 pr-8 font-mono text-xs text-[#EEF2F6] placeholder-[#475569] focus:border-[#38BDF8] focus:outline-none disabled:opacity-40"
                 />

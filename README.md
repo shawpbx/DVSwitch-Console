@@ -117,6 +117,17 @@ If you prefer to flash the official **Raspberry Pi OS Lite (64-bit, Debian 13 Tr
 2. Before ejecting the SD card, open the `bootfs` partition and merge the `packages` and `runcmd` blocks from [`deploy/rpi-imager/user-data.yaml`](./deploy/rpi-imager/user-data.yaml) into the `user-data` file (or download a customized copy from **Advanced Settings → Systems Installer → `user-data (First Boot)`**).
 3. Boot your Raspberry Pi — `NetworkManager`, `dnsmasq-base`, and `install.sh --non-interactive --port 8081` run automatically on first boot (progress is logged to `/var/log/dvswitch-firstboot.log`). Once finished, browse to `http://<pi-hostname>.local:8081`.
 
+### First-Time Wi-Fi Setup Hotspot (Auto-AP Enabled by Default)
+
+When no saved Wi-Fi network is available on a Raspberry Pi (or Wi-Fi-equipped host), **Automatic Access Point Fallback** is enabled by default using NetworkManager priority profiles:
+
+- **Hotspot SSID:** `DVSwitch-Console`
+- **Wi-Fi Band:** `2.4 GHz` (Channel 6)
+- **Security:** `Open (No Password)` for effortless first-time setup
+- **Setup Console URL:** `http://10.42.0.1:8081`
+
+Connect your phone or laptop to `DVSwitch-Console`, open `http://10.42.0.1:8081`, create your Console Admin account, and connect the node to your shack Wi-Fi under **Advanced Settings → Network**. Once your regular Wi-Fi is saved (priority ≥ 10), NetworkManager automatically connects to it and only falls back to the hotspot (priority `-100`) if no known Wi-Fi is in range; you can also add a WPA2 passphrase or turn Auto-AP off at any time in **Advanced Settings → Network**.
+
 ### Publishing Your Own Pre-Built `.img.xz` Release (Maintainers)
 
 Raspberry Pi Imager verifies compressed and uncompressed byte sizes and SHA-256 hashes before flashing. After building a shrunk `.img.xz` image and uploading it to a release URL, stamp the exact sizes and checksums into both `deploy/rpi-imager/dvswitch-os-list.json` and `public/rpi-imager.json`:
