@@ -5,32 +5,9 @@
   },
   "os_list": [
     {
-      "name": "DVSwitch Debian 13 Console (Full Suite — 64-bit Lite)",
-      "description": "Pre-configured Raspberry Pi OS Lite 64-bit (Debian 13 Trixie) with AllStarLink 3 (ASL3), DVSwitch Server Suite, NetworkManager + open 2.4 GHz Auto-AP setup hotspot (\"DVSwitch-Console\"), and DVSwitch Console WebUI on port 8081.",
+      "name": "DVSwitch Debian 13 Console (64-bit Lite — WebUI Only)",
+      "description": "Ready-to-run Raspberry Pi OS Lite 64-bit (Debian 13 Trixie) with ONLY the DVSwitch WebUI Console on port 8081 and NetworkManager + open 2.4 GHz setup hotspot (\"DVSwitch-Console\"). On first login, configure your Station ID and pick which suites/modules (AllStarLink 3, DVSwitch, Reflectors, Weather Alerts, Announcements, PBX) to install.",
       "url": "https://github.com/shawpbx/DVSwitch-Console/releases/latest/download/dvswitch-console-debian13-arm64.img.xz",
-      "icon": "https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/public/favicon.svg",
-      "release_date": "2026-12-19",
-      "extract_size": 4294967296,
-      "extract_sha256": "REPLACE_WITH_UNCOMPRESSED_IMG_SHA256_USING_UPDATE_IMAGER_JSON_SH",
-      "image_download_size": 1073741824,
-      "image_download_sha256": "REPLACE_WITH_COMPRESSED_IMG_XZ_SHA256_USING_UPDATE_IMAGER_JSON_SH",
-      "init_format": "cloudinit-rpi",
-      "architecture": "arm64",
-      "devices": [
-        "pi5-64bit",
-        "pi4-64bit",
-        "pi3-64bit"
-      ],
-      "capabilities": [
-        "i2c",
-        "spi"
-      ],
-      "website": "https://github.com/shawpbx/DVSwitch-Console"
-    },
-    {
-      "name": "DVSwitch Console Only (Modular 64-bit Lite)",
-      "description": "Lightweight Raspberry Pi OS Lite 64-bit (Debian 13 Trixie) with DVSwitch Console WebUI, NetworkManager + open 2.4 GHz Auto-AP setup hotspot (\"DVSwitch-Console\"), and Systems Installer ready to add ASL3, DVSwitch, or Reflectors on first login.",
-      "url": "https://github.com/shawpbx/DVSwitch-Console/releases/latest/download/dvswitch-console-minimal-debian13-arm64.img.xz",
       "icon": "https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/public/favicon.svg",
       "release_date": "2026-12-19",
       "extract_size": 3221225472,

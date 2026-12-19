@@ -288,15 +288,15 @@ export function InstallerView({
       },
       os_list: [
         {
-          name: 'DVSwitch Debian 13 Console (Full Suite — 64-bit Lite)',
-          description: `Pre-configured Raspberry Pi OS Lite 64-bit (Debian 13 Trixie) with AllStarLink 3 (ASL3), DVSwitch Server Suite, NetworkManager + open 2.4 GHz Auto-AP setup hotspot ("DVSwitch-Console"), and DVSwitch Console WebUI on port ${port}.`,
+          name: 'DVSwitch Debian 13 Console (64-bit Lite — WebUI Only)',
+          description: `Ready-to-run Raspberry Pi OS Lite 64-bit (Debian 13 Trixie) with ONLY the DVSwitch WebUI Console on port ${port} and NetworkManager + open 2.4 GHz setup hotspot ("DVSwitch-Console"). On first login, configure your Station ID and pick which suites/modules to install.`,
           url: safeUrl,
           icon: 'https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/public/favicon.svg',
           release_date: rpiReleaseDate.trim() || '2026-12-19',
-          extract_size: Number.isFinite(extractBytes) && extractBytes > 0 ? extractBytes : 4294967296,
+          extract_size: Number.isFinite(extractBytes) && extractBytes > 0 ? extractBytes : 3221225472,
           extract_sha256: rpiExtractSha256.trim() || 'REPLACE_WITH_UNCOMPRESSED_IMG_SHA256',
           image_download_size:
-            Number.isFinite(downloadBytes) && downloadBytes > 0 ? downloadBytes : 1073741824,
+            Number.isFinite(downloadBytes) && downloadBytes > 0 ? downloadBytes : 734003200,
           image_download_sha256:
             rpiDownloadSha256.trim() || 'REPLACE_WITH_COMPRESSED_IMG_XZ_SHA256',
           init_format: rpiInitFormat,
@@ -321,16 +321,14 @@ export function InstallerView({
 
   const generatedCloudInitYaml = useMemo(() => {
     const port = Number(options.webGuiPort) || 8081;
-    const flags: string[] = ['--non-interactive', '--port', String(port)];
-    if (!options.installLocalAllStarLink) flags.push('--skip-asl3');
-    if (!options.installMmdvmBridge && !options.installAnalogBridge) flags.push('--skip-dvswitch');
-    if (options.installAnalogReflector) flags.push('--with-analog-reflector');
+    const flags: string[] = ['--non-interactive', '--console-only', '--port', String(port)];
     if (!options.configureUfwFirewall) flags.push('--skip-ufw');
     const flagStr = flags.join(' ');
     return `#cloud-config
-# DVSwitch Debian 13 Console — Raspberry Pi OS (Trixie) First-Boot Provisioning
+# DVSwitch Debian 13 Console — Raspberry Pi OS (Trixie) First-Boot Provisioning (WebUI Console Only)
 # Merge into bootfs/user-data after flashing Raspberry Pi OS Lite (64-bit)
 # Auto-AP Fallback: ON | SSID: DVSwitch-Console | 2.4 GHz | Open (No Password) | http://10.42.0.1:${port}
+# First login flow: Create Admin -> Configure Station ID -> Pick what to install in Systems Installer
 
 package_update: true
 package_upgrade: false
@@ -373,22 +371,15 @@ runcmd:
   - |
     if [ ! -f /var/lib/dvswitch-firstboot.done ]; then
       exec > /var/log/dvswitch-firstboot.log 2>&1
-      echo "[$(date -Is)] Starting DVSwitch Console first-boot provisioning..."
+      echo "[$(date -Is)] Starting DVSwitch WebUI Console first-boot provisioning (console-only)..."
       curl -fsSL https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/install.sh -o /tmp/dvswitch-install.sh
       bash /tmp/dvswitch-install.sh ${flagStr}
       rm -f /tmp/dvswitch-install.sh
       touch /var/lib/dvswitch-firstboot.done
-      echo "[$(date -Is)] DVSwitch Console first-boot provisioning complete."
+      echo "[$(date -Is)] DVSwitch WebUI Console first-boot provisioning complete."
     fi
 `;
-  }, [
-    options.configureUfwFirewall,
-    options.installAnalogBridge,
-    options.installAnalogReflector,
-    options.installLocalAllStarLink,
-    options.installMmdvmBridge,
-    options.webGuiPort,
-  ]);
+  }, [options.configureUfwFirewall, options.webGuiPort]);
 
   const handleCopyText = async (key: string, text: string) => {
     try {
@@ -903,7 +894,9 @@ runcmd:
   };
 
   const onboardingComplete =
-    Boolean(options.initialInstallCompleted) || installJob?.status === 'completed';
+    Boolean(options.initialInstallCompleted) ||
+    installJob?.status === 'completed' ||
+    installedCount > 0;
 
   return (
     <div className="space-y-6">
@@ -924,37 +917,36 @@ runcmd:
             <div>
               <h2 className="text-sm font-semibold text-[#EEF2F6]">
                 {onboardingComplete
-                  ? 'Step 2 of 2 Complete — System Installation Finished'
-                  : 'Step 2 of 2 — Pick Modules & Run Full Installer'}
+                  ? 'Step 2 of 2 — Packages Ready (Continue to Console Anytime)'
+                  : 'Step 2 of 2 — Pick What You Want to Install'}
               </h2>
               <p className="mt-1 text-xs text-[#CBD5E1]">
                 {onboardingComplete
-                  ? 'Your selected DVSwitch & AllStarLink packages have been installed. Click Continue to enter the DVSwitch Console and add your first Analog_Bridge instance.'
-                  : 'Select the DVSwitch and AllStarLink modules you want installed below, verify the WebGUI listen port (default 8081), then click "Run Full Installer" to finish first-time setup.'}
+                  ? 'Your selected radio suites or modules are installed. Install any additional suites below, or click Continue to Console when you are ready.'
+                  : 'Station ID is saved. Choose the suites and modules you want on this node below — click Install DVSwitch Suite, Install AllStarLink 3 Suite, optional add-ons, or toggle Console Feature Modules, then continue to the console.'}
               </p>
             </div>
           </div>
 
-          {onboardingComplete && onCompleteOnboarding ? (
-            <button
-              type="button"
-              onClick={onCompleteOnboarding}
-              className="inline-flex items-center gap-2 rounded-md bg-[#16A34A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#15803D] whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <span>Continue to DVSwitch Console</span>
-              <ArrowRight className="h-3.5 w-3.5" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={startingInstall || isRunning}
-              onClick={handleRunInstallerFromWebUi}
-              className="inline-flex items-center gap-2 rounded-md bg-[#0284C7] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0369A1] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Play className="h-3.5 w-3.5" />
-              <span>{isRunning ? 'Installing Modules...' : 'Run Full Installer'}</span>
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onCompleteOnboarding && (
+              <button
+                type="button"
+                disabled={isRunning || startingInstall}
+                onClick={onCompleteOnboarding}
+                className={`inline-flex items-center gap-2 rounded-md px-4 py-2 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
+                  onboardingComplete
+                    ? 'bg-[#16A34A] text-white hover:bg-[#15803D]'
+                    : 'border border-[#334155] bg-[#11161D] text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6]'
+                }`}
+              >
+                <span>
+                  {onboardingComplete ? 'Continue to Console' : 'Skip for Now — Open Console'}
+                </span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
         </div>
       )}
 

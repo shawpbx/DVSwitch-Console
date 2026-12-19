@@ -1048,6 +1048,7 @@ function detectHostEnvironment(): HostEnvironment {
       osRelease: 'Debian GNU/Linux 13 (trixie) — Live Demo Sandbox',
       architecture: 'amd64',
       dvswitchInstalled: true,
+      aslInstalled: true,
       qx18bInstalled: false,
       analogReflectorInstalled: true,
       dvReflectorsInstalled: true,
@@ -1121,6 +1122,9 @@ function detectHostEnvironment(): HostEnvironment {
     osRelease,
     architecture: os.arch() === 'x64' ? 'amd64' : os.arch(),
     dvswitchInstalled,
+    aslInstalled: isLiveMode
+      ? detectBinaryOrUnit(['/etc/asterisk/rpt.conf', '/usr/sbin/asterisk'])
+      : true,
     qx18bInstalled: isLiveMode ? fs.existsSync('/opt/qx18b-usrp/qx18b_usrp.py') : false,
     analogReflectorInstalled: isLiveMode
       ? detectBinaryOrUnit([
@@ -1765,6 +1769,7 @@ function createInitialState(): {
       backupExistingConfigs: true,
       vocoderDevicePath: '/dev/ttyUSB0',
       initialInstallCompleted: false,
+      consoleOnlyInstall: false,
     },
     modules: { ...DEFAULT_ENABLED_MODULES },
     sslProxy: { ...DEFAULT_SSL_PROXY_CONFIG },
@@ -2595,6 +2600,10 @@ function loadState() {
               typeof parsed.installer?.initialInstallCompleted === 'boolean'
                 ? parsed.installer.initialInstallCompleted
                 : mergedStation.configured,
+            consoleOnlyInstall:
+              typeof parsed.installer?.consoleOnlyInstall === 'boolean'
+                ? parsed.installer.consoleOnlyInstall
+                : defaults.installer.consoleOnlyInstall,
           },
           modules: sanitizeModulesConfig(
             (parsed as { modules?: unknown }).modules,
@@ -2716,6 +2725,13 @@ function loadState() {
           defaults.installer.installNxdnGateway = false;
           defaults.installer.installAnalogReflector = false;
         }
+        if (
+          rawManifest.consoleOnly === true ||
+          (rawManifest.asl3 === false && rawManifest.dvswitchAnalogBridges === false)
+        ) {
+          defaults.installer.consoleOnlyInstall = true;
+          defaults.installer.initialInstallCompleted = false;
+        }
       }
     } catch {
       // Non-fatal fallback to default module selections
@@ -2752,6 +2768,17 @@ function isDvswitchInstalled(): boolean {
       state.installer.installAnalogBridge ||
       state.installer.installMmdvmBridge
   );
+}
+
+function isAslInstalled(): boolean {
+  if (IS_DEMO_MODE) return true;
+  if (hostEnv.mode === 'live-debian') {
+    const detected =
+      fs.existsSync('/etc/asterisk/rpt.conf') || fs.existsSync('/usr/sbin/asterisk');
+    hostEnv.aslInstalled = detected;
+    return detected;
+  }
+  return Boolean(hostEnv.aslInstalled || state.installer.installLocalAllStarLink);
 }
 
 function isQx18bComponentInstalled(): boolean {
@@ -9922,10 +9949,12 @@ async function startServer() {
 
   app.get('/api/state', (_req, res) => {
     const dvswitchInstalledNow = isDvswitchInstalled();
+    const aslInstalledNow = isAslInstalled();
     const snapshot: ConsoleSnapshot = {
       host: {
         ...hostEnv,
         dvswitchInstalled: dvswitchInstalledNow,
+        aslInstalled: aslInstalledNow,
         systemTimezone: detectHostSystemTimezone(),
         qx18bInstalled: isQx18bComponentInstalled(),
         analogReflectorInstalled: isAnalogReflectorInstalled(),
@@ -21506,7 +21535,11 @@ async function startServer() {
           }
         : {}),
       aslNodeLookupMethod: nextLookupMethod,
-      initialInstallCompleted: state.installer.initialInstallCompleted,
+      initialInstallCompleted:
+        patch.initialInstallCompleted === true
+          ? true
+          : state.installer.initialInstallCompleted,
+      consoleOnlyInstall: state.installer.consoleOnlyInstall,
     };
     if (patch.installAnalogReflector === true && !wasAnalogReflectorSelected) {
       state.analogReflector = {

@@ -7,10 +7,13 @@
 #      hostname, username/password, Wi-Fi, and SSH in OS Customization.
 #   2. Before ejecting the SD card, copy or merge the `runcmd` block below into
 #      the `user-data` file on the `bootfs` partition.
-#   3. Boot the Raspberry Pi — DVSwitch Console, AllStarLink 3, DVSwitch Server
-#      Suite, and NetworkManager (+ open 2.4 GHz Auto-AP Fallback hotspot
+#   3. Boot the Raspberry Pi — ONLY the DVSwitch WebUI Console and
+#      NetworkManager (+ open 2.4 GHz Auto-AP Fallback hotspot
 #      "DVSwitch-Console" at http://10.42.0.1:8081 when no Wi-Fi is available)
-#      install automatically on first boot. Watch progress via:
+#      install automatically on first boot. On first login, configure your
+#      Station ID and then pick which suites/modules (AllStarLink 3, DVSwitch,
+#      Reflectors, Weather Alerts, Announcements, etc.) to install.
+#      Watch progress via:
 #        sudo tail -f /var/log/dvswitch-firstboot.log
 # ==============================================================================
 
@@ -55,10 +58,10 @@ runcmd:
   - |
     if [ ! -f /var/lib/dvswitch-firstboot.done ]; then
       exec > /var/log/dvswitch-firstboot.log 2>&1
-      echo "[$(date -Is)] Starting DVSwitch Console first-boot provisioning..."
+      echo "[$(date -Is)] Starting DVSwitch WebUI Console first-boot provisioning (console-only)..."
       curl -fsSL https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/install.sh -o /tmp/dvswitch-install.sh
-      bash /tmp/dvswitch-install.sh --non-interactive --port 8081
+      bash /tmp/dvswitch-install.sh --non-interactive --console-only --port 8081
       rm -f /tmp/dvswitch-install.sh
       touch /var/lib/dvswitch-firstboot.done
-      echo "[$(date -Is)] DVSwitch Console first-boot provisioning complete."
+      echo "[$(date -Is)] DVSwitch WebUI Console first-boot provisioning complete."
     fi

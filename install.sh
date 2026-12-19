@@ -29,6 +29,7 @@ INSTALL_CONSOLE=1
 INSTALL_ANALOG_REFLECTOR=0
 CONFIGURE_UFW=1
 NON_INTERACTIVE=0
+CONSOLE_ONLY_INSTALL=0
 
 usage() {
   cat <<'EOF'
@@ -46,6 +47,9 @@ Options:
   --dir <path>              Install directory for DVSwitch Console
                             (default: /opt/dvswitch-webgui)
   --port <port>             Local HTTP port for DVSwitch Console (default: 8081)
+  --console-only            Install only the DVSwitch WebUI Console (+ NetworkManager
+                            and open Auto-AP setup hotspot); pick ASL3, DVSwitch, and
+                            optional modules after first login in Systems Installer
   --with-analog-reflector   Also install optional analog-reflector package
   --skip-asl3               Skip AllStarLink 3 & asl3-update-nodelist installation
   --skip-dvswitch           Skip DVSwitch package installation
@@ -79,6 +83,19 @@ while [[ $# -gt 0 ]]; do
     --port)
       CONSOLE_PORT="${2:?Missing value for --port}"
       shift 2
+      ;;
+    --console-only)
+      CONSOLE_ONLY_INSTALL=1
+      INSTALL_ASL3=0
+      INSTALL_DVSWITCH=0
+      INSTALL_WEATHER_ALERTS=0
+      INSTALL_ANNOUNCEMENTS=0
+      INSTALL_SYNC=0
+      INSTALL_BACKUPS_REMOTE=0
+      INSTALL_PBX=0
+      INSTALL_ANALOG_REFLECTOR=0
+      INSTALL_CONSOLE=1
+      shift
       ;;
     --with-analog-reflector)
       INSTALL_ANALOG_REFLECTOR=1
@@ -615,8 +632,12 @@ if [[ "${INSTALL_CONSOLE}" -eq 1 ]]; then
 
   # Persist initial module selections for first-boot WebUI initialization
   bool_json() { [[ "$1" -eq 1 ]] && echo "true" || echo "false"; }
+  if [[ "${INSTALL_ASL3}" -eq 0 && "${INSTALL_DVSWITCH}" -eq 0 ]]; then
+    CONSOLE_ONLY_INSTALL=1
+  fi
   cat > "${INSTALL_DIR}/install-modules.json" <<EOF
 {
+  "consoleOnly": $(bool_json "${CONSOLE_ONLY_INSTALL}"),
   "asl3": $(bool_json "${INSTALL_ASL3}"),
   "dvswitchAnalogBridges": $(bool_json "${INSTALL_DVSWITCH}"),
   "dvswitchReflectors": $(bool_json "${INSTALL_DVSWITCH}"),

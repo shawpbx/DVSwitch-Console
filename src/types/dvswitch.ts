@@ -215,6 +215,7 @@ export interface InstallerOptions {
   backupExistingConfigs: boolean;
   vocoderDevicePath: string;
   initialInstallCompleted?: boolean;
+  consoleOnlyInstall?: boolean;
 }
 
 export interface InstallerPackageStatus {
@@ -317,6 +318,7 @@ export interface HostEnvironment {
   osRelease: string;
   architecture: string;
   dvswitchInstalled: boolean;
+  aslInstalled?: boolean;
   qx18bInstalled?: boolean;
   analogReflectorInstalled?: boolean;
   dvReflectorsInstalled?: boolean;

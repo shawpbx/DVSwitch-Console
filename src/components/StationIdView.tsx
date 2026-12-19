@@ -29,6 +29,7 @@ interface StationIdViewProps {
   dvswitchInstalled?: boolean;
   onSaveStation: (station: StationIdentity) => Promise<void>;
   onboardingMode?: boolean;
+  nextStepInstaller?: boolean;
 }
 
 const POSTAL_COUNTRIES: { code: string; label: string }[] = [
@@ -54,6 +55,7 @@ export function StationIdView({
   dvswitchInstalled = false,
   onSaveStation,
   onboardingMode = false,
+  nextStepInstaller = false,
 }: StationIdViewProps) {
   const [draft, setDraft] = useState<StationIdentity>({
     ...station,
@@ -391,10 +393,14 @@ export function StationIdView({
           <Radio className="mt-0.5 h-5 w-5 shrink-0 text-[#38BDF8]" />
           <div>
             <h2 className="text-sm font-semibold text-[#EEF2F6]">
-              Initial Setup — Configure Station ID
+              {nextStepInstaller
+                ? 'Step 1 of 2 — Configure Station ID'
+                : 'Initial Setup — Configure Station ID'}
             </h2>
             <p className="mt-1 text-xs text-[#CBD5E1]">
-              {dvswitchInstalled
+              {nextStepInstaller
+                ? 'Enter your amateur radio callsign below (and optionally look up your DMR/NXDN IDs and ZIP/Grid Square). After saving Station ID, you will pick which suites and modules (AllStarLink 3, DVSwitch, Reflectors, Weather Alerts, Announcements, PBX) to install.'
+                : dvswitchInstalled
                 ? 'Enter your amateur radio callsign below to automatically look up your DMR and NXDN IDs from RadioID.net, search your ZIP/postal code to populate your Maidenhead Grid Square, then save to open the console.'
                 : 'Enter your amateur radio callsign below, search your ZIP/postal code to populate your Maidenhead Grid Square, then save to open the console. Digital IDs and suffixes are optional because DVSwitch is not installed.'}
             </p>
@@ -449,6 +455,8 @@ export function StationIdView({
               <span>
                 {saving
                   ? 'Saving...'
+                  : onboardingMode && nextStepInstaller
+                  ? 'Save Station ID & Pick Packages'
                   : onboardingMode
                   ? 'Save Station ID & Open Console'
                   : 'Save Station ID'}

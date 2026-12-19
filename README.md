@@ -90,7 +90,7 @@ Once the script completes, open `http://<your-domain-or-IP-address>:8081` in you
 
 ## Raspberry Pi Imager How-To (Ready-to-Run SD Card)
 
-You can prepare a fresh **Raspberry Pi 4 / Pi 5** (or Pi 3 64-bit) with DVSwitch ready out of the box using the included **Raspberry Pi Imager Schema v4** custom repository JSON ([`deploy/rpi-imager/dvswitch-os-list.json`](./deploy/rpi-imager/dvswitch-os-list.json)) or the first-boot `cloud-init` template ([`deploy/rpi-imager/user-data.yaml`](./deploy/rpi-imager/user-data.yaml)).
+You can prepare a fresh **Raspberry Pi 4 / Pi 5** (or Pi 3 64-bit) with **only the DVSwitch WebUI Console** pre-installed using the included **Raspberry Pi Imager Schema v4** custom repository JSON ([`deploy/rpi-imager/dvswitch-os-list.json`](./deploy/rpi-imager/dvswitch-os-list.json)) or the first-boot `cloud-init` template ([`deploy/rpi-imager/user-data.yaml`](./deploy/rpi-imager/user-data.yaml)). On first login, the WebUI guides you through **Step 1: Configure Station ID** and then **Step 2: Pick What to Install** (AllStarLink 3, DVSwitch Server Suite, DVReflectors, Weather Alerts, Announcements, Sync, Backups/Remote, or Internal PBX).
 
 ### Option 1 — Flash via Custom Repository JSON (GUI or CLI)
 
@@ -102,20 +102,20 @@ You can prepare a fresh **Raspberry Pi 4 / Pi 5** (or Pi 3 64-bit) with DVSwitch
    https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/deploy/rpi-imager/dvswitch-os-list.json
    ```
    *(Any running DVSwitch Console node also serves this file directly at `https://<your-domain-or-ip>/rpi-imager.json`.)*
-4. Select your **Raspberry Pi 4 / Pi 5** device, choose **DVSwitch Debian 13 Console (Full Suite — 64-bit Lite)** (or the **Console Only** image), configure your hostname, Wi-Fi, SSH, and user account in **OS Customization**, and click **Write**.
+4. Select your **Raspberry Pi 4 / Pi 5** device, choose **DVSwitch Debian 13 Console (64-bit Lite — WebUI Only)**, configure your hostname, Wi-Fi, SSH, and user account in **OS Customization**, and click **Write**.
 
 #### From the Command Line
 ```bash
 rpi-imager --repo https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/deploy/rpi-imager/dvswitch-os-list.json
 ```
 
-### Option 2 — Auto-Install on First Boot (Stock Raspberry Pi OS Lite 64-bit)
+### Option 2 — Auto-Install WebUI Console on First Boot (Stock Raspberry Pi OS Lite 64-bit)
 
 If you prefer to flash the official **Raspberry Pi OS Lite (64-bit, Debian 13 Trixie)** image directly without a pre-built `.img.xz`:
 
 1. Flash **Raspberry Pi OS Lite (64-bit)** in Raspberry Pi Imager and set your username, password, hostname, Wi-Fi, and SSH in **OS Customization**.
-2. Before ejecting the SD card, open the `bootfs` partition and merge the `packages` and `runcmd` blocks from [`deploy/rpi-imager/user-data.yaml`](./deploy/rpi-imager/user-data.yaml) into the `user-data` file (or download a customized copy from **Advanced Settings → Systems Installer → `user-data (First Boot)`**).
-3. Boot your Raspberry Pi — `NetworkManager`, `dnsmasq-base`, and `install.sh --non-interactive --port 8081` run automatically on first boot (progress is logged to `/var/log/dvswitch-firstboot.log`). Once finished, browse to `http://<pi-hostname>.local:8081`.
+2. Before ejecting the SD card, open the `bootfs` partition and merge the `packages` and `runcmd` blocks from [`deploy/rpi-imager/user-data.yaml`](./deploy/rpi-imager/user-data.yaml) into the `user-data` file (or download a copy from **Advanced Settings → Systems Installer → `user-data (First Boot)`**).
+3. Boot your Raspberry Pi — `NetworkManager`, `dnsmasq-base`, and `install.sh --non-interactive --console-only --port 8081` install **only the WebUI Console** automatically on first boot (progress is logged to `/var/log/dvswitch-firstboot.log`). Once finished, browse to `http://<pi-hostname>.local:8081` (or `http://10.42.0.1:8081` over the setup hotspot), create your Admin account, configure your **Station ID**, and pick the suites/modules you want to install.
 
 ### First-Time Wi-Fi Setup Hotspot (Auto-AP Enabled by Default)
 
@@ -126,7 +126,7 @@ When no saved Wi-Fi network is available on a Raspberry Pi (or Wi-Fi-equipped ho
 - **Security:** `Open (No Password)` for effortless first-time setup
 - **Setup Console URL:** `http://10.42.0.1:8081`
 
-Connect your phone or laptop to `DVSwitch-Console`, open `http://10.42.0.1:8081`, create your Console Admin account, and connect the node to your shack Wi-Fi under **Advanced Settings → Network**. Once your regular Wi-Fi is saved (priority ≥ 10), NetworkManager automatically connects to it and only falls back to the hotspot (priority `-100`) if no known Wi-Fi is in range; you can also add a WPA2 passphrase or turn Auto-AP off at any time in **Advanced Settings → Network**.
+Connect your phone or laptop to `DVSwitch-Console`, open `http://10.42.0.1:8081`, create your Console Admin account, configure **Station ID**, pick what you want to install, and connect the node to your shack Wi-Fi under **Advanced Settings → Network**. Once your regular Wi-Fi is saved (priority ≥ 10), NetworkManager automatically connects to it and only falls back to the hotspot (priority `-100`) if no known Wi-Fi is in range; you can also add a WPA2 passphrase or turn Auto-AP off at any time in **Advanced Settings → Network**.
 
 ### Publishing Your Own Pre-Built `.img.xz` Release (Maintainers)
 

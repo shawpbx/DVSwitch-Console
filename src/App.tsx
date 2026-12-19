@@ -1395,7 +1395,19 @@ export default function App() {
   };
 
   const isDvswitchInstalled = Boolean(snapshot?.host.dvswitchInstalled);
+  const isAslInstalled = Boolean(snapshot?.host.aslInstalled);
   const isQx18bInstalled = Boolean(snapshot?.host.qx18bInstalled);
+  const needsInstallerOnboarding = Boolean(
+    isAdmin &&
+      snapshot &&
+      !snapshot.installer.initialInstallCompleted &&
+      (snapshot.installer.consoleOnlyInstall ||
+        (snapshot.host.mode === 'live-debian' && !isDvswitchInstalled && !isAslInstalled))
+  );
+  const handleCompleteInstallerOnboarding = async () => {
+    await handleUpdateInstaller({ initialInstallCompleted: true });
+    await fetchSnapshot();
+  };
   const isAnalogReflectorInstalled = Boolean(snapshot?.host.analogReflectorInstalled);
   const isDvReflectorsInstalled = Boolean(
     snapshot?.host.dvReflectorsInstalled ||
@@ -1694,7 +1706,7 @@ export default function App() {
     );
   }
 
-  // Mandatory Initial Setup: Station ID setup gate when Station ID has not been configured yet (Admin only)
+  // Mandatory Initial Setup (Step 1): Station ID setup gate when Station ID has not been configured yet (Admin only)
   if (isAdmin && snapshot && !snapshot.station.configured) {
     return (
       <div className="min-h-screen bg-[#0B0F14] text-[#EEF2F6] flex flex-col">
@@ -1711,7 +1723,9 @@ export default function App() {
             </span>
             <span className="text-[#475569]">/</span>
             <span className="font-medium text-[#38BDF8] truncate">
-              Initial Setup: Station ID
+              {needsInstallerOnboarding
+                ? 'Initial Setup (Step 1 of 2): Station ID'
+                : 'Initial Setup: Station ID'}
             </span>
           </div>
           <div className="flex items-center gap-3 shrink-0">
@@ -1742,6 +1756,69 @@ export default function App() {
               dvswitchInstalled={isDvswitchInstalled}
               onSaveStation={handleSaveStation}
               onboardingMode
+              nextStepInstaller={needsInstallerOnboarding}
+            />
+          </div>
+        </main>
+      </div>
+    );
+  }
+
+  // Initial Setup (Step 2): On Console-Only installations (e.g. Raspberry Pi Imager), let user pick what to install
+  if (isAdmin && snapshot && snapshot.station.configured && needsInstallerOnboarding) {
+    return (
+      <div className="min-h-screen bg-[#0B0F14] text-[#EEF2F6] flex flex-col">
+        <header
+          className={`sticky top-0 z-50 flex h-14 items-center justify-between gap-4 border-b px-6 shrink-0 backdrop-blur-md transition-[background-color,border-color,box-shadow] duration-200 ${
+            isHeaderScrolled
+              ? 'border-[#2B3749] bg-[#0E131A]/85 shadow-[0_6px_20px_-4px_rgba(0,0,0,0.55)]'
+              : 'border-[#222B38] bg-[#0E131A]/95 shadow-none'
+          }`}
+        >
+          <div className="flex items-center gap-2 text-sm min-w-0">
+            <span className="font-display font-bold text-[#EEF2F6] whitespace-nowrap">
+              {consoleTitle}
+            </span>
+            <span className="text-[#475569]">/</span>
+            <span className="font-medium text-[#38BDF8] truncate">
+              Initial Setup (Step 2 of 2): Pick Packages to Install
+            </span>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <HeaderClock
+              station={snapshot.station}
+              hostSystemTimezone={snapshot.host.systemTimezone}
+            />
+            {authStatus.username && (
+              <span className="hidden sm:inline font-mono text-xs text-[#94A3B8]">
+                {authStatus.username}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#222B38] bg-[#11161D] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-[#EEF2F6] cursor-pointer"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        </header>
+        <main className="flex-1 overflow-y-auto px-6 py-8">
+          <div className="mx-auto max-w-[1200px]">
+            <InstallerView
+              host={snapshot.host}
+              station={snapshot.station}
+              bridges={snapshot.bridges}
+              options={snapshot.installer}
+              modules={activeModules}
+              analogReflectorEnableAtBoot={Boolean(snapshot.analogReflector.enableAtBoot)}
+              analogReflector={snapshot.analogReflector}
+              onUpdateOptions={handleUpdateInstaller}
+              onDeployConfigs={handleDeployConfigs}
+              onRefreshSnapshot={fetchSnapshot}
+              onboardingMode
+              onCompleteOnboarding={() => void handleCompleteInstallerOnboarding()}
             />
           </div>
         </main>
