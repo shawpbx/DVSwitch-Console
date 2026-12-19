@@ -55,3 +55,15 @@ echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 ### 5. USB Peripherals, Power & Thermal Notes
 - **USB Audio Interfaces (SHARI, AllScan UCI, CM108/CM119, QX18B, AMBE3000)**: Plug USB radio interfaces into reliable ports and always use the official Raspberry Pi power supply to prevent undervoltage brownouts or USB audio drops during TX.
 - **Monitoring Health**: Once installed, the **System Health Bar** in the top header of DVSwitch Console continuously monitors live **CPU load**, **CPU temperature (°C/°F)**, **RAM (used/free)**, **disk space**, and **network load** directly from your Raspberry Pi.
+
+---
+
+### 6. Raspberry Pi Imager Custom Repository (`dvswitch-os-list.json`)
+To let operators flash a ready-to-run DVSwitch microSD / NVMe image directly from **Raspberry Pi Imager** (with Wi-Fi, SSH, and hostname OS Customization enabled via `init_format: "cloudinit-rpi"`):
+- **Custom Repository JSON**: [`deploy/rpi-imager/dvswitch-os-list.json`](./deploy/rpi-imager/dvswitch-os-list.json) (also served at `/rpi-imager.json`). Launch via:
+  ```bash
+  rpi-imager --repo https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/deploy/rpi-imager/dvswitch-os-list.json
+  ```
+- **First-Boot Cloud-Init Provisioning (Stock Pi OS Lite)**: Drop [`deploy/rpi-imager/user-data.yaml`](./deploy/rpi-imager/user-data.yaml) into `bootfs/user-data` on a freshly flashed Debian 13 (Trixie) 64-bit Lite image to automatically install DVSwitch Console, ASL3, and NetworkManager on first boot.
+- **Release Maintainer Updater**: Run `bash deploy/rpi-imager/update-imager-json.sh --image <file.img.xz> --url <release-url>` to auto-compute exact `extract_size`, `extract_sha256`, `image_download_size`, and `image_download_sha256` values. See [`deploy/rpi-imager/README.md`](./deploy/rpi-imager/README.md) for full steps.
+

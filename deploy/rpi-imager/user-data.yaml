@@ -1,0 +1,36 @@
+#cloud-config
+# ==============================================================================
+# DVSwitch Debian 13 Console — Raspberry Pi OS (Trixie) First-Boot Provisioning
+#
+# Usage with stock Raspberry Pi OS Lite (64-bit, Debian 13 Trixie):
+#   1. Flash Raspberry Pi OS Lite (64-bit) with Raspberry Pi Imager and set your
+#      hostname, username/password, Wi-Fi, and SSH in OS Customization.
+#   2. Before ejecting the SD card, copy or merge the `runcmd` block below into
+#      the `user-data` file on the `bootfs` partition.
+#   3. Boot the Raspberry Pi — DVSwitch Console, AllStarLink 3, DVSwitch Server
+#      Suite, and NetworkManager (+ Auto-AP Fallback) install automatically on
+#      first boot. Watch progress via:
+#        sudo tail -f /var/log/dvswitch-firstboot.log
+# ==============================================================================
+
+package_update: true
+package_upgrade: false
+
+packages:
+  - curl
+  - ca-certificates
+  - network-manager
+  - dnsmasq-base
+
+runcmd:
+  - [ systemctl, enable, --now, NetworkManager ]
+  - |
+    if [ ! -f /var/lib/dvswitch-firstboot.done ]; then
+      exec > /var/log/dvswitch-firstboot.log 2>&1
+      echo "[$(date -Is)] Starting DVSwitch Console first-boot provisioning..."
+      curl -fsSL https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/install.sh -o /tmp/dvswitch-install.sh
+      bash /tmp/dvswitch-install.sh --non-interactive --port 8081
+      rm -f /tmp/dvswitch-install.sh
+      touch /var/lib/dvswitch-firstboot.done
+      echo "[$(date -Is)] DVSwitch Console first-boot provisioning complete."
+    fi

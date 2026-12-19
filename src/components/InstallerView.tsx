@@ -257,6 +257,133 @@ export function InstallerView({
   const [upgradingAll, setUpgradingAll] = useState(false);
   const githubUpdate = useGitHubUpdate();
 
+  // Right-hand artifact viewer tabs: Bash installer, Raspberry Pi Imager JSON, or Cloud-Init user-data
+  const [artifactTab, setArtifactTab] = useState<'script' | 'rpi-json' | 'cloud-init'>('script');
+  const [rpiImageUrl, setRpiImageUrl] = useState(
+    'https://github.com/shawpbx/DVSwitch-Console/releases/latest/download/dvswitch-console-debian13-arm64.img.xz'
+  );
+  const [rpiReleaseDate, setRpiReleaseDate] = useState('2026-12-19');
+  const [rpiInitFormat, setRpiInitFormat] = useState<'cloudinit-rpi' | 'systemd'>('cloudinit-rpi');
+  const [rpiExtractSize, setRpiExtractSize] = useState('4294967296');
+  const [rpiExtractSha256, setRpiExtractSha256] = useState(
+    'REPLACE_WITH_UNCOMPRESSED_IMG_SHA256_USING_UPDATE_IMAGER_JSON_SH'
+  );
+  const [rpiDownloadSize, setRpiDownloadSize] = useState('1073741824');
+  const [rpiDownloadSha256, setRpiDownloadSha256] = useState(
+    'REPLACE_WITH_COMPRESSED_IMG_XZ_SHA256_USING_UPDATE_IMAGER_JSON_SH'
+  );
+  const [copiedArtifact, setCopiedArtifact] = useState<string | null>(null);
+
+  const generatedRpiImagerJson = useMemo(() => {
+    const port = Number(options.webGuiPort) || 8081;
+    const extractBytes = Number.parseInt(rpiExtractSize, 10);
+    const downloadBytes = Number.parseInt(rpiDownloadSize, 10);
+    const safeUrl = /^https?:\/\//i.test(rpiImageUrl.trim())
+      ? rpiImageUrl.trim()
+      : 'https://github.com/shawpbx/DVSwitch-Console/releases/latest/download/dvswitch-console-debian13-arm64.img.xz';
+    const manifest = {
+      imager: {
+        latest_version: '2.0.0',
+        url: 'https://www.raspberrypi.com/software/',
+      },
+      os_list: [
+        {
+          name: 'DVSwitch Debian 13 Console (Full Suite — 64-bit Lite)',
+          description: `Pre-configured Raspberry Pi OS Lite 64-bit (Debian 13 Trixie) with AllStarLink 3 (ASL3), DVSwitch Server Suite, NetworkManager + Auto-AP Fallback, and DVSwitch Console WebUI on port ${port}.`,
+          url: safeUrl,
+          icon: 'https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/public/favicon.svg',
+          release_date: rpiReleaseDate.trim() || '2026-12-19',
+          extract_size: Number.isFinite(extractBytes) && extractBytes > 0 ? extractBytes : 4294967296,
+          extract_sha256: rpiExtractSha256.trim() || 'REPLACE_WITH_UNCOMPRESSED_IMG_SHA256',
+          image_download_size:
+            Number.isFinite(downloadBytes) && downloadBytes > 0 ? downloadBytes : 1073741824,
+          image_download_sha256:
+            rpiDownloadSha256.trim() || 'REPLACE_WITH_COMPRESSED_IMG_XZ_SHA256',
+          init_format: rpiInitFormat,
+          architecture: 'arm64',
+          devices: ['pi5-64bit', 'pi4-64bit', 'pi3-64bit'],
+          capabilities: ['i2c', 'spi'],
+          website: 'https://github.com/shawpbx/DVSwitch-Console',
+        },
+      ],
+    };
+    return JSON.stringify(manifest, null, 2);
+  }, [
+    options.webGuiPort,
+    rpiDownloadSha256,
+    rpiDownloadSize,
+    rpiExtractSha256,
+    rpiExtractSize,
+    rpiImageUrl,
+    rpiInitFormat,
+    rpiReleaseDate,
+  ]);
+
+  const generatedCloudInitYaml = useMemo(() => {
+    const port = Number(options.webGuiPort) || 8081;
+    const flags: string[] = ['--non-interactive', '--port', String(port)];
+    if (!options.installLocalAllStarLink) flags.push('--skip-asl3');
+    if (!options.installMmdvmBridge && !options.installAnalogBridge) flags.push('--skip-dvswitch');
+    if (options.installAnalogReflector) flags.push('--with-analog-reflector');
+    if (!options.configureUfwFirewall) flags.push('--skip-ufw');
+    const flagStr = flags.join(' ');
+    return `#cloud-config
+# DVSwitch Debian 13 Console — Raspberry Pi OS (Trixie) First-Boot Provisioning
+# Merge into bootfs/user-data after flashing Raspberry Pi OS Lite (64-bit)
+
+package_update: true
+package_upgrade: false
+
+packages:
+  - curl
+  - ca-certificates
+  - network-manager
+  - dnsmasq-base
+
+runcmd:
+  - [ systemctl, enable, --now, NetworkManager ]
+  - |
+    if [ ! -f /var/lib/dvswitch-firstboot.done ]; then
+      exec > /var/log/dvswitch-firstboot.log 2>&1
+      echo "[$(date -Is)] Starting DVSwitch Console first-boot provisioning..."
+      curl -fsSL https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/install.sh -o /tmp/dvswitch-install.sh
+      bash /tmp/dvswitch-install.sh ${flagStr}
+      rm -f /tmp/dvswitch-install.sh
+      touch /var/lib/dvswitch-firstboot.done
+      echo "[$(date -Is)] DVSwitch Console first-boot provisioning complete."
+    fi
+`;
+  }, [
+    options.configureUfwFirewall,
+    options.installAnalogBridge,
+    options.installAnalogReflector,
+    options.installLocalAllStarLink,
+    options.installMmdvmBridge,
+    options.webGuiPort,
+  ]);
+
+  const handleCopyText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedArtifact(key);
+      setTimeout(() => setCopiedArtifact((prev) => (prev === key ? null : prev)), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleDownloadBlob = (filename: string, content: string, mime: string) => {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
   const fetchPackages = useCallback(async () => {
     try {
       const res = await authFetch('/api/installer/packages');
@@ -1760,49 +1887,293 @@ export function InstallerView({
           </section>
         </div>
 
-        {/* Right: Generated Script Viewer */}
+        {/* Right: Generated Script & Raspberry Pi Imager Manifest Viewer */}
         <section className="lg:col-span-7 rounded-md border border-[#222B38] bg-[#11161D] flex flex-col">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#222B38] px-4 py-3">
-            <div className="font-mono text-xs text-[#CBD5E1] tabular-nums">
-              install-dvswitch-debian13.sh · {scriptLineCount} lines · bash
-            </div>
-            <div className="flex items-center gap-2">
+          {/* Artifact Tabs */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#222B38] bg-[#0E131A] px-3 pt-2">
+            <div className="flex items-center gap-1 text-xs font-medium">
               <button
                 type="button"
-                onClick={handleCopyScript}
-                className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                onClick={() => setArtifactTab('script')}
+                className={`border-b-2 px-3 py-2 font-mono transition-colors cursor-pointer ${
+                  artifactTab === 'script'
+                    ? 'border-[#38BDF8] text-[#EEF2F6]'
+                    : 'border-transparent text-[#94A3B8] hover:text-[#EEF2F6]'
+                }`}
               >
-                {copiedScript ? (
-                  <>
-                    <Check className="h-3.5 w-3.5 text-[#22C55E]" />
-                    <span>Copied Script</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3.5 w-3.5" />
-                    <span>Copy Script</span>
-                  </>
-                )}
+                install-dvswitch-debian13.sh
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  void downloadAuthenticatedFile(
-                    '/api/installer/script',
-                    'install-dvswitch-debian13.sh'
-                  )
-                }
-                className="inline-flex items-center gap-1.5 rounded bg-[#0284C7] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
+                onClick={() => setArtifactTab('rpi-json')}
+                className={`border-b-2 px-3 py-2 font-mono transition-colors cursor-pointer ${
+                  artifactTab === 'rpi-json'
+                    ? 'border-[#38BDF8] text-[#EEF2F6]'
+                    : 'border-transparent text-[#94A3B8] hover:text-[#EEF2F6]'
+                }`}
               >
-                <Download className="h-3.5 w-3.5" />
-                <span>Download .sh</span>
+                dvswitch-os-list.json (RPi Imager)
+              </button>
+              <button
+                type="button"
+                onClick={() => setArtifactTab('cloud-init')}
+                className={`border-b-2 px-3 py-2 font-mono transition-colors cursor-pointer ${
+                  artifactTab === 'cloud-init'
+                    ? 'border-[#38BDF8] text-[#EEF2F6]'
+                    : 'border-transparent text-[#94A3B8] hover:text-[#EEF2F6]'
+                }`}
+              >
+                user-data (First Boot)
               </button>
             </div>
           </div>
 
-          <pre className="max-h-[760px] overflow-auto bg-[#0D1219] p-4 font-mono text-[11.5px] leading-relaxed text-[#CBD5E1]">
-            <code>{generatedScript}</code>
-          </pre>
+          {artifactTab === 'script' && (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#222B38] px-4 py-3">
+                <div className="font-mono text-xs text-[#CBD5E1] tabular-nums">
+                  install-dvswitch-debian13.sh · {scriptLineCount} lines · bash
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCopyScript}
+                    className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                  >
+                    {copiedScript ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-[#22C55E]" />
+                        <span>Copied Script</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        <span>Copy Script</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void downloadAuthenticatedFile(
+                        '/api/installer/script',
+                        'install-dvswitch-debian13.sh'
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded bg-[#0284C7] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Download .sh</span>
+                  </button>
+                </div>
+              </div>
+
+              <pre className="max-h-[760px] overflow-auto bg-[#0D1219] p-4 font-mono text-[11.5px] leading-relaxed text-[#CBD5E1]">
+                <code>{generatedScript}</code>
+              </pre>
+            </>
+          )}
+
+          {artifactTab === 'rpi-json' && (
+            <>
+              <div className="space-y-3 border-b border-[#222B38] px-4 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs text-[#94A3B8]">
+                    Raspberry Pi Imager Schema v4 custom OS list (<span className="font-mono text-[#CBD5E1]">deploy/rpi-imager/dvswitch-os-list.json</span> · served at <span className="font-mono text-[#38BDF8]">/rpi-imager.json</span>).
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyText('rpi-json', generatedRpiImagerJson)}
+                      className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                    >
+                      {copiedArtifact === 'rpi-json' ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-[#22C55E]" />
+                          <span>Copied JSON</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" />
+                          <span>Copy JSON</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleDownloadBlob(
+                          'dvswitch-os-list.json',
+                          generatedRpiImagerJson + '\n',
+                          'application/json'
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 rounded bg-[#0284C7] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>Download .json</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Launch CLI Command */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-[11px] text-[#CBD5E1]">
+                  <span className="truncate">
+                    rpi-imager --repo https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/deploy/rpi-imager/dvswitch-os-list.json
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopyText(
+                        'rpi-cmd',
+                        'rpi-imager --repo https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/deploy/rpi-imager/dvswitch-os-list.json'
+                      )
+                    }
+                    className="inline-flex shrink-0 items-center gap-1 rounded border border-[#222B38] bg-[#11161D] px-2 py-1 text-[11px] text-[#38BDF8] hover:border-[#38BDF8] cursor-pointer"
+                  >
+                    {copiedArtifact === 'rpi-cmd' ? (
+                      <Check className="h-3 w-3 text-[#22C55E]" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    <span>{copiedArtifact === 'rpi-cmd' ? 'Copied' : 'Copy CLI'}</span>
+                  </button>
+                </div>
+
+                {/* Image Metadata Customizer */}
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <label className="sm:col-span-2 space-y-1">
+                    <span className="block text-[11px] text-[#94A3B8]">
+                      Hosted `.img.xz` Release URL
+                    </span>
+                    <input
+                      type="url"
+                      value={rpiImageUrl}
+                      onChange={(e) => setRpiImageUrl(e.target.value)}
+                      className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-[11px] text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-[#94A3B8]">Init Format</span>
+                    <select
+                      value={rpiInitFormat}
+                      onChange={(e) =>
+                        setRpiInitFormat(e.target.value === 'systemd' ? 'systemd' : 'cloudinit-rpi')
+                      }
+                      className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-[11px] text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    >
+                      <option value="cloudinit-rpi">cloudinit-rpi (Debian 13 Trixie)</option>
+                      <option value="systemd">systemd (Debian 12 Bookworm)</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-[#94A3B8]">Release Date</span>
+                    <input
+                      type="text"
+                      value={rpiReleaseDate}
+                      onChange={(e) => setRpiReleaseDate(e.target.value)}
+                      placeholder="2026-12-19"
+                      className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-[11px] text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-[#94A3B8]">
+                      Uncompressed Size (bytes)
+                    </span>
+                    <input
+                      type="text"
+                      value={rpiExtractSize}
+                      onChange={(e) => setRpiExtractSize(e.target.value)}
+                      className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-[11px] text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-[#94A3B8]">
+                      Compressed Download Size (bytes)
+                    </span>
+                    <input
+                      type="text"
+                      value={rpiDownloadSize}
+                      onChange={(e) => setRpiDownloadSize(e.target.value)}
+                      className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-[11px] text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-[#94A3B8]">
+                      Uncompressed `.img` SHA-256
+                    </span>
+                    <input
+                      type="text"
+                      value={rpiExtractSha256}
+                      onChange={(e) => setRpiExtractSha256(e.target.value)}
+                      className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-[11px] text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-[#94A3B8]">
+                      Compressed `.img.xz` SHA-256
+                    </span>
+                    <input
+                      type="text"
+                      value={rpiDownloadSha256}
+                      onChange={(e) => setRpiDownloadSha256(e.target.value)}
+                      className="w-full rounded border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-[11px] text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                    />
+                  </label>
+                </div>
+                <p className="text-[11px] text-[#64748B]">
+                  Tip: Run <span className="font-mono text-[#94A3B8]">bash deploy/rpi-imager/update-imager-json.sh --image ./dvswitch.img.xz --url https://...</span> after building your release image to auto-fill exact byte sizes and SHA-256 checksums.
+                </p>
+              </div>
+
+              <pre className="max-h-[540px] overflow-auto bg-[#0D1219] p-4 font-mono text-[11.5px] leading-relaxed text-[#CBD5E1]">
+                <code>{generatedRpiImagerJson}</code>
+              </pre>
+            </>
+          )}
+
+          {artifactTab === 'cloud-init' && (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#222B38] px-4 py-3">
+                <div className="text-xs text-[#94A3B8]">
+                  Drop into <span className="font-mono text-[#CBD5E1]">bootfs/user-data</span> on stock Raspberry Pi OS Lite (64-bit Trixie) to auto-install DVSwitch on first boot.
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyText('cloud-init', generatedCloudInitYaml)}
+                    className="inline-flex items-center gap-1.5 rounded border border-[#222B38] bg-[#0B0F14] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] cursor-pointer"
+                  >
+                    {copiedArtifact === 'cloud-init' ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-[#22C55E]" />
+                        <span>Copied YAML</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        <span>Copy YAML</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleDownloadBlob('user-data', generatedCloudInitYaml, 'text/yaml')
+                    }
+                    className="inline-flex items-center gap-1.5 rounded bg-[#0284C7] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#0369A1] cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Download user-data</span>
+                  </button>
+                </div>
+              </div>
+
+              <pre className="max-h-[720px] overflow-auto bg-[#0D1219] p-4 font-mono text-[11.5px] leading-relaxed text-[#CBD5E1]">
+                <code>{generatedCloudInitYaml}</code>
+              </pre>
+            </>
+          )}
         </section>
       </div>
     </div>
