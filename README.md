@@ -88,6 +88,50 @@ Once the script completes, open `http://<your-domain-or-IP-address>:8081` in you
 
 ---
 
+## Raspberry Pi Imager How-To (Ready-to-Run SD Card)
+
+You can prepare a fresh **Raspberry Pi 4 / Pi 5** (or Pi 3 64-bit) with DVSwitch ready out of the box using the included **Raspberry Pi Imager Schema v4** custom repository JSON ([`deploy/rpi-imager/dvswitch-os-list.json`](./deploy/rpi-imager/dvswitch-os-list.json)) or the first-boot `cloud-init` template ([`deploy/rpi-imager/user-data.yaml`](./deploy/rpi-imager/user-data.yaml)).
+
+### Option 1 — Flash via Custom Repository JSON (GUI or CLI)
+
+#### From Raspberry Pi Imager (v2.0+ GUI)
+1. Open **Raspberry Pi Imager** and click **App Options** (gear icon in the bottom-left).
+2. Under **Content Repository**, click **Edit** → **Use custom URL**.
+3. Paste the repository JSON URL:
+   ```text
+   https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/deploy/rpi-imager/dvswitch-os-list.json
+   ```
+   *(Any running DVSwitch Console node also serves this file directly at `https://<your-domain-or-ip>/rpi-imager.json`.)*
+4. Select your **Raspberry Pi 4 / Pi 5** device, choose **DVSwitch Debian 13 Console (Full Suite — 64-bit Lite)** (or the **Console Only** image), configure your hostname, Wi-Fi, SSH, and user account in **OS Customization**, and click **Write**.
+
+#### From the Command Line
+```bash
+rpi-imager --repo https://raw.githubusercontent.com/shawpbx/DVSwitch-Console/main/deploy/rpi-imager/dvswitch-os-list.json
+```
+
+### Option 2 — Auto-Install on First Boot (Stock Raspberry Pi OS Lite 64-bit)
+
+If you prefer to flash the official **Raspberry Pi OS Lite (64-bit, Debian 13 Trixie)** image directly without a pre-built `.img.xz`:
+
+1. Flash **Raspberry Pi OS Lite (64-bit)** in Raspberry Pi Imager and set your username, password, hostname, Wi-Fi, and SSH in **OS Customization**.
+2. Before ejecting the SD card, open the `bootfs` partition and merge the `packages` and `runcmd` blocks from [`deploy/rpi-imager/user-data.yaml`](./deploy/rpi-imager/user-data.yaml) into the `user-data` file (or download a customized copy from **Advanced Settings → Systems Installer → `user-data (First Boot)`**).
+3. Boot your Raspberry Pi — `NetworkManager`, `dnsmasq-base`, and `install.sh --non-interactive --port 8081` run automatically on first boot (progress is logged to `/var/log/dvswitch-firstboot.log`). Once finished, browse to `http://<pi-hostname>.local:8081`.
+
+### Publishing Your Own Pre-Built `.img.xz` Release (Maintainers)
+
+Raspberry Pi Imager verifies compressed and uncompressed byte sizes and SHA-256 hashes before flashing. After building a shrunk `.img.xz` image and uploading it to a release URL, stamp the exact sizes and checksums into both `deploy/rpi-imager/dvswitch-os-list.json` and `public/rpi-imager.json`:
+
+```bash
+bash deploy/rpi-imager/update-imager-json.sh \
+  --image ./dvswitch-console-debian13-arm64.img.xz \
+  --url https://github.com/shawpbx/DVSwitch-Console/releases/download/v1.0.0/dvswitch-console-debian13-arm64.img.xz \
+  --entry 0
+```
+
+You can also customize and download both `dvswitch-os-list.json` and `user-data` directly from the WebUI under **Advanced Settings → Systems Installer**, or see [`deploy/rpi-imager/README.md`](./deploy/rpi-imager/README.md) for full details.
+
+---
+
 ## One-Click System Installer (DVSwitch, AllStarLink 3 & Add-Ons)
 
 Open **Advanced Settings → Systems Installer** to install, update, or remove packages directly from the WebUI (or inspect/download the generated `install-dvswitch-debian13.sh` script):
