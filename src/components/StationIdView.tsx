@@ -61,7 +61,7 @@ export function StationIdView({
     ...station,
     clubName: station.clubName ?? '',
     nxdnId: station.nxdnId ?? '',
-    ysfSuffix: station.ysfSuffix ?? (dvswitchInstalled ? 'RPT' : ''),
+    ysfSuffix: station.ysfSuffix ?? '',
     zipCode: station.zipCode ?? '',
     timezoneMode: station.timezoneMode ?? 'auto-zip',
     timezone: station.timezone ?? '',
@@ -103,7 +103,7 @@ export function StationIdView({
       ...station,
       clubName: station.clubName ?? '',
       nxdnId: station.nxdnId ?? '',
-      ysfSuffix: station.ysfSuffix ?? (dvswitchInstalled ? 'RPT' : ''),
+      ysfSuffix: station.ysfSuffix ?? '',
       zipCode: station.zipCode ?? '',
       timezoneMode: station.timezoneMode ?? 'auto-zip',
       timezone: station.timezone ?? '',
@@ -294,19 +294,6 @@ export function StationIdView({
       setFormError('Station Callsign is required.');
       return;
     }
-    if (dvswitchInstalled) {
-      const missing: string[] = [];
-      if (!draft.dmrId.trim()) missing.push('DMR / CCS7 ID');
-      if (!(draft.nxdnId ?? '').trim()) missing.push('NXDN ID');
-      if (!draft.repeaterSuffix.trim()) missing.push('Node Suffix');
-      if (!(draft.ysfSuffix ?? '').trim()) missing.push('YSF Suffix');
-      if (missing.length > 0) {
-        setFormError(
-          `${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} required when DVSwitch is installed.`
-        );
-        return;
-      }
-    }
 
     setSaving(true);
     try {
@@ -337,7 +324,7 @@ export function StationIdView({
       ...station,
       clubName: station.clubName ?? '',
       nxdnId: station.nxdnId ?? '',
-      ysfSuffix: station.ysfSuffix ?? (dvswitchInstalled ? 'RPT' : ''),
+      ysfSuffix: station.ysfSuffix ?? '',
       zipCode: station.zipCode ?? '',
       timezoneMode: station.timezoneMode ?? 'auto-zip',
       timezone: station.timezone ?? '',
@@ -400,9 +387,7 @@ export function StationIdView({
             <p className="mt-1 text-xs text-[#CBD5E1]">
               {nextStepInstaller
                 ? 'Enter your amateur radio callsign below (and optionally look up your DMR/NXDN IDs and ZIP/Grid Square). After saving Station ID, you will pick which suites and modules (AllStarLink 3, DVSwitch, Reflectors, Weather Alerts, Announcements, PBX) to install.'
-                : dvswitchInstalled
-                ? 'Enter your amateur radio callsign below to automatically look up your DMR and NXDN IDs from RadioID.net, search your ZIP/postal code to populate your Maidenhead Grid Square, then save to open the console.'
-                : 'Enter your amateur radio callsign below, search your ZIP/postal code to populate your Maidenhead Grid Square, then save to open the console. Digital IDs and suffixes are optional because DVSwitch is not installed.'}
+                : 'Enter your amateur radio callsign below and search your ZIP/postal code to populate your Maidenhead Grid Square, then save to open the console. DMR/CCS7 ID, NXDN ID, Node Suffix, and YSF Suffix are optional — skip them if you are not using digital modes.'}
             </p>
           </div>
         </div>
@@ -566,12 +551,7 @@ export function StationIdView({
 
           <div>
             <label htmlFor="station-dmr-id" className="block text-xs text-[#94A3B8]">
-              DMR / CCS7 ID{' '}
-              {dvswitchInstalled ? (
-                <span className="text-[#38BDF8]">*</span>
-              ) : (
-                <span className="text-[#64748B]">(Optional)</span>
-              )}
+              DMR / CCS7 ID <span className="text-[#64748B]">(Optional)</span>
             </label>
             <input
               id="station-dmr-id"
@@ -582,20 +562,14 @@ export function StationIdView({
                 setFormError(null);
                 setDraft({ ...draft, dmrId: e.target.value.replace(/\D/g, '').slice(0, 9) });
               }}
-              placeholder={dvswitchInstalled ? '3100001' : 'Optional'}
-              required={dvswitchInstalled}
+              placeholder="Optional (e.g. 3100001)"
               className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
             />
           </div>
 
           <div>
             <label htmlFor="station-nxdn-id" className="block text-xs text-[#94A3B8]">
-              NXDN ID{' '}
-              {dvswitchInstalled ? (
-                <span className="text-[#38BDF8]">*</span>
-              ) : (
-                <span className="text-[#64748B]">(Optional)</span>
-              )}
+              NXDN ID <span className="text-[#64748B]">(Optional)</span>
             </label>
             <input
               id="station-nxdn-id"
@@ -606,20 +580,14 @@ export function StationIdView({
                 setFormError(null);
                 setDraft({ ...draft, nxdnId: e.target.value.replace(/\D/g, '').slice(0, 7) });
               }}
-              placeholder={dvswitchInstalled ? '10001' : 'Optional'}
-              required={dvswitchInstalled}
+              placeholder="Optional (e.g. 10001)"
               className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
             />
           </div>
 
           <div>
             <label htmlFor="station-node-suffix" className="block text-xs text-[#94A3B8]">
-              Node Suffix{' '}
-              {dvswitchInstalled ? (
-                <span className="text-[#38BDF8]">*</span>
-              ) : (
-                <span className="text-[#64748B]">(Optional)</span>
-              )}
+              Node Suffix <span className="text-[#64748B]">(Optional)</span>
             </label>
             <input
               id="station-node-suffix"
@@ -634,20 +602,14 @@ export function StationIdView({
                   repeaterSuffix: e.target.value.replace(/\D/g, '').slice(0, 2),
                 });
               }}
-              placeholder={dvswitchInstalled ? '11' : 'Optional'}
-              required={dvswitchInstalled}
+              placeholder="Optional (e.g. 11)"
               className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] tabular-nums focus:border-[#38BDF8] focus:outline-none"
             />
           </div>
 
           <div>
             <label htmlFor="station-ysf-suffix" className="block text-xs text-[#94A3B8]">
-              YSF Suffix{' '}
-              {dvswitchInstalled ? (
-                <span className="text-[#38BDF8]">*</span>
-              ) : (
-                <span className="text-[#64748B]">(Optional)</span>
-              )}
+              YSF Suffix <span className="text-[#64748B]">(Optional)</span>
             </label>
             <input
               id="station-ysf-suffix"
@@ -662,18 +624,15 @@ export function StationIdView({
                   ysfSuffix: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3),
                 });
               }}
-              placeholder={dvswitchInstalled ? 'RPT' : 'Optional'}
-              required={dvswitchInstalled}
+              placeholder="Optional (e.g. RPT)"
               className="mt-1.5 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-3 py-2 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
             />
           </div>
         </div>
 
-        {!dvswitchInstalled && (
-          <p className="text-[11px] text-[#64748B]">
-            DVSwitch is not installed on this host — DMR/CCS7 ID, NXDN ID, Node Suffix, and YSF Suffix are optional.
-          </p>
-        )}
+        <p className="text-[11px] text-[#64748B]">
+          DMR / CCS7 ID, NXDN ID, Node Suffix, and YSF Suffix are optional — skip them if you are not using digital voice modes (DMR, NXDN, or System Fusion). You can always add them later.
+        </p>
 
         {/* DVSwitch Web pyUC BrandMeister SSID (only shown when DVSwitch is installed) */}
         {dvswitchInstalled && (

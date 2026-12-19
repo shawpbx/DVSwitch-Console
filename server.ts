@@ -1336,21 +1336,16 @@ function clearLoginFailures(clientKey: string) {
 
 function isStationConfigured(
   station: StationIdentity,
-  requireDvswitch: boolean = hostEnv.dvswitchInstalled
+  _requireDvswitch: boolean = hostEnv.dvswitchInstalled
 ): boolean {
   const hasCallsign = Boolean(station.callsign?.trim());
-  const hasCore = requireDvswitch
-    ? Boolean(hasCallsign && station.dmrId?.trim())
-    : hasCallsign;
-  if (!hasCore) return false;
+  if (!hasCallsign) return false;
   if (typeof station.configured === 'boolean') {
     return station.configured;
   }
   const cleanCall = station.callsign.trim().toUpperCase();
   if (cleanCall === 'W1AW' || cleanCall === 'N0CALL') return false;
-  if (!requireDvswitch) return true;
-  const cleanDmr = station.dmrId.trim();
-  return cleanDmr !== '3100001' && cleanDmr !== '1234567';
+  return true;
 }
 
 function latLonToGridSquare(lat: number, lon: number): string {
@@ -17942,7 +17937,6 @@ async function startServer() {
     }
 
     const prev = { ...state.station };
-    const dvswitchRequired = isDvswitchInstalled();
     const nextCallsign =
       typeof body.callsign === 'string'
         ? body.callsign.trim().toUpperCase().replace(/[^A-Z0-9/-]/g, '').slice(0, 12)
@@ -17962,7 +17956,7 @@ async function startServer() {
     const nextYsfSuffix =
       typeof body.ysfSuffix === 'string'
         ? body.ysfSuffix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3)
-        : state.station.ysfSuffix ?? (dvswitchRequired ? 'RPT' : '');
+        : state.station.ysfSuffix ?? '';
     const nextBrandmeisterSsid =
       typeof body.brandmeisterSsid === 'string'
         ? body.brandmeisterSsid.replace(/\D/g, '').slice(0, 9)
@@ -17971,19 +17965,6 @@ async function startServer() {
     if (!nextCallsign) {
       res.status(400).json({ error: 'Station Callsign is required.' });
       return;
-    }
-    if (dvswitchRequired) {
-      const missing: string[] = [];
-      if (!nextDmrId) missing.push('DMR / CCS7 ID');
-      if (!nextNxdnId) missing.push('NXDN ID');
-      if (!nextRepeaterSuffix) missing.push('Node Suffix');
-      if (!nextYsfSuffix) missing.push('YSF Suffix');
-      if (missing.length > 0) {
-        res.status(400).json({
-          error: `${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} required when DVSwitch is installed.`,
-        });
-        return;
-      }
     }
 
     const nextZipCode =

@@ -756,7 +756,9 @@ export default function App() {
     showNotice(
       tzSyncNotice
         ? `Saved station ${updated.callsign} · ${tzSyncNotice}`
-        : `Saved station ${updated.callsign} (DMR ${updated.dmrId})`
+        : updated.dmrId
+        ? `Saved station ${updated.callsign} (DMR ${updated.dmrId})`
+        : `Saved station ${updated.callsign}`
     );
   };
 
