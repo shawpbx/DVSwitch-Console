@@ -335,6 +335,27 @@ export function registerRemoteControlRoutes(
   const sshBrowserWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   const attachedServers = new WeakSet<http.Server | https.Server>();
 
+  const sendProxyError = (
+    req: express.Request,
+    res: express.Response,
+    statusCode: number,
+    message: string
+  ) => {
+    if (res.headersSent || res.writableEnded) return;
+    const urlPath = req.url || '';
+    const accept = String(req.headers.accept || '').toLowerCase();
+    const wantsJson =
+      urlPath.startsWith('/api/') ||
+      urlPath === '/api' ||
+      accept.includes('application/json') ||
+      String(req.headers['x-requested-with'] || '').toLowerCase() === 'xmlhttprequest';
+    if (wantsJson) {
+      res.status(statusCode).json({ error: message });
+    } else {
+      res.status(statusCode).type('text/plain').send(message);
+    }
+  };
+
   const cleanupTunnelSession = (siteId: string, expectedWs?: WebSocket, reason = 'Disconnected') => {
     const existing = activeTunnels.get(siteId);
     if (!existing) return;
@@ -345,7 +366,7 @@ export function registerRemoteControlRoutes(
       clearTimeout(pending.timer);
       if (!pending.ended && !pending.res.writableEnded) {
         if (!pending.headersSent) {
-          pending.res.status(502).send('Satellite reverse tunnel disconnected.');
+          sendProxyError(pending.req, pending.res, 502, 'Satellite reverse tunnel disconnected.');
         } else {
           pending.res.end();
         }
@@ -503,7 +524,7 @@ export function registerRemoteControlRoutes(
       session.httpChannels.delete(chId);
       const errMsg = typeof msg.message === 'string' ? msg.message : 'Remote Satellite proxy error.';
       if (!pending.headersSent && !pending.res.writableEnded) {
-        pending.res.status(502).type('text/plain').send(errMsg);
+        sendProxyError(pending.req, pending.res, 502, errMsg);
       } else if (!pending.res.writableEnded) {
         pending.res.end();
       }
@@ -1511,7 +1532,7 @@ export function registerRemoteControlRoutes(
     }
     const siteId = String(req.params.siteId ?? '').trim();
     if (!SAFE_SITE_ID_RE.test(siteId)) {
-      res.status(400).type('text/plain').send('Invalid Satellite site ID.');
+      sendProxyError(req, res, 400, 'Invalid Satellite site ID.');
       return;
     }
 
@@ -1530,7 +1551,7 @@ export function registerRemoteControlRoutes(
         ticketObj.expiresAt <= Date.now() ||
         !deps.isSessionActive(ticketObj.adminToken)
       ) {
-        res.status(401).type('text/plain').send('Remote Console launch ticket is invalid or expired.');
+        sendProxyError(req, res, 401, 'Remote Console launch ticket is invalid or expired.');
         return;
       }
 
@@ -1571,10 +1592,12 @@ export function registerRemoteControlRoutes(
       proxySession.expiresAt <= Date.now() ||
       !deps.isSessionActive(proxySession.adminToken)
     ) {
-      res
-        .status(401)
-        .type('text/plain')
-        .send('Remote Console session expired or unauthorized. Relaunch from the Remote Control tab.');
+      sendProxyError(
+        req,
+        res,
+        401,
+        'Remote Console session expired or unauthorized. Relaunch from the Remote Control tab.'
+      );
       return;
     }
 
@@ -1593,7 +1616,7 @@ export function registerRemoteControlRoutes(
           originHost = '';
         }
         if (!originHost || !expectedHost || originHost !== expectedHost) {
-          res.status(403).type('text/plain').send('Cross-origin request rejected.');
+          sendProxyError(req, res, 403, 'Cross-origin request rejected.');
           return;
         }
       }
@@ -1601,15 +1624,15 @@ export function registerRemoteControlRoutes(
 
     const tunnel = activeTunnels.get(siteId);
     if (!tunnel || tunnel.ws.readyState !== WebSocket.OPEN) {
-      res.status(503).type('text/plain').send('Satellite reverse tunnel is currently offline.');
+      sendProxyError(req, res, 503, 'Satellite reverse tunnel is currently offline.');
       return;
     }
     if (!tunnel.allowRemoteHttps) {
-      res.status(403).type('text/plain').send('Remote HTTPS Web Console is disabled on this Satellite.');
+      sendProxyError(req, res, 403, 'Remote HTTPS Web Console is disabled on this Satellite.');
       return;
     }
     if (tunnel.httpChannels.size >= MAX_HTTP_CHANNELS_PER_SITE) {
-      res.status(503).type('text/plain').send('Too many concurrent proxy requests to this Satellite.');
+      sendProxyError(req, res, 503, 'Too many concurrent proxy requests to this Satellite.');
       return;
     }
 
@@ -1617,7 +1640,7 @@ export function registerRemoteControlRoutes(
     try {
       bodyBuf = await collectRequestBody(req, MAX_HTTP_BODY_BYTES);
     } catch (err) {
-      res.status(413).type('text/plain').send(err instanceof Error ? err.message : 'Payload too large.');
+      sendProxyError(req, res, 413, err instanceof Error ? err.message : 'Payload too large.');
       return;
     }
 
@@ -1649,7 +1672,7 @@ export function registerRemoteControlRoutes(
       tunnel.httpChannels.delete(chId);
       sendJsonFrame(tunnel.ws, { type: 'http:abort', chId });
       if (!res.headersSent && !res.writableEnded) {
-        res.status(504).type('text/plain').send('Satellite proxy request timed out.');
+        sendProxyError(req, res, 504, 'Satellite proxy request timed out.');
       } else if (!res.writableEnded) {
         res.end();
       }
@@ -1698,7 +1721,7 @@ export function registerRemoteControlRoutes(
       pending.ended = true;
       clearTimeout(pending.timer);
       tunnel.httpChannels.delete(chId);
-      res.status(503).type('text/plain').send('Failed to transmit request over Satellite reverse tunnel.');
+      sendProxyError(req, res, 503, 'Failed to transmit request over Satellite reverse tunnel.');
     }
   });
 

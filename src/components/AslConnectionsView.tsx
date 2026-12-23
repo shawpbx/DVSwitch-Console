@@ -294,6 +294,32 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
     return cleanNum ? trimmed.replace(/<node>/gi, cleanNum) : trimmed;
   };
 
+  const parseApiJson = async <T extends { error?: string }>(
+    res: Response,
+    fallbackError: string
+  ): Promise<{ payload: T; nonJsonError?: string }> => {
+    const rawText = await res.text().catch(() => '');
+    const trimmed = rawText.trim();
+    if (trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed) as T;
+        if (parsed && typeof parsed === 'object') {
+          return { payload: parsed };
+        }
+      } catch {
+        // Non-JSON response (e.g., Satellite reverse proxy plain-text error or gateway HTML)
+        const cleanText = trimmed.startsWith('<')
+          ? `${fallbackError} (HTTP ${res.status})`
+          : trimmed.slice(0, 240);
+        return { payload: {} as T, nonJsonError: cleanText };
+      }
+    }
+    return {
+      payload: {} as T,
+      nonJsonError: res.ok ? undefined : `${fallbackError} (HTTP ${res.status})`,
+    };
+  };
+
   const handleExecuteNodeCommand = async (
     nodeKey: string,
     nodeNumber: string,
@@ -316,16 +342,16 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ command: cmdToRun }),
       });
-      const payload = (await res.json().catch(() => ({}))) as {
+      const { payload, nonJsonError } = await parseApiJson<{
         ok?: boolean;
         mode?: string;
         command?: string;
         output?: string;
         executedAt?: string;
         error?: string;
-      };
-      if (!res.ok || payload.ok === false) {
-        const errMsg = payload.error || `Asterisk CLI failed (HTTP ${res.status})`;
+      }>(res, 'Asterisk CLI failed');
+      if (!res.ok || payload.ok === false || nonJsonError) {
+        const errMsg = payload.error || nonJsonError || `Asterisk CLI failed (HTTP ${res.status})`;
         setNodeCmdErrors((prev) => ({ ...prev, [nodeKey]: errMsg }));
         setNodeCmdResults((prev) => ({
           ...prev,
@@ -427,9 +453,11 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
     if (!silent) setLoading(true);
     try {
       const res = await authFetch('/api/allstar/connections');
-      const payload = (await res.json()) as AslConnectionsResponse & { error?: string };
-      if (!res.ok) {
-        throw new Error(payload.error || 'Failed to query ASL connections');
+      const { payload, nonJsonError } = await parseApiJson<
+        AslConnectionsResponse & { error?: string }
+      >(res, 'Failed to query ASL connections');
+      if (!res.ok || nonJsonError || !Array.isArray(payload.nodes)) {
+        throw new Error(payload.error || nonJsonError || 'Failed to query ASL connections');
       }
       setData(payload);
       setErrorMsg(null);
@@ -517,12 +545,14 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
           ...(force ? { force: true } : {}),
         }),
       });
-      const payload = (await res.json()) as Partial<AslLoopConflictInfo> & {
-        ok?: boolean;
-        queued?: boolean;
-        message?: string;
-        error?: string;
-      };
+      const { payload, nonJsonError } = await parseApiJson<
+        Partial<AslLoopConflictInfo> & {
+          ok?: boolean;
+          queued?: boolean;
+          message?: string;
+          error?: string;
+        }
+      >(res, 'ASL link action failed');
       if (res.status === 409 && payload.loopDetected && payload.chainDisplay) {
         setLoopWarning({
           loopDetected: true,
@@ -548,8 +578,8 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
         onNotify?.(`Loop detected: ${payload.chainDisplay}`, 'error');
         return;
       }
-      if (!res.ok) {
-        throw new Error(payload.error || 'ASL link action failed');
+      if (!res.ok || nonJsonError) {
+        throw new Error(payload.error || nonJsonError || 'ASL link action failed');
       }
       setLoopWarning(null);
       const msg =
@@ -622,16 +652,16 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
           enabled: true,
         }),
       });
-      const payload = (await res.json()) as {
+      const { payload, nonJsonError } = await parseApiJson<{
         ok?: boolean;
         schedules?: AslScheduledConnection[];
         crontabPreview?: string[];
         scriptPath?: string;
         message?: string;
         error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(payload.error || 'Failed to add crontab schedule');
+      }>(res, 'Failed to add crontab schedule');
+      if (!res.ok || nonJsonError) {
+        throw new Error(payload.error || nonJsonError || 'Failed to add crontab schedule');
       }
       if (Array.isArray(payload.schedules)) setSchedules(payload.schedules);
       if (Array.isArray(payload.crontabPreview)) setCrontabPreview(payload.crontabPreview);
@@ -654,13 +684,15 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: !sched.enabled }),
       });
-      const payload = (await res.json()) as {
+      const { payload, nonJsonError } = await parseApiJson<{
         schedules?: AslScheduledConnection[];
         crontabPreview?: string[];
         message?: string;
         error?: string;
-      };
-      if (!res.ok) throw new Error(payload.error || 'Failed to update schedule');
+      }>(res, 'Failed to update schedule');
+      if (!res.ok || nonJsonError) {
+        throw new Error(payload.error || nonJsonError || 'Failed to update schedule');
+      }
       if (Array.isArray(payload.schedules)) setSchedules(payload.schedules);
       if (Array.isArray(payload.crontabPreview)) setCrontabPreview(payload.crontabPreview);
       onNotify?.(payload.message || 'Schedule updated.', 'success');
@@ -677,13 +709,15 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
       const res = await authFetch(`/api/allstar/schedules/${encodeURIComponent(sched.id)}`, {
         method: 'DELETE',
       });
-      const payload = (await res.json()) as {
+      const { payload, nonJsonError } = await parseApiJson<{
         schedules?: AslScheduledConnection[];
         crontabPreview?: string[];
         message?: string;
         error?: string;
-      };
-      if (!res.ok) throw new Error(payload.error || 'Failed to delete schedule');
+      }>(res, 'Failed to delete schedule');
+      if (!res.ok || nonJsonError) {
+        throw new Error(payload.error || nonJsonError || 'Failed to delete schedule');
+      }
       if (Array.isArray(payload.schedules)) setSchedules(payload.schedules);
       if (Array.isArray(payload.crontabPreview)) setCrontabPreview(payload.crontabPreview);
       setConfirmDeleteSchedId((prev) => (prev === sched.id ? null : prev));
@@ -703,8 +737,13 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phase }),
       });
-      const payload = (await res.json()) as { message?: string; error?: string };
-      if (!res.ok) throw new Error(payload.error || 'Failed to execute schedule action');
+      const { payload, nonJsonError } = await parseApiJson<{ message?: string; error?: string }>(
+        res,
+        'Failed to execute schedule action'
+      );
+      if (!res.ok || nonJsonError) {
+        throw new Error(payload.error || nonJsonError || 'Failed to execute schedule action');
+      }
       onNotify?.(payload.message || 'Executed scheduled action.', 'success');
       window.setTimeout(() => {
         void fetchConnections(true);
@@ -738,15 +777,17 @@ export const AslConnectionsView: React.FC<AslConnectionsViewProps> = ({
           }),
         }
       );
-      const payload = (await res.json()) as {
+      const { payload, nonJsonError } = await parseApiJson<{
         ok?: boolean;
         allstar?: AllStarConfig;
         message?: string;
         warning?: string;
         error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(payload.error || 'Failed to save Link Activity Timer settings');
+      }>(res, 'Failed to save Link Activity Timer settings');
+      if (!res.ok || nonJsonError) {
+        throw new Error(
+          payload.error || nonJsonError || 'Failed to save Link Activity Timer settings'
+        );
       }
       if (payload.allstar) {
         onAllStarUpdated?.(payload.allstar);
