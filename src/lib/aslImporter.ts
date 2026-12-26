@@ -573,6 +573,14 @@ export function scanExistingAsl3Configs(opts: {
       const hintBlob = `${stanzaRef} ${matched?.rawHints ?? ''} ${acc.rawLines.join(' ').toLowerCase()}`;
       let profile: SimpleUsbProfile = 'cmedia';
       if (
+        hintBlob.includes('rim-lite') ||
+        hintBlob.includes('rim_lite') ||
+        hintBlob.includes('rt97l') ||
+        hintBlob.includes('rt-97l')
+      ) {
+        rxChannel = 'simpleusb-rim-lite-rt97l';
+        profile = 'rim-lite-rt97l';
+      } else if (
         hintBlob.includes('hotspotradio pi hat') ||
         hintBlob.includes('hsr-pihat') ||
         hintBlob.includes('pihat') ||

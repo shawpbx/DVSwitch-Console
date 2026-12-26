@@ -339,6 +339,7 @@ export type AslRxChannelType =
   | 'simpleusb-cmedia'
   | 'simpleusb-hotspotradio-duplex'
   | 'simpleusb-hotspotradio-pihat'
+  | 'simpleusb-rim-lite-rt97l'
   | 'usbradio';
 
 export type SimpleUsbProfile =
@@ -346,7 +347,8 @@ export type SimpleUsbProfile =
   | 'allscan-uci'
   | 'cmedia'
   | 'hotspotradio-duplex'
-  | 'hotspotradio-pihat';
+  | 'hotspotradio-pihat'
+  | 'rim-lite-rt97l';
 
 export type SimpleUsbChipModel =
   | 'CM108'

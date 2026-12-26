@@ -2388,10 +2388,13 @@ export function generateSingleAslNodeRptConf(
     const isCmedia = n.rxChannel === 'simpleusb-cmedia';
     const isHotSpotRadioDuplex = n.rxChannel === 'simpleusb-hotspotradio-duplex';
     const isHotSpotRadioPiHat = n.rxChannel === 'simpleusb-hotspotradio-pihat';
+    const isRimLiteRt97l = n.rxChannel === 'simpleusb-rim-lite-rt97l';
     const usb = normalizeSimpleUsbSettings(n.simpleusb, getSimpleUsbProfile(n.rxChannel));
     const chipNote = usb.chipModel ? ` [${usb.chipModel}]` : '';
     const opMode = usb.operatingMode === 'duplex' || usb.duplex ? 'Duplex' : 'Simplex';
-    const profileLabel = isHotSpotRadioDuplex
+    const profileLabel = isRimLiteRt97l
+      ? `SimpleUSB (RIM-Lite — Retevis RT97L GMRS Repeater${chipNote} · ${opMode})`
+      : isHotSpotRadioDuplex
       ? `SimpleUSB (HotSpotRadio USB Duplex Repeater${chipNote} · ${opMode})`
       : isHotSpotRadioPiHat
       ? `SimpleUSB (HotSpotRadio Pi Hat${chipNote} · ${opMode})`
@@ -4749,11 +4752,13 @@ export function isSimpleUsbChannel(rxChannel: AslRxChannelType): boolean {
     rxChannel === 'simpleusb-allscan' ||
     rxChannel === 'simpleusb-cmedia' ||
     rxChannel === 'simpleusb-hotspotradio-duplex' ||
-    rxChannel === 'simpleusb-hotspotradio-pihat'
+    rxChannel === 'simpleusb-hotspotradio-pihat' ||
+    rxChannel === 'simpleusb-rim-lite-rt97l'
   );
 }
 
 export function getSimpleUsbProfile(rxChannel?: AslRxChannelType | null): SimpleUsbProfile {
+  if (rxChannel === 'simpleusb-rim-lite-rt97l') return 'rim-lite-rt97l';
   if (rxChannel === 'simpleusb-hotspotradio-duplex') return 'hotspotradio-duplex';
   if (rxChannel === 'simpleusb-hotspotradio-pihat') return 'hotspotradio-pihat';
   if (rxChannel === 'simpleusb-allscan') return 'allscan-uci';
@@ -4956,12 +4961,40 @@ export const DEFAULT_HOTSPOTRADIO_PIHAT_SIMPLEUSB: SimpleUsbNodeSettings = {
   legacyaudioscaling: false,
 };
 
+export const DEFAULT_RIM_LITE_RT97L_SIMPLEUSB: SimpleUsbNodeSettings = {
+  devstr: '',
+  soundCardLabel: '',
+  chipModel: 'CM108AH',
+  operatingMode: 'duplex',
+  hdwtype: 0,
+  rxboost: false,
+  carrierfrom: 'usbinvert',
+  ctcssfrom: 'no',
+  txmixa: 'voice',
+  txmixb: 'no',
+  invertptt: false,
+  duplex: true,
+  plfilter: true,
+  deemphasis: false,
+  preemphasis: false,
+  rxondelay: 0,
+  txoffdelay: 0,
+  rxaudiodelay: 0,
+  rxmixerset: 500,
+  txmixaset: 500,
+  txmixbset: 500,
+  clipledgpio: 0,
+  legacyaudioscaling: false,
+};
+
 export function normalizeSimpleUsbSettings(
   input?: Partial<SimpleUsbNodeSettings> | null,
   profile: SimpleUsbProfile = 'shari'
 ): SimpleUsbNodeSettings {
   const defaults =
-    profile === 'hotspotradio-duplex'
+    profile === 'rim-lite-rt97l'
+      ? DEFAULT_RIM_LITE_RT97L_SIMPLEUSB
+      : profile === 'hotspotradio-duplex'
       ? DEFAULT_HOTSPOTRADIO_DUPLEX_SIMPLEUSB
       : profile === 'hotspotradio-pihat'
       ? DEFAULT_HOTSPOTRADIO_PIHAT_SIMPLEUSB
@@ -5088,7 +5121,7 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
   ];
 
   if (simpleUsbNodes.length === 0) {
-    lines.push('; No ASL3 nodes currently use SimpleUSB (CM108/CM119, SHARI, AllScan UCI, or HotSpotRadio).');
+    lines.push('; No ASL3 nodes currently use SimpleUSB (CM108/CM119, SHARI, AllScan UCI, HotSpotRadio, or RIM-Lite RT97L).');
     return `${lines.join('\n')}\n`;
   }
 
@@ -5098,13 +5131,16 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
     const isCmedia = node.rxChannel === 'simpleusb-cmedia';
     const isHotSpotRadioDuplex = node.rxChannel === 'simpleusb-hotspotradio-duplex';
     const isHotSpotRadioPiHat = node.rxChannel === 'simpleusb-hotspotradio-pihat';
+    const isRimLiteRt97l = node.rxChannel === 'simpleusb-rim-lite-rt97l';
     const usb = normalizeSimpleUsbSettings(node.simpleusb, getSimpleUsbProfile(node.rxChannel));
     const modeLabel = usb.duplex ? 'Duplex' : 'Simplex';
     const chipLabel =
       usb.chipModel || (isHotSpotRadioDuplex || isHotSpotRadioPiHat ? 'CM119B' : 'CM108AH');
     lines.push(`[${cleanNum}](node-main)`);
     lines.push(
-      isHotSpotRadioDuplex
+      isRimLiteRt97l
+        ? `; Hardware Profile: RIM-Lite — Retevis RT97L GMRS Repeater (${chipLabel} · ${modeLabel})`
+        : isHotSpotRadioDuplex
         ? `; Hardware Profile: HotSpotRadio USB Duplex Repeater (${chipLabel} · ${modeLabel})`
         : isHotSpotRadioPiHat
         ? `; Hardware Profile: HotSpotRadio Pi Hat (${chipLabel} · ${modeLabel})`
@@ -5114,6 +5150,9 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
         ? `; Hardware Profile: C-Media ${chipLabel} USB Radio Interface (${modeLabel})`
         : `; Hardware Profile: SHARI Node (${chipLabel} · ${modeLabel})`
     );
+    if (isRimLiteRt97l) {
+      lines.push('; RT97L Repeater Optional Features: Relay=OFF, Audio Output=7, Mic Gain=2');
+    }
     if (usb.soundCardLabel) {
       lines.push(`; Selected USB Sound Card: ${usb.soundCardLabel}`);
     }
@@ -5149,8 +5188,16 @@ export function generateSimpleUsbConf(allstar: AllStarConfig): string {
         ? `plfilter = ${usb.plfilter ? 'yes' : 'no'}            ; 'no' for increased bass / 'yes' to reduce low frequency noise`
         : `plfilter = ${usb.plfilter ? 'yes' : 'no'}`
     );
-    lines.push(`deemphasis = ${usb.deemphasis ? 'yes' : 'no'}`);
-    lines.push(`preemphasis = ${usb.preemphasis ? 'yes' : 'no'}`);
+    lines.push(
+      isRimLiteRt97l
+        ? `deemphasis = ${usb.deemphasis ? 1 : 0}`
+        : `deemphasis = ${usb.deemphasis ? 'yes' : 'no'}`
+    );
+    lines.push(
+      isRimLiteRt97l
+        ? `preemphasis = ${usb.preemphasis ? 1 : 0}`
+        : `preemphasis = ${usb.preemphasis ? 'yes' : 'no'}`
+    );
     lines.push(`rxondelay = ${usb.rxondelay ?? 0}`);
     lines.push(`txoffdelay = ${usb.txoffdelay ?? 0}`);
     lines.push(`rxaudiodelay = ${usb.rxaudiodelay}`);

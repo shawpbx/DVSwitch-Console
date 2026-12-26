@@ -7,6 +7,7 @@ import {
   Download,
   Eye,
   EyeOff,
+  Info,
   Loader2,
   Network,
   Pencil,
@@ -43,6 +44,7 @@ import {
   DEFAULT_CMEDIA_SIMPLEUSB,
   DEFAULT_HOTSPOTRADIO_DUPLEX_SIMPLEUSB,
   DEFAULT_HOTSPOTRADIO_PIHAT_SIMPLEUSB,
+  DEFAULT_RIM_LITE_RT97L_SIMPLEUSB,
   DEFAULT_SHARI_SIMPLEUSB,
   detectAslUsrpPortConflicts,
   generateAslRemoteNodesConf,
@@ -95,6 +97,15 @@ const DUPLEX_OPTIONS: { value: AslDuplexMode; label: string }[] = [
   { value: 4, label: '4 — Full duplex, repeated audio only when keyed' },
 ];
 
+const SIMPLEUSB_HARDWARE_PRESETS: { value: AslRxChannelType; label: string }[] = [
+  { value: 'simpleusb-cmedia', label: 'C-Media CM108 / CM108AH / CM108B / CM119A / CM119B' },
+  { value: 'simpleusb', label: 'SHARI Node' },
+  { value: 'simpleusb-allscan', label: 'AllScan UCI Node' },
+  { value: 'simpleusb-hotspotradio-duplex', label: 'HotSpotRadio USB Duplex Repeater' },
+  { value: 'simpleusb-hotspotradio-pihat', label: 'HotSpotRadio Pi Hat' },
+  { value: 'simpleusb-rim-lite-rt97l', label: 'RIM-Lite (Retevis RT97L GMRS Repeater)' },
+];
+
 const RX_CHANNEL_OPTIONS: { value: AslRxChannelType; label: string }[] = [
   { value: 'simpleusb-cmedia', label: 'SimpleUSB (CM108 / CM108AH / CM108B / CM119A / CM119B)' },
   { value: 'simpleusb', label: 'SimpleUSB (SHARI Node)' },
@@ -106,6 +117,10 @@ const RX_CHANNEL_OPTIONS: { value: AslRxChannelType; label: string }[] = [
   {
     value: 'simpleusb-hotspotradio-pihat',
     label: 'SimpleUSB (HotSpotRadio Pi Hat)',
+  },
+  {
+    value: 'simpleusb-rim-lite-rt97l',
+    label: 'SimpleUSB — RIM-Lite (Retevis RT97L GMRS Repeater)',
   },
   { value: 'usrp', label: 'USRP (DVSwitch Analog_Bridge Loopback)' },
   { value: 'dahdi-pseudo', label: 'DAHDI/pseudo (Hub / Audio-less Node)' },
@@ -148,6 +163,11 @@ function rxChannelShortLabel(node: AllStarNodeConfig): string {
     return node.simpleusb?.devstr
       ? `SimpleUSB HotSpotRadio Pi Hat (${node.simpleusb.devstr})`
       : 'SimpleUSB (HotSpotRadio Pi Hat)';
+  }
+  if (node.rxChannel === 'simpleusb-rim-lite-rt97l') {
+    return node.simpleusb?.devstr
+      ? `SimpleUSB RIM-Lite RT97L (${node.simpleusb.devstr})`
+      : 'SimpleUSB (RIM-Lite RT97L)';
   }
   if (node.rxChannel === 'usbradio') return 'USBRadio';
   return 'DAHDI/pseudo';
@@ -220,6 +240,7 @@ export function AslConfigView({
   const [scanningSoundCards, setScanningSoundCards] = useState(false);
   const [soundCardsMessage, setSoundCardsMessage] = useState<string | null>(null);
   const [soundCardsRaw, setSoundCardsRaw] = useState<string>('');
+  const [rt97lModalState, setRt97lModalState] = useState<{ mode: 'apply' | 'info' } | null>(null);
   const lastAutoAddTriggerRef = useRef(0);
 
   // Import Existing ASL3 Nodes modal state
@@ -572,6 +593,8 @@ export function AslConfigView({
     selectedNode?.rxChannel === 'simpleusb-hotspotradio-duplex';
   const isSelectedHotSpotRadioPiHat =
     selectedNode?.rxChannel === 'simpleusb-hotspotradio-pihat';
+  const isSelectedRimLiteRt97l =
+    selectedNode?.rxChannel === 'simpleusb-rim-lite-rt97l';
   const selectedSimpleUsbProfile = getSimpleUsbProfile(selectedNode?.rxChannel);
 
   const selectedSimpleUsb = useMemo(
@@ -666,7 +689,9 @@ export function AslConfigView({
 
   const handleSelectSoundCard = (card: AslSoundCard) => {
     const label = [card.usbId, card.description].filter(Boolean).join(' ').trim();
-    const targetRx: AslRxChannelType = isSelectedHotSpotRadioDuplex
+    const targetRx: AslRxChannelType = isSelectedRimLiteRt97l
+      ? 'simpleusb-rim-lite-rt97l'
+      : isSelectedHotSpotRadioDuplex
       ? 'simpleusb-hotspotradio-duplex'
       : isSelectedHotSpotRadioPiHat
       ? 'simpleusb-hotspotradio-pihat'
@@ -688,8 +713,27 @@ export function AslConfigView({
     });
   };
 
+  const applyRimLiteRt97lPreset = () => {
+    if (!selectedNode) return;
+    const nextUsb: SimpleUsbNodeSettings = {
+      ...DEFAULT_RIM_LITE_RT97L_SIMPLEUSB,
+      devstr: selectedNode.simpleusb?.devstr ?? '',
+      soundCardLabel: selectedNode.simpleusb?.soundCardLabel ?? '',
+    };
+    updateSelectedNode({
+      rxChannel: 'simpleusb-rim-lite-rt97l',
+      duplex: nextUsb.duplex ? 2 : 1,
+      simpleusb: nextUsb,
+    });
+    if (!soundCardsScanned && !scanningSoundCards) {
+      void handleScanSoundCards();
+    }
+  };
+
   const handleResetSimpleUsbDefaults = () => {
-    const defaults = isSelectedHotSpotRadioDuplex
+    const defaults = isSelectedRimLiteRt97l
+      ? DEFAULT_RIM_LITE_RT97L_SIMPLEUSB
+      : isSelectedHotSpotRadioDuplex
       ? DEFAULT_HOTSPOTRADIO_DUPLEX_SIMPLEUSB
       : isSelectedHotSpotRadioPiHat
       ? DEFAULT_HOTSPOTRADIO_PIHAT_SIMPLEUSB
@@ -698,7 +742,9 @@ export function AslConfigView({
       : isSelectedCmedia
       ? DEFAULT_CMEDIA_SIMPLEUSB
       : DEFAULT_SHARI_SIMPLEUSB;
-    const targetRx: AslRxChannelType = isSelectedHotSpotRadioDuplex
+    const targetRx: AslRxChannelType = isSelectedRimLiteRt97l
+      ? 'simpleusb-rim-lite-rt97l'
+      : isSelectedHotSpotRadioDuplex
       ? 'simpleusb-hotspotradio-duplex'
       : isSelectedHotSpotRadioPiHat
       ? 'simpleusb-hotspotradio-pihat'
@@ -721,6 +767,10 @@ export function AslConfigView({
 
   const handleRxChannelChange = (nextChannel: AslRxChannelType) => {
     if (!selectedNode) return;
+    if (nextChannel === 'simpleusb-rim-lite-rt97l') {
+      setRt97lModalState({ mode: 'apply' });
+      return;
+    }
     if (nextChannel === 'usrp') {
       const currentTx = selectedNode.usrpTxPort;
       const currentRx = selectedNode.usrpRxPort;
@@ -825,6 +875,10 @@ export function AslConfigView({
     if (!nodeModalOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !saving) {
+        if (rt97lModalState) {
+          setRt97lModalState(null);
+          return;
+        }
         if (nodeModalSnapshotRef.current) {
           const restored = normalizeDraft(nodeModalSnapshotRef.current);
           setDraft(restored);
@@ -840,7 +894,7 @@ export function AslConfigView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [nodeModalOpen, saving]);
+  }, [nodeModalOpen, saving, rt97lModalState]);
 
   const handleAddNode = () => {
     const freePorts = suggestNextFreeUsrpPorts(bridges, nodes);
@@ -1868,7 +1922,9 @@ export function AslConfigView({
                   <Usb className="h-4 w-4 text-[#38BDF8]" />
                   <div>
                     <div className="text-xs font-semibold text-[#EEF2F6]">
-                      {isSelectedHotSpotRadioDuplex
+                      {isSelectedRimLiteRt97l
+                        ? 'SimpleUSB — RIM-Lite (Retevis RT97L GMRS Repeater) — CM108AH ASL3'
+                        : isSelectedHotSpotRadioDuplex
                         ? 'SimpleUSB (HotSpotRadio USB Duplex Repeater) — CM119B Full-Duplex ASL3'
                         : isSelectedHotSpotRadioPiHat
                         ? 'SimpleUSB (HotSpotRadio Pi Hat) — CM119B Simplex ASL3'
@@ -1892,6 +1948,16 @@ export function AslConfigView({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {isSelectedRimLiteRt97l && (
+                    <button
+                      type="button"
+                      onClick={() => setRt97lModalState({ mode: 'info' })}
+                      className="inline-flex items-center gap-1.5 rounded border border-[#F59E0B]/40 bg-[#241B0D] px-2.5 py-1.5 text-[11px] font-medium text-[#FDE68A] hover:border-[#F59E0B] cursor-pointer"
+                    >
+                      <Info className="h-3 w-3 text-[#F59E0B]" />
+                      <span>RT97L Setup Notes</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleResetSimpleUsbDefaults}
@@ -1899,7 +1965,9 @@ export function AslConfigView({
                   >
                     <RotateCcw className="h-3 w-3" />
                     <span>
-                      {isSelectedHotSpotRadioDuplex
+                      {isSelectedRimLiteRt97l
+                        ? 'RIM-Lite RT97L Defaults'
+                        : isSelectedHotSpotRadioDuplex
                         ? 'HotSpotRadio Duplex Defaults'
                         : isSelectedHotSpotRadioPiHat
                         ? 'HotSpotRadio Pi Hat Defaults'
@@ -1924,8 +1992,28 @@ export function AslConfigView({
                 </div>
               </div>
 
-              {/* C-Media Chipset Model & Simplex / Duplex Selector */}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 rounded-md border border-[#1E2734] bg-[#11161D] p-3">
+              {/* SimpleUSB Hardware Preset Quick-Load, C-Media Chipset Model & Simplex / Duplex Selector */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 rounded-md border border-[#1E2734] bg-[#11161D] p-3">
+                <div>
+                  <label className="block text-[11px] text-[#94A3B8]">
+                    SimpleUSB Hardware Preset (Quick-Load)
+                  </label>
+                  <select
+                    value={selectedNode.rxChannel}
+                    onChange={(e) => handleRxChannelChange(e.target.value as AslRxChannelType)}
+                    className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
+                  >
+                    {SIMPLEUSB_HARDWARE_PRESETS.map((preset) => (
+                      <option key={preset.value} value={preset.value}>
+                        {preset.label}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="mt-1 text-[10px] text-[#64748B]">
+                    Pre-fills recommended COS, PTT, filter, and emphasis defaults for the selected interface.
+                  </p>
+                </div>
+
                 <div>
                   <label className="block text-[11px] text-[#94A3B8]">
                     SimpleUSB Chipset Model (C-Media)
@@ -1981,6 +2069,28 @@ export function AslConfigView({
                   </p>
                 </div>
               </div>
+
+              {isSelectedRimLiteRt97l && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#F59E0B]/35 bg-[#241B0D]/80 px-3 py-2 text-[11px] text-[#FDE68A]">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#F59E0B]" />
+                    <span>
+                      <strong className="font-semibold text-[#FEF3C7]">Retevis RT97L Programming Required:</strong>{' '}
+                      In RT97L software (<span className="font-mono">Edit &gt; Optional Features</span>), set{' '}
+                      <span className="font-mono font-semibold text-[#FEF3C7]">Relay: OFF</span>,{' '}
+                      <span className="font-mono font-semibold text-[#FEF3C7]">Audio Output: 7</span>, and{' '}
+                      <span className="font-mono font-semibold text-[#FEF3C7]">Mic Gain: 2</span>.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setRt97lModalState({ mode: 'info' })}
+                    className="shrink-0 rounded border border-[#F59E0B]/40 bg-[#1B140A] px-2 py-1 text-[10px] font-medium text-[#FEF3C7] hover:border-[#F59E0B] cursor-pointer"
+                  >
+                    View Setup &amp; Pinout
+                  </button>
+                </div>
+              )}
 
               {/* Detected USB Sound Cards List */}
               <div className="space-y-2">
@@ -2074,7 +2184,9 @@ export function AslConfigView({
                 ) : (
                   <div className="rounded-md border border-[#1E2734] bg-[#11161D] px-3 py-2.5 font-mono text-[11px] text-[#94A3B8]">
                     {soundCardsMessage ||
-                      (isSelectedHotSpotRadioDuplex
+                      (isSelectedRimLiteRt97l
+                        ? 'Click "Scan USB Sound Cards (asl-find-sound)" to detect the RIM-Lite CM108AH USB interface for your Retevis RT97L repeater, or enter devstr manually below.'
+                        : isSelectedHotSpotRadioDuplex
                         ? 'Click "Scan USB Sound Cards (asl-find-sound)" to detect the HotSpotRadio USB Duplex CM119B audio interface, or enter devstr manually below.'
                         : isSelectedHotSpotRadioPiHat
                         ? 'Click "Scan USB Sound Cards (asl-find-sound)" to detect the HotSpotRadio Pi Hat CM119B audio interface, or enter devstr manually below.'
@@ -2159,7 +2271,9 @@ export function AslConfigView({
                     <option value="usb">usb</option>
                     <option value="usbinvert">
                       usbinvert
-                      {isSelectedHotSpotRadioDuplex
+                      {isSelectedRimLiteRt97l
+                        ? ' (RIM-Lite RT97L)'
+                        : isSelectedHotSpotRadioDuplex
                         ? ' (HotSpotRadio Duplex)'
                         : isSelectedHotSpotRadioPiHat
                         ? ' (HotSpotRadio Pi Hat)'
@@ -2204,7 +2318,13 @@ export function AslConfigView({
                     className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                   >
                     <option value="voice">
-                      voice ({isSelectedAllScan ? 'AllScan UCI' : 'SHARI'})
+                      voice (
+                      {isSelectedRimLiteRt97l
+                        ? 'RIM-Lite RT97L'
+                        : isSelectedAllScan
+                        ? 'AllScan UCI'
+                        : 'SHARI'}
+                      )
                     </option>
                     <option value="no">no</option>
                     <option value="tone">tone</option>
@@ -2224,7 +2344,15 @@ export function AslConfigView({
                     }
                     className="mt-1 w-full rounded-md border border-[#222B38] bg-[#0B0F14] px-2.5 py-1.5 font-mono text-xs text-[#EEF2F6] focus:border-[#38BDF8] focus:outline-none"
                   >
-                    <option value="no">no ({isSelectedAllScan ? 'AllScan UCI' : 'SHARI'})</option>
+                    <option value="no">
+                      no (
+                      {isSelectedRimLiteRt97l
+                        ? 'RIM-Lite RT97L'
+                        : isSelectedAllScan
+                        ? 'AllScan UCI'
+                        : 'SHARI'}
+                      )
+                    </option>
                     <option value="voice">voice</option>
                     <option value="tone">tone</option>
                     <option value="composite">composite</option>
@@ -3816,6 +3944,136 @@ sudo asterisk -rx "rpt nodes ${selectedNode?.nodeNumber || '1999'}"`}
                   </span>
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Retevis RT97L Repeater Setup Required Modal */}
+      {rt97lModalState && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="rt97l-setup-modal-title"
+          onClick={() => setRt97lModalState(null)}
+        >
+          <div
+            className="w-full max-w-lg rounded-lg border border-[#F59E0B]/40 bg-[#11161D] shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-[#222B38] bg-[#1A150B] px-5 py-4">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[#F59E0B]/40 bg-[#2A1E0B] text-[#F59E0B]">
+                  <AlertTriangle className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3
+                    id="rt97l-setup-modal-title"
+                    className="text-sm font-semibold text-[#FEF3C7]"
+                  >
+                    Retevis RT97L Repeater Setup Required
+                  </h3>
+                  <p className="mt-0.5 text-[11px] text-[#FDE68A]/80">
+                    RIM-Lite (Retevis RT97L GMRS Repeater) SimpleUSB Preset
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRt97lModalState(null)}
+                aria-label="Close setup notice"
+                className="rounded p-1 text-[#94A3B8] hover:bg-[#1E2734] hover:text-[#EEF2F6] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-4 px-5 py-4 text-xs text-[#CBD5E1]">
+              <div className="rounded-md border border-[#F59E0B]/30 bg-[#0B0F14] p-3.5 space-y-2.5">
+                <p className="text-xs text-[#EEF2F6]">
+                  In the RT97L programming software, go to{' '}
+                  <span className="font-mono font-semibold text-[#38BDF8]">
+                    Edit &gt; Optional Features
+                  </span>{' '}
+                  and configure:
+                </p>
+                <ul className="space-y-1.5 pl-1 font-mono text-xs">
+                  <li className="flex items-center justify-between rounded border border-[#1E2734] bg-[#11161D] px-3 py-1.5">
+                    <span className="text-[#94A3B8]">Relay</span>
+                    <span className="font-semibold text-[#FDE68A]">OFF</span>
+                  </li>
+                  <li className="flex items-center justify-between rounded border border-[#1E2734] bg-[#11161D] px-3 py-1.5">
+                    <span className="text-[#94A3B8]">Audio Output</span>
+                    <span className="font-semibold text-[#38BDF8]">7</span>
+                  </li>
+                  <li className="flex items-center justify-between rounded border border-[#1E2734] bg-[#11161D] px-3 py-1.5">
+                    <span className="text-[#94A3B8]">Mic Gain</span>
+                    <span className="font-semibold text-[#38BDF8]">2</span>
+                  </li>
+                </ul>
+              </div>
+
+              <div className="rounded-md border border-[#1E2734] bg-[#0B0F14]/80 p-3 space-y-2">
+                <div className="text-[11px] font-semibold text-[#EEF2F6]">
+                  SimpleUSB Preset Values ({rt97lModalState.mode === 'apply' ? 'Will Be Applied' : 'Applied Defaults'})
+                </div>
+                <div className="grid grid-cols-2 gap-x-4 gap-y-1 font-mono text-[11px] text-[#94A3B8]">
+                  <div>
+                    rxboost = <span className="text-[#EEF2F6]">0</span>
+                  </div>
+                  <div>
+                    carrierfrom = <span className="text-[#EEF2F6]">usbinvert</span>
+                  </div>
+                  <div>
+                    ctcssfrom = <span className="text-[#EEF2F6]">no</span>
+                  </div>
+                  <div>
+                    plfilter = <span className="text-[#EEF2F6]">yes</span>
+                  </div>
+                  <div>
+                    txmixa = <span className="text-[#EEF2F6]">voice</span>
+                  </div>
+                  <div>
+                    preemphasis = <span className="text-[#EEF2F6]">0</span>
+                  </div>
+                  <div>
+                    deemphasis = <span className="text-[#EEF2F6]">0</span>
+                  </div>
+                  <div>
+                    invertptt = <span className="text-[#EEF2F6]">0</span>
+                  </div>
+                </div>
+                <p className="text-[10px] text-[#64748B]">
+                  RT97L provides de-emphasized RX audio (Pin 5 → RIM-Lite Pin 6) and uses Active Low COS (Pin 3 → Pin 3) &amp; Active Low PTT (Pin 9 ← Pin 5).
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-[#222B38] bg-[#0E131A] px-5 py-3">
+              {rt97lModalState.mode === 'apply' && (
+                <button
+                  type="button"
+                  onClick={() => setRt97lModalState(null)}
+                  className="rounded-md border border-[#222B38] bg-[#0B0F14] px-3.5 py-1.5 text-xs text-[#CBD5E1] hover:border-[#334155] cursor-pointer"
+                >
+                  Cancel
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  const shouldApply = rt97lModalState.mode === 'apply';
+                  setRt97lModalState(null);
+                  if (shouldApply) {
+                    applyRimLiteRt97lPreset();
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#0284C7] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0369A1] cursor-pointer"
+              >
+                <Check className="h-3.5 w-3.5" />
+                <span>OK / Acknowledge</span>
+              </button>
             </div>
           </div>
         </div>

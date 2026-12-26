@@ -11332,6 +11332,7 @@ async function startServer() {
       val === 'simpleusb-cmedia' ||
       val === 'simpleusb-hotspotradio-duplex' ||
       val === 'simpleusb-hotspotradio-pihat' ||
+      val === 'simpleusb-rim-lite-rt97l' ||
       val === 'usbradio'
         ? val
         : fallback;
